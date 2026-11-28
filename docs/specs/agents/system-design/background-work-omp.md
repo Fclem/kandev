@@ -99,18 +99,34 @@ workload-only observation proves that the row updates and the fallback stays
 armed.
 
 The tracker reads frames after the adapter has normalized them, as a tap. It
-depends on which restore RPC actually ran, not on `isLoadingSession`. That
-flag is set before Kandev chooses between resume and load, and it stays set
-until the next prompt. The adapter records the RPC it sent:
+depends on which restore RPC produced each frame, not on `isLoadingSession`.
+That flag is set before Kandev chooses between resume and load, and it stays
+set until the next prompt. A mode read later on the notification worker can
+therefore misclassify queued frames.
 
-- **`session/resume`:** OMP 19.0.0 reuses the managed session without replay.
-  Frames are live and are observed normally, including new launches from a
-  still-open prompt.
-- **`session/load`:** replayed history is not evidence. During the load,
+Each notification is classified at ingress instead. The ACP client callback
+stamps it with the current restore mode (`live`, or `load-replay`) under the
+same lock that switches the mode. Mode transitions are ordered in the same
+FIFO as the notifications: resume start, resume-to-load fallback, load start,
+and load end. The stamp is applied before legacy replay suppression and
+before any tool-state mutation, and the tracker and card routing use only the
+stamp.
+
+- **`live` (normal prompts and `session/resume`):** OMP 19.0.0 reuses the
+  managed session without replay. Frames are observed normally, including new
+  launches from a still-open prompt.
+- **`load-replay` (`session/load`):** replayed history is not evidence. These
   frames cannot create, mutate, or rebind any binding or invocation. If OMP
   interleaves live frames with replay during a load, Kandev cannot tell them
   apart and fails closed: a missed live terminal leaves the row `running`
   until grace makes it `unknown` (AC-012.5, AC-012.6).
+
+Tests cover two cases:
+
+- A resume-to-load fallback while the worker still holds queued live resume
+  frames: the live frames are observed.
+- A load-to-live transition with a delayed replay frame: the replay frame
+  changes nothing.
 
 A pure reader extracts `details.async` from `rawOutput`. It accepts the
 `{rawOutput: ...}` envelope. The value is valid only when all of these hold:
@@ -207,17 +223,25 @@ its triple is unbound in the scope or bound to that invocation.
 - Before the card reaches a terminal status, frames for the current
   invocation follow the ordinary tool path, as today. Pre-return task progress
   is tool activity (AC-012.3).
-- After the card is terminal, `in_progress` frames for the current invocation
-  are not forwarded as tool updates. They only refresh the tracker. Today these
-  frames reopen the card, and after a cancel the card can keep spinning.
+- After the card is terminal, every frame for a bound or retired job is
+  job-only, including the job's terminal frame. It updates only the tracker
+  and is never forwarded as a tool update. Forwarding it would make
+  `event_handlers_streaming.go` treat a background completion as
+  prompt-attempt evidence and cancel a later prompt's clarification watchdog.
+  The cost is that a mixed task batch whose card OMP marked terminal early does
+  not receive its final invocation result on the card. Public docs record
+  this limitation.
 - A frame whose triple is bound to an earlier invocation is job evidence only,
   including before the successor's first async frame. It settles that earlier
   workload when terminal and is never forwarded as a tool update.
-- After the card is terminal, terminal frames for the current invocation keep
-  their ordinary handling, unchanged. This design neither relies on that
-  handling nor promises any card content from it.
+- Frames with no valid `details.async`, and frames before the card is
+  terminal, keep their ordinary handling, so foreground tool results behave
+  as today.
 
-The design adds no card mutation path and no new card promise.
+The design adds no card mutation path and no new card promise. A test sends
+a real terminal job frame while a later prompt's clarification watchdog is
+armed. The workload settles, no tool update is emitted, and the watchdog
+stays armed.
 
 Transcript identity stays out of scope. When a model provider reuses a raw
 tool call ID within one Kandev session, transcript lookup by
@@ -296,23 +320,30 @@ OMP reports job evidence only while a prompt is open (facts 3 and 5).
   retires the old scope after the replacement native session is committed. It
   follows Cursor's pattern in `opencode_plugin_claims.go`: it keeps the old
   workload identity and stamps the observations with the committed session.
-  - It reprojects every unresolved old-scope binding as `unknown` at a new
-    revision. Unresolved means `running`, or already `unknown` inside the
-    tracker, because an earlier `unknown` emitted under the old ID during the
-    reset window is dropped by the drain.
+  - It reprojects the final state of every old-scope binding at a new
+    revision. Retired bindings re-emit their recorded terminal observation.
+    All others are emitted as `unknown`, including bindings already `unknown`
+    inside the tracker. Either kind of observation emitted under the old ID
+    during the reset window, or dropped by the native-session fence after
+    commit, can be lost, and this pass repairs that. A re-emitted terminal is
+    idempotent for an already-terminal row.
   - Lifecycle's drains are unchanged and keep rejecting stale old-session
     events, as `execution_context_test.go` asserts.
   - If the emission can fall inside the in-flight reset window,
     `isContextResetRetiredWorkProjection` is widened from monitor and subagent
     to shell, keeping its other conditions.
 
-  Tests cover five cases:
+  Tests cover seven cases:
   - The row becomes `unknown` on the real different-ID reset path.
   - A grace timer that fires while `session/new` is blocked still ends with an
     `unknown` row.
+  - An old terminal observation held in transport until the reset starts, and
+    in a separate test until after the final drain, still leaves the row
+    terminal. In both, no successor row changes.
   - A late old-session delivery after the final drain is still rejected.
   - The existing stale-monitor test is unchanged.
   - Claude, Cursor, and OpenCode reset results do not change.
+  - No old row can remain `running` after reset commit.
 - Verified process death and idle reclaim use the shared process-end
   settlement. Rows become `ended` with an unknown outcome, never `unknown`.
 - A backend-only restart is not process-death evidence. When the agentctl
@@ -371,25 +402,30 @@ targets the explicit async-wait pause, not idleness:
 The proposal, evidence, and acceptance tests are filed upstream; the plan
 links the issue.
 
-Non-admission contract: Kandev resends a declined steer only when the decline
-proves non-admission. The rule is enforced at runtime for any peer that
-advertises `steering.backgroundWait`, not only when a work order closes:
+Non-admission contract: Kandev resends a declined OMP steer only on positive
+proof of non-admission. The rule applies at runtime to every peer that uses
+`_session/steering`, whatever its `backgroundWait` advertisement says. The
+upstream discussion notes that older catch-all `failed` replies do not prove
+non-admission. Delivery of `injected` does not depend on the flag, so a peer
+with a missing or malformed advertisement could still admit a message and
+then reply `failed`.
 
 - `promptRequired` is retry-safe, because OMP returns it before any
   admission.
-- `failed` is retry-safe only when the advertisement also carries
-  `steering.failedIsNonAdmission: true`, which is requested upstream. Without
-  it, `failed` from such a peer maps to uncertain: no resend, no queue insert,
+- `failed` is retry-safe only when the initialize result carries a
+  well-formed `steering.failedIsNonAdmission: true`, which is requested
+  upstream. Otherwise, including for OMP 19.0.0 and for any absent or
+  malformed metadata, `failed` maps to uncertain: no resend, no queue insert,
   and the existing uncertain feedback.
-- The rule is a runtime fence, independent of work order 03. Work order 05
-  implements it at the steering outcome mapping in the ACP adapter, as an
-  additive rule on the delivered steering code. It is not blocked on upstream,
-  and it must land before Kandev supports any OMP release that advertises
-  `backgroundWait`. If the steering work has already shipped an equivalent
-  rule, work order 05 only adds the background-work regression test. The
-  test drives a supporting fake peer that omits the guarantee through the
-  full path: a `failed` reply becomes uncertain, nothing is inserted in the
-  queue, and the message appears once.
+- This changes the steering contract's AC-PLATFORM-ACP-SESSION-STEERING-002.3,
+  which requeues every `failed`. The change is requested from the steering
+  task. Work order 05 implements the fence at the adapter's steering outcome
+  mapping if the steering code lacks it. It is not blocked on upstream.
+- The work order 05 regression uses a fake peer that records admission
+  before replying `failed`. It covers absent, malformed, and `false` metadata.
+  It counts provider submissions as well as transcript rows, because
+  `wsAddMessage` records the row before dispatch: exactly one submission, one
+  row, and no queue insert.
 - Work order 03 additionally stays blocked until upstream confirms both
   guarantees for the release it verifies.
 
@@ -401,7 +437,7 @@ advertises `steering.backgroundWait`, not only when a work order closes:
   keep their bindings, and the automatic reply arrives in the same turn
   (AC-013.1 to AC-013.3, AC-013.7). Kandev adds no adapter, lifecycle, or
   orchestrator code for the delivery itself. It reads `steering.backgroundWait`
-  only for diagnostics and for the non-admission rule above.
+  only for diagnostics.
 - **Without the primitive** (OMP 19.0.0 and earlier): OMP returns
   `promptRequired`, and the steering work inserts the message at the queue
   head. From there, the existing auto-run, cancel, and workflow queue policy

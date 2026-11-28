@@ -17,21 +17,23 @@ system_design:
 
 ## Summary
 
-Make sure a `failed` steering reply can never resend a message that a
-supporting OMP release already admitted. A peer that advertises
-`_meta.steering.backgroundWait` without `_meta.steering.failedIsNonAdmission`
-gets `failed` mapped to uncertain. This fence does not wait for upstream.
+Make sure a `failed` steering reply can never resend a message that OMP may
+have admitted. For every `_session/steering` peer, `failed` is retry-safe only
+on positive evidence: a well-formed `_meta.steering.failedIsNonAdmission:
+true`. Otherwise it maps to uncertain. This fence does not wait for upstream.
 
 ## In scope
 
-- Read both advertisement flags at initialize, next to `steering.supported`,
-  using fail-closed JSON-boolean parsing.
+- Parse `_meta.steering.failedIsNonAdmission` at initialize, next to
+  `supported` and `backgroundWait`. Only a JSON boolean `true` counts as
+  evidence. An absent, `false`, or malformed value is not evidence.
 - In the delivered steering work's outcome mapping (`acp/session_steering.go`),
-  map `failed` from such a peer to an uncertain error instead of
-  `SteerResult{Failed}`. `promptRequired`, `injected`, and peers without
-  `backgroundWait` keep their current mapping.
-- If the steering work already ships an equivalent rule, do not duplicate it.
-  Add only the regression test below.
+  map `failed` without that evidence to an uncertain error instead of
+  `SteerResult{Failed}`. `promptRequired` and `injected` keep their current
+  mapping.
+- Ask the steering task to amend AC-PLATFORM-ACP-SESSION-STEERING-002.3 to
+  match. If the steering work already ships an equivalent rule, do not
+  duplicate it. Add only the regression below.
 
 ## Out of scope
 
@@ -39,14 +41,15 @@ Steering negotiation, any other outcome, queue routing, and UI changes.
 
 ## Acceptance
 
-1. A fake peer advertising `backgroundWait` without `failedIsNonAdmission`
-   returns `failed`. Through agentctl, lifecycle, and the orchestrator, the
-   steer is reported uncertain, nothing is inserted in the queue, and the user
-   message appears once.
-2. With `failedIsNonAdmission: true`, or without `backgroundWait`, `failed`
-   keeps the steering work's requeue behavior.
-3. Malformed flags fail closed: `failed` maps to uncertain whenever
-   `backgroundWait` is true.
+1. A fake peer records admission and then replies `failed`. Run it with
+   `failedIsNonAdmission` absent, `false`, and malformed (for example, a
+   string). Through agentctl, lifecycle, and the orchestrator, each case is
+   reported uncertain, with no queue insert, exactly one provider submission,
+   and exactly one transcript row.
+2. With a well-formed `failedIsNonAdmission: true`, `failed` keeps the
+   steering work's requeue behavior, with one submission per attempt.
+3. Whatever `backgroundWait` says, including absent or malformed, the result
+   follows items 1 and 2.
 
 ## Verification
 
@@ -70,9 +73,10 @@ The delivered OMP steering work. If it is absent, stop and report.
 
 ## Risks
 
-The flag names are a proposal on can1357/oh-my-pi#20967. If upstream chooses
-different names, update this work order and the design together before
-supporting that release.
+The flag name is a proposal on can1357/oh-my-pi#20967. If upstream chooses a
+different name, update this work order and the design together before
+relying on it. Until then, every OMP `failed` is uncertain, which trades
+automatic retry for no duplicates.
 
 ## Parallelism
 

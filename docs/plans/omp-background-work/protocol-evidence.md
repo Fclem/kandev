@@ -79,17 +79,26 @@ barrier. Model idleness is not proof of the pause either. The
   `while [ ! -f gate ]; do sleep 0.1; done; <marker>`. The job cannot complete
   before admission unless the script releases the gate.
 - Waits for the pause record (`await_file`), sends the steer, and releases the
-  gate only after the `injected` reply. A second variant releases the gate
-  concurrently with the steer, to exercise the admission race.
+  gate only after the `injected` reply. This ordered run is the real-binary
+  proof of admission into the paused run.
 - Asks the agent, in the steer text, to repeat the job's output once it is
   known. A wake reply containing the runtime marker, before the prompt's
   `end_turn`, is end-to-end evidence that the wake ran inside the same prompt.
-- Counts actual async-result deliveries for the job ID with the same
-  extension: it records each `async-result` handoff into the session
-  (`session/agent-session.ts`) together with the job ID. The model's echo
-  alone cannot prove exactly-once delivery. Two variants use the gate to
-  complete the job before and after the admission point, and both require
-  exactly one recorded delivery.
+- Records, from the same extension, the admission path (paused-run
+  admission or ordinary streaming steering) and each async-result delivery
+  into the session's model context for the job ID (`session/agent-session.ts`).
+  The model's echo alone cannot prove exactly-once delivery. A delivery-sink
+  handoff that is discarded rather than injected does not count.
+
+Race orderings: completion just before admission and just after it cannot be
+established by releasing a gate concurrently, because a completion can wake
+an ordinary streaming run first. The authority for both orderings is
+therefore an upstream-controlled barrier: OMP's own deterministic test for
+the primitive, requested as acceptance test 3 on #20967, or barrier hooks in
+the supporting release. Each ordering must show paused-run admission and
+exactly one model-context delivery of the job result on the same prompt. If
+the released binary exposes no such barrier, the real-binary concurrent-gate
+run stays a smoke test only, and work order 03 cites the upstream test.
 
 The mock browser fixture is separate from this proof.
 
@@ -103,7 +112,7 @@ The mock browser fixture is separate from this proof.
 | task-mixed | custom agent with `blocking: true` in the isolated agent directory | batch with one blocking and one async child → record whether async terminal precedes the tool result |
 | cancel-wait | defaults | launch `sleep 20; <marker>` → await agent text → yield barrier → cancel → await_result cancelled → await job end (sleep past it) → prompt "Which value did the job print?" → reply contains the marker |
 | cancel-then-prompt | defaults | launch `sleep 20; <marker>` → await agent text → yield barrier → cancel → prompt "Reply STEERED" (no wait) → await STEERED text → await_frame async completed for the original call → await both results |
-| steering-during-wait | first OMP release with can1357/oh-my-pi#20967; fixture-only pause extension (work order 03) | launch the gated job → await_file pause record → ext `_session/steering` "Reply STEERED; when the job finishes, repeat its output" expecting `injected` → await STEERED text on the same prompt → create the gate → await_frame async completed → await wake text containing the marker → await_result `end_turn`, with no cancel sent. Race variant: create the gate together with the steer, then assert the marker is delivered exactly once. |
+| steering-during-wait | first OMP release with can1357/oh-my-pi#20967; fixture-only pause extension (work order 03) | launch the gated job → await_file pause record → ext `_session/steering` "Reply STEERED; when the job finishes, repeat its output" expecting `injected` → await STEERED text on the same prompt → create the gate → await_frame async completed → await wake text containing the marker → await_result `end_turn`, with no cancel sent. The extension record shows paused-run admission and one model-context delivery. Concurrent-gate variant: smoke only. |
 
 A real-binary smoke run through Kandev (work order 04) uses the same OMP
 settings and markers. It is reported separately from fixture replay results.

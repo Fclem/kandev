@@ -28,8 +28,8 @@ package:
   for async work, resumes that same run at the wait boundary, and returns
   `injected`. The primitive is proposed in
   [can1357/oh-my-pi#20967](https://github.com/can1357/oh-my-pi/issues/20967).
-- Adds a runtime fence: from a peer that advertises the primitive without a
-  non-admission guarantee, a steering `failed` is never resent.
+- Adds a runtime fence: an OMP steering `failed` without positive
+  non-admission evidence is never resent.
 
 With that primitive, the steering work's existing `injected` path delivers the
 message, and Kandev adds no release code. Without it, the message queues as it
@@ -62,7 +62,7 @@ Evidence: [protocol evidence](protocol-evidence.md), from `omp` 19.0.0.
 | --- | --- | --- | --- |
 | [01](task-01-scripted-capture.md) | 1 | none | `acpdbg script` mode and recorded OMP replay fixtures |
 | [02](task-02-omp-job-tracker.md) | 2 | 01 | OMP jobs become observation-only workloads and settle correctly |
-| [05](task-05-non-admission-fence.md) | 2 | steering work | Runtime fence: `failed` from an unguaranteed supporting peer is uncertain, never resent |
+| [05](task-05-non-admission-fence.md) | 2 | steering work | Runtime fence: an OMP `failed` without positive non-admission evidence is uncertain, never resent |
 | [03](task-03-background-wait-release.md) | 3 | 02, 05, steering work, an OMP release with #20967 | Contract tests for delivery during a wait; blocked upstream |
 | [04](task-04-fixture-e2e-and-docs.md) | 3 | 02, steering work | Mock fixture in both wait modes, desktop and phone E2E, docs, smoke |
 

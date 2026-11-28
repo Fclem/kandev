@@ -78,7 +78,6 @@ export type SessionCatalogScenario = {
   wire: WsWatcher;
   traffic: { frames: GatewayTrafficFrame[] };
   httpMutations: string[];
-  releaseBackend: () => Promise<void>;
 };
 
 export type SessionCatalogBrowserContext = {
@@ -138,97 +137,88 @@ export async function createSessionCatalogScenario(
   seed: SeedData,
   backend: BackendContext,
 ): Promise<SessionCatalogScenario> {
-  // Task-side discovery reads the session's own sealed context, so no
-  // credential alignment between the settings probe and the task is needed.
-  const releaseBackend = async () => {};
-  try {
-    const fixtureRoot = fs.mkdtempSync(path.join(backend.tmpDir, "session-catalog-"));
-    const catalogPath = path.join(fixtureRoot, "catalog.json");
-    const tracePath = path.join(fixtureRoot, "acp.jsonl");
-    writeSessionCatalogFile(catalogPath, "baseline");
-    fs.writeFileSync(tracePath, "");
-    const { agents } = await api.listAgents();
-    const agent = agents.find((candidate) => candidate.name === "mock-agent");
-    if (!agent) throw new Error("Mock agent is required for catalog refresh");
-    const profile = await api.createAgentProfile(agent.id, "Session catalog refresh", {
-      model: "mock-fast",
-      mode: "default",
-      config_options: { effort: "high" },
-      auto_fallback: false,
-      env_vars: [
-        { key: "MOCK_AGENT_SESSION_CATALOG_FILE", value: catalogPath },
-        { key: "E2E_MOCK_AGENT_ACP_TRACE_FILE", value: tracePath },
-      ],
-    });
-    const wire = watchWs(page);
-    const traffic = attachGatewayTrafficCapture(page);
-    const httpMutations: string[] = [];
-    page.on("request", (request) => {
-      const url = new URL(request.url());
-      if (
-        request.method() === "POST" &&
-        /\/api\/v1\/task-sessions\/[^/]+\/(set-model|set-mode|set-config-option|resolve-model-config)$/.test(
-          url.pathname,
-        )
-      ) {
-        httpMutations.push(url.pathname);
-      }
-    });
-    const { executors } = await api.listExecutors();
-    const local = executors.find(
-      (executor) => executor.type === "local" || executor.type === "local_pc",
-    );
-    const executorProfile = local?.profiles?.[0];
-    if (!local || !executorProfile)
-      throw new Error("Catalog candidates require a concrete Local executor profile");
-    const task = await api.createTaskWithAgent(
-      seed.workspaceId,
-      "Session catalog refresh",
-      profile.id,
-      {
-        description: "/e2e:simple-message",
-        workflow_id: seed.workflowId,
-        workflow_step_id: seed.startStepId,
-        repository_ids: [seed.repositoryId],
-        executor_profile_id: executorProfile.id,
-      },
-    );
-    if (!task.session_id) throw new Error("Catalog fixture has no session");
-    const sessionId = task.session_id;
-    await expect
-      .poll(async () => (await api.getTaskSession(sessionId)).session.state, {
-        timeout: 30000,
-        message: "Wait for the catalog fixture's initial turn",
-      })
-      .toBe("WAITING_FOR_INPUT");
-    const environment = await api.getTaskEnvironment(task.id);
-    expect(environment?.executor_type).toBe(local.type);
-    expect(environment?.executor_profile_id).toBe(executorProfile.id);
-    const nativeId = readMockACPTrace(tracePath).find(
-      (event) => event.event === "prompt",
-    )?.session_id;
-    if (!nativeId) throw new Error("Catalog fixture has no observed native conversation");
-    await page.goto(`/t/${task.id}`);
-    const session = new SessionPage(page);
-    await session.waitForLoad();
-    return {
-      taskId: task.id,
-      sessionId,
-      profile,
-      agentName: agent.name,
-      catalogPath,
-      tracePath,
-      nativeId,
-      session,
-      wire,
-      traffic,
-      httpMutations,
-      releaseBackend,
-    };
-  } catch (error) {
-    await releaseBackend();
-    throw error;
-  }
+  const fixtureRoot = fs.mkdtempSync(path.join(backend.tmpDir, "session-catalog-"));
+  const catalogPath = path.join(fixtureRoot, "catalog.json");
+  const tracePath = path.join(fixtureRoot, "acp.jsonl");
+  writeSessionCatalogFile(catalogPath, "baseline");
+  fs.writeFileSync(tracePath, "");
+  const { agents } = await api.listAgents();
+  const agent = agents.find((candidate) => candidate.name === "mock-agent");
+  if (!agent) throw new Error("Mock agent is required for catalog refresh");
+  const profile = await api.createAgentProfile(agent.id, "Session catalog refresh", {
+    model: "mock-fast",
+    mode: "default",
+    config_options: { effort: "high" },
+    auto_fallback: false,
+    env_vars: [
+      { key: "MOCK_AGENT_SESSION_CATALOG_FILE", value: catalogPath },
+      { key: "E2E_MOCK_AGENT_ACP_TRACE_FILE", value: tracePath },
+    ],
+  });
+  const wire = watchWs(page);
+  const traffic = attachGatewayTrafficCapture(page);
+  const httpMutations: string[] = [];
+  page.on("request", (request) => {
+    const url = new URL(request.url());
+    if (
+      request.method() === "POST" &&
+      /\/api\/v1\/task-sessions\/[^/]+\/(set-model|set-mode|set-config-option|resolve-model-config)$/.test(
+        url.pathname,
+      )
+    ) {
+      httpMutations.push(url.pathname);
+    }
+  });
+  const { executors } = await api.listExecutors();
+  const local = executors.find(
+    (executor) => executor.type === "local" || executor.type === "local_pc",
+  );
+  const executorProfile = local?.profiles?.[0];
+  if (!local || !executorProfile)
+    throw new Error("Catalog candidates require a concrete Local executor profile");
+  const task = await api.createTaskWithAgent(
+    seed.workspaceId,
+    "Session catalog refresh",
+    profile.id,
+    {
+      description: "/e2e:simple-message",
+      workflow_id: seed.workflowId,
+      workflow_step_id: seed.startStepId,
+      repository_ids: [seed.repositoryId],
+      executor_profile_id: executorProfile.id,
+    },
+  );
+  if (!task.session_id) throw new Error("Catalog fixture has no session");
+  const sessionId = task.session_id;
+  await expect
+    .poll(async () => (await api.getTaskSession(sessionId)).session.state, {
+      timeout: 30000,
+      message: "Wait for the catalog fixture's initial turn",
+    })
+    .toBe("WAITING_FOR_INPUT");
+  const environment = await api.getTaskEnvironment(task.id);
+  expect(environment?.executor_type).toBe(local.type);
+  expect(environment?.executor_profile_id).toBe(executorProfile.id);
+  const nativeId = readMockACPTrace(tracePath).find(
+    (event) => event.event === "prompt",
+  )?.session_id;
+  if (!nativeId) throw new Error("Catalog fixture has no observed native conversation");
+  await page.goto(`/t/${task.id}`);
+  const session = new SessionPage(page);
+  await session.waitForLoad();
+  return {
+    taskId: task.id,
+    sessionId,
+    profile,
+    agentName: agent.name,
+    catalogPath,
+    tracePath,
+    nativeId,
+    session,
+    wire,
+    traffic,
+    httpMutations,
+  };
 }
 
 export function catalogRecord(session: TaskSession): SessionCatalogRecord | undefined {
@@ -330,10 +320,6 @@ export async function cleanupSessionCatalogScenario(
   api: ApiClient,
   fixture: SessionCatalogScenario,
 ): Promise<void> {
-  try {
-    await api.deleteTask(fixture.taskId);
-    await api.deleteAgentProfile(fixture.profile.id, true);
-  } finally {
-    await fixture.releaseBackend();
-  }
+  await api.deleteTask(fixture.taskId);
+  await api.deleteAgentProfile(fixture.profile.id, true);
 }

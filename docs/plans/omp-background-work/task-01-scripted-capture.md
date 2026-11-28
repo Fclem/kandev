@@ -33,8 +33,11 @@ protocol evidence, so later work orders replay reproducible frames.
   - `cancel`
   - `await_frame`, using JSON path equality plus a timeout
   - `await_result`
-  - `await_file` and `write_file`, which wait on and create files in the
-    capture scratch directory, for gates and extension records
+  - `await_file`, `write_file`, and `read_file`, which wait on, create, and
+    read files in the capture scratch directory, for gates, extension
+    records, and out-of-band markers
+  - `assert_reply_contains`, which checks a prompt's reply against a value
+    read out of band
   - `sleep`
 
   Every frame is written to the existing JSONL recorder.
@@ -55,6 +58,9 @@ protocol evidence, so later work orders replay reproducible frames.
     before the first prompt
   - task fixtures using custom agents with a restricted tool list, plus a dry
     run proving that a child cannot use a tool outside that list
+  - a capture-only OMP extension whose `tool_call` hook blocks any `eval` or
+    `task` call that does not exactly match the fixture's input; these two
+    tools use generic form elicitation, which the client cannot match
 - Record every fixture in the capture table except `steering-during-wait`,
   which work order 03 owns. Store the steps file and the JSONL under
   `apps/backend/internal/agentctl/server/adapter/transport/acp/testdata/omp/`.
@@ -70,16 +76,24 @@ upstream-dependent `steering-during-wait` fixture.
 
 ## Acceptance
 
-1. `acpdbg script` unit tests cover step ordering, `await_frame` matching and
-   timeout, non-blocking prompts, ext outcome assertions, cancel, an exact-input
-   permission request approved one-shot while a step waits, and an
-   out-of-scope request that fails the capture. A container dry run shows that
-   an out-of-scope child operation (for example, a write outside the scratch
-   directory) has no host effect.
+1. `acpdbg script` unit tests cover:
+   - step ordering, `await_frame` matching and timeout, and non-blocking
+     prompts
+   - ext outcome assertions and cancel
+   - the file actions and `assert_reply_contains`
+   - an exact-input permission request approved one-shot while a step waits,
+     and an out-of-scope request that fails the capture
+
+   Container dry runs show three things: an out-of-scope child operation
+   (for example, a write outside the scratch directory) has no host effect;
+   the intended `eval` and `task` inputs run; and a mismatched `eval` or
+   `task` input is blocked by the guard extension.
 2. Every fixture that can be produced is committed with its steps file, and its
    marker appears where the evidence table says it must.
-3. The `cancel-wait` fixture shows the marker answered by the follow-up
-   prompt, so it proves that results reach the next prompt's context.
+3. In the `cancel-wait` fixture, the follow-up prompt's reply contains the
+   value read out of band from the marker file. The model is never given the
+   file or the value. This proves that results reach the next prompt's
+   context.
 
 ## Verification
 

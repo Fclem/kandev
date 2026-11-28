@@ -36,7 +36,9 @@ liveness as the design specifies.
   `features.agentBackgroundWork`. The ACP client callback stamps each
   notification at ingress as `live` or `load-replay`, with mode transitions in
   the same FIFO and applied before replay suppression or any tool-state
-  mutation. `load-replay` frames cannot create, mutate, or rebind anything.
+  mutation. `load-replay` frames cannot create, mutate, or rebind anything. A
+  load returns to `live` only at a proven remote boundary (a response
+  watermark) or on transport replacement, never on a local timeout.
 - Bindings and observations, keyed by the launch triple (type, launching tool
   call ID, `jobId`):
   - Create a binding only when an unseen triple first arrives as `running`.
@@ -50,8 +52,10 @@ liveness as the design specifies.
     for `eval` only if the fixture proves it. For `task`, output is
     unavailable. Set `OutputTruncated` from OMP's structured truncation detail
     or from the UTF-8-safe 64 KiB cap.
-  - Increase the revision on every observation, and set
-    `RequiresCurrentNativeSession` with the emitting native session ID.
+  - Increase the revision on every observation. Set
+    `RequiresCurrentNativeSession` with the emitting native session ID, and
+    carry the binding's immutable launch association (source call ID and
+    launch generation) on every observation.
   - Keep the scope's seen triples with no eviction.
 - Lifecycle fence: `handleAgentEventState` drops flagged
   `BackgroundWorkUpdated` events whose native session ID is not the
@@ -69,23 +73,27 @@ liveness as the design specifies.
     first async frame.
   - For the current invocation, forward frames until the card is terminal.
     After that, every frame for a bound or retired job, including the
-    terminal frame, is job-only and never forwarded. No card content is
-    promised, and transcript identity is unchanged.
+    terminal frame, is job-only and never forwarded. An unbound terminal-first
+    async frame is quarantined: it creates no row and gets no tool forwarding.
+    No card content is promised, and transcript identity is unchanged.
 - Scope: (adapter incarnation ID, native ACP session ID). IDs are `omp:` plus
-  a hash of (incarnation, native session ID, type, call ID, `jobId`). A same-ID
-  reload keeps the scope. The creating observation carries the launch prompt
-  generation; later observations carry no origin.
+  a hash of (incarnation, native session ID, type, call ID, `jobId`). A
+  same-handle resume keeps the scope. Lifecycle fills a missing origin from
+  the launch generation, or from the launch card's turn when the generation
+  is outside the 128-entry retention.
 - Liveness:
   - Run `ompJobPromptGrace` after the prompt's notification barrier. Only a
     prompt opening, a native session change, or close invalidates the timer's
     token. At expiry, move only the bindings still `running` to `unknown`.
-  - On a context reset or replacement, after the replacement session is
-    committed, reproject the final state of every old-scope binding at a new
-    revision, stamped with the committed session, following Cursor's pattern
-    in `opencode_plugin_claims.go`. Retired bindings re-emit their terminal
-    observation, and all others are emitted as `unknown`. Lifecycle drains
-    stay unchanged. Widen `isContextResetRetiredWorkProjection` to shell only
-    if the emission can fall inside the reset window.
+  - On a context reset or replacement, reproject the final state of every
+    old-scope binding at a new revision, stamped with the committed
+    replacement session, following Cursor's pattern in
+    `opencode_plugin_claims.go`. Retired bindings re-emit their terminal
+    observation, and all others are emitted as `unknown`. These projections
+    carry a `ResetRetirement` flag. `isContextResetRetiredWorkProjection`
+    admits flagged projections in any state and of any kind, and both drains
+    accept them under the committed ID. Unflagged old-session events stay
+    rejected.
   - Exclude OMP bindings from the generic prompt-end sweep and from the
     OpenCode settle.
   - A backend-only restart with retained processes leaves rows and tracker
@@ -113,14 +121,18 @@ stamping, and any new card-mutation path.
    - Launch A, then a `tool_call` B on the same raw call ID, then a late
      terminal A before B's first async frame, then B's launch and terminal B:
      A settles without any tool update being forwarded. B's tool events and
-     its persisted transcript are the same as with no late A. This is driven
-     through lifecycle and the persisted transcript.
+     its persisted transcript are the same as with no late A. In a variant
+     where A's `running` frame was never seen, the late terminal A is
+     quarantined: no row, no tool update, and no clarification-watchdog
+     cancellation. Both are driven through lifecycle and the persisted
+     transcript.
    - `load-replay` frames create, mutate, and rebind nothing, including replay
      of an already-bound triple. During a held `session/resume`, a new launch
      creates its row and a live terminal frame settles its row. In a
      resume-to-load fallback with a delayed worker, queued live resume frames
      are still observed. In a load-to-live transition, a delayed replay frame
-     changes nothing.
+     changes nothing. After a same-handle load times out locally, replay that
+     the peer sends after the caller returned changes nothing.
    - Cancel, then grace to `unknown`, then a later prompt with a fresh
      `running` frame returns the same row to `running`, and a terminal frame
      then settles it.
@@ -138,16 +150,21 @@ stamping, and any new card-mutation path.
      the tracker produces. If that test fails, the fix belongs in the existing
      revision guard, not in an OMP branch.
 3. Integration through lifecycle into the SQLite task store:
-   - The origin turn comes from the launch generation.
+   - The origin turn comes from the launch generation. A reset that withheld
+     the launch observation still yields a repaired row with the right call
+     and turn.
    - On the real different-ID reset path, OMP rows become `unknown`, including
-     when grace fires while `session/new` is blocked. An old terminal
-     observation held until the reset starts, and separately until after the
-     final drain, still leaves the row terminal. In both, no old row stays
-     `running` and no successor row changes. A late old-session delivery after
-     the final drain is rejected. An observation created under the old handle
-     and injected after the final drain changes nothing. The existing
-     stale-monitor test and the Claude, Cursor, and OpenCode reset results are
-     unchanged.
+     when grace fires while `session/new` is blocked.
+   - The replacement-stamped retirement projection itself is delivered before
+     lifecycle commits, and it persists in both terminal and `unknown` states.
+   - An old terminal observation held until the reset starts, and separately
+     until after the final drain, still leaves the row terminal. In both, no
+     old row stays `running` and no successor row changes.
+   - A late old-session delivery after the final drain is rejected, and an
+     observation created under the old handle and injected after the final
+     drain changes nothing.
+   - The existing stale-monitor test and the Claude, Cursor, and OpenCode
+     reset results are unchanged.
    - Verified process death yields `ended`. A backend-only restart with
      retained processes keeps rows, and later evidence settles them.
    - A workload-only observation through the real stream dispatcher, with an
@@ -163,8 +180,8 @@ From the Kandev root:
 
 ~~~bash
 (cd apps/backend && go test -trimpath -race ./internal/agentctl/server/adapter/transport/acp -run 'Test(OMP|CursorShellWatchNativeResetRetiresRunningBinding|OpenCodePluginClaimsAreClearedOnSessionTransition)' -count=1)
-(cd apps/backend && go test -trimpath -race ./internal/agent/runtime/lifecycle -run 'Test(OMPBackground|ContextReset|FinishContextResetReturnsEventsBufferedDuringFinalization)' -count=1)
-(cd apps/backend && go test -trimpath -race ./internal/orchestrator ./internal/task/service ./internal/task/repository/sqlite -run 'Test(OMPBackground|BackgroundWork|ClarificationWatchdog)' -count=1)
+(cd apps/backend && go test -trimpath -race ./internal/agent/runtime/lifecycle -run 'Test(OMPBackground|ContextReset|FinishContextResetReturnsEventsBufferedDuringFinalization|Manager_ResetAgentContext_ReappliesSessionRuntimeConfig|Manager_ResetAgentContext_DelayedProviderSessionIsFenced)' -count=1)
+(cd apps/backend && go test -trimpath -race ./internal/orchestrator ./internal/task/service ./internal/task/repository/sqlite -run 'Test(OMPBackground|BackgroundWork|ClarificationWatchdog|HandleAgentStreamEvent_CancelsClarificationWatchdogs)' -count=1)
 (cd apps/web && pnpm exec vitest run hooks/domains/session/use-background-work-race.test.ts)
 make -C apps/backend lint
 git diff --check

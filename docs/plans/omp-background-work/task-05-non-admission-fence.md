@@ -28,12 +28,17 @@ true`. Otherwise it maps to uncertain. This fence does not wait for upstream.
   `supported` and `backgroundWait`. Only a JSON boolean `true` counts as
   evidence. An absent, `false`, or malformed value is not evidence.
 - In the delivered steering work's outcome mapping (`acp/session_steering.go`),
-  map `failed` without that evidence to an uncertain error instead of
-  `SteerResult{Failed}`. `promptRequired` and `injected` keep their current
-  mapping.
-- Ask the steering task to amend AC-PLATFORM-ACP-SESSION-STEERING-002.3 to
-  match. If the steering work already ships an equivalent rule, do not
-  duplicate it. Add only the regression below.
+  map an `outcome: "failed"` reply without that evidence to an uncertain error
+  instead of `SteerResult{Failed}`. `promptRequired` and `injected` keep their
+  current mapping. So do JSON-RPC `-32601` and `-32602` rejections, which are
+  definite non-admission because OMP rejects them before injection.
+- Landing condition: update the Platform contract in the same change set, or
+  confirm it was already updated by the steering task. That means
+  AC-PLATFORM-ACP-SESSION-STEERING-002.3 and 002.4, the Platform outcome map in
+  `acp-session-steering.md`, and its generic outcome tests. This work order
+  cannot be `done` while the Platform documents still require every `failed`
+  to requeue. If the steering work already ships an equivalent rule and
+  contract, do not duplicate them. Add only the regression below.
 
 ## Out of scope
 
@@ -50,14 +55,17 @@ Steering negotiation, any other outcome, queue routing, and UI changes.
    steering work's requeue behavior, with one submission per attempt.
 3. Whatever `backgroundWait` says, including absent or malformed, the result
    follows items 1 and 2.
+4. `-32601` and `-32602` rejections still requeue, and the updated Platform
+   requirements and generic tests pass.
 
 ## Verification
 
 From the Kandev root:
 
 ~~~bash
-(cd apps/backend && go test -trimpath -race ./internal/agentctl/server/adapter/transport/acp -run 'TestOMPSteeringNonAdmission' -count=1)
-(cd apps/backend && go test -trimpath -race ./internal/agent/runtime/lifecycle ./internal/orchestrator -run 'TestOMPSteeringNonAdmission' -count=1)
+(cd apps/backend && go test -trimpath -race ./internal/agentctl/server/adapter/transport/acp -run 'Test(OMPSteeringNonAdmission|SessionSteer)' -count=1)
+(cd apps/backend && go test -trimpath -race ./internal/agent/runtime/lifecycle ./internal/orchestrator -run 'Test(OMPSteeringNonAdmission|SessionSteer|SteerDeclined)' -count=1)
+python3 scripts/lint-spec-files.py --all
 make -C apps/backend lint
 git diff --check
 ~~~
@@ -65,6 +73,9 @@ git diff --check
 ## Files likely touched
 
 - The steering work's `acp/session_steering.go` and its tests.
+- `docs/specs/platform/requirements/acp-session-steering.md` and
+  `docs/specs/platform/system-design/acp-session-steering.md`, unless the
+  steering task already amended them.
 - A lifecycle or orchestrator regression test.
 
 ## Dependencies

@@ -46,10 +46,20 @@ Isolation and safety for every capture:
   fixture requires them. A dry run verifies that a child cannot use a tool
   outside that list. The container limits what any child can do; it is
   containment, not a child approval policy.
-- Permission requests are matched on exact structured tool input, for example
-  the full command string or the exact `proc://<jobId>/kill` write. A match is
-  approved one-shot by option ID. Anything else is rejected, and the capture
-  fails.
+- ACP permission requests cover only `bash`, `edit`, `delete`, and `move` in
+  OMP 19.0.0 (`session/session-tools.ts`). They are matched on exact
+  structured tool input, for example the full command string or the exact
+  `proc://<jobId>/kill` write. A match is approved one-shot by option ID.
+  Anything else is rejected, and the capture fails.
+- `eval` and `task` declare `exec`, and OMP approves them through generic
+  form elicitation. That carries a message and a schema, not the tool input,
+  so the client cannot match those requests. For these tools, the parent's
+  isolated settings auto-approve only `eval` and `task`. A capture-only OMP
+  extension (`omp acp -e`) registers a `tool_call` hook that blocks every
+  `eval` or `task` call whose input does not exactly equal the fixture's
+  expected input; the hook fails closed (`omp://hooks.md`). A dry run proves
+  two things: the intended `eval` or `task` call runs, and a mismatched call
+  is blocked. Blanket approval is never used.
 - The JSONL header records the `omp` version, the settings, and the steps.
 - Recorded lines are reviewed for secrets and host paths before they are
   committed.
@@ -57,9 +67,13 @@ Isolation and safety for every capture:
 Markers:
 
 - Each job prints a runtime-only marker, `head -c 12 /dev/urandom | od -An -tx1 | tr -d ' \n'`.
-  No prompt or history contains it.
-- A later prompt asks for the marker. Only a reply containing the recorded
-  value proves that the result reached the agent.
+  It also writes the same value to a capture-local file that the model is
+  never told about. No prompt or history contains it.
+- The script reads that file out of band (`await_file` then `read_file`).
+  The file's appearance also serves as the job-completion barrier. A later
+  prompt asks for the job's output without passing the file or its value.
+  Only a reply that exactly contains the file's value proves that the result
+  reached the agent.
 
 Yield barrier, OMP 19.0.0: before any `cancel` that is meant to end only a
 background wait, the script calls `_session/steering` and requires
@@ -110,7 +124,7 @@ The mock browser fixture is separate from this proof.
 | eval-auto-background | `eval.autoBackground.enabled: true` | launch a long eval cell → await_frame `type == "eval"` with state running → await_frame completed |
 | task-batch | defaults | async task with two children → await pre-return running frame → await tool result → await completion |
 | task-mixed | custom agent with `blocking: true` in the isolated agent directory | batch with one blocking and one async child → record whether async terminal precedes the tool result |
-| cancel-wait | defaults | launch `sleep 20; <marker>` → await agent text → yield barrier → cancel → await_result cancelled → await job end (sleep past it) → prompt "Which value did the job print?" → reply contains the marker |
+| cancel-wait | defaults | launch `sleep 20; <marker to stdout and file>` → await agent text → yield barrier → cancel → await_result cancelled → await_file marker file (job-end barrier) → read_file → prompt "What did the background job print?" → assert_reply_contains the file value |
 | cancel-then-prompt | defaults | launch `sleep 20; <marker>` → await agent text → yield barrier → cancel → prompt "Reply STEERED" (no wait) → await STEERED text → await_frame async completed for the original call → await both results |
 | steering-during-wait | first OMP release with can1357/oh-my-pi#20967; fixture-only pause extension (work order 03) | launch the gated job → await_file pause record → ext `_session/steering` "Reply STEERED; when the job finishes, repeat its output" expecting `injected` → await STEERED text on the same prompt → create the gate → await_frame async completed → await wake text containing the marker → await_result `end_turn`, with no cancel sent. The extension record shows paused-run admission and one model-context delivery. Concurrent-gate variant: smoke only. |
 

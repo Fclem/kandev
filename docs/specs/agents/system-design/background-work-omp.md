@@ -100,33 +100,39 @@ armed.
 
 The tracker reads frames after the adapter has normalized them, as a tap. It
 depends on which restore RPC produced each frame, not on `isLoadingSession`.
-That flag is set before Kandev chooses between resume and load, and it stays
-set until the next prompt. A mode read later on the notification worker can
-therefore misclassify queued frames.
+That flag is set before Kandev chooses between resume and load. A successful
+load clears it at `installNativeBindingBarrier`. A mode read later on the
+notification worker can therefore misclassify frames that are still queued.
 
 Each notification is classified at ingress instead. The ACP client callback
-stamps it with the current restore mode (`live`, or `load-replay`) under the
-same lock that switches the mode. Mode transitions are ordered in the same
-FIFO as the notifications: resume start, resume-to-load fallback, load start,
-and load end. The stamp is applied before legacy replay suppression and
-before any tool-state mutation, and the tracker and card routing use only the
-stamp.
+stamps it with the current restore mode under the same lock that switches the
+mode. Mode transitions are ordered in the same FIFO as the notifications. The
+stamp is applied before legacy replay suppression and before any tool-state
+mutation, and the tracker and card routing use only the stamp.
 
 - **`live` (normal prompts and `session/resume`):** OMP 19.0.0 reuses the
   managed session without replay. Frames are observed normally, including new
   launches from a still-open prompt.
 - **`load-replay` (`session/load`):** replayed history is not evidence. These
-  frames cannot create, mutate, or rebind any binding or invocation. If OMP
-  interleaves live frames with replay during a load, Kandev cannot tell them
-  apart and fails closed: a missed live terminal leaves the row `running`
-  until grace makes it `unknown` (AC-012.5, AC-012.6).
+  frames cannot create, mutate, or rebind any binding or invocation, and they
+  never reach the tool path for a tracked job.
+- **Ending a load:** the mode returns to `live` only at a proven remote
+  boundary. That is either the load's own response, observed through the
+  SDK's notification watermark, or the response watermark of a later RPC on
+  the same connection. OMP's load handler awaits an unfenced replay loop, so a
+  load that ends by local timeout or error proves nothing. The handle then
+  stays in `load-replay` until such a proven boundary arrives or the transport
+  is replaced. A missed live terminal during that window leaves the row
+  `running` until grace makes it `unknown` (AC-012.5, AC-012.6).
 
-Tests cover two cases:
+Tests cover three cases:
 
 - A resume-to-load fallback while the worker still holds queued live resume
   frames: the live frames are observed.
 - A load-to-live transition with a delayed replay frame: the replay frame
   changes nothing.
+- A same-handle load that times out locally while the peer keeps sending
+  replay after the caller has returned: that replay changes nothing.
 
 A pure reader extracts `details.async` from `rawOutput`. It accepts the
 `{rawOutput: ...}` envelope. The value is valid only when all of these hold:
@@ -218,25 +224,30 @@ The tracker reads the raw `details.async` evidence before the normalizer
 touches the tool-call state for that ID. A `tool_call` notification starts a
 new invocation for its raw call ID, and that invocation becomes current even
 though no triple is known yet. A frame is for the current invocation only if
-its triple is unbound in the scope or bound to that invocation.
+its triple is bound to that invocation, or it is unbound and its state is
+`running`, which binds it.
 
 - Before the card reaches a terminal status, frames for the current
-  invocation follow the ordinary tool path, as today. Pre-return task progress
-  is tool activity (AC-012.3).
+  invocation follow the ordinary tool path, as today. Pre-return task
+  progress is tool activity (AC-012.3).
 - After the card is terminal, every frame for a bound or retired job is
   job-only, including the job's terminal frame. It updates only the tracker
-  and is never forwarded as a tool update. Forwarding it would make
+  and is never forwarded as a tool update. This rule takes precedence over
+  pre-result progress (AC-012.3). Forwarding the frame would make
   `event_handlers_streaming.go` treat a background completion as
-  prompt-attempt evidence and cancel a later prompt's clarification watchdog.
-  The cost is that a mixed task batch whose card OMP marked terminal early does
-  not receive its final invocation result on the card. Public docs record
-  this limitation.
+  prompt-attempt evidence and cancel a later prompt's clarification
+  watchdog. The cost is that a mixed task batch whose card OMP marked
+  terminal early does not receive its final invocation result on the card.
+  Public docs record this limitation.
 - A frame whose triple is bound to an earlier invocation is job evidence only,
   including before the successor's first async frame. It settles that earlier
   workload when terminal and is never forwarded as a tool update.
-- Frames with no valid `details.async`, and frames before the card is
-  terminal, keep their ordinary handling, so foreground tool results behave
-  as today.
+- An async frame whose triple is unbound and whose state is terminal is
+  quarantined. It creates no row, is never forwarded as a tool update, and
+  is not prompt activity. Its launch evidence was missed, for example during
+  a load, so the frame cannot prove which invocation owns it.
+- Frames with no valid `details.async` keep their ordinary handling, so
+  foreground tool results behave as today.
 
 The design adds no card mutation path and no new card promise. A test sends
 a real terminal job frame while a later prompt's clarification watchdog is
@@ -277,11 +288,20 @@ Workload identity:
   session ID, type, launching tool call ID, `jobId`). They are unique in
   `task_session_background_work`, which is keyed by `(session_id, id)`
   (AC-012.6).
-- `source_call_id` is the launching tool call ID. The creating observation
-  carries the launch frame's prompt generation in
-  `AgentEvent.PromptGeneration`. Lifecycle resolves `OriginTurnID` from it
-  (`promptTurnIDForGeneration`). Later observations carry no generation and no
-  origin, so the recorder keeps the stored origin.
+- `source_call_id` is the launching tool call ID. Each binding keeps its
+  launch association immutably: the source call ID and the launch prompt
+  generation. Every tracker observation carries both, including `unknown`
+  and terminal observations from grace expiry or reset repair. That way a
+  repaired row keeps its origin even when its first `running` observation was
+  dropped.
+  - Lifecycle resolves `OriginTurnID` from the generation
+    (`promptTurnIDForGeneration`) and fills it only while the row has none.
+    The recorder keeps a stored origin.
+  - Lifecycle retains only the latest 128 generations
+    (`execution_store.go`). When the generation is older than that, the
+    resolution falls back to the turn of the launch card found by
+    `source_call_id`. That card lookup is subject to the transcript limitation
+    in Card routing.
 
 Fencing:
 
@@ -327,21 +347,28 @@ OMP reports job evidence only while a prompt is open (facts 3 and 5).
     during the reset window, or dropped by the native-session fence after
     commit, can be lost, and this pass repairs that. A re-emitted terminal is
     idempotent for an already-terminal row.
-  - Lifecycle's drains are unchanged and keep rejecting stale old-session
-    events, as `execution_context_test.go` asserts.
-  - If the emission can fall inside the in-flight reset window,
-    `isContextResetRetiredWorkProjection` is widened from monitor and subagent
-    to shell, keeping its other conditions.
+  - These projections are sent from `newSession` before `ResetSession`
+    returns, and lifecycle writes `ACPSessionID` only after it returns, so
+    they land in the in-flight reset buffer. Each one sets an additive
+    `ResetRetirement` flag. `isContextResetRetiredWorkProjection` accepts a
+    flagged projection in any state (terminal or `unknown`) and of any kind.
+    Both drains accept it when it is stamped with the committed replacement
+    ID. Unflagged old-session frames are still rejected, as
+    `execution_context_test.go` asserts.
 
-  Tests cover seven cases:
+  Tests cover eight cases:
   - The row becomes `unknown` on the real different-ID reset path.
   - A grace timer that fires while `session/new` is blocked still ends with an
     `unknown` row.
+  - The replacement-stamped retirement projection itself is delivered before
+    lifecycle commits, and it persists in both terminal and `unknown` states.
   - An old terminal observation held in transport until the reset starts, and
     in a separate test until after the final drain, still leaves the row
     terminal. In both, no successor row changes.
-  - A late old-session delivery after the final drain is still rejected.
-  - The existing stale-monitor test is unchanged.
+  - A reset where the launch observation itself was withheld still produces
+    a repaired row with the right call and turn.
+  - A late old-session delivery after the final drain is still rejected, and
+    the existing stale-monitor test is unchanged.
   - Claude, Cursor, and OpenCode reset results do not change.
   - No old row can remain `running` after reset commit.
 - Verified process death and idle reclaim use the shared process-end

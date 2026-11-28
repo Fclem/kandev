@@ -971,7 +971,13 @@ Review round 12 made two suggestions; both are applied.
   - `oxlint --deny-warnings` and `prettier --check`.
   - `list-docs.py validate`, `lint-spec-files.py --all` and `git diff --check`.
 
-  Public docs do not mention startup retirement.
+  Correction (review round 13): `docs/public/websocket-api.md` described
+  `context_unverified` as marking "retired legacy candidates", a server
+  rewrite that no longer exists. The public contract now states that the
+  server does not rewrite stored records, and that clients must treat a
+  `host_candidates` record without `source: "task_probe_v1"` and a complete
+  `probe` as a same-revision `context_unverified` notice, ignoring its
+  candidates and any surface that is not present and supported.
 
 ### Historical generic-candidate evidence
 

@@ -1201,8 +1201,7 @@ execution/attempt/source `owner`, and `disposition` (`host_candidates`,
 
 - `new_candidates` accompanies fresh task-owned candidates.
 - `executor_scoped` marks isolated or remote executors.
-- `context_unverified` marks unverified launch contexts and retired legacy
-  candidates.
+- `context_unverified` marks launch contexts that cannot be proven compatible.
 - `task_discovery_unsupported` and `task_discovery_failed` mark task-side reads
   that are not qualified or that failed.
 - `discovery_complete`, `unsupported`, and `failed` settle a pending record
@@ -1212,7 +1211,12 @@ execution/attempt/source `owner`, and `disposition` (`host_candidates`,
 
 Only `host_candidates` records from a session's own task read include
 top-level candidate `models`, `modes`, or a structured `catalog`; they carry
-`source: "task_probe_v1"` and the per-surface `probe` result. Settled records
+`source: "task_probe_v1"` and the per-surface `probe` result. The server does
+not rewrite stored records, so clients must apply the same read rule: treat a
+`host_candidates` record that lacks `source: "task_probe_v1"` or a `probe` with
+`outcome: "complete"` as a same-revision `context_unverified` notice and ignore
+its `models`, `modes`, and `catalog`. Also ignore candidates for any surface
+whose `probe` surface is not both `present` and `supported`. Settled records
 drop those candidates and instead carry `result`: the owner-correlated provider
 discovery, with an `outcome` and `models` and `modes` surfaces that each have
 `present`, `supported`, `choices`, and optional `catalog`. That `result` is the

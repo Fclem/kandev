@@ -64,7 +64,8 @@ type Discovery struct {
 // Observation is revisioned session metadata. A cleared disposition is a tombstone.
 // Host candidates are selectable only with Source SourceTaskProbeV1: Probe is
 // that target's own complete per-surface result, never another session's or
-// the generic settings probe.
+// the generic settings probe. Consumers refuse host candidates without that
+// provenance when reading; stored records are never rewritten to qualify them.
 type Observation struct {
 	Version     int                   `json:"version"`
 	Revision    uint64                `json:"revision"`
@@ -79,13 +80,6 @@ type Observation struct {
 	Catalog     *modelcatalog.Catalog `json:"catalog,omitempty"`
 	Probe       *Discovery            `json:"probe,omitempty"`
 	Result      *Discovery            `json:"result,omitempty"`
-}
-
-// TaskOwnedCandidates reports whether the record may supply selectable host
-// candidates. Legacy generic-origin records never qualify.
-func (o *Observation) TaskOwnedCandidates() bool {
-	return o.Disposition == DispositionHostCandidates && o.Source == SourceTaskProbeV1 && o.Probe != nil &&
-		o.Probe.Outcome == OutcomeComplete
 }
 
 // ExecutionEvidence describes the actual initialized execution being refreshed.

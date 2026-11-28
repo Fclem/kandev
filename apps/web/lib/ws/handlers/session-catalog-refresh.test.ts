@@ -135,6 +135,7 @@ it("retains independent provider availability without fabricating host notice se
 });
 
 // @covers AC-AGENTS-SESSION-CATALOG-001.7
+// @covers AC-AGENTS-SESSION-CATALOG-001.8
 it("accepts candidates only from the target's own task probe and keeps per-surface support", () => {
   const { dispatch, catalog } = harness();
   const legacyGeneric = { ...pending, revision: 7, source: undefined, probe: undefined };

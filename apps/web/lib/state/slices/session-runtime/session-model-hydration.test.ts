@@ -163,3 +163,53 @@ it("does not discard valid terminal provider evidence because the separate host 
   expect(entry.record).toBeUndefined();
   expect(entry.provider?.result.outcome).toBe("unsupported");
 });
+
+// @covers AC-AGENTS-SESSION-CATALOG-001.8
+it("reloads stored generic-origin candidates as a notice without qualifying or clearing provider choices", () => {
+  const owner = { execution_id: "execution", attempt_id: "attempt", source_generation: 1 };
+  const absent = { present: false, supported: false, choices: null };
+  const provider = {
+    revision: 2,
+    profile_id: "profile",
+    owner,
+    result: {
+      outcome: "complete",
+      models: { present: true, supported: true, choices: [{ id: "advertised" }] },
+      modes: absent,
+    },
+  };
+  const runtimeConfig = { model: "advertised", mode: "plan" };
+  const store = createAppStore({
+    taskSessions: {
+      items: {
+        "session-1": session({
+          runtime_config: runtimeConfig,
+          profile_catalog_refresh: {
+            version: 1,
+            revision: 3,
+            profile_id: "profile",
+            digest: "generic",
+            owner,
+            disposition: "host_candidates",
+            reason: "new_candidates",
+            models: [{ id: "generic-utility" }],
+            modes: [{ id: "generic-mode" }],
+          },
+          acp_model_state: { catalog_discovery: provider },
+        }),
+      },
+    },
+  });
+  const state = store.getState();
+  const entry = state.sessionCatalogRefresh.bySessionId["session-1"];
+  expect(entry.record).toMatchObject({
+    revision: 3,
+    disposition: "rediscovery_required",
+    reason: "context_unverified",
+  });
+  expect(entry.record?.models).toBeUndefined();
+  expect(entry.record?.modes).toBeUndefined();
+  expect(entry.record?.catalog).toBeUndefined();
+  expect(entry.provider?.result.models.choices).toEqual([{ id: "advertised" }]);
+  expect(state.taskSessions.items["session-1"].metadata?.runtime_config).toEqual(runtimeConfig);
+});

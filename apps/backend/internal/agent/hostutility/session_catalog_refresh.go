@@ -15,10 +15,10 @@ func (m *Manager) withProfilePublicationCurrency(result ProfileCapabilityResult,
 	return result
 }
 
-// CommitIfCurrent serializes a session publication with probe supersession and
+// commitIfCurrent serializes a session publication with probe supersession and
 // runtime activation. The caller retains request cancellation and saved-profile
 // currency checks; process-local generations never become durable revisions.
-func (r ProfileCapabilityResult) CommitIfCurrent(ctx context.Context, commit func() error) error {
+func (r ProfileCapabilityResult) commitIfCurrent(ctx context.Context, commit func() error) error {
 	currency := r.currency
 	if currency.manager == nil || commit == nil {
 		return errProfileContextChanged
@@ -40,5 +40,5 @@ func (m *Manager) CommitProfileCapability(ctx context.Context, result ProfileCap
 	if result.currency.manager != m {
 		return errProfileContextChanged
 	}
-	return result.CommitIfCurrent(ctx, commit)
+	return result.commitIfCurrent(ctx, commit)
 }

@@ -90,30 +90,36 @@ The orchestrator records their `WorkloadRunObservation` through
 without accounting or admission effects (AC-012.7).
 
 These events are workload-only inspection observations. They carry an
-additive `InspectionOnly` flag and never take part in foreground ownership,
-transcript health, or the delivery journal:
+additive `InspectionOnly` flag and never take part in foreground ownership:
 
-- **Transport:** agentctl forwards flagged events on the agent stream as
-  transient events. They are not appended to the delivery journal, so they
-  can never enter `cancelDeliveryAfterStorageFailure`, the failure drain
-  (`delivery_failure.go`), journal-capacity recovery (`delivery_pressure.go`),
-  or the `deliveryBlocked` state. `deliverySubmissionIDForEvent` also treats
-  them like `EventTypeMCPStartupWarning`, so they have no submission owner.
-- **Durability:** durability comes from the task store and from tracker
-  resync, not from the journal.
-  - The tracker keeps the latest observation of every binding for the life of
-    its scope, including retired terminal ones. It replays all of them, in
-    revision order, whenever a backend stream subscription is established,
-    such as after a backend restart or reconnect. Replays are idempotent by
-    revision.
-  - For flagged observations, the orchestrator publishes only committed
-    rows. When the task store refuses a write, it keeps the latest observation
-    per work ID in an in-memory retry set. It retries with bounded backoff
-    until the write commits or a higher revision supersedes it. A browser
-    therefore never sees a state that a reload would not show.
-  - Under storage failure that persists for the life of a backend process,
-    rows stay stale until storage recovers or the next resync. That is the
-    persistence limit.
+- **Transport and durability:** they use the ordinary sequenced agent-event
+  path and the delivery journal, like every other adapter's
+  `BackgroundWorkUpdated` event. The negotiated durable stream therefore
+  accepts them (`durableAgentEventIdentity` in `lifecycle/streams_events.go`).
+  Journal replay delivers them across reconnects and backend restarts,
+  including a reset retirement emitted just before a connection break. No
+  side channel, transient frame, or tracker resync is added.
+  - `deliverySubmissionIDForEvent` treats them like
+    `EventTypeMCPStartupWarning`: no submission owner. They therefore never
+    cancel a specific prompt.
+  - A journal write failure means agentctl storage itself is failing. The
+    existing global storage-failure state then applies to every event, and
+    inspection events add no new trigger to it.
+  - The tracker coalesces before emitting. It holds at most one pending
+    observation per binding, newest revision wins, and emits outside its
+    mutex. Inspection volume is therefore bounded by the scope's job count
+    and cannot crowd out foreground frames.
+- **Store writes:** the observation's adapter revision is the version. For
+  observations with a positive adapter revision, the task store applies a
+  conditional write: the incoming revision must be greater than the stored
+  one. An equal revision is an idempotent no-op, and a lower one is dropped.
+  The check runs before any reconciliation and updates the workload and its
+  run in one transaction. Today `background_work.go` promotes a stale
+  nonterminal observation to the stored revision; observations without an
+  adapter revision keep that behavior. The orchestrator publishes the
+  committed projection only. On a task-store refusal it keeps the latest
+  observation per work ID in a retry set and retries with bounded backoff.
+  The conditional write makes an in-flight older retry harmless.
 - **Prompt generation:** `AgentEvent.PromptGeneration` is 0 on these events,
   so the orchestrator's stream-generation and cancellation-ownership fences
   (`event_handlers_streaming.go`, `task_operations.go`) cannot drop them. The
@@ -138,19 +144,24 @@ stamp is applied before legacy replay suppression and before any tool-state
 mutation, and the tracker and card routing use only the stamp.
 
 - **`live` (normal prompts and `session/resume`):** OMP 19.0.0 reuses the
-  managed session without replay. Frames are observed normally, including new
-  launches from a still-open prompt.
+  managed session without replay, so frames are observed normally.
 - **`load-replay` (`session/load`):** replayed history is not evidence. These
   frames cannot create, mutate, or rebind any binding or invocation, and they
   never reach the tool path for a tracked job.
-- **No live job frames during a load:** OMP 19.0.0 reuses the live record on a
-  same-handle load and uses the same `session/update` method and handle for
-  live and replay updates, so frames cannot be told apart by content.
-  Instead, live job frames are excluded. OMP sends job evidence only while a
-  prompt is open (facts 3 and 5), so for `omp-acp` a restore holds the
-  adapter's prompt gate (`promptGate`) from before the `session/load` or
-  `session/resume` request until after the mode flip. No prompt can be open
-  during a load, so no live job frame can arrive inside it.
+- **No live job frames during a restore:** OMP 19.0.0 reuses the live record
+  on a same-handle load. It sends live and replay updates with the same
+  `session/update` method and handle, so frames cannot be told apart by
+  content. Live job frames are excluded instead. OMP sends job evidence only
+  while a prompt is open (facts 3 and 5). For `omp-acp`, Kandev therefore
+  starts a same-handle restore (`session/resume` or `session/load`) only when
+  the previous prompt on that handle has a peer terminal boundary: its
+  `session/prompt` response was observed. The adapter holds `promptGate` from
+  before the restore request until after the mode flip.
+  - The gate alone is not proof. Kandev releases it after an unacknowledged
+    cancel (`adapter_prompt_cancel.go`), and OMP handles `session/load`
+    independently of its prompt queue. If the previous prompt's response was
+    never observed, the same-handle restore is rejected until the transport
+    is replaced, rather than overlapping a possibly open remote prompt.
 - **Ending a load:** the mode returns to `live` only on proof that this
   load's replay ended, which is the load's own response observed through the
   SDK's notification watermark, or on transport replacement. The flip happens
@@ -217,8 +228,10 @@ revision counter, and the last emitted state.
 
 Every observation increments the binding's revision, and the tracker sets
 `WorkloadRunObservation.Revision`. One tracker mutex serializes validation,
-the state change, the revision increment, and enqueueing to the adapter's
-ordered event channel. That covers frames, prompt open and close, timer
+the state change, the revision increment, and placement into the binding's
+single pending slot. A drainer emits pending slots through the ordinary event
+path outside the mutex, in revision order per binding. That covers frames,
+prompt open and close, timer
 expiry, and scope changes. A grace timer carries the scope token of the
 prompt-close that armed it. Only a prompt opening, a scope change, or adapter
 close invalidates that token. A terminal frame for one job does not. When the
@@ -337,20 +350,25 @@ Workload identity:
       (`deliveryPromptByGeneration` in `process/manager.go`), and the tracker
       retains it. It is stable across backend recovery and is carried for
       inspection only, never for foreground attribution.
-    - `LaunchPromptGeneration`, qualified by `LaunchExecutionID`. Lifecycle
-      passes its execution ID additively with each prompt request, and the
-      adapter records it next to the generation.
+    - `LaunchPromptGeneration`, qualified by `LaunchCounterEpoch`. That is a
+      random ID created with each lifecycle `AgentExecution` object, which
+      owns the generation counter. A rebuilt object gets a new epoch, even
+      when retained remote recovery reuses the same `AgentExecutionID`
+      (`remote_recovery.go`). Lifecycle passes the epoch additively with each
+      prompt request, and the adapter records it next to the generation.
     - Work order 02 verifies that a durable submission-to-turn record exists.
-      If it does not, only the same-execution generation path resolves
-      origins, and the origin otherwise stays unset.
+      A settled submission's validated `TerminalTurnID`
+      (`task/models/agent_delivery.go`) is positive evidence. If no such
+      record exists, only the same-epoch generation path resolves origins,
+      and the origin otherwise stays unset.
 
     None of these travels in `AgentEvent.PromptGeneration`.
   - Lifecycle resolves `OriginTurnID` only while the row has none. It tries
-    the durable submission-to-turn record for `LaunchSubmissionID` first. It
-    falls back to `promptTurnIDForGeneration` only when the current execution
-    ID equals `LaunchExecutionID`. Backend recovery builds a new execution
-    whose counter can reuse generation numbers, so a bare generation from an
-    earlier execution is never resolved. The recorder keeps a stored origin.
+    the submission record for `LaunchSubmissionID` first. It falls back to
+    `promptTurnIDForGeneration` only when the current object's counter epoch
+    equals `LaunchCounterEpoch`. A rebuilt object can reuse generation
+    numbers, so a generation from an earlier epoch is never resolved. The
+    recorder keeps a stored origin.
   - When neither reference resolves, for example after the generation aged
     out of the latest 128 (`execution_store.go`) with no submission record,
     the origin stays unset. There is no fallback to a card found by raw call

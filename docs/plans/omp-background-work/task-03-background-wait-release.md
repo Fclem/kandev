@@ -47,8 +47,11 @@ behavior. Kandev adds no release code.
   and the model-context deliveries. For the before-admission and
   after-admission race orderings, cite OMP's deterministic upstream test, or
   use barrier hooks if the release exposes them. A concurrent-gate run with
-  the real binary is smoke only. Also record a 19.0.0 fixture of
-  `promptRequired` during a wait.
+  the real binary is smoke only. Goal preservation (AC-013.2) needs evidence:
+  either the supporting release's own regression for #20967 acceptance test
+  2, or a goal-enabled probe in the capture extension that records goal state
+  before and after paused-run admission and finds no `goal_paused` entry.
+  Also record a 19.0.0 fixture of `promptRequired` during a wait.
 - Wait-specific contract tests through adapter and lifecycle. These reuse the
   steering work's generic outcome tests instead of duplicating its matrix.
   - `injected` during a held wait: one user message in the running turn, a

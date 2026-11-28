@@ -36,12 +36,14 @@ liveness as the design specifies.
   `features.agentBackgroundWork`. The ACP client callback stamps each
   notification at ingress as `live` or `load-replay`, with mode transitions in
   the same FIFO and applied before replay suppression or any tool-state
-  mutation. `load-replay` frames cannot create, mutate, or rebind anything. For
-  `omp-acp`, a restore holds `promptGate` from before the restore RPC until
-  after the mode flip, so no live job frame can arrive during a load. A load
-  returns to `live` only on its own response watermark or on transport
-  replacement. A local timeout or error leaves the handle in `load-replay`
-  for the life of the transport.
+  mutation. `load-replay` frames cannot create, mutate, or rebind anything.
+  For `omp-acp`, a same-handle restore starts only after the previous
+  prompt's `session/prompt` response was observed, and it holds `promptGate`
+  from before the restore RPC until after the mode flip. If that response was
+  never observed, for example after an unacknowledged cancel, the restore is
+  rejected until the transport is replaced. A load returns to `live` only on
+  its own response watermark or on transport replacement. A local timeout or
+  error leaves the handle in `load-replay` for the life of the transport.
 - Bindings and observations, keyed by the launch triple (type, launching tool
   call ID, `jobId`):
   - Create a binding only when an unseen triple first arrives as `running`
@@ -61,11 +63,11 @@ liveness as the design specifies.
     native session ID. Carry the binding's immutable launch association on
     every observation: the source call ID, `LaunchSubmissionID` (stamped by
     agentctl from `deliveryPromptByGeneration` at creation), and
-    `LaunchPromptGeneration` with `LaunchExecutionID`. Lifecycle passes its
-    execution ID with each prompt. `AgentEvent.PromptGeneration` stays 0.
-  - Keep every binding's latest observation, retired terminal ones included,
-    and replay all of them in revision order on each new backend stream
-    subscription.
+    `LaunchPromptGeneration` with `LaunchCounterEpoch`. Lifecycle creates a
+    random epoch with each `AgentExecution` object and passes it with each
+    prompt. `AgentEvent.PromptGeneration` stays 0.
+  - Coalesce: one pending slot per binding, newest revision wins, emitted by
+    a drainer outside the tracker mutex.
   - Keep the scope's seen triples with no eviction.
 - Lifecycle fence: `handleAgentEventState` drops flagged
   `BackgroundWorkUpdated` events whose native session ID is not the
@@ -73,18 +75,18 @@ liveness as the design specifies.
 - Stream dispatch: `BackgroundWorkUpdated` events stop cancelling
   clarification watchdogs and recording foreground progress in
   `event_handlers_streaming.go`. This change is generic.
-- Inspection transport: `InspectionOnly` events are forwarded on the agent
-  stream without a delivery-journal append and have no submission owner (like
-  `EventTypeMCPStartupWarning` in `deliverySubmissionIDForEvent`). They can
-  never reach `cancelDeliveryAfterStorageFailure`, the failure drain, capacity
-  recovery, or `deliveryBlocked`.
-- Orchestrator: for `InspectionOnly` observations, publish only committed
-  rows. On a task-store refusal, keep the latest observation per work ID in a
-  retry set and retry with bounded backoff until it commits or a higher
-  revision supersedes it.
-- Serialize everything under one tracker mutex, through to enqueue on the
-  ordered event channel: frames, prompt open and close, token-checked grace
-  expiry, and scope changes.
+- Inspection transport: `InspectionOnly` events use the ordinary sequenced
+  event path and the delivery journal, so they are durable and replayed like
+  other adapters' observations. They have no submission owner, like
+  `EventTypeMCPStartupWarning` in `deliverySubmissionIDForEvent`.
+- Task store: for observations with a positive adapter revision, apply a
+  conditional write before reconciliation. A greater revision applies, an
+  equal one is a no-op, and a lower one is dropped. Workload and run are
+  updated in one transaction. The orchestrator publishes only the committed
+  projection. On a refusal, it keeps the latest observation per work ID in a
+  retry set with bounded backoff.
+- Serialize validation, state, and revision under one tracker mutex: frames,
+  prompt open and close, token-checked grace expiry, and scope changes.
 - Card routing: read raw `details.async` before the normalizer mutates call
   state. A `tool_call` makes a new invocation current for its raw call ID.
   - Frames whose triple is bound to an earlier invocation are job evidence
@@ -101,10 +103,10 @@ liveness as the design specifies.
 - Scope: (adapter incarnation ID, native ACP session ID). IDs are `omp:` plus
   a hash of (incarnation, native session ID, type, call ID, `jobId`). A
   same-handle resume keeps the scope. Lifecycle fills a missing origin from
-  the durable submission-to-turn record for `LaunchSubmissionID`. It uses
-  `LaunchPromptGeneration` only when the current execution ID equals
-  `LaunchExecutionID`; otherwise the origin stays unset, with no card
-  fallback. Verify first that a durable submission-to-turn record exists.
+  the submission record for `LaunchSubmissionID`, using a validated
+  `TerminalTurnID` as positive evidence. It uses `LaunchPromptGeneration`
+  only when the current counter epoch equals `LaunchCounterEpoch`.
+  Otherwise the origin stays unset, with no card fallback.
 - Liveness:
   - Run `ompJobPromptGrace` after the prompt's notification barrier. Only a
     prompt opening, a native session change, or close invalidates the timer's
@@ -156,16 +158,17 @@ stamping, and any new card-mutation path.
 
      All of these are driven through lifecycle and the persisted transcript.
    - `load-replay` frames create, mutate, and rebind nothing, including replay
-     of an already-bound triple. During a held `session/resume`, a new launch
-     creates its row and a live terminal frame settles its row. In a
-     resume-to-load fallback with a delayed worker, queued live resume frames
-     are still observed. In a load-to-live transition, a delayed replay frame
-     changes nothing. After a same-handle load times out locally, replay that
-     the peer sends after the caller returned changes nothing, including when
-     an unrelated RPC is answered between two replay frames. A prompt
-     requested during a load waits for the gate, and its first live update
-     after the flip is observed as live. A restore requested while a prompt
-     is open waits for that prompt to end.
+     of an already-bound triple. In a resume-to-load fallback with a delayed
+     worker, queued live resume frames are still observed. In a load-to-live
+     transition, a delayed replay frame changes nothing. After a same-handle
+     load times out locally, replay that the peer sends after the caller
+     returned changes nothing, including when an unrelated RPC is answered
+     between two replay frames. A prompt requested during a restore waits for
+     the gate, and its first live update after the flip is observed as live.
+     A restore requested while a prompt is open waits for its response. After
+     a withheld cancel acknowledgement, a same-handle restore is rejected,
+     and a terminal job frame from the still-open remote prompt is still
+     observed live.
    - Cancel, then grace to `unknown`, then a later prompt with a fresh
      `running` frame returns the same row to `running`, and a terminal frame
      then settles it.
@@ -184,20 +187,28 @@ stamping, and any new card-mutation path.
      revision guard, not in an OMP branch.
 3. Integration through lifecycle into the SQLite task store:
    - The origin turn comes from `LaunchSubmissionID`, or from
-     `LaunchPromptGeneration` within the same execution. A reset that
+     `LaunchPromptGeneration` within the same counter epoch. A reset that
      withheld the launch observation still yields a repaired row with the
      right call and turn. Repair after the generation was evicted, with a
-     reused raw ID, leaves the origin unset. With a retained process, a
-     missing launch origin, and a reused generation after a backend restart,
-     the origin resolves through the submission or stays unset, and never
-     takes the later turn.
-   - A refused inspection write while prompt B runs: B's text and terminal
-     still deliver, the next prompt is admitted, and no admission block is
-     set.
+     reused raw ID, leaves the origin unset. Retained remote recovery with the
+     same `AgentExecutionID`, a missing launch origin, and a reused generation
+     resolves through the submission or stays unset, and never takes the
+     later turn.
+   - Launch and settlement observations travel on the real negotiated durable
+     stream, and ordinary text and completion that arrive after them still
+     deliver.
+   - Store ordering: with `unknown@2` committed, a stalled older write and an
+     out-of-order delivery of `running@1` leave both SQLite and the browser on
+     `unknown@2`.
    - A terminal-only task-store refusal, then storage recovery: a fresh viewer
      read shows the terminal row without a reset or a second provider
-     terminal. A backend restart with a retained process restores every row
-     through tracker resync.
+     terminal.
+   - A disconnect after the reset reply and before the retirement observation
+     is delivered: after reconnect, journal replay settles the old row with no
+     further provider frame.
+   - More pending inspection updates than the agent event channel holds,
+     with the backend detached: foreground text and completion still journal,
+     and reconnect completes.
    - A terminal observation for a job launched in prompt A, delivered while
      cancellation of prompt B is in progress, settles the row.
    - On the real different-ID reset path, OMP rows become `unknown`, including

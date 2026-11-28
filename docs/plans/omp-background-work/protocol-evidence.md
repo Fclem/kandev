@@ -20,32 +20,49 @@ Work order 01 adds a scripted mode to `acpdbg`
 A steps file is an ordered list of these actions:
 
 - `prompt`: start a `session/prompt`, optionally without waiting for its result.
-- `ext`: call an extension method such as `_session/steering`.
+- `ext`: call an extension method such as `_session/steering`, and assert the
+  reply's `outcome`.
 - `cancel`: send `session/cancel`.
 - `await_frame`: wait for the first frame that matches a JSON path and value,
   such as `update.rawOutput.details.async.state == "completed"`, with a timeout.
 - `await_result`: wait for a named prompt's result.
 - `sleep`: a bounded delay, used only where no frame can serve as a barrier.
 
-Permission requests are answered `allow_always`. Every capture runs with an
-isolated OMP agent directory under `~/.cache/tmp`
-(`PI_CODING_AGENT_DIR=<dir>`), with provider credentials passed through the
-environment, and records the exact settings in the fixture header. Job
-commands print unique markers such as `BGDONE-<fixture>`. A later prompt asks
-for the marker, which proves that the result reached the agent's context.
+Isolation and safety for every capture:
+
+- A disposable working directory and an isolated OMP agent directory, both
+  under `~/.cache/tmp`, with `PI_CODING_AGENT_DIR=<dir>`. Provider
+  credentials pass through the environment.
+- Permission requests are allowed only for the capture's expected tool
+  kinds. Any other request is rejected, and the capture fails.
+- The JSONL header records the `omp` version, the settings, and the steps.
+- Recorded lines are reviewed for secrets and host paths before they are
+  committed.
+
+Markers:
+
+- Each job prints a runtime-only marker, `head -c 12 /dev/urandom | od -An -tx1 | tr -d ' \n'`.
+  No prompt or history contains it.
+- A later prompt asks for the marker. Only a reply containing the recorded
+  value proves that the result reached the agent.
+
+Yield barrier: before any `cancel` that is meant to end only a background
+wait, the script calls `_session/steering` and requires `promptRequired`. If
+the reply is `injected`, the agent was still generating, and the capture is
+discarded and retried.
 
 | Fixture | Settings | Steps (barriers) |
 | --- | --- | --- |
-| bash-complete | defaults | prompt (launch, short sleep) → await_frame async completed → await_result |
+| bash-complete | defaults | launch `sleep 3; <marker>` → await_frame async completed → await_result → prompt "Which value did the job print?" → reply contains the marker |
 | bash-failed | defaults | launch `sleep 2; exit 3` → await_frame async failed → await_result |
-| job-cancelled | defaults | launch, then ask the agent to cancel the job with its job tool → await_frame async cancelled |
-| eval-auto-background | `eval.autoBackground.enabled: true` | launch a long eval cell → await_frame `type == "eval"` running → completion |
-| task-batch | defaults | async task with two children → await pre-return running → await result → await completion |
-| task-mixed | defaults | task batch with one inline and one async child, if the tool schema allows it; otherwise record why the shape cannot be produced |
-| cancel-wait | defaults | launch → await agent text → cancel → await_result cancelled → wait past the job → prompt "Which marker did the job print?" → await_result |
-| cancel-then-prompt | defaults | launch → await agent text → ext `_session/steering` (expect promptRequired) → cancel → prompt "Reply STEERED" (no wait) → await STEERED text → await_frame async completed → await both results |
+| job-cancelled | defaults | single prompt: launch `sleep 60`, then write empty content to `proc://<jobId>/kill` (OMP's job cancellation surface) → await_frame async cancelled → await_result |
+| eval-auto-background | `eval.autoBackground.enabled: true` | launch a long eval cell → await_frame `type == "eval"` with state running → await_frame completed |
+| task-batch | defaults | async task with two children → await pre-return running frame → await tool result → await completion |
+| task-mixed | custom agent with `blocking: true` in the isolated agent directory | batch with one blocking and one async child → record whether async terminal precedes the tool result |
+| cancel-wait | defaults | launch `sleep 20; <marker>` → await agent text → yield barrier → cancel → await_result cancelled → await job end (sleep past it) → prompt "Which value did the job print?" → reply contains the marker |
+| cancel-then-prompt | defaults | launch `sleep 20; <marker>` → await agent text → yield barrier → cancel → prompt "Reply STEERED" (no wait) → await STEERED text → await_frame async completed for the original call → await both results |
 
-A real-binary smoke run through Kandev (work order 03) uses the same OMP
+A real-binary smoke run through Kandev (work order 04) uses the same OMP
 settings and markers. It is reported separately from fixture replay results.
 
 ## Run A: native wait (N = 8 and N = 75)

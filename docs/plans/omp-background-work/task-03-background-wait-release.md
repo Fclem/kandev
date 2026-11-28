@@ -1,6 +1,6 @@
 ---
 id: "03-background-wait-release"
-title: "Release an OMP background wait through Send Now"
+title: "Release an OMP background wait inside the running turn"
 status: pending
 wave: 3
 depends_on:
@@ -19,89 +19,101 @@ acceptance_criteria:
   - AC-AGENTS-BACKGROUND-WORK-013.8
 system_design:
   - ../../specs/agents/system-design/background-work-omp.md
-  - ../../specs/ui/system-design/message-queue-send-now.md
 ---
 
-# Task 03: Release an OMP background wait through Send Now
+# Task 03: Release an OMP background wait inside the running turn
 
 ## Summary
 
-Set `background_wait` on OMP's `promptRequired` steering result. In the
-orchestrator steer path, turn such a result into a queued entry, then send it
-with the Send Now exact-entry path against the captured turn, keeping Auto-run
-unchanged.
+In the steering work's `Adapter.SteerSession`, handle a `promptRequired`
+reply while running OMP jobs exist. End OMP's wait with `session/cancel`, then
+write the message as a new `session/prompt` owned by the same prompt turn.
+Report the result as `injected` with `Via: "background_release"`.
 
 ## In scope
 
-- Adapter: compute `background_wait` under the lock: an open prompt on the
-  current native session and at least one running tracker binding. Carry it
-  additively through the steering work's typed not-dispatched result, the
-  agentctl response, the lifecycle, and the executor. Older peers omit it,
-  which means false.
-- Orchestrator `steer.go`: on a not-dispatched result with `background_wait`,
-  queue the message within `WithSessionAdmission`, preserving recorded-message
-  metadata, attachments, model, and plan mode. Then start the Send Now
-  exact-entry path with the turn captured at steer admission and a
-  release option that leaves Auto-run untouched. This happens only when the
-  queue held no other entry.
-- Without `background_wait`, keep the steering work's existing not-dispatched
-  behavior.
+- The release branch, with every precondition re-checked under `a.mu` and
+  `promptTurnMu` against the turn `T` captured before the extension call:
+  - same turn, not finishing or cancel-requested, and gate owned
+  - same native session and scope epoch
+  - at least one running tracker binding
+  - `features.agentBackgroundWork` enabled
+- The prompt-turn state:
+  - a releasing mark and a superseded physical RPC
+  - the successor RPC finalizes `T`
+  - the superseded `cancelled` reply adds its usage and does nothing else
+- Failure handling:
+  - a session change, a user cancel, or a definite write failure before the
+    write returns `prompt_required` and sends no successor
+  - an uncertain write returns an uncertain error with no resend
+- `Cancel` during a release: before the write, it stops the successor; after
+  the write, it cancels the successor.
+- The additive `Via` diagnostic on `types.SteerResult`, logged and carried
+  through the agentctl response. Lifecycle handles it exactly like `injected`.
 
 ## Out of scope
 
-Steering negotiation, the `injected`, `failed`, and uncertain paths, UI
-changes, and any change to Send Now's other semantics.
+Steering negotiation, the `features.acpSessionSteering` flag, queue routing,
+orchestrator changes, UI changes, and any change to the steering work's other
+outcomes.
 
 ## Acceptance
 
-1. Orchestrator integration with a fake agent covers the release: two
-   transcript turns, one replacement completion, no workflow or
-   `on_turn_complete` effects from the replaced turn, and an unchanged result
-   after journal replay. Tracker rows stay `running` and later settle in the
-   replacement turn.
-2. Fences hold: a stale captured turn leaves the entry queued with no cancel,
-   other queued entries keep their order, Auto-run stays off when it was off,
-   and an undelivered replacement follows the restore and not-delivered paths
-   with the message delivered at most once.
-3. Fallbacks hold: without the flag (no running job, feature off, steering not
-   negotiated) the existing behavior applies. An explicit user cancel starts no
-   automatic prompt. A wake immediately before the cancel aborts only the
-   captured turn.
+1. Against a fake ACP peer:
+   - The order is extension reply `promptRequired`, then `session/cancel`,
+     then `session/prompt` with the message.
+   - `T` completes once with summed usage, with the predecessor's `cancelled`
+     arriving either before or after the successor write.
+   - Jobs stay `running` and later settle inside `T`.
+2. Fallbacks:
+   - With no running job, a finishing turn, a changed session or epoch, or the
+     feature disabled, the branch returns `prompt_required` and sends no
+     cancel.
+   - A user cancel or session change after the release cancel but before the
+     write sends no successor and returns `prompt_required`.
+   - A write failure is definite or uncertain as specified.
+   - A wake just before the cancel aborts only work inside `T`.
+3. A lifecycle test with the delivered steering code:
+   - A released steer records one user message in the running turn.
+   - It returns `PromptStopReasonDispatched`.
+   - The turn completes once, and workflow completion runs once at its end.
+   - `SteerEligible` stays true during an OMP background wait, because
+     foreground activity stays `Generating`.
 
 ## Verification
 
 From the Kandev root:
 
 ~~~bash
-(cd apps/backend && go test -trimpath -race ./internal/agentctl/server/adapter/transport/acp -run 'TestOMP(BackgroundWait|Release)' -count=1)
-(cd apps/backend && go test -trimpath -race ./internal/orchestrator -run 'Test(OMPBackgroundWaitRelease|Steer|SendQueuedNow)' -count=1)
-(cd apps/backend && go test -trimpath -race ./internal/agent/runtime/lifecycle ./internal/agentctl/server/api -run 'Test(Steer|Prompt)' -count=1)
+(cd apps/backend && go test -trimpath -race ./internal/agentctl/server/adapter/transport/acp -run 'TestOMP(BackgroundWaitRelease|Release)' -count=1)
+(cd apps/backend && go test -trimpath -race ./internal/agent/runtime/lifecycle ./internal/agentctl/server/api -run 'Test(OMPRelease|SessionSteer)' -count=1)
+(cd apps/backend && go test -trimpath -race ./internal/orchestrator -run 'Test(SteerEligible|OMPRelease)' -count=1)
 make -C apps/backend lint
 git diff --check
 ~~~
 
 ## Files likely touched
 
-- `acp/omp_background.go` (flag computation) and the steering work's outcome
-  type.
-- `internal/agentctl/server/api/agent.go`, `internal/agent/runtime/agentctl/`,
-  `internal/agent/runtime/lifecycle/`, and `internal/orchestrator/executor/`
-  (additive field).
-- `internal/orchestrator/steer.go`, `queue_send_now*.go` (release option), and
-  a new `omp_release_test.go`.
+- The steering work's `acp/session_steering.go` (release branch) and
+  `internal/agentctl/types/steer.go` (`Via`).
+- `acp/adapter_prompt.go` and `acp/adapter_prompt_cancel.go` (releasing mark,
+  superseded RPC, successor finalization, cancel interplay).
+- `acp/omp_background.go` (running-binding query).
+- New `acp/omp_release_test.go` and lifecycle test.
 
 ## Dependencies
 
-Task 02, and the OMP steering work's typed `promptRequired` not-dispatched
-result, which the user's instruction assumes is delivered. If it is absent,
-stop and report; do not implement steering here.
+Task 02, and the delivered OMP steering work (`SessionSteerer`,
+`SteerSession`, `types.SteerResult`). If that work is absent, stop and report.
 
 ## Risks
 
-- Send Now takes its own guards. Starting it from inside admission must not
-  deadlock, so follow how existing callers hand off the guard.
-- Send Now enables Auto-run by default. The release option must be explicit
-  and covered by a test.
+- The release is the single exception to "`SteerSession` never changes
+  completion state". Keep it isolated in one function with exhaustive
+  ordering tests.
+- The successor write must happen within the steering work's 4 s
+  `sessionSteeringTimeout`. Reply as soon as the write completes, and never
+  wait for the successor's result.
 
 ## Parallelism
 

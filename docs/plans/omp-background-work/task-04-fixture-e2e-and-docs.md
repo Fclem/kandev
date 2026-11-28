@@ -57,9 +57,11 @@ fixture results.
      is terminal.
   2. In `wait-injected` mode, send a message. Assert that the reply is visible
      in the same running turn, the job is still running, no cancellation is
-     shown, and the draft is preserved.
-  3. Release the gate. Assert that the row is in History with its result text,
-     the wake reply is in the same turn, and the turn completes once.
+     shown, and the composer cleared the submitted text. Then type a
+     distinguishable second draft.
+  3. Release the gate. Assert that the row is in History, with its result
+     text for the bash job, the wake reply is in the same turn, the turn
+     completes once, and the second draft survived settlement unchanged.
   4. In `wait-legacy` mode with Auto-run on, assert that the message shows as
      queued, and that the existing queue policy delivers it as a new prompt
      after the job and the turn end.

@@ -36,11 +36,16 @@ Isolation and safety for every capture:
   secrets, and no other writable host mount.
 - The only credential is a dedicated, spend-limited provider key passed into
   the container. It is revoked or rotated after the capture session.
-- OMP's approval policy is forced to ask for every tool, including headless
-  task children. The isolated agent directory's settings set it, and the
-  capture verifies it from the effective settings before the first prompt.
-  The container is the boundary for child execution and for any command the
-  model runs beyond the approved input.
+- The parent session uses OMP's ask-every-time approval policy, set in the
+  isolated agent directory and verified from the effective settings before
+  the first prompt. Headless task children are different: OMP 19.0.0 overlays
+  `yolo` onto them (`omp://approval-mode.md`, subagents section), and a child
+  `prompt` policy rejects headless calls instead of routing them to the
+  client. So task fixtures use custom agents whose tool list is restricted to
+  the minimum needed, with no `bash`, `write`, or network tools unless the
+  fixture requires them. A dry run verifies that a child cannot use a tool
+  outside that list. The container limits what any child can do; it is
+  containment, not a child approval policy.
 - Permission requests are matched on exact structured tool input, for example
   the full command string or the exact `proc://<jobId>/kill` write. A match is
   approved one-shot by option ID. Anything else is rejected, and the capture
@@ -62,15 +67,25 @@ background wait, the script calls `_session/steering` and requires
 and the capture is discarded and retried.
 
 Yield barrier, supporting releases: `_session/steering` returns `injected` both
-during a live run and during a wait, so it cannot serve as a barrier. The
-`steering-during-wait` capture instead loads a fixture-only OMP extension with
-`omp acp -e`, as in the investigation. The extension writes `ctx.isIdle()` and
-`ctx.getAsyncJobSnapshot()` to a capture-local file. Before the steer, the
-script requires three things at once: the model is idle, the expected job is
-running, and the original prompt is unresolved. The steer text asks the agent
-to report the job's marker once it is known. A wake reply containing the
-runtime marker proves that the wake ran inside the same prompt. The mock
-browser fixture is separate from this proof.
+during a live run and during an async-work pause, so it cannot serve as a
+barrier. Model idleness is not proof of the pause either. The
+`steering-during-wait` capture:
+
+- Loads a fixture-only OMP extension with `omp acp -e`. The extension listens
+  for the run's async-wait pause signal (the hook that sets
+  `awaitingAsyncWork` in the supporting release; work order 03 names it) and
+  writes a pause record, with the job ID, to a capture-local file.
+- Gates the job on a capture-local file:
+  `while [ ! -f gate ]; do sleep 0.1; done; <marker>`. The job cannot complete
+  before admission unless the script releases the gate.
+- Waits for the pause record (`await_file`), sends the steer, and releases the
+  gate only after the `injected` reply. A second variant releases the gate
+  concurrently with the steer, to exercise the admission race.
+- Asks the agent, in the steer text, to repeat the job's output once it is
+  known. A wake reply containing the runtime marker, before the prompt's
+  `end_turn`, proves that the wake ran inside the same prompt.
+
+The mock browser fixture is separate from this proof.
 
 | Fixture | Settings | Steps (barriers) |
 | --- | --- | --- |
@@ -82,7 +97,7 @@ browser fixture is separate from this proof.
 | task-mixed | custom agent with `blocking: true` in the isolated agent directory | batch with one blocking and one async child → record whether async terminal precedes the tool result |
 | cancel-wait | defaults | launch `sleep 20; <marker>` → await agent text → yield barrier → cancel → await_result cancelled → await job end (sleep past it) → prompt "Which value did the job print?" → reply contains the marker |
 | cancel-then-prompt | defaults | launch `sleep 20; <marker>` → await agent text → yield barrier → cancel → prompt "Reply STEERED" (no wait) → await STEERED text → await_frame async completed for the original call → await both results |
-| steering-during-wait | first OMP release with can1357/oh-my-pi#20967; fixture-only idle extension (work order 03) | launch `sleep 20; <marker>` → await extension evidence (idle, job running, prompt unresolved) → ext `_session/steering` "Reply STEERED; when the job finishes, repeat its output" expecting `injected` → await STEERED text on the same prompt → await_frame async completed → await wake text containing the marker → await_result `end_turn`, with no cancel sent |
+| steering-during-wait | first OMP release with can1357/oh-my-pi#20967; fixture-only pause extension (work order 03) | launch the gated job → await_file pause record → ext `_session/steering` "Reply STEERED; when the job finishes, repeat its output" expecting `injected` → await STEERED text on the same prompt → create the gate → await_frame async completed → await wake text containing the marker → await_result `end_turn`, with no cancel sent. Race variant: create the gate together with the steer, then assert the marker is delivered exactly once. |
 
 A real-binary smoke run through Kandev (work order 04) uses the same OMP
 settings and markers. It is reported separately from fixture replay results.

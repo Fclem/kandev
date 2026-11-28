@@ -26,11 +26,18 @@ protocol evidence, so later work orders replay reproducible frames.
 
 ## In scope
 
-- `acpdbg script --steps <file.json> [shared flags] <agent>` with the actions
-  `prompt` (optionally non-blocking and named), `ext` (with an expected
-  outcome), `cancel`, `await_frame` (JSON path equality plus timeout),
-  `await_result`, and `sleep`. Every frame is written to the existing JSONL
-  recorder.
+- `acpdbg script --steps <file.json> [shared flags] <agent>` with the
+  actions:
+  - `prompt`, optionally non-blocking and named
+  - `ext`, with an expected outcome
+  - `cancel`
+  - `await_frame`, using JSON path equality plus a timeout
+  - `await_result`
+  - `await_file` and `write_file`, which wait on and create files in the
+    capture scratch directory, for gates and extension records
+  - `sleep`
+
+  Every frame is written to the existing JSONL recorder.
 - Permission servicing: each steps file declares the exact structured tool
   inputs it allows, such as the full command string or the exact
   `proc://<jobId>/kill` write. A request that matches is answered with the
@@ -44,8 +51,10 @@ protocol evidence, so later work orders replay reproducible frames.
   - only `omp`, `acpdbg`, and an empty scratch directory
   - no checkout or host mounts
   - a dedicated spend-limited key
-  - OMP's approval policy forced to ask, and verified before the first
-    prompt
+  - OMP's approval policy forced to ask for the parent session, and verified
+    before the first prompt
+  - task fixtures using custom agents with a restricted tool list, plus a dry
+    run proving that a child cannot use a tool outside that list
 - Record every fixture in the capture table except `steering-during-wait`,
   which work order 03 owns. Store the steps file and the JSONL under
   `apps/backend/internal/agentctl/server/adapter/transport/acp/testdata/omp/`.

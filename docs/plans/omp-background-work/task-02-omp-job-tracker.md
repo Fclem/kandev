@@ -33,40 +33,45 @@ liveness as the design specifies.
 
 - `omp_background.go`: the `ompAgentID` constant, a pure `details.async`
   reader, and the tracker, gated on `omp-acp` and
-  `features.agentBackgroundWork`. The tracker ignores frames while
-  `isLoadingSession` is set.
+  `features.agentBackgroundWork`. While `isLoadingSession` is set, frames can
+  refresh or settle existing bindings but cannot create one.
 - Bindings and observations, keyed by the launch triple (type, launching tool
   call ID, `jobId`):
   - Create a binding only when an unseen triple first arrives as `running`.
     An unseen triple that first arrives terminal creates nothing, and a
     `running` frame for a retired triple is dropped.
   - On a terminal state, emit one terminal observation, mapping cancelled to
-    interrupted. Include the exit code only when it is an integer, and the
-    frame's text as snapshot output, capped at 64 KiB.
+    interrupted. Include the exit code only when it is an integer. Take
+    snapshot output from the job result in `rawOutput`, capped at 64 KiB, for
+    `bash` only, and for `eval` only if the fixture proves it. For `task`,
+    output is unavailable.
   - Increase the revision on every observation.
   - Keep the scope's seen triples with no eviction.
 - Serialize everything under one tracker mutex, through to enqueue on the
   ordered event channel: frames, prompt open and close, token-checked grace
   expiry, and scope changes.
 - Card routing: read raw `details.async` before the normalizer mutates call
-  state.
-  - Frames whose triple belongs to an earlier launch on the same raw call ID
-    are job evidence only and are never forwarded.
-  - For the current launch, forward frames until the card is terminal. After
-    that, suppress `in_progress` frames and keep terminal frames on today's
-    path. No card content is promised.
+  state. A `tool_call` makes a new invocation current for its raw call ID.
+  - Frames whose triple is bound to an earlier invocation are job evidence
+    only and are never forwarded, including before the current invocation's
+    first async frame.
+  - For the current invocation, forward frames until the card is terminal.
+    After that, suppress `in_progress` frames and keep terminal frames on
+    today's path. No card content is promised, and transcript identity is
+    unchanged.
 - Scope: (adapter incarnation ID, native ACP session ID). IDs are `omp:` plus
   a hash of (incarnation, native session ID, type, call ID, `jobId`). A same-ID
   reload keeps the scope. The creating observation carries the launch prompt
   generation; later observations carry no origin.
 - Liveness:
-  - Run `ompJobPromptGrace` after the prompt's notification barrier. A prompt
-    opening, a terminal frame, a native session change, or close invalidates
-    the timer's token.
-  - On a context reset or replacement, retire the old native session's
-    running jobs as `unknown` after the replacement session is committed,
-    stamped with the committed session, following Cursor's pattern in
-    `opencode_plugin_claims.go`. Lifecycle drains stay unchanged; widen
+  - Run `ompJobPromptGrace` after the prompt's notification barrier. Only a
+    prompt opening, a native session change, or close invalidates the timer's
+    token. At expiry, move only the bindings still `running` to `unknown`.
+  - On a context reset or replacement, after the replacement session is
+    committed, reproject every unresolved old-scope binding (`running`, or
+    `unknown` inside the tracker) as `unknown` at a new revision, stamped with
+    the committed session, following Cursor's pattern in
+    `opencode_plugin_claims.go`. Lifecycle drains stay unchanged. Widen
     `isContextResetRetiredWorkProjection` to shell only if the emission can
     fall inside the reset window.
   - Exclude OMP bindings from the generic prompt-end sweep and from the
@@ -92,26 +97,31 @@ stamping, and any new card-mutation path.
    - Late `running` and terminal frames after retirement change nothing.
    - Within one scope, a task launch that reuses a retired bash `jobId` gets
      its own row.
-   - Launch A, then launch B on the same raw call ID, then a late terminal A,
-     then a terminal B: A settles without touching B's tool state, and B
-     settles normally. This is driven through lifecycle and the persisted
-     transcript.
-   - Session-load replay changes nothing. A same-ID reload keeps the row, and
-     a later live frame settles it.
+   - Launch A, then a `tool_call` B on the same raw call ID, then a late
+     terminal A before B's first async frame, then B's launch and terminal B:
+     A settles without any tool update being forwarded. B's tool events and
+     its persisted transcript are the same as with no late A. This is driven
+     through lifecycle and the persisted transcript.
+   - Session-load replay creates nothing. A live terminal frame that arrives
+     before a same-ID resume response settles the row. A same-ID reload keeps
+     the row, and a later live frame settles it.
    - The same `jobId` after a restart creates a distinct row.
-   - Grace expiry yields `unknown` and allows later settlement. A prompt
-     inside the grace keeps jobs `running`. A timer racing a new prompt or a
-     terminal frame does nothing.
+   - Grace expiry yields `unknown` and allows later settlement, and a prompt
+     inside the grace keeps jobs `running`. With two jobs, A settling at the
+     prompt-close boundary does not stop B from becoming `unknown` on
+     schedule.
+   - The task terminal status text, and inline-child text in a mixed batch,
+     are never stored as task output.
    - A delayed pre-expiry HTTP snapshot does not bring back the running chip.
      This is tested in `use-background-work-race.test.ts` with the revisions
      the tracker produces. If that test fails, the fix belongs in the existing
      revision guard, not in an OMP branch.
 3. Integration through lifecycle into the SQLite task store:
    - The origin turn comes from the launch generation.
-   - On the real different-ID reset path, OMP rows become `unknown`. A late
-     old-session delivery after the final drain is rejected. The existing
-     stale-monitor test and the Claude, Cursor, and OpenCode reset results are
-     unchanged.
+   - On the real different-ID reset path, OMP rows become `unknown`, including
+     when grace fires while `session/new` is blocked. A late old-session
+     delivery after the final drain is rejected. The existing stale-monitor
+     test and the Claude, Cursor, and OpenCode reset results are unchanged.
    - Verified process death yields `ended`. A backend-only restart with
      retained processes keeps rows, and later evidence settles them.
    - Accounting and session state are unchanged.

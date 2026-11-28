@@ -34,40 +34,55 @@ behavior. Kandev adds no release code.
 
 ## In scope
 
-- Diagnostics: record the initialize result's
-  `_meta.steering.backgroundWait` in the capability span and the adapter
-  initialized log only. No behavior branches on it.
+- Diagnostics: record `_meta.steering.backgroundWait` and
+  `_meta.steering.failedIsNonAdmission` from the initialize result in the
+  capability span and the adapter initialized log. Delivery itself does not
+  branch on them.
+- Verify the steering work's runtime non-admission rule through the client
+  boundary: for a peer that advertises `backgroundWait` without
+  `failedIsNonAdmission`, `failed` is uncertain and never resent. If that rule
+  is absent from the delivered steering code, stop and report. Do not add it
+  here.
 - Record a `steering-during-wait` fixture with the `acpdbg script` mode
-  against the first OMP release that ships the primitive. Use the
-  fixture-only idle extension barrier and the runtime marker from the
-  [evidence procedure](protocol-evidence.md#reproducible-capture-procedure).
-  Also record a 19.0.0 fixture of `promptRequired` during a wait.
-- Contract tests through adapter and lifecycle with the delivered steering
-  code:
-  - With `injected` during a wait: one user message in the running turn, a
+  against the first OMP release that ships the primitive. Use the pause
+  extension, the job gate, and the runtime marker from the
+  [evidence procedure](protocol-evidence.md#reproducible-capture-procedure),
+  and name the release's pause hook. Also record a 19.0.0 fixture of
+  `promptRequired` during a wait.
+- Wait-specific contract tests through adapter and lifecycle. These reuse the
+  steering work's generic outcome tests instead of duplicating its matrix.
+  - `injected` during a held wait: one user message in the running turn, a
     dispatched result, jobs still `running`, a wake in the same turn, one turn
-    completion, and workflow completion once.
-  - With `promptRequired` during a wait: the steering work's declined path
-    puts the message at the queue head. The existing queue policy then
-    delivers it. Cover two orderings of an explicit cancel against that
-    insert, assert only what the queue and steering contracts already define,
-    and check delivery with a next-message marker.
+    completion, and workflow completion once. Before the old turn ends, no
+    client-initiated release RPC is sent: no `session/cancel` and no second
+    `session/prompt`.
+  - `promptRequired` during a held wait: the declined path puts the message
+    at the queue head, and the existing queue policy then delivers it,
+    checked with a next-message marker. No client-initiated release RPC is
+    sent before the old turn ends.
+  - Steering off or not advertised during a held wait: no steering request,
+    the message queues, and no release RPC is sent.
+  - Explicit cancel during a held wait: the one user-authorized
+    `session/cancel` is sent. With the queue held, the job then completes, and
+    no job-triggered or synthetic agent turn starts. Both orderings of the
+    cancel against a declined insert assert only what the queue and steering
+    contracts already define.
+  - A lost steering reply after admission: the outcome is uncertain, there is
+    no retry, and the message appears once.
   - `SteerEligible` stays true during an OMP background wait, because
     foreground activity stays `Generating`.
-  - Until the old turn ends, no `session/cancel` and no second
-    `session/prompt` is sent in either case. A later queued delivery is
-    expected in the `promptRequired` case.
 
 ## Out of scope
 
-Any Kandev-side cancel-and-reprompt release, steering negotiation, queue
-routing, and UI changes.
+Any Kandev-side cancel-and-reprompt release, steering negotiation, the
+non-admission rule's implementation, queue routing, and UI changes.
 
 ## Acceptance
 
-1. The `injected` fixture passes the contract test, and no extra RPC is sent.
-2. The `promptRequired` fixture shows queue-head delivery after the wait,
-   with no message lost or duplicated.
+1. The `injected` fixture passes the contract test, and no release RPC is
+   sent.
+2. The `promptRequired`, steering-off, explicit-cancel, and lost-reply cases
+   pass as specified, with no message lost or duplicated.
 3. Eligibility during the wait is proven through the real event path.
 
 ## Verification

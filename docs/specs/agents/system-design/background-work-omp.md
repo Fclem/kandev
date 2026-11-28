@@ -19,6 +19,8 @@ provider branch.
 Delivery of a user message during OMP's background wait is designed in
 [OMP delivery during a background wait](background-work-omp-wait-delivery.md).
 This design changes no steering, admission, or queueing behavior.
+Transport, task-store projection, and settlement are designed in
+[OMP background work projection and settlement](background-work-omp-projection.md).
 
 ## Requirement mapping
 
@@ -26,7 +28,7 @@ Requirements: [OMP background work](../requirements/omp-background-work.md).
 
 | Requirement | Design sections |
 | --- | --- |
-| REQ-AGENTS-BACKGROUND-WORK-012 | Verified provider behavior; Job tracker; Card routing; Identity, scope, and fencing; Liveness and settlement |
+| REQ-AGENTS-BACKGROUND-WORK-012 | Verified provider behavior; Job tracker; Card routing; Identity, scope, and fencing |
 
 ## Verified provider behavior
 
@@ -81,72 +83,10 @@ The orchestrator records their `WorkloadRunObservation` through
 `handleBackgroundWorkUpdatedEvent`, which persists and publishes the rows
 without accounting or admission effects (AC-012.7).
 
-These events are workload-only inspection observations. They carry an
-additive `InspectionOnly` flag and never take part in foreground ownership:
-
-- **Transport:** they use the ordinary sequenced agent-event path and the
-  delivery journal, like every other adapter's `BackgroundWorkUpdated` event,
-  so the negotiated durable stream accepts them (`durableAgentEventIdentity`
-  in `lifecycle/streams_events.go`). No side channel or transient frame is
-  added.
-  - `deliverySubmissionIDForEvent` treats them like
-    `EventTypeMCPStartupWarning`: no submission owner, so they never cancel a
-    specific prompt. A journal write failure is agentctl storage failure, and
-    the existing global storage-failure state applies to every event.
-  - The tracker holds at most one pending observation per binding, newest
-    revision wins, and a drainer emits slots outside the tracker mutex.
-  - **Capacity:** an inspection append never waits for journal capacity
-    (`waitForDeliveryCapacity` in `delivery_pressure.go`). The ordered writer
-    admits it only while the stream's and the journal's unacknowledged bytes,
-    plus the event, stay within the inspection budget: half of each logical
-    limit when one is set, otherwise a fixed 4 MiB. The production journal
-    sets no logical limit (`process/manager.go`). Otherwise, or on
-    `ErrStreamFull` or `ErrJournalFull`, the writer hands the observation
-    back to its binding's pending slot and moves on. Foreground text and
-    completion therefore never wait behind it. Held slots are re-offered
-    after each successful `Journal.Acknowledge` in the delivery ACK handler
-    and when `applyDeliveryCapacityLocked` reports freed capacity.
-- **Store writes:** a row keeps two revisions. `revision` stays the public
-  projection revision and increases on every committed change, including
-  settlement and origin enrichment. A new additive `adapter_revision` column
-  keeps the last applied adapter revision. Inside the store's per-session
-  background-work transaction (`beginBackgroundWorkTx`), an observation with
-  a positive adapter revision applies only when it exceeds `adapter_revision`.
-  An equal one may only fill an unset origin, and a lower one is dropped.
-  Workload and run update together. Terminal precedence: a nonterminal
-  observation never replaces a terminal row. A real outcome (`completed`,
-  `failed`, `interrupted`) may replace `ended`, as the shared design allows
-  for late terminal evidence; nothing replaces a real outcome. Observations
-  without an adapter revision keep today's `background_work.go` behavior.
-  The orchestrator publishes the committed projection only.
-- **Snapshot reconcile:** stream acknowledgement follows the lifecycle
-  callback, not the workload commit (`stream_event_processor.go`). A reset
-  buffer or a task-store refusal can therefore leave an acknowledged
-  observation uncommitted. While agentctl lives, it is the authority.
-  - The tracker implements the existing optional
-    `BackgroundWorkProvider.BackgroundWorkSnapshot`: the latest observation
-    of every binding it holds, including retired scopes' final projections.
-    The process manager keeps earlier subprocess incarnations' final
-    projections until agentctl exits; memory is bounded by the jobs launched.
-    Work order 02 wires the missing pull path: an agentctl route, a client
-    method, and lifecycle `GetBackgroundWorkSnapshot`.
-  - One single-flight reconcile worker per live execution pulls and applies
-    each entry through the conditional write. It runs when a durable stream
-    attaches to a retained process, after a reset commits, after a
-    task-store refusal, and when a submission settles while a row of that
-    execution has an unresolved origin. A failed pull and a refused write
-    both retry with exponential backoff capped at 30 s, until one pass
-    commits or the execution ends.
-- **Prompt generation:** `AgentEvent.PromptGeneration` is 0 on these events,
-  so the orchestrator's stream-generation and cancellation-ownership fences
-  (`event_handlers_streaming.go`, `task_operations.go`) cannot drop them. The
-  launch reference travels in separate observation fields (see Workload
-  identity). The execution and native-session fences still apply.
-- **Foreground activity:** `event_handlers_streaming.go` neither cancels
-  clarification watchdogs (`cancelClarificationWatchdogsForSession`) nor
-  records foreground progress for a `BackgroundWorkUpdated` event. This rule
-  applies to every adapter, because workload observations never prove that
-  the foreground consumed a clarification answer.
+These events are workload-only inspection observations (`InspectionOnly`).
+Their transport, task-store projection, snapshot repair, liveness, and
+settlement are designed in
+[OMP background work projection and settlement](background-work-omp-projection.md).
 
 The tracker reads frames after the adapter has normalized them, as a tap. It
 depends on which restore RPC produced each frame, not on `isLoadingSession`.
@@ -164,7 +104,9 @@ mutation, and the tracker and card routing use only the stamp.
   managed session without replay, so frames are observed normally.
 - **`load-replay` (`session/load`):** replayed history is not evidence. These
   frames cannot create, mutate, or rebind any binding or invocation, and they
-  never reach the tool path for a tracked job.
+  never reach the tool path for a tracked job. They only add their raw call
+  IDs to the scope's possibly-owned set: OMP replays tool calls with their
+  original IDs (`acp-agent.ts`), so such an ID may have an unseen live owner.
 - **No live job frames during a restore:** OMP 19.0.0 reuses the live record
   on a same-handle load. It sends live and replay updates with the same
   `session/update` method and handle, so frames cannot be told apart by
@@ -294,17 +236,19 @@ wire gives no invocation marker on later frames, so ownership of a frame
 whose triple is not yet bound is decided as follows:
 
 - **Unambiguous:** the raw call ID has exactly one invocation in the scope,
-  the current one, and that invocation was started in `live` mode. Such a
-  frame belongs to it. A `running` state binds the triple. A terminal state
-  binds nothing and creates no row, but before the card is terminal the frame
-  follows the ordinary tool path. That preserves the invocation's own result,
-  for example a mixed batch whose async registrations all failed and whose
-  blocking child still returned a result (`task/index.ts`).
-- **Ambiguous:** the raw call ID has an earlier invocation in the scope, or
-  the current invocation was started while launch evidence could have been
-  missed (`load-replay`). The tracker creates no binding and no row. The frame
-  follows today's tool path unchanged. This falls under the scoped-out
-  transcript limitation for reused raw IDs, and public docs record it.
+  the current one, that invocation was started in `live` mode, and the ID is
+  not in the possibly-owned set. Such a frame belongs to it. A `running`
+  state binds the triple. A terminal state binds nothing by itself (see
+  Terminal first).
+- **Ambiguous:** the raw call ID has an earlier invocation in the scope, is
+  in the possibly-owned set, or the current invocation was started while
+  launch evidence could have been missed (`load-replay`). The tracker creates
+  no binding and no row. The frame follows today's tool path unchanged. This
+  falls under the scoped-out transcript limitation for reused raw IDs, and
+  public docs record it.
+
+The tracker evaluates every frame independently of card status. Card routing
+only decides whether a frame is also forwarded as a tool update.
 
 Routing for frames whose triple is bound:
 
@@ -323,8 +267,13 @@ Routing for frames whose triple is bound:
 - A frame whose triple is bound to an earlier invocation is job evidence only.
   It settles that earlier workload when terminal and is never forwarded as a
   tool update.
-- After the card is terminal, an unbound frame on that invocation is dropped
-  from the tool path, and the tracker creates nothing from it.
+- An unbound frame on the current invocation follows the ordinary tool path
+  while the prompt that started the invocation is open, even after the card
+  is terminal. OMP's zero-registration mixed batch sends `async.failed`
+  before its inline child runs and again with the final result
+  (`task/index.ts`), so the card keeps that result. Inside the starting
+  prompt, forwarding cannot be mistaken for a later prompt's progress. After
+  that prompt closes, such a frame is dropped from the tool path.
 - Frames with no valid `details.async` keep their ordinary handling.
 
 The design adds no card mutation path and no new card promise.
@@ -369,11 +318,15 @@ Workload identity:
   repair. That way a repaired row keeps its origin even when its first
   `running` observation was dropped.
   - The association is the source call ID plus a launch reference:
-    - `LaunchSubmissionID`: the delivery submission ID of the prompt that was
-      active when the launch was observed. Agentctl stamps it when the binding
-      is created, from its generation-to-submission map
-      (`deliveryPromptByGeneration` in `process/manager.go`), and the tracker
-      retains it. It is stable across backend recovery and is carried for
+    - `LaunchSubmissionID`: the delivery submission ID of the prompt that
+      started the invocation. The adapter captures the launch reference when
+      it observes the live `tool_call`: the submission from
+      `deliveryPromptByGeneration` in `process/manager.go`, the generation,
+      and the epoch. A later binding copies it unchanged. A job's first
+      `running` frame can arrive during a later prompt after a cancel, and
+      Kandev stamps notifications with the receiving prompt's generation
+      (`adapter_updates.go`), so the reference is never taken at binding
+      time. It is stable across backend recovery and is carried for
       inspection only, never for foreground attribution.
     - `LaunchPromptGeneration`, qualified by `LaunchCounterEpoch`. That is a
       random ID created with each lifecycle `AgentExecution` object, which
@@ -395,11 +348,12 @@ Workload identity:
     numbers, so a generation from an earlier epoch is never resolved. The
     recorder keeps a stored origin.
   - When neither reference resolves yet, the origin stays unset and the
-    orchestrator remembers the row's `LaunchSubmissionID`. When that
-    submission settles, a snapshot reconcile fills the origin from the
-    settled record through an equal-adapter-revision write, which advances
-    the public revision, with no new OMP frame.
-    The attach reconcile rebuilds that memory after a backend restart. A
+    orchestrator registers the row's `LaunchSubmissionID`, then re-checks the
+    submission record once, so a settlement that landed first is not missed.
+    When the submission settles later, the projection worker's snapshot
+    pass fills the origin through an equal-adapter-revision write, which
+    advances the public revision, with no new OMP frame.
+    The attach pass rebuilds that memory after a backend restart. A
     reference that never resolves leaves the origin unset. There is no
     fallback to a card found by raw call ID, because that lookup can return
     an older invocation's card.
@@ -419,84 +373,12 @@ Fencing:
   emitted for. At the lifecycle boundary (`handleAgentEventState`), a flagged
   `BackgroundWorkUpdated` event is dropped unless that ID equals the
   execution's current native session. `ScopeRetirement` projections follow
-  their own rule (see Liveness and settlement). The flag is generic, with no
-  provider branch, and adapters that do not set it keep today's behavior. The
-  regression test injects an observation created under the old handle after
-  the final drain and asserts that it changes nothing.
-
-## Liveness and settlement
-
-OMP reports job evidence only while a prompt is open (facts 3 and 5).
-
-- While a prompt is open in the current scope, bound jobs stay `running`.
-- When the last prompt in the scope closes, the tracker starts
-  `ompJobPromptGrace` (10 s, shortened in tests). The timer starts after that
-  prompt's notification barrier.
-  - A prompt that opens in the same scope cancels the timer.
-  - A scope change or adapter close cancels it.
-  - If the timer fires, every running binding emits `unknown` and stays
-    bound, so a later terminal frame in a later prompt of the same scope
-    settles the row (AC-012.5).
-- On a context reset or replacement inside a live process, the tracker
-  retires the old scope after the replacement native session is committed. It
-  follows Cursor's pattern in `opencode_plugin_claims.go`: it keeps the old
-  workload identity and stamps the observations with the committed session.
-  - It reprojects the final state of every old-scope binding at a new
-    revision. Retired bindings re-emit their recorded terminal observation.
-    All others are emitted as `unknown`, including bindings already `unknown`
-    inside the tracker. Either kind of observation emitted under the old ID
-    during the reset window, or dropped by the native-session fence after
-    commit, can be lost, and this pass repairs that. A re-emitted terminal is
-    idempotent for an already-terminal row.
-  - These projections are sent from `newSession` before `ResetSession`
-    returns, and lifecycle writes `ACPSessionID` only after it returns, so
-    they land in the in-flight reset buffer. Each one sets an additive
-    `ScopeRetirement` flag.
-  - Retirement authority belongs to the retired scope, not to the receiver's
-    current handle. A retirement can only end a row, so lifecycle accepts a
-    flagged terminal, `unknown`, or `ended` projection from the execution's
-    own stream whatever its current native session is. The same rule holds at
-    the reset buffer (`isContextResetRetiredWorkProjection`), in both drains
-    of any later reset, and at normal ingress. A flagged `running`
-    projection is rejected everywhere. A retirement delayed past a second
-    reset (A to B, then B to C) therefore still ends A's rows. Unflagged
-    old-session frames are still rejected, as `execution_context_test.go`
-    asserts. Snapshot entries for retired scopes carry the same flag.
-
-- **Subprocess end inside a live agentctl:** a context-reset fallback stops
-  and restarts the OMP subprocess within the same `AgentExecution` and
-  agentctl (`stopAgentProcessForRestart` in `manager_interaction.go`), and
-  the shared settler never runs for it. Agentctl therefore owns this
-  settlement. On `Stop` or a verified subprocess exit, before the adapter is
-  discarded, the process manager takes the tracker's final projections:
-  every nonterminal binding becomes `ended` with an unknown outcome at a new
-  revision, flagged `ScopeRetirement`. It appends them to the journal and
-  keeps them for snapshots. The incarnation is part of every work ID, so
-  successor rows are never touched. A delayed predecessor snapshot entry
-  loses to the higher retirement revision.
-- Verified agentctl death and idle reclaim use the shared process-end
-  settlement. Rows become `ended` with an unknown outcome, never `unknown`.
-  Settlement and OMP observation writes, snapshot entries included, are
-  serialized by `beginBackgroundWorkTx`. That lock is a leaf: it is never held
-  across lifecycle or event-bus calls, and publication follows commit. The
-  orchestrator's session lifecycle lock, which `ResetAgentContext` holds
-  while it synchronously projects buffered retirements, is never taken by a
-  projection. Inside the transaction, a write re-reads the executor-running
-  record that `backgroundWorkProcessGone` uses. When that record no longer
-  shows the observation's execution as live, a nonterminal entry is stored
-  as `ended` with an unknown outcome, never `running` or `unknown`.
-- A backend-only restart is not process-death evidence. When the agentctl
-  process and OMP process are retained, startup reconciliation leaves the rows
-  as they are (`event_handlers_background_work.go` skips live processes and
-  failed probes). The attach reconcile then restores any observation that was
-  acknowledged but not committed. The tracker keeps its scope, so later
-  terminal evidence settles the rows. When the process is verified dead, rows
-  settle as `ended`.
-- `Adapter.Close` itself emits nothing, because sends are rejected after
-  close; the process manager emits subprocess-end projections as above. A
-  browser reconnect changes nothing.
-- The generic prompt-end sweep in `adapter_prompt.go` and
-  `settleUnverifiedOpenCodeBackgroundWork` do not touch OMP bindings.
+  their own rule
+  ([projection and settlement](background-work-omp-projection.md#liveness-and-settlement)).
+  The flag is generic, with no provider branch, and adapters that do not set
+  it keep today's behavior. The regression test injects an observation
+  created under the old handle after the final drain and asserts that it
+  changes nothing.
 
 ## Activity and UI
 
@@ -513,7 +395,6 @@ native wait.
 ## Validation
 
 The work orders own the tests. Every rule in this design has a named
-regression in work order 02 (tracker, routing, identity, restore, reset,
-inspection transport, reconcile) or 04 (browser and smoke). Fixtures come
-from the `acpdbg script` mode (work order 01). Real-binary results are
-labelled separately from fixture results.
+regression in work order 02 (tracker, routing, identity, restore) or 04
+(browser and smoke). Fixtures come from the `acpdbg script` mode (work order
+01). Real-binary results are labelled separately from fixture results.

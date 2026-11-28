@@ -6,6 +6,7 @@ requirements:
   - REQ-AGENTS-BACKGROUND-WORK-013
 system_design:
   - ../../specs/agents/system-design/background-work-omp.md
+  - ../../specs/agents/system-design/background-work-omp-projection.md
   - ../../specs/agents/system-design/background-work-omp-wait-delivery.md
   - ../../specs/agents/system-design/background-work.md
 legacy_specs: []

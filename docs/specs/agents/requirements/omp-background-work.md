@@ -61,6 +61,7 @@ agent is generating belongs to the steering contract. A background wait does
 not change workflow placement or declare the user's goal complete.
 
 - [Design: job tracking](../system-design/background-work-omp.md)
+- [Design: projection and settlement](../system-design/background-work-omp-projection.md)
 - [Design: delivery during a background wait](../system-design/background-work-omp-wait-delivery.md)
 - [Shared background work](background-work.md)
 - OMP session steering: `docs/specs/platform/requirements/acp-session-steering.md`

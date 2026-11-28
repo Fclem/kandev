@@ -31,17 +31,23 @@ protocol evidence, so later work orders replay reproducible frames.
   outcome), `cancel`, `await_frame` (JSON path equality plus timeout),
   `await_result`, and `sleep`. Every frame is written to the existing JSONL
   recorder.
-- Permission servicing: each steps file declares the allowed tool kinds and
-  scopes, such as `execute` with a command prefix or a `proc://` write. A
-  request that matches is answered with the offered one-shot approval,
-  selected by option ID; `allow_always` is never sent. Any other request is
-  rejected, and the capture fails. Permission requests are serviced while any
-  step waits. This replaces the current method-not-found reply that
-  `acpdbg/runner.go` sends to out-of-band requests, for the script mode only.
-- Record each fixture in the
-  [capture table](protocol-evidence.md#reproducible-capture-procedure) with an
-  isolated `PI_CODING_AGENT_DIR` under `~/.cache/tmp` and unique job markers.
-  Store the steps file and the JSONL under
+- Permission servicing: each steps file declares the exact structured tool
+  inputs it allows, such as the full command string or the exact
+  `proc://<jobId>/kill` write. A request that matches is answered with the
+  offered one-shot approval, selected by option ID; `allow_always` is never
+  sent. Any other request is rejected, and the capture fails. Permission
+  requests are serviced while any step waits. This replaces the current
+  method-not-found reply that `acpdbg/runner.go` sends to out-of-band
+  requests, for the script mode only.
+- A capture container recipe, following the
+  [isolation rules](protocol-evidence.md#reproducible-capture-procedure):
+  - only `omp`, `acpdbg`, and an empty scratch directory
+  - no checkout or host mounts
+  - a dedicated spend-limited key
+  - OMP's approval policy forced to ask, and verified before the first
+    prompt
+- Record every fixture in the capture table except `steering-during-wait`,
+  which work order 03 owns. Store the steps file and the JSONL under
   `apps/backend/internal/agentctl/server/adapter/transport/acp/testdata/omp/`.
   Each JSONL header records the `omp` version, settings, and steps.
 - If a shape cannot be produced, record why in the evidence and the work order
@@ -50,14 +56,17 @@ protocol evidence, so later work orders replay reproducible frames.
 
 ## Out of scope
 
-Adapter behavior, Kandev runtime changes, and Kandev-level smoke runs.
+Adapter behavior, Kandev runtime changes, Kandev-level smoke runs, and the
+upstream-dependent `steering-during-wait` fixture.
 
 ## Acceptance
 
 1. `acpdbg script` unit tests cover step ordering, `await_frame` matching and
-   timeout, non-blocking prompts, ext outcome assertions, cancel, an expected
-   permission request approved one-shot while a step waits, and an unexpected
-   request that fails the capture.
+   timeout, non-blocking prompts, ext outcome assertions, cancel, an exact-input
+   permission request approved one-shot while a step waits, and an
+   out-of-scope request that fails the capture. A container dry run shows that
+   an out-of-scope child operation (for example, a write outside the scratch
+   directory) has no host effect.
 2. Every fixture that can be produced is committed with its steps file, and its
    marker appears where the evidence table says it must.
 3. The `cancel-wait` fixture shows the marker answered by the follow-up

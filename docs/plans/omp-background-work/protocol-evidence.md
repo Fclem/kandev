@@ -30,11 +30,21 @@ A steps file is an ordered list of these actions:
 
 Isolation and safety for every capture:
 
-- A disposable working directory and an isolated OMP agent directory, both
-  under `~/.cache/tmp`, with `PI_CODING_AGENT_DIR=<dir>`. Provider
-  credentials pass through the environment.
-- Permission requests are allowed only for the capture's expected tool
-  kinds. Any other request is rejected, and the capture fails.
+- Captures run inside a disposable container (Docker on the cache drive) that
+  contains only the `omp` binary, `acpdbg`, and an empty scratch working
+  directory. There is no checkout mount, no host home directory, no host
+  secrets, and no other writable host mount.
+- The only credential is a dedicated, spend-limited provider key passed into
+  the container. It is revoked or rotated after the capture session.
+- OMP's approval policy is forced to ask for every tool, including headless
+  task children. The isolated agent directory's settings set it, and the
+  capture verifies it from the effective settings before the first prompt.
+  The container is the boundary for child execution and for any command the
+  model runs beyond the approved input.
+- Permission requests are matched on exact structured tool input, for example
+  the full command string or the exact `proc://<jobId>/kill` write. A match is
+  approved one-shot by option ID. Anything else is rejected, and the capture
+  fails.
 - The JSONL header records the `omp` version, the settings, and the steps.
 - Recorded lines are reviewed for secrets and host paths before they are
   committed.
@@ -46,10 +56,21 @@ Markers:
 - A later prompt asks for the marker. Only a reply containing the recorded
   value proves that the result reached the agent.
 
-Yield barrier: before any `cancel` that is meant to end only a background
-wait, the script calls `_session/steering` and requires `promptRequired`. If
-the reply is `injected`, the agent was still generating, and the capture is
-discarded and retried.
+Yield barrier, OMP 19.0.0: before any `cancel` that is meant to end only a
+background wait, the script calls `_session/steering` and requires
+`promptRequired`. If the reply is `injected`, the agent was still generating,
+and the capture is discarded and retried.
+
+Yield barrier, supporting releases: `_session/steering` returns `injected` both
+during a live run and during a wait, so it cannot serve as a barrier. The
+`steering-during-wait` capture instead loads a fixture-only OMP extension with
+`omp acp -e`, as in the investigation. The extension writes `ctx.isIdle()` and
+`ctx.getAsyncJobSnapshot()` to a capture-local file. Before the steer, the
+script requires three things at once: the model is idle, the expected job is
+running, and the original prompt is unresolved. The steer text asks the agent
+to report the job's marker once it is known. A wake reply containing the
+runtime marker proves that the wake ran inside the same prompt. The mock
+browser fixture is separate from this proof.
 
 | Fixture | Settings | Steps (barriers) |
 | --- | --- | --- |
@@ -61,7 +82,7 @@ discarded and retried.
 | task-mixed | custom agent with `blocking: true` in the isolated agent directory | batch with one blocking and one async child → record whether async terminal precedes the tool result |
 | cancel-wait | defaults | launch `sleep 20; <marker>` → await agent text → yield barrier → cancel → await_result cancelled → await job end (sleep past it) → prompt "Which value did the job print?" → reply contains the marker |
 | cancel-then-prompt | defaults | launch `sleep 20; <marker>` → await agent text → yield barrier → cancel → prompt "Reply STEERED" (no wait) → await STEERED text → await_frame async completed for the original call → await both results |
-| steering-during-wait | first OMP release with can1357/oh-my-pi#20967 (work order 03) | launch `sleep 20; <marker>` → await agent text → ext `_session/steering` "Reply STEERED" expecting `injected` → await STEERED text on the same prompt → await_frame async completed → await wake text → await_result `end_turn`, with no cancel sent |
+| steering-during-wait | first OMP release with can1357/oh-my-pi#20967; fixture-only idle extension (work order 03) | launch `sleep 20; <marker>` → await extension evidence (idle, job running, prompt unresolved) → ext `_session/steering` "Reply STEERED; when the job finishes, repeat its output" expecting `injected` → await STEERED text on the same prompt → await_frame async completed → await wake text containing the marker → await_result `end_turn`, with no cancel sent |
 
 A real-binary smoke run through Kandev (work order 04) uses the same OMP
 settings and markers. It is reported separately from fixture replay results.

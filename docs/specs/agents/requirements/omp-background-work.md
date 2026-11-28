@@ -47,9 +47,9 @@ admitted; messages that are already queued keep FIFO order.
 - **AC-AGENTS-BACKGROUND-WORK-013.1:** When OMP accepts a message's steering attempt during a background wait, the message shall be delivered into the running turn without waiting for the jobs to finish. This requires an OMP version that supports steering during a background wait.
 - **AC-AGENTS-BACKGROUND-WORK-013.2:** When a message is delivered this way, the turn shall continue: no cancellation shall be shown, no OMP goal or job shall be interrupted, and the turn shall complete once, with its usual workflow actions, when OMP ends it. The jobs shall remain running workloads under their original launch calls.
 - **AC-AGENTS-BACKGROUND-WORK-013.3:** When a job finishes after such a delivery, the agent's automatic response shall appear in the same turn without a second user action.
-- **AC-AGENTS-BACKGROUND-WORK-013.4:** When OMP answers "no run is active" during a background wait, as OMP versions without that support do, the message shall follow the steering contract's declined behavior and be delivered after the wait ends.
+- **AC-AGENTS-BACKGROUND-WORK-013.4:** When OMP answers "no run is active" during a background wait, as OMP versions without that support do, the message shall follow the steering contract's declined behavior. The existing queue policy then decides its delivery.
 - **AC-AGENTS-BACKGROUND-WORK-013.5:** When OMP steering is not negotiated or not enabled, input during an OMP turn shall keep the existing queue behavior.
-- **AC-AGENTS-BACKGROUND-WORK-013.6:** When the user explicitly cancels a turn that waits on jobs, the system shall not start an automatic turn. Completed job results shall reach the agent with the user's next message.
+- **AC-AGENTS-BACKGROUND-WORK-013.6:** When the user explicitly cancels a turn that waits on jobs, the system shall not start a job-triggered or synthetic agent turn. Queued messages shall keep the configured queue behavior.
 - **AC-AGENTS-BACKGROUND-WORK-013.7:** Kandev shall not cancel, re-prompt, or otherwise interrupt OMP to deliver a message during a background wait.
 - **AC-AGENTS-BACKGROUND-WORK-013.8:** Each message shall reach the agent at most once, following the steering contract's uncertain-outcome rules.
 

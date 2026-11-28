@@ -2,7 +2,7 @@
 id: "04-fixture-e2e-and-docs"
 title: "OMP background fixture, E2E, docs, and real-binary smoke"
 status: pending
-wave: 4
+wave: 3
 depends_on:
   - "02-omp-job-tracker"
 plan: "plan.md"
@@ -49,7 +49,8 @@ fixture results.
   - In both modes, job completion is held behind `e2e:await_file(<path>)`. The
     fixture then emits the terminal frame and wake text on the open prompt.
   - It records the methods it received, so specs can assert that no
-    `session/cancel` and no second `session/prompt` were sent.
+    `session/cancel` and no second `session/prompt` were sent before the
+    original turn ended.
   - Document it in `SCENARIOS.md`.
 - Playwright specs, on desktop and `mobile-chrome`:
   1. Launch the job. Assert that the chip shows one running job and the card
@@ -59,8 +60,9 @@ fixture results.
      shown, and the draft is preserved.
   3. Release the gate. Assert that the row is in History with its result text,
      the wake reply is in the same turn, and the turn completes once.
-  4. In `wait-legacy` mode, assert that the message shows as queued and is
-     delivered after the job and the turn end.
+  4. In `wait-legacy` mode with Auto-run on, assert that the message shows as
+     queued, and that the existing queue policy delivers it as a new prompt
+     after the job and the turn end.
 - Public docs in `docs/public/agents-and-profiles.md`, using
   `/docs-maintainer`. Cover:
   - what Kandev shows for OMP jobs

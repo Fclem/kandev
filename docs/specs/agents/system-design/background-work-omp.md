@@ -102,22 +102,26 @@ A pure reader extracts `details.async` from `rawOutput`. It accepts the
 
 Anything else is ignored. The reader never parses human-readable text.
 
-Bindings are keyed by `jobId` within the current scope (see Identity, scope,
-and fencing). OMP assigns a new `jobId` to every launch. Each binding holds
-the launching tool call ID, the type, the title, the launch prompt generation,
-and the last emitted state.
+A launch identity is the triple (type, launching tool call ID, `jobId`) within
+the current scope (see Identity, scope, and fencing). Neither `jobId` nor a
+raw tool call ID is unique alone. A task launch requests a preferred ID
+derived from its agent name, and OMP checks that ID only against live jobs
+(`async/job-manager.ts`), so a task can reuse a retired bash `bg_1`. The
+provider can also reuse raw call IDs. Bindings and tombstones are keyed by the
+full triple. Each binding holds the title, the launch prompt generation, a
+revision counter, and the last emitted state.
 
-- **Create:** a valid frame whose `jobId` has not been seen in this scope
+- **Create:** a valid frame whose triple has not been seen in this scope
   creates a binding only if its state is `running`. The tracker emits one
-  `running` observation. Pre-return task progress therefore creates the
-  workload (fact 1). A later launch that reuses a raw tool call ID has a new
-  `jobId`, so it creates its own binding.
-- **Terminal first:** an unseen `jobId` whose first frame is already terminal
+  `running` observation at revision 1. Pre-return task progress therefore
+  creates the workload (fact 1). A new launch that shares any one component
+  with an earlier launch still has a distinct triple, so it gets its own
+  binding.
+- **Terminal first:** an unseen triple whose first frame is already terminal
   creates nothing. A real launch always reports `running` first, so such a
   frame means evidence was missed. The tracker fails closed.
-- **Later frames:** frames for a known `jobId` must match its type and
-  launching tool call ID. A mismatch is dropped as job evidence and logged.
-  The frame still follows card routing.
+- **Indistinguishable repeat:** a `running` frame for a retired triple is
+  dropped and logged, never merged into the old row.
 - **Settle:** a terminal state emits one terminal observation:
   - `completed`, `failed`, or `interrupted` (for `cancelled`).
   - `FinishedAt` set to the observation time.
@@ -126,7 +130,17 @@ and the last emitted state.
   - The frame's text content as snapshot output, capped at 64 KiB with a
     truncation flag (AC-012.7).
 
-  The binding is then retired. A retired `jobId` never emits again.
+  The binding is then retired. A retired triple never emits again.
+
+Every observation increments the binding's revision, and the tracker sets
+`WorkloadRunObservation.Revision`. One tracker mutex serializes validation,
+the state change, the revision increment, and enqueueing to the adapter's
+ordered event channel. That covers frames, prompt open and close, timer
+expiry, and scope changes. A grace timer carries the token of the prompt-close
+that armed it. It does nothing if a prompt opened, a terminal frame arrived,
+or the scope changed after it was armed. Because revisions only increase, a
+delayed HTTP snapshot of `running` cannot overwrite a later `unknown` or
+terminal row in the client store.
 
 Workload kinds: `bash` and `eval` map to shell, and `task` to subagent. A task
 workload is the call's async part. Blocking children remain ordinary
@@ -149,17 +163,24 @@ The launch card is the ordinary tool message. Card routing is independent of
 workload settlement. The workload's snapshot output is the authoritative
 display of a job's result.
 
-- Before the card reaches a terminal status, every frame follows the ordinary
-  tool path, as today. Pre-return task progress is tool activity (AC-012.3).
-- After the card is terminal, `in_progress` frames that carry a bound or
-  retired `jobId` are not forwarded as tool updates. They only refresh the
-  tracker. Today these frames reopen the card, and after a cancel the card can
-  keep spinning.
-- After the card is terminal, frames with a terminal status keep their current
-  ordinary handling, unchanged. This design neither relies on that handling
-  nor promises any card content from it. The adapter can already have
-  released the payload at the launch's terminal status, and transcript lookup
-  by raw tool call ID is session-wide.
+The tracker reads the raw `details.async` evidence before the normalizer
+touches the tool-call state for that ID. A frame belongs to the call's
+current launch only when its triple matches the launch that currently holds
+that raw call ID.
+
+- Before the card reaches a terminal status, frames for the current launch
+  follow the ordinary tool path, as today. Pre-return task progress is tool
+  activity (AC-012.3).
+- After the card is terminal, `in_progress` frames for the current launch are
+  not forwarded as tool updates. They only refresh the tracker. Today these
+  frames reopen the card, and after a cancel the card can keep spinning.
+- A frame whose triple belongs to an earlier, bound or retired, launch on the
+  same raw call ID is job evidence only. It settles that earlier workload when
+  terminal and is never forwarded as a tool update, so it cannot change the
+  successor's tool state, active-tool record, or transcript row.
+- After the card is terminal, terminal frames for the current launch keep
+  their ordinary handling, unchanged. This design neither relies on that
+  handling nor promises any card content from it.
 
 The design adds no card mutation path and no new card promise.
 
@@ -181,7 +202,7 @@ A scope is the tuple (adapter incarnation, native ACP session ID).
 Workload identity:
 
 - `work_id` and `run_id` are `omp:` plus a stable hash of (incarnation, native
-  session ID, type, `jobId`). They are unique in
+  session ID, type, launching tool call ID, `jobId`). They are unique in
   `task_session_background_work`, which is keyed by `(session_id, id)`
   (AC-012.6).
 - `source_call_id` is the launching tool call ID. The creating observation
@@ -192,10 +213,10 @@ Workload identity:
 
 Fencing:
 
-- The tracker keeps every `jobId` seen in a scope, bound or retired, until the
-  scope ends, with no eviction. A late `running` frame for a retired job
-  therefore cannot create a phantom row, and a late terminal frame cannot
-  settle twice. Memory is bounded by the scope's job count.
+- The tracker keeps every launch triple seen in a scope, bound or retired,
+  until the scope ends, with no eviction. A late frame for a retired triple
+  therefore cannot create a phantom row or settle twice. Memory is bounded by
+  the scope's job count.
 - Each frame is attributed to the native session ID it names, read when the
   adapter accepts the notification. Frames from an earlier native session go
   to that session's retired scope and change nothing.
@@ -213,20 +234,29 @@ OMP reports job evidence only while a prompt is open (facts 3 and 5).
   - If the timer fires, every running binding emits `unknown` and stays
     bound, so a later terminal frame in a later prompt of the same scope
     settles the row (AC-012.5).
-- On a context reset or replacement inside a live process, the tracker emits
-  `unknown` for the old scope's running bindings, stamped with the old native
-  session ID. Two lifecycle changes carry these projections to storage:
-  - `isContextResetRetiredWorkProjection` is extended from monitor and
-    subagent to shell, keeping its other conditions.
-  - `drainContextResetEvents` and `finishContextReset` accept retired-work
-    projections whatever their native session ID. Every other old-session
-    event stays fenced.
+- On a context reset or replacement inside a live process, the tracker
+  retires the old scope's running bindings as `unknown`. It follows Cursor's
+  pattern in `opencode_plugin_claims.go`: it keeps the old workload identity
+  and emits the observations only after the replacement native session is
+  committed, stamped with that committed session. Lifecycle's drains are
+  unchanged and keep rejecting stale old-session events, as
+  `execution_context_test.go` asserts. If the emission can fall inside the
+  in-flight reset window, `isContextResetRetiredWorkProjection` is widened from
+  monitor and subagent to shell, keeping its other conditions.
 
-  Tests prove that the row becomes `unknown` on the real different-ID reset
-  path, and that Claude, Cursor, and OpenCode reset results do not change.
-- Process end, idle reclaim, and backend restart use the shared process-end
+  Tests cover four cases: the row becomes `unknown` on the real different-ID
+  reset path, a late old-session delivery after the final drain is still
+  rejected, the existing stale-monitor test is unchanged, and Claude, Cursor,
+  and OpenCode reset results do not change.
+- Verified process death and idle reclaim use the shared process-end
   settlement. Rows become `ended` with an unknown outcome, never `unknown`.
-  `Adapter.Close` emits nothing, because sends are rejected after close. A
+- A backend-only restart is not process-death evidence. When the agentctl
+  process and OMP process are retained, startup reconciliation leaves the rows
+  as they are (`event_handlers_background_work.go` skips live processes and
+  failed probes). The adapter's tracker keeps its scope, so later terminal
+  evidence settles the rows. When the process is verified dead, rows settle as
+  `ended`.
+- `Adapter.Close` emits nothing, because sends are rejected after close. A
   browser reconnect changes nothing.
 - The generic prompt-end sweep in `adapter_prompt.go` and
   `settleUnverifiedOpenCodeBackgroundWork` do not touch OMP bindings.
@@ -269,6 +299,15 @@ wait, the existing `promptRequired` meaning is unchanged.
 The proposal, evidence, and acceptance tests are filed upstream; the plan
 links the issue.
 
+Rollout precondition: the steering work treats `failed` and `promptRequired`
+as definite non-admission and requeues the message. Before work order 03
+accepts a supporting OMP release, upstream must confirm two things. First,
+`failed` and `promptRequired` are returned only when OMP did not admit the
+message. Second, a failure after the message is handed to the in-prompt run
+stays with the open prompt (its stream or stop reason) and is never reported
+as a steering `failed`. If OMP cannot guarantee that, work order 03 stays
+blocked, because a resend could duplicate the message.
+
 ### Kandev behavior
 
 - **With the primitive:** the steering work's `injected` path already
@@ -280,10 +319,14 @@ links the issue.
   `steering.backgroundWait`. It records the advertisement only in diagnostics
   and in the capability span.
 - **Without the primitive** (OMP 19.0.0 and earlier): OMP returns
-  `promptRequired`. The steering work queues the message at the head. It is
-  delivered after the jobs finish, or after the user cancels (AC-013.4).
-- **Explicit cancel:** the ordinary cancel path applies, and no automatic
-  prompt starts (AC-013.6).
+  `promptRequired`, and the steering work inserts the message at the queue
+  head. From there, the existing auto-run, cancel, and workflow queue policy
+  decides when it is sent (AC-013.4). This package adds no rule of its own.
+  That includes the race between an explicit cancel and the declined insert:
+  the steering and queue contracts own it.
+- **Explicit cancel:** the ordinary cancel path applies. This package starts
+  no job-triggered or synthetic wake. Queued messages keep the configured
+  queue behavior (AC-013.6).
 - **Delivery guarantees:** at most once and uncertain-outcome handling follow
   the steering work's contract (AC-013.8).
 

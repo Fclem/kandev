@@ -1,16 +1,52 @@
 # OMP background-work protocol evidence
 
 Runtime: `omp` 19.0.0 (`omp acp`, bun-compiled binary), recorded on 2026-11-28.
-Client: a minimal stdio JSON-RPC recorder that sends `initialize` (protocol 1,
-no fs or terminal capabilities), `session/new`, and scripted prompts, and that
-auto-approves permission requests. It also loaded a throwaway OMP extension
-with `omp acp -e <file>`. The extension logged `ctx.isIdle()` and
-`ctx.getAsyncJobSnapshot()` every second. These runs are live-provider evidence,
-not Kandev results. Work order 01 records replay fixtures from fresh runs with
-the `acp-debug` tooling.
+Client: a throwaway stdio JSON-RPC recorder, now deleted, that sent
+`initialize` (protocol 1, no fs or terminal capabilities), `session/new`, and
+scripted prompts, and that auto-approved permission requests. It also loaded a
+throwaway OMP extension with `omp acp -e <file>`. The extension logged
+`ctx.isIdle()` and `ctx.getAsyncJobSnapshot()` every second. These runs are
+live-provider investigation evidence, not Kandev results and not replay
+fixtures. Work order 01 re-records every shape with the reproducible procedure
+below.
 
 Every run prompted the model to launch `sleep N; echo BGDONE` with
 `bash async: true` and then end its reply.
+
+## Reproducible capture procedure
+
+Work order 01 adds a scripted mode to `acpdbg`
+(`apps/backend/bin/acpdbg script --steps <file.json> [shared flags] omp-acp`).
+A steps file is an ordered list of these actions:
+
+- `prompt`: start a `session/prompt`, optionally without waiting for its result.
+- `ext`: call an extension method such as `_session/steering`.
+- `cancel`: send `session/cancel`.
+- `await_frame`: wait for the first frame that matches a JSON path and value,
+  such as `update.rawOutput.details.async.state == "completed"`, with a timeout.
+- `await_result`: wait for a named prompt's result.
+- `sleep`: a bounded delay, used only where no frame can serve as a barrier.
+
+Permission requests are answered `allow_always`. Every capture runs with an
+isolated OMP agent directory under `~/.cache/tmp`
+(`PI_CODING_AGENT_DIR=<dir>`), with provider credentials passed through the
+environment, and records the exact settings in the fixture header. Job
+commands print unique markers such as `BGDONE-<fixture>`. A later prompt asks
+for the marker, which proves that the result reached the agent's context.
+
+| Fixture | Settings | Steps (barriers) |
+| --- | --- | --- |
+| bash-complete | defaults | prompt (launch, short sleep) → await_frame async completed → await_result |
+| bash-failed | defaults | launch `sleep 2; exit 3` → await_frame async failed → await_result |
+| job-cancelled | defaults | launch, then ask the agent to cancel the job with its job tool → await_frame async cancelled |
+| eval-auto-background | `eval.autoBackground.enabled: true` | launch a long eval cell → await_frame `type == "eval"` running → completion |
+| task-batch | defaults | async task with two children → await pre-return running → await result → await completion |
+| task-mixed | defaults | task batch with one inline and one async child, if the tool schema allows it; otherwise record why the shape cannot be produced |
+| cancel-wait | defaults | launch → await agent text → cancel → await_result cancelled → wait past the job → prompt "Which marker did the job print?" → await_result |
+| cancel-then-prompt | defaults | launch → await agent text → ext `_session/steering` (expect promptRequired) → cancel → prompt "Reply STEERED" (no wait) → await STEERED text → await_frame async completed → await both results |
+
+A real-binary smoke run through Kandev (work order 03) uses the same OMP
+settings and markers. It is reported separately from fixture replay results.
 
 ## Run A: native wait (N = 8 and N = 75)
 
@@ -34,7 +70,10 @@ which confirms that the prompt stays open for the whole job.
   3 ms.
 - The snapshot showed `bg_1` still running, then completed when its 40 s sleep
   ended, with `isIdle()` true throughout. No ACP frame was sent and no turn started.
-- The next prompt ("Reply with one word: OK") returned `end_turn` normally.
+- The next prompt ("Reply with one word: OK") returned `end_turn` normally. It
+  did not ask about the job, so this run does not prove that the result reached
+  the agent's context. That claim rests on OMP's 18.20.1 changelog entry until
+  the `cancel-wait` fixture proves it with a marker.
 
 ## Run C: `_session/steering` during the wait
 

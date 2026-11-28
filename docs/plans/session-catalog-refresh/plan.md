@@ -260,7 +260,7 @@ Names below are proposed implementation targets, not tests run during design.
 | 001.1-001.6 | `hooks/domains/settings/use-profile-capability-discovery.test.tsx`; `lib/ws/handlers/session-catalog-refresh.test.ts`; `lib/state/slices/session-runtime/session-model-hydration.test.ts`: saved-only routing, candidate hydration, newer event versus stale HTTP, tombstone, provider event retention |
 | 002.1, 001.2 | `components/task/model-selector-catalog-refresh.test.tsx`: candidate versus advertised selection, no unadvertised RPC, unchanged effective model/options, candidate modes, structured groups and removed current selection |
 | 002.2-002.5, 003.1-003.3 | `hooks/domains/session/use-session-restart.test.ts`; new `components/task/session-catalog-refresh-notice.test.tsx`: captured target/revision, cancel, duplicate hooks, pending, terminal empty/unsupported, no-report 60s controlled-clock boundary, late result, failure and focus; runtime `TestSessionCatalogRefreshUsesCurrentLaunchSettings` covers changed env/flags/wrapper and retained native identity on restore failure |
-| 001.7-001.8 | `process`/`api`/native adapter `TestSessionCatalogTaskDiscovery` suites: authenticated owner/source capture, fresh helper protocol, task-specific results, paging/cleanup/cancellation; legacy provenance rejection and real native warm-A/fresh-B/resume-B experiment |
+| 001.7-001.8 | `process`/`api`/native adapter `TestSessionCatalogTaskDiscovery` suites: authenticated owner/source capture, fresh helper protocol, task-specific results, paging/cleanup/cancellation; read-time legacy provenance refusal in `lib/ws/handlers/session-catalog-refresh.test.ts` (event) and `lib/state/slices/session-runtime/session-model-hydration.test.ts` (stored metadata reload); real native warm-A/fresh-B/resume-B experiment |
 
 The complete identifiers use the prefix `AC-AGENTS-SESSION-CATALOG-`.
 Tests assert choices, preserved state, authority, and transitions, not source text,
@@ -536,11 +536,11 @@ then failed three cases: two ESLint cold-load timeouts and
 complete web gate stays unpassed; Task 02 records the details.
 
 After the 2026-11-22 rebase onto upstream `cef5eb5e61`, browser verification
-found a real first-launch failure for prepared sessions, fixed in `e1b4a8926a`.
+found a real first-launch failure for prepared sessions, fixed in `76d69821c4`.
 The root gate again failed: three backend packages with failures that reproduce
 on pristine upstream, one orchestrator case that passed alone, and 11 web
 time-limit failures under load. Typecheck
-passed after rerunning at the 5 GiB heap; web lint passed after `56bb7d7238`;
+passed after rerunning at the 5 GiB heap; web lint passed after `eebe4c5b78`;
 goal-section now passes. Task 02 records exact results. On 2026-11-25 the real
 Docker spec passed 1/1 against a real daemon. The backend and web aggregate
 gates remain unpassed. After the 2026-11-26 rebase onto upstream `f675a554a5`,

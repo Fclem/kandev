@@ -433,7 +433,7 @@ The parent rebased this branch onto upstream `cef5eb5e61`, which includes the
   changed`. Temporary diagnostics, since removed, showed that the executor row was
   still `prepared`, and the starting and terminal catalog owner queries admitted
   only `starting`, `running` and `ready`. A repository regression
-  (`prepared-execution`) failed on SQLite before the fix. Commit `e1b4a8926a`
+  (`prepared-execution`) failed on SQLite before the fix. Commit `76d69821c4`
   admits `prepared` for startup and terminal ownership only; live publication
   still requires `running` or `ready`. The SQLite and PostgreSQL catalog
   contracts passed afterwards. On rebuilt binaries the desktop feedback spec
@@ -461,7 +461,7 @@ The parent rebased this branch onto upstream `cef5eb5e61`, which includes the
   - CLI and script tests, backend `golangci-lint` (0 issues), and harness,
     specification and architecture lint passed.
   - Web lint failed: `model-selector-composed-config.test.tsx` reached 602
-    lines. Commit `56bb7d7238` adds the repository's file-level test
+    lines. Commit `eebe4c5b78` adds the repository's file-level test
     `max-lines` exemption, and `make lint-web` then reported 0 warnings.
 - **Docs.** `list-docs.py validate` (461 decisions, 2091 specifications),
   `lint-spec-files` tests and `--all`, public docs (63 tests, 56 pages),
@@ -471,7 +471,7 @@ The complete backend and web gates remain unpassed. Backend has pre-existing
 upstream PostgreSQL failures plus one orchestrator case that failed in the
 aggregate and passed alone. Web has time-limit failures under shared-host load.
 
-### Real Docker run (2026-11-25, HEAD `647510bc71`)
+### Real Docker run (2026-11-25, at the commit now rebased as `f6bea6712d`)
 
 The containers project ran `tests/docker/session-catalog-refresh.spec.ts` against
 a real Docker 29.1.3 daemon (data root on the cache drive) and passed 1/1 in
@@ -524,7 +524,7 @@ the end.
    assertion counts all subjects.
 5. **Slow tests under load (Linear/Sentry `*-watch-dialog-lifetime`).** Run
    alone, cases take 2.1–3.9 seconds against a 5-second limit. Commit
-   `5b0b9d62e0` had raised three cases to `10_000` milliseconds; this branch now
+   `4ad7a8fe56` had raised three cases to `10_000` milliseconds; this branch now
    reverts them to upstream bytes. One run of both files afterwards (1-minute
    load about 2–4): Sentry passed 20/20; Linear failed 1 of 28. The failure was
    `create scope switch preserves portable fields and clears captured scoped
@@ -923,6 +923,55 @@ the spec is desktop-only, so a phone failure could not apply.
   (3.1m), with no retries.
 - **Checks.** `oxlint -c oxlint.config.mjs --deny-warnings`,
   `prettier --check` and `node scripts/check-new-e2e-sleeps.mjs` passed.
+
+### Review round 12 fixes (2026-11-28)
+
+Review round 12 made two suggestions; both are applied.
+
+- **Startup legacy-candidate retirement removed.** Every backend start ran
+  `RetireLegacySessionCatalogCandidates`, which did a synchronous paged
+  `metadata LIKE '%"profile_catalog_refresh"%'` scan over all task sessions,
+  with a 30-second bound. The scan never became a no-op, because retired and
+  task-probe records keep the key. Upstream `8e0d003da8` has no session catalog
+  record, so only this branch's unmerged checkpoints wrote generic-origin
+  candidates. Boundary check before removal: no backend reader offers choices
+  from the record. Settlement (`settleCatalogDiscovery`) discards its
+  candidates. Notice and launch bookkeeping read only revision and disposition.
+  `catalogProjectionMatches` compares `Source`, so a legacy record cannot
+  suppress a fresh `task_probe_v1` publication. Selectable choices exist only
+  in the browser. There, `sessionCatalogRecordSchema` demotes host candidates
+  without complete `task_probe_v1` provenance on every boot, HTTP and WebSocket
+  parse. No backend read guard was therefore needed. The following were
+  removed: the startup call in `backendapp/main.go`, its wrapper and interface
+  in `backendapp/session_catalog_refresh.go`, the repository code in
+  `session_catalog_legacy.go`, its SQLite and PostgreSQL tests, and
+  `Observation.TaskOwnedCandidates`, which only that code used. The
+  orchestrator eligibility test now asserts `Source` and `Probe` directly.
+- **AC-001.8 evidence.** The read-time refusal tests now carry
+  `@covers AC-AGENTS-SESSION-CATALOG-001.8`. The WebSocket case is
+  `lib/ws/handlers/session-catalog-refresh.test.ts`. A new stored-metadata
+  reload case, `session-model-hydration.test.ts`, checks that a stored
+  generic-origin record hydrates as a same-revision `context_unverified` notice
+  with no models, modes or catalog. Provider choices and runtime configuration
+  stay unchanged. Mutating the schema to keep probe-less host candidates failed
+  both cases; restoring it passed both. The design and Task 01 now describe
+  read-time refusal instead of startup retirement.
+- **Stale commit references.** Four references to pre-rebase commits were not
+  ancestors of HEAD. Each was matched by its unique subject and replaced with
+  the branch's own commit: `76d69821c4` (prepared startup owners), `eebe4c5b78`
+  (selector fixture lint), `f6bea6712d` (the Docker-run HEAD) and `4ad7a8fe56`
+  (the checkpoint). Every remaining commit-shaped token in the plan and task
+  docs is either an ancestor of HEAD or an external identifier.
+- **Checks.** These all passed:
+  - `go build ./...` and `go vet` on the touched packages.
+  - `scripts/lint-go-changed` on the touched packages (0 issues).
+  - `go test -tags fts5 -count=1 -run 'Catalog|Startup'` for
+    `task/repository/sqlite`, `orchestrator` and `backendapp`.
+  - Vitest for both affected files (10/10).
+  - `oxlint --deny-warnings` and `prettier --check`.
+  - `list-docs.py validate`, `lint-spec-files.py --all` and `git diff --check`.
+
+  Public docs do not mention startup retirement.
 
 ### Historical generic-candidate evidence
 

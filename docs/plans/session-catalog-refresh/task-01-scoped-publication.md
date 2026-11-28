@@ -261,9 +261,10 @@ installer-sharing digest itself is unchanged.
   15 seconds, then rechecks under the existing CAS. Records carry
   `source: task_probe_v1` and the per-surface `probe`; unsupported/failed probes
   become `task_discovery_unsupported`/`task_discovery_failed` notices.
-- **Legacy cutover.** Startup retirement converts generic-origin host candidates
-  to a newer-revision `context_unverified` notice without touching provider
-  choices or settings; SQLite and PostgreSQL contracts pass.
+- **Legacy cutover.** The browser schema refuses generic-origin host candidates
+  when it reads them and shows a `context_unverified` notice without touching
+  provider choices or settings (Task 02). An earlier startup retirement scan
+  was removed in Task 02 review round 12; no released build wrote such records.
 
 Actual native proof used `@openai/codex@0.169.0` through real `kandev`,
 `agentctl` and the saved POST, with isolated cache-backed HOME, a local fake

@@ -198,11 +198,16 @@ Version the refresh record to identify `source: task_probe_v1` and its accepted
 owner/saved-source correlation. Keep existing `host_candidates` disposition for
 wire/UI compatibility; it now means task-owned host candidates. Models/modes
 come from that one target's result, not another session or the generic probe.
-Invalidate previous generic-origin candidates via a revisioned notice/tombstone;
-frontend must not reinterpret missing/legacy provenance as task-owned. Rollout
-backfill clears old selectable candidates without clearing provider choices or
-pretending a restart occurred. Existing per-session monotonic revisions,
-single-key SQL CAS, postcommit scoped delivery and stale-HTTP guards remain.
+Generic-origin candidates are refused at read time. Every browser parse (boot,
+HTTP session metadata and WebSocket) demotes a `host_candidates` record without
+complete `task_probe_v1` provenance to a same-revision `context_unverified`
+notice, keeping provider choices and claiming no restart. The backend never
+offers choices from the record: settlement discards its candidates, and a
+legacy record never matches a task-probe projection, so it cannot suppress a
+fresh publication. Stored records are not rewritten at startup; only unreleased
+development builds wrote generic-origin candidates. Existing per-session
+monotonic revisions, single-key SQL CAS, postcommit scoped delivery and
+stale-HTTP guards remain.
 
 Candidate activation continues to require explicit restart consent if not already
 advertised by the live provider. A fresh helper never authorizes SetModel on a
@@ -228,7 +233,7 @@ settles the replacement notice under the parent design.
   compares an in-memory saved-source digest recorded at host launch.
 - `PublishProfileCatalog` stores `source: task_probe_v1` with the per-surface
   `probe`; failures use `task_discovery_unsupported` or `task_discovery_failed`.
-  Startup retirement and the browser schema demote legacy candidates to notices.
+  The browser schema demotes legacy candidates to notices when it reads them.
 
 ## Verification and review gates
 

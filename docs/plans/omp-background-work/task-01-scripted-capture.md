@@ -62,9 +62,9 @@ protocol evidence, so later work orders replay reproducible frames.
     `task`, or `write` call that does not exactly match the fixture's input,
     including the `proc://<jobId>/kill` write. These exec-tier tools use
     generic form elicitation, which the client cannot match.
-  - The same extension writes job-settlement records, from
-    `ctx.getAsyncJobSnapshot()` while no prompt is open, and records whether
-    a deferred result entered a prompt's initial context or a later wake.
+  - The same extension records the exact job's `async-result` message being
+    appended to session context while no prompt is open, and whether a
+    prompt's first model request already contains it.
 - Record every fixture in the capture table except `steering-during-wait`,
   which work order 03 owns. Store the steps file and the JSONL under
   `apps/backend/internal/agentctl/server/adapter/transport/acp/testdata/omp/`.
@@ -95,11 +95,12 @@ upstream-dependent `steering-during-wait` fixture.
    by the guard extension.
 2. Every fixture that can be produced is committed with its steps file, and its
    marker appears where the evidence table says it must.
-3. In the `cancel-wait` fixture, the next prompt is sent only after the
-   extension's settlement record shows the job settled and its delivery queued
-   with no prompt open. The reply contains the value read out of band from the
-   marker file, which the model is never given. The extension shows that the
-   result entered that prompt's initial context, not a later wake.
+3. In the `cancel-wait` fixture, the job's completion is gated until `cancel`
+   returns. The next prompt is sent only after the extension records the
+   job's `async-result` appended to context with no prompt open. The reply
+   contains the value read out of band from the marker file, which the model
+   is never given. The extension shows that the prompt's first model request
+   already held the result, not a later wake.
 
 ## Verification
 

@@ -90,34 +90,40 @@ The orchestrator records their `WorkloadRunObservation` through
 without accounting or admission effects (AC-012.7).
 
 These events are workload-only inspection observations. They carry an
-additive `InspectionOnly` flag and never take part in foreground ownership:
+additive `InspectionOnly` flag and never take part in foreground ownership,
+transcript health, or the delivery journal:
 
-- **Submission attribution:** `deliverySubmissionIDForEvent` in
-  `agentctl/server/process/manager.go` treats a flagged event like
-  `EventTypeMCPStartupWarning`. It is attributed to no delivery submission, so
-  a journal write failure for it never reaches
-  `cancelDeliveryAfterStorageFailure`. Such a failure is logged, and the next
-  observation, or reset repair, restates the row. It never cancels a prompt,
-  sets an admission block, or suppresses foreground delivery.
+- **Transport:** agentctl forwards flagged events on the agent stream as
+  transient events. They are not appended to the delivery journal, so they
+  can never enter `cancelDeliveryAfterStorageFailure`, the failure drain
+  (`delivery_failure.go`), journal-capacity recovery (`delivery_pressure.go`),
+  or the `deliveryBlocked` state. `deliverySubmissionIDForEvent` also treats
+  them like `EventTypeMCPStartupWarning`, so they have no submission owner.
+- **Durability:** durability comes from the task store and from tracker
+  resync, not from the journal.
+  - The tracker keeps the latest observation of every binding for the life of
+    its scope, including retired terminal ones. It replays all of them, in
+    revision order, whenever a backend stream subscription is established,
+    such as after a backend restart or reconnect. Replays are idempotent by
+    revision.
+  - For flagged observations, the orchestrator publishes only committed
+    rows. When the task store refuses a write, it keeps the latest observation
+    per work ID in an in-memory retry set. It retries with bounded backoff
+    until the write commits or a higher revision supersedes it. A browser
+    therefore never sees a state that a reload would not show.
+  - Under storage failure that persists for the life of a backend process,
+    rows stay stale until storage recovers or the next resync. That is the
+    persistence limit.
 - **Prompt generation:** `AgentEvent.PromptGeneration` is 0 on these events,
   so the orchestrator's stream-generation and cancellation-ownership fences
   (`event_handlers_streaming.go`, `task_operations.go`) cannot drop them. The
-  launch generation travels in a separate observation field (see Workload
+  launch reference travels in separate observation fields (see Workload
   identity). The execution and native-session fences still apply.
 - **Foreground activity:** `event_handlers_streaming.go` neither cancels
   clarification watchdogs (`cancelClarificationWatchdogsForSession`) nor
   records foreground progress for a `BackgroundWorkUpdated` event. This rule
   applies to every adapter, because workload observations never prove that
   the foreground consumed a clarification answer.
-
-Tests cover three cases:
-
-- An armed clarification watchdog with a workload-only observation: the row
-  updates and the fallback stays armed.
-- A storage refusal injected for a job observation while prompt B runs: no
-  cancel, no admission block, and no foreground suppression.
-- A terminal observation for a job launched in prompt A, delivered while
-  cancellation of prompt B is in progress: the row settles.
 
 The tracker reads frames after the adapter has normalized them, as a tap. It
 depends on which restore RPC produced each frame, not on `isLoadingSession`.
@@ -137,26 +143,25 @@ mutation, and the tracker and card routing use only the stamp.
 - **`load-replay` (`session/load`):** replayed history is not evidence. These
   frames cannot create, mutate, or rebind any binding or invocation, and they
   never reach the tool path for a tracked job.
+- **No live job frames during a load:** OMP 19.0.0 reuses the live record on a
+  same-handle load and uses the same `session/update` method and handle for
+  live and replay updates, so frames cannot be told apart by content.
+  Instead, live job frames are excluded. OMP sends job evidence only while a
+  prompt is open (facts 3 and 5), so for `omp-acp` a restore holds the
+  adapter's prompt gate (`promptGate`) from before the `session/load` or
+  `session/resume` request until after the mode flip. No prompt can be open
+  during a load, so no live job frame can arrive inside it.
 - **Ending a load:** the mode returns to `live` only on proof that this
   load's replay ended, which is the load's own response observed through the
-  SDK's notification watermark, or on transport replacement. OMP dispatches
-  requests concurrently and awaits each replay notification separately, so a
-  later RPC's response proves nothing about the replay. A load that ends by
-  local timeout or error has no proof. Its handle stays in `load-replay` for
-  the rest of that transport's life: new launches on it are not tracked
-  (fail closed), and a missed live terminal leaves an existing row `running`
-  until grace makes it `unknown` (AC-012.5, AC-012.6).
-
-Tests cover four cases:
-
-- A resume-to-load fallback while the worker still holds queued live resume
-  frames: the live frames are observed.
-- A load-to-live transition with a delayed replay frame: the replay frame
-  changes nothing.
-- A same-handle load that times out locally while the peer keeps sending
-  replay after the caller has returned: that replay changes nothing.
-- After such a timeout, an unrelated RPC is answered between two replay
-  frames: neither frame creates a row or mutates tool state.
+  SDK's notification watermark, or on transport replacement. The flip happens
+  while the prompt gate is still held, so the first live job frame can come
+  only from a prompt admitted after the flip. OMP dispatches requests
+  concurrently and awaits each replay notification separately, so a later
+  RPC's response proves nothing about the replay.
+- **Load without proof:** a load that ends by local timeout or error has no
+  proof. Its handle stays in `load-replay` for the rest of that transport's
+  life. New launches on it are not tracked (fail closed), and a running row
+  goes `unknown` through grace (AC-012.5, AC-012.6).
 
 A pure reader extracts `details.async` from `rawOutput`. It accepts the
 `{rawOutput: ...}` envelope. The value is valid only when all of these hold:
@@ -284,18 +289,7 @@ Routing for frames whose triple is bound:
   from the tool path, and the tracker creates nothing from it.
 - Frames with no valid `details.async` keep their ordinary handling.
 
-Tests cover two ambiguous orders:
-
-- A's launch is missed during a load, then B starts on A's raw call ID, then
-  A sends a `running` frame before B's first async frame. No binding forms,
-  and B's origin is not touched.
-- A zero-registration mixed batch: the blocking child's result reaches the
-  card, and no row is created.
-
-The design adds no card mutation path and no new card promise. A test sends
-a real terminal job frame while a later prompt's clarification watchdog is
-armed. The workload settles, no tool update is emitted, and the watchdog
-stays armed.
+The design adds no card mutation path and no new card promise.
 
 Transcript identity stays out of scope. When a model provider reuses a raw
 tool call ID within one Kandev session, transcript lookup by
@@ -336,19 +330,31 @@ Workload identity:
   including `unknown` and terminal observations from grace expiry or reset
   repair. That way a repaired row keeps its origin even when its first
   `running` observation was dropped.
-  - The association is the source call ID plus the launch prompt generation.
-    The generation travels in an additive observation field,
-    `LaunchPromptGeneration`, not in `AgentEvent.PromptGeneration`.
-  - Lifecycle resolves `OriginTurnID` from that generation
-    (`promptTurnIDForGeneration`) and fills it only while the row has none.
-    The recorder keeps a stored origin.
-  - Lifecycle retains only the latest 128 generations (`execution_store.go`).
-    When the generation is older than that and the row has no origin, the
-    origin stays unset. There is no fallback to a card found by raw call ID,
-    because that lookup can return an older invocation's card.
+  - The association is the source call ID plus a launch reference:
+    - `LaunchSubmissionID`: the delivery submission ID of the prompt that was
+      active when the launch was observed. Agentctl stamps it when the binding
+      is created, from its generation-to-submission map
+      (`deliveryPromptByGeneration` in `process/manager.go`), and the tracker
+      retains it. It is stable across backend recovery and is carried for
+      inspection only, never for foreground attribution.
+    - `LaunchPromptGeneration`, qualified by `LaunchExecutionID`. Lifecycle
+      passes its execution ID additively with each prompt request, and the
+      adapter records it next to the generation.
+    - Work order 02 verifies that a durable submission-to-turn record exists.
+      If it does not, only the same-execution generation path resolves
+      origins, and the origin otherwise stays unset.
 
-  A test covers repair after eviction with a reused raw ID: the origin stays
-  unset rather than pointing to the older card's turn.
+    None of these travels in `AgentEvent.PromptGeneration`.
+  - Lifecycle resolves `OriginTurnID` only while the row has none. It tries
+    the durable submission-to-turn record for `LaunchSubmissionID` first. It
+    falls back to `promptTurnIDForGeneration` only when the current execution
+    ID equals `LaunchExecutionID`. Backend recovery builds a new execution
+    whose counter can reuse generation numbers, so a bare generation from an
+    earlier execution is never resolved. The recorder keeps a stored origin.
+  - When neither reference resolves, for example after the generation aged
+    out of the latest 128 (`execution_store.go`) with no submission record,
+    the origin stays unset. There is no fallback to a card found by raw call
+    ID, because that lookup can return an older invocation's card.
 
 Fencing:
 
@@ -403,21 +409,6 @@ OMP reports job evidence only while a prompt is open (facts 3 and 5).
     ID. Unflagged old-session frames are still rejected, as
     `execution_context_test.go` asserts.
 
-  Tests cover eight cases:
-  - The row becomes `unknown` on the real different-ID reset path.
-  - A grace timer that fires while `session/new` is blocked still ends with an
-    `unknown` row.
-  - The replacement-stamped retirement projection itself is delivered before
-    lifecycle commits, and it persists in both terminal and `unknown` states.
-  - An old terminal observation held in transport until the reset starts, and
-    in a separate test until after the final drain, still leaves the row
-    terminal. In both, no successor row changes.
-  - A reset where the launch observation itself was withheld still produces
-    a repaired row with the right call and turn.
-  - A late old-session delivery after the final drain is still rejected, and
-    the existing stale-monitor test is unchanged.
-  - Claude, Cursor, and OpenCode reset results do not change.
-  - No old row can remain `running` after reset commit.
 - Verified process death and idle reclaim use the shared process-end
   settlement. Rows become `ended` with an unknown outcome, never `unknown`.
 - A backend-only restart is not process-death evidence. When the agentctl
@@ -549,31 +540,8 @@ through the steering work's injected-message presentation.
 
 ## Validation
 
-- Fixtures are recorded with the `acpdbg script` mode (work order 01).
-- Adapter replay tests cover:
-  - bash launch and completion
-  - failed and cancelled jobs
-  - auto-background eval
-  - task pre-return progress, and a mixed batch with a blocking agent
-  - a terminal-first frame
-  - a type or launch-call mismatch
-  - late `running` and terminal frames after retirement
-  - session-load replay, and a same-ID reload followed by live settlement
-  - the same `jobId` after a restart, and a reused raw tool call ID
-  - grace expiry and a prompt inside the grace
-- Lifecycle and task-store integration tests cover:
-  - origin turn resolution
-  - context-reset `unknown` through the real different-ID reset path
-  - process-end `ended`
-  - unchanged accounting and transcript rows
-- Work order 03, once an OMP release ships the primitive, adds:
-  - a recorded `steering-during-wait` fixture
-  - an adapter and lifecycle contract test: `injected` during a wait yields
-    one user message, jobs still `running`, a wake in the same turn, and one
-    turn completion
-  - a 19.0.0 fixture proving that `promptRequired` keeps today's queueing
-- Browser tests use the mock-agent fixture, on desktop and the
-  `mobile-chrome` project. The fixture answers `injected` during a wait and
-  holds job completion behind a gate until the delivered reply is visible.
-- One real-binary smoke run through Kandev is labelled separately from
-  fixture results.
+The work orders own the tests. Every rule in this design has a named
+regression in work order 02 (tracker, routing, identity, restore, reset,
+inspection transport), 03 (delivery during a wait), 04 (browser and smoke),
+or 05 (non-admission). Fixtures come from the `acpdbg script` mode (work
+order 01). Real-binary results are labelled separately from fixture results.

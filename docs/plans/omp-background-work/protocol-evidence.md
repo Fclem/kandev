@@ -75,15 +75,20 @@ Markers:
   later prompt asks for the job's output without passing the file or its
   value. Only a reply that exactly contains the file's value proves that the
   result reached the agent.
-- The file's appearance does not prove that OMP queued the job's result. OMP
-  queues the delivery only after the runner returns (`async/job-manager.ts`).
-  Captures that test carryover into a later prompt (`cancel-wait`) also load
-  the capture-only extension. It writes a settlement record when
-  `ctx.getAsyncJobSnapshot()` shows the job settled and its delivery queued
-  while no prompt is open. The script waits for that record before it sends
-  the next prompt. The extension also records whether the result entered that
-  prompt's initial context or arrived through a later wake, and only the
-  first case passes.
+- The file's appearance does not prove that OMP folded the job's result into
+  context. OMP's delivery state counts both queued and in-flight deliveries
+  (`async/job-manager.ts`), and the delivery sink still formats the result and
+  hands it to the yield queue (`session/agent-session.ts`). Opening the next
+  ACP prompt too early can turn that idle fold into a wake. Captures that test
+  carryover into a later prompt (`cancel-wait`) therefore:
+  - Gate the job's completion on a capture-local file that the script creates
+    only after `cancel` has returned.
+  - Load the capture-only extension, which records the exact job's
+    `async-result` message being appended to session context while no prompt
+    is open.
+  - Send the next prompt only after that record exists.
+  - Assert, from the extension, that the first model request of that prompt
+    already contains the result, so it did not arrive through a later wake.
 
 Yield barrier, OMP 19.0.0: before any `cancel` that is meant to end only a
 background wait, the script calls `_session/steering` and requires
@@ -134,7 +139,7 @@ The mock browser fixture is separate from this proof.
 | eval-auto-background | `eval.autoBackground.enabled: true` | launch a long eval cell → await_frame `type == "eval"` with state running → await_frame completed |
 | task-batch | defaults | async task with two children → await pre-return running frame → await tool result → await completion |
 | task-mixed | custom agent with `blocking: true` in the isolated agent directory | batch with one blocking and one async child → record whether async terminal precedes the tool result |
-| cancel-wait | defaults; capture-only extension | launch `sleep 20; <marker to stdout and file>` → await agent text → yield barrier → cancel → await_result cancelled → await_file settlement record (job settled, delivery queued, no prompt open) → read_file marker → prompt "What did the background job print?" → assert_reply_contains the file value, and the extension shows the result entered the prompt's initial context |
+| cancel-wait | defaults; capture-only extension | launch `while [ ! -f gate ]; do sleep 0.1; done; <marker to stdout and file>` → await agent text → yield barrier → cancel → await_result cancelled → write_file gate → await_file context record (`async-result` for this job appended, no prompt open) → read_file marker → prompt "What did the background job print?" → assert_reply_contains the file value, and the extension shows the first model request already held the result |
 | cancel-then-prompt | defaults | launch `sleep 20; <marker>` → await agent text → yield barrier → cancel → prompt "Reply STEERED" (no wait) → await STEERED text → await_frame async completed for the original call → await both results |
 | steering-during-wait | first OMP release with can1357/oh-my-pi#20967; fixture-only pause extension (work order 03) | launch the gated job → await_file pause record → ext `_session/steering` "Reply STEERED; when the job finishes, repeat its output" expecting `injected` → await STEERED text on the same prompt → create the gate → await_frame async completed → await wake text containing the marker → await_result `end_turn`, with no cancel sent. The extension record shows paused-run admission and one model-context delivery. Concurrent-gate variant: smoke only. |
 

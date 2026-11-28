@@ -35,8 +35,12 @@ true`. Otherwise it maps to uncertain. This fence does not wait for upstream.
 - Landing condition: update the Platform contract in the same change set, or
   confirm it was already updated by the steering task. That means
   AC-PLATFORM-ACP-SESSION-STEERING-002.3 and 002.4, the Platform outcome map in
-  `acp-session-steering.md`, and its generic outcome tests. This work order
-  cannot be `done` while the Platform documents still require every `failed`
+  `acp-session-steering.md`, its generic outcome tests, and its mock-agent and
+  browser scenarios (steering plan task 04). Those scenarios advertise only
+  `supported` for the mock `failed` reply and expect a silent requeue. They
+  must be migrated: without proof, the steer shows as uncertain with no queue
+  insert; with `failedIsNonAdmission: true` advertised, it requeues.
+  This work order cannot be `done` while the Platform documents still require every `failed`
   to requeue. If the steering work already ships an equivalent rule and
   contract, do not duplicate them. Add only the regression below.
 
@@ -56,7 +60,7 @@ Steering negotiation, any other outcome, queue routing, and UI changes.
 3. Whatever `backgroundWait` says, including absent or malformed, the result
    follows items 1 and 2.
 4. `-32601` and `-32602` rejections still requeue, and the updated Platform
-   requirements and generic tests pass.
+   requirements, generic tests, and migrated browser scenarios pass.
 
 ## Verification
 
@@ -66,6 +70,7 @@ From the Kandev root:
 (cd apps/backend && go test -trimpath -race ./internal/agentctl/server/adapter/transport/acp -run 'Test(OMPSteeringNonAdmission|SessionSteer)' -count=1)
 (cd apps/backend && go test -trimpath -race ./internal/agent/runtime/lifecycle ./internal/orchestrator -run 'Test(OMPSteeringNonAdmission|SessionSteer|SteerDeclined)' -count=1)
 python3 scripts/lint-spec-files.py --all
+pnpm --dir apps/web e2e:run --host --shards 1 --project chromium tests/chat/acp-session-steering.spec.ts
 make -C apps/backend lint
 git diff --check
 ~~~
@@ -76,6 +81,8 @@ git diff --check
 - `docs/specs/platform/requirements/acp-session-steering.md` and
   `docs/specs/platform/system-design/acp-session-steering.md`, unless the
   steering task already amended them.
+- The steering work's mock-agent `failed` scenario and
+  `apps/web/e2e/tests/chat/acp-session-steering.spec.ts`.
 - A lifecycle or orchestrator regression test.
 
 ## Dependencies

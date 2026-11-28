@@ -42,12 +42,12 @@ protocol evidence, so later work orders replay reproducible frames.
 
   Every frame is written to the existing JSONL recorder.
 - Permission servicing: each steps file declares the exact structured tool
-  inputs it allows, such as the full command string or the exact
-  `proc://<jobId>/kill` write. A request that matches is answered with the
-  offered one-shot approval, selected by option ID; `allow_always` is never
-  sent. Any other request is rejected, and the capture fails. Permission
-  requests are serviced while any step waits. This replaces the current
-  method-not-found reply that `acpdbg/runner.go` sends to out-of-band
+  inputs it allows for ACP permission requests, which in OMP 19.0.0 cover only
+  `bash`, `edit`, `delete`, and `move`. A request that matches is answered
+  with the offered one-shot approval, selected by option ID; `allow_always` is
+  never sent. Any other request is rejected, and the capture fails.
+  Permission requests are serviced while any step waits. This replaces the
+  current method-not-found reply that `acpdbg/runner.go` sends to out-of-band
   requests, for the script mode only.
 - A capture container recipe, following the
   [isolation rules](protocol-evidence.md#reproducible-capture-procedure):
@@ -58,9 +58,13 @@ protocol evidence, so later work orders replay reproducible frames.
     before the first prompt
   - task fixtures using custom agents with a restricted tool list, plus a dry
     run proving that a child cannot use a tool outside that list
-  - a capture-only OMP extension whose `tool_call` hook blocks any `eval` or
-    `task` call that does not exactly match the fixture's input; these two
-    tools use generic form elicitation, which the client cannot match
+  - a capture-only OMP extension whose `tool_call` hook blocks any `eval`,
+    `task`, or `write` call that does not exactly match the fixture's input,
+    including the `proc://<jobId>/kill` write. These exec-tier tools use
+    generic form elicitation, which the client cannot match.
+  - The same extension writes job-settlement records, from
+    `ctx.getAsyncJobSnapshot()` while no prompt is open, and records whether
+    a deferred result entered a prompt's initial context or a later wake.
 - Record every fixture in the capture table except `steering-during-wait`,
   which work order 03 owns. Store the steps file and the JSONL under
   `apps/backend/internal/agentctl/server/adapter/transport/acp/testdata/omp/`.
@@ -86,14 +90,16 @@ upstream-dependent `steering-during-wait` fixture.
 
    Container dry runs show three things: an out-of-scope child operation
    (for example, a write outside the scratch directory) has no host effect;
-   the intended `eval` and `task` inputs run; and a mismatched `eval` or
-   `task` input is blocked by the guard extension.
+   the intended `eval`, `task`, and kill `write` inputs run; and a mismatched
+   `eval`, `task`, or `write`, such as a write to a different path, is blocked
+   by the guard extension.
 2. Every fixture that can be produced is committed with its steps file, and its
    marker appears where the evidence table says it must.
-3. In the `cancel-wait` fixture, the follow-up prompt's reply contains the
-   value read out of band from the marker file. The model is never given the
-   file or the value. This proves that results reach the next prompt's
-   context.
+3. In the `cancel-wait` fixture, the next prompt is sent only after the
+   extension's settlement record shows the job settled and its delivery queued
+   with no prompt open. The reply contains the value read out of band from the
+   marker file, which the model is never given. The extension shows that the
+   result entered that prompt's initial context, not a later wake.
 
 ## Verification
 

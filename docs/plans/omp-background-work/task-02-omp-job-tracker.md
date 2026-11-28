@@ -37,13 +37,15 @@ liveness as the design specifies.
   notification at ingress as `live` or `load-replay`, with mode transitions in
   the same FIFO and applied before replay suppression or any tool-state
   mutation. `load-replay` frames cannot create, mutate, or rebind anything. A
-  load returns to `live` only at a proven remote boundary (a response
-  watermark) or on transport replacement, never on a local timeout.
+  load returns to `live` only on its own response watermark or on transport
+  replacement. A local timeout or error leaves the handle in `load-replay`
+  for the life of the transport.
 - Bindings and observations, keyed by the launch triple (type, launching tool
   call ID, `jobId`):
-  - Create a binding only when an unseen triple first arrives as `running`.
-    An unseen triple that first arrives terminal creates nothing, and a
-    `running` frame for a retired triple is dropped.
+  - Create a binding only when an unseen triple first arrives as `running`
+    and ownership is unambiguous: one live-started invocation on that raw call
+    ID in the scope. An unseen triple that first arrives terminal creates
+    nothing, and a `running` frame for a retired triple is dropped.
   - Live `running` evidence for an `unknown` binding returns it to
     `running`.
   - On a terminal state, emit one terminal observation, mapping cancelled to
@@ -52,10 +54,11 @@ liveness as the design specifies.
     for `eval` only if the fixture proves it. For `task`, output is
     unavailable. Set `OutputTruncated` from OMP's structured truncation detail
     or from the UTF-8-safe 64 KiB cap.
-  - Increase the revision on every observation. Set
-    `RequiresCurrentNativeSession` with the emitting native session ID, and
-    carry the binding's immutable launch association (source call ID and
-    launch generation) on every observation.
+  - Increase the revision on every observation, and set the additive flags
+    `InspectionOnly` and `RequiresCurrentNativeSession` with the emitting
+    native session ID. Carry the binding's immutable launch association on
+    every observation: the source call ID, plus `LaunchPromptGeneration` in
+    its own field. `AgentEvent.PromptGeneration` stays 0.
   - Keep the scope's seen triples with no eviction.
 - Lifecycle fence: `handleAgentEventState` drops flagged
   `BackgroundWorkUpdated` events whose native session ID is not the
@@ -63,6 +66,10 @@ liveness as the design specifies.
 - Stream dispatch: `BackgroundWorkUpdated` events stop cancelling
   clarification watchdogs and recording foreground progress in
   `event_handlers_streaming.go`. This change is generic.
+- Submission attribution: in `agentctl/server/process/manager.go`,
+  `deliverySubmissionIDForEvent` treats `InspectionOnly` events like
+  `EventTypeMCPStartupWarning`. A journal write failure for one is logged and
+  never reaches `cancelDeliveryAfterStorageFailure`.
 - Serialize everything under one tracker mutex, through to enqueue on the
   ordered event channel: frames, prompt open and close, token-checked grace
   expiry, and scope changes.
@@ -71,16 +78,19 @@ liveness as the design specifies.
   - Frames whose triple is bound to an earlier invocation are job evidence
     only and are never forwarded, including before the current invocation's
     first async frame.
-  - For the current invocation, forward frames until the card is terminal.
-    After that, every frame for a bound or retired job, including the
-    terminal frame, is job-only and never forwarded. An unbound terminal-first
-    async frame is quarantined: it creates no row and gets no tool forwarding.
-    No card content is promised, and transcript identity is unchanged.
+  - For the current invocation, forward bound frames until the card is
+    terminal. After that, every frame for a bound or retired job, including
+    the terminal frame, is job-only and never forwarded.
+  - Unbound frames on an unambiguous invocation follow the ordinary tool path
+    before the card is terminal, so the tool's own result is preserved. After
+    the card is terminal, they are dropped. On an ambiguous raw call ID,
+    unbound frames follow today's path unchanged and create no row.
+  - No card content is promised, and transcript identity is unchanged.
 - Scope: (adapter incarnation ID, native ACP session ID). IDs are `omp:` plus
   a hash of (incarnation, native session ID, type, call ID, `jobId`). A
-  same-handle resume keeps the scope. Lifecycle fills a missing origin from
-  the launch generation, or from the launch card's turn when the generation
-  is outside the 128-entry retention.
+  same-handle resume keeps the scope. Lifecycle fills a missing origin only
+  from `LaunchPromptGeneration`. When that generation is outside the
+  128-entry retention, the origin stays unset; there is no card fallback.
 - Liveness:
   - Run `ompJobPromptGrace` after the prompt's notification barrier. Only a
     prompt opening, a native session change, or close invalidates the timer's
@@ -121,18 +131,24 @@ stamping, and any new card-mutation path.
    - Launch A, then a `tool_call` B on the same raw call ID, then a late
      terminal A before B's first async frame, then B's launch and terminal B:
      A settles without any tool update being forwarded. B's tool events and
-     its persisted transcript are the same as with no late A. In a variant
-     where A's `running` frame was never seen, the late terminal A is
-     quarantined: no row, no tool update, and no clarification-watchdog
-     cancellation. Both are driven through lifecycle and the persisted
-     transcript.
+     its persisted transcript are the same as with no late A.
+   - Ambiguity variants:
+     - A's launch was missed during a load, B starts on A's raw call ID, and
+       A sends a `running` or terminal frame before B's first async frame. No
+       binding or row forms, B's origin is untouched, and the frames follow
+       today's tool path.
+     - A zero-registration mixed batch: the blocking child's result reaches
+       the card, and no row is created.
+
+     All of these are driven through lifecycle and the persisted transcript.
    - `load-replay` frames create, mutate, and rebind nothing, including replay
      of an already-bound triple. During a held `session/resume`, a new launch
      creates its row and a live terminal frame settles its row. In a
      resume-to-load fallback with a delayed worker, queued live resume frames
      are still observed. In a load-to-live transition, a delayed replay frame
      changes nothing. After a same-handle load times out locally, replay that
-     the peer sends after the caller returned changes nothing.
+     the peer sends after the caller returned changes nothing, including when
+     an unrelated RPC is answered between two replay frames.
    - Cancel, then grace to `unknown`, then a later prompt with a fresh
      `running` frame returns the same row to `running`, and a terminal frame
      then settles it.
@@ -150,9 +166,14 @@ stamping, and any new card-mutation path.
      the tracker produces. If that test fails, the fix belongs in the existing
      revision guard, not in an OMP branch.
 3. Integration through lifecycle into the SQLite task store:
-   - The origin turn comes from the launch generation. A reset that withheld
-     the launch observation still yields a repaired row with the right call
-     and turn.
+   - The origin turn comes from `LaunchPromptGeneration`. A reset that
+     withheld the launch observation still yields a repaired row with the
+     right call and turn. Repair after the generation was evicted, with a
+     reused raw ID, leaves the origin unset.
+   - A storage refusal injected for a job observation while prompt B runs
+     causes no cancel, no admission block, and no foreground suppression.
+   - A terminal observation for a job launched in prompt A, delivered while
+     cancellation of prompt B is in progress, settles the row.
    - On the real different-ID reset path, OMP rows become `unknown`, including
      when grace fires while `session/new` is blocked.
    - The replacement-stamped retirement projection itself is delivered before
@@ -181,7 +202,7 @@ From the Kandev root:
 ~~~bash
 (cd apps/backend && go test -trimpath -race ./internal/agentctl/server/adapter/transport/acp -run 'Test(OMP|CursorShellWatchNativeResetRetiresRunningBinding|OpenCodePluginClaimsAreClearedOnSessionTransition)' -count=1)
 (cd apps/backend && go test -trimpath -race ./internal/agent/runtime/lifecycle -run 'Test(OMPBackground|ContextReset|FinishContextResetReturnsEventsBufferedDuringFinalization|Manager_ResetAgentContext_ReappliesSessionRuntimeConfig|Manager_ResetAgentContext_DelayedProviderSessionIsFenced)' -count=1)
-(cd apps/backend && go test -trimpath -race ./internal/orchestrator ./internal/task/service ./internal/task/repository/sqlite -run 'Test(OMPBackground|BackgroundWork|ClarificationWatchdog|HandleAgentStreamEvent_CancelsClarificationWatchdogs)' -count=1)
+(cd apps/backend && go test -trimpath -race ./internal/orchestrator ./internal/task/service ./internal/task/repository/sqlite ./internal/agentctl/server/process -run 'Test(OMPBackground|BackgroundWork|ClarificationWatchdog|HandleAgentStreamEvent_CancelsClarificationWatchdogs|DeliverySubmission|InspectionOnly)' -count=1)
 (cd apps/web && pnpm exec vitest run hooks/domains/session/use-background-work-race.test.ts)
 make -C apps/backend lint
 git diff --check

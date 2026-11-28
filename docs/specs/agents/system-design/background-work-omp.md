@@ -89,14 +89,35 @@ The orchestrator records their `WorkloadRunObservation` through
 `handleBackgroundWorkUpdatedEvent`, which persists and publishes the rows
 without accounting or admission effects (AC-012.7).
 
-These events are workload-only. They are not foreground activity:
-`event_handlers_streaming.go` must not cancel clarification watchdogs
-(`cancelClarificationWatchdogsForSession`) or record foreground progress for
-a `BackgroundWorkUpdated` event. This fix applies to every adapter, because
-workload observations never prove that the foreground consumed a
-clarification answer. A stream-dispatcher test with an armed watchdog and a
-workload-only observation proves that the row updates and the fallback stays
-armed.
+These events are workload-only inspection observations. They carry an
+additive `InspectionOnly` flag and never take part in foreground ownership:
+
+- **Submission attribution:** `deliverySubmissionIDForEvent` in
+  `agentctl/server/process/manager.go` treats a flagged event like
+  `EventTypeMCPStartupWarning`. It is attributed to no delivery submission, so
+  a journal write failure for it never reaches
+  `cancelDeliveryAfterStorageFailure`. Such a failure is logged, and the next
+  observation, or reset repair, restates the row. It never cancels a prompt,
+  sets an admission block, or suppresses foreground delivery.
+- **Prompt generation:** `AgentEvent.PromptGeneration` is 0 on these events,
+  so the orchestrator's stream-generation and cancellation-ownership fences
+  (`event_handlers_streaming.go`, `task_operations.go`) cannot drop them. The
+  launch generation travels in a separate observation field (see Workload
+  identity). The execution and native-session fences still apply.
+- **Foreground activity:** `event_handlers_streaming.go` neither cancels
+  clarification watchdogs (`cancelClarificationWatchdogsForSession`) nor
+  records foreground progress for a `BackgroundWorkUpdated` event. This rule
+  applies to every adapter, because workload observations never prove that
+  the foreground consumed a clarification answer.
+
+Tests cover three cases:
+
+- An armed clarification watchdog with a workload-only observation: the row
+  updates and the fallback stays armed.
+- A storage refusal injected for a job observation while prompt B runs: no
+  cancel, no admission block, and no foreground suppression.
+- A terminal observation for a job launched in prompt A, delivered while
+  cancellation of prompt B is in progress: the row settles.
 
 The tracker reads frames after the adapter has normalized them, as a tap. It
 depends on which restore RPC produced each frame, not on `isLoadingSession`.
@@ -116,16 +137,17 @@ mutation, and the tracker and card routing use only the stamp.
 - **`load-replay` (`session/load`):** replayed history is not evidence. These
   frames cannot create, mutate, or rebind any binding or invocation, and they
   never reach the tool path for a tracked job.
-- **Ending a load:** the mode returns to `live` only at a proven remote
-  boundary. That is either the load's own response, observed through the
-  SDK's notification watermark, or the response watermark of a later RPC on
-  the same connection. OMP's load handler awaits an unfenced replay loop, so a
-  load that ends by local timeout or error proves nothing. The handle then
-  stays in `load-replay` until such a proven boundary arrives or the transport
-  is replaced. A missed live terminal during that window leaves the row
-  `running` until grace makes it `unknown` (AC-012.5, AC-012.6).
+- **Ending a load:** the mode returns to `live` only on proof that this
+  load's replay ended, which is the load's own response observed through the
+  SDK's notification watermark, or on transport replacement. OMP dispatches
+  requests concurrently and awaits each replay notification separately, so a
+  later RPC's response proves nothing about the replay. A load that ends by
+  local timeout or error has no proof. Its handle stays in `load-replay` for
+  the rest of that transport's life: new launches on it are not tracked
+  (fail closed), and a missed live terminal leaves an existing row `running`
+  until grace makes it `unknown` (AC-012.5, AC-012.6).
 
-Tests cover three cases:
+Tests cover four cases:
 
 - A resume-to-load fallback while the worker still holds queued live resume
   frames: the live frames are observed.
@@ -133,6 +155,8 @@ Tests cover three cases:
   changes nothing.
 - A same-handle load that times out locally while the peer keeps sending
   replay after the caller has returned: that replay changes nothing.
+- After such a timeout, an unrelated RPC is answered between two replay
+  frames: neither frame creates a row or mutates tool state.
 
 A pure reader extracts `details.async` from `rawOutput`. It accepts the
 `{rawOutput: ...}` envelope. The value is valid only when all of these hold:
@@ -153,11 +177,11 @@ full triple. Each binding holds the title, the launch prompt generation, a
 revision counter, and the last emitted state.
 
 - **Create:** a valid frame whose triple has not been seen in this scope
-  creates a binding only if its state is `running`. The tracker emits one
-  `running` observation at revision 1. Pre-return task progress therefore
-  creates the workload (fact 1). A new launch that shares any one component
-  with an earlier launch still has a distinct triple, so it gets its own
-  binding.
+  creates a binding only if its state is `running` and its ownership is
+  unambiguous (see Card routing). The tracker emits one `running`
+  observation at revision 1. Pre-return task progress therefore creates the
+  workload (fact 1). An unambiguous new launch that shares a component with
+  an earlier launch still has a distinct triple, so it gets its own binding.
 - **Terminal first:** an unseen triple whose first frame is already terminal
   creates nothing. A real launch always reports `running` first, so such a
   frame means evidence was missed. The tracker fails closed.
@@ -222,10 +246,24 @@ authoritative display of a job's result.
 
 The tracker reads the raw `details.async` evidence before the normalizer
 touches the tool-call state for that ID. A `tool_call` notification starts a
-new invocation for its raw call ID, and that invocation becomes current even
-though no triple is known yet. A frame is for the current invocation only if
-its triple is bound to that invocation, or it is unbound and its state is
-`running`, which binds it.
+new invocation for its raw call ID, and that invocation becomes current. The
+wire gives no invocation marker on later frames, so ownership of a frame
+whose triple is not yet bound is decided as follows:
+
+- **Unambiguous:** the raw call ID has exactly one invocation in the scope,
+  the current one, and that invocation was started in `live` mode. Such a
+  frame belongs to it. A `running` state binds the triple. A terminal state
+  binds nothing and creates no row, but before the card is terminal the frame
+  follows the ordinary tool path. That preserves the invocation's own result,
+  for example a mixed batch whose async registrations all failed and whose
+  blocking child still returned a result (`task/index.ts`).
+- **Ambiguous:** the raw call ID has an earlier invocation in the scope, or
+  the current invocation was started while launch evidence could have been
+  missed (`load-replay`). The tracker creates no binding and no row. The frame
+  follows today's tool path unchanged. This falls under the scoped-out
+  transcript limitation for reused raw IDs, and public docs record it.
+
+Routing for frames whose triple is bound:
 
 - Before the card reaches a terminal status, frames for the current
   invocation follow the ordinary tool path, as today. Pre-return task
@@ -239,15 +277,20 @@ its triple is bound to that invocation, or it is unbound and its state is
   watchdog. The cost is that a mixed task batch whose card OMP marked
   terminal early does not receive its final invocation result on the card.
   Public docs record this limitation.
-- A frame whose triple is bound to an earlier invocation is job evidence only,
-  including before the successor's first async frame. It settles that earlier
-  workload when terminal and is never forwarded as a tool update.
-- An async frame whose triple is unbound and whose state is terminal is
-  quarantined. It creates no row, is never forwarded as a tool update, and
-  is not prompt activity. Its launch evidence was missed, for example during
-  a load, so the frame cannot prove which invocation owns it.
-- Frames with no valid `details.async` keep their ordinary handling, so
-  foreground tool results behave as today.
+- A frame whose triple is bound to an earlier invocation is job evidence only.
+  It settles that earlier workload when terminal and is never forwarded as a
+  tool update.
+- After the card is terminal, an unbound frame on that invocation is dropped
+  from the tool path, and the tracker creates nothing from it.
+- Frames with no valid `details.async` keep their ordinary handling.
+
+Tests cover two ambiguous orders:
+
+- A's launch is missed during a load, then B starts on A's raw call ID, then
+  A sends a `running` frame before B's first async frame. No binding forms,
+  and B's origin is not touched.
+- A zero-registration mixed batch: the blocking child's result reaches the
+  card, and no row is created.
 
 The design adds no card mutation path and no new card promise. A test sends
 a real terminal job frame while a later prompt's clarification watchdog is
@@ -289,19 +332,23 @@ Workload identity:
   `task_session_background_work`, which is keyed by `(session_id, id)`
   (AC-012.6).
 - `source_call_id` is the launching tool call ID. Each binding keeps its
-  launch association immutably: the source call ID and the launch prompt
-  generation. Every tracker observation carries both, including `unknown`
-  and terminal observations from grace expiry or reset repair. That way a
-  repaired row keeps its origin even when its first `running` observation was
-  dropped.
-  - Lifecycle resolves `OriginTurnID` from the generation
+  launch association immutably, and every tracker observation carries it,
+  including `unknown` and terminal observations from grace expiry or reset
+  repair. That way a repaired row keeps its origin even when its first
+  `running` observation was dropped.
+  - The association is the source call ID plus the launch prompt generation.
+    The generation travels in an additive observation field,
+    `LaunchPromptGeneration`, not in `AgentEvent.PromptGeneration`.
+  - Lifecycle resolves `OriginTurnID` from that generation
     (`promptTurnIDForGeneration`) and fills it only while the row has none.
     The recorder keeps a stored origin.
-  - Lifecycle retains only the latest 128 generations
-    (`execution_store.go`). When the generation is older than that, the
-    resolution falls back to the turn of the launch card found by
-    `source_call_id`. That card lookup is subject to the transcript limitation
-    in Card routing.
+  - Lifecycle retains only the latest 128 generations (`execution_store.go`).
+    When the generation is older than that and the row has no origin, the
+    origin stays unset. There is no fallback to a card found by raw call ID,
+    because that lookup can return an older invocation's card.
+
+  A test covers repair after eviction with a reused raw ID: the origin stays
+  unset rather than pointing to the older card's turn.
 
 Fencing:
 

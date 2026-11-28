@@ -5,6 +5,7 @@ status: blocked
 wave: 3
 depends_on:
   - "02-omp-job-tracker"
+  - "05-non-admission-fence"
 plan: "plan.md"
 requirements:
   - REQ-AGENTS-BACKGROUND-WORK-013
@@ -37,12 +38,7 @@ behavior. Kandev adds no release code.
 - Diagnostics: record `_meta.steering.backgroundWait` and
   `_meta.steering.failedIsNonAdmission` from the initialize result in the
   capability span and the adapter initialized log. Delivery itself does not
-  branch on them.
-- Verify the steering work's runtime non-admission rule through the client
-  boundary: for a peer that advertises `backgroundWait` without
-  `failedIsNonAdmission`, `failed` is uncertain and never resent. If that rule
-  is absent from the delivered steering code, stop and report. Do not add it
-  here.
+  branch on them. Work order 05 owns the runtime non-admission fence.
 - Record a `steering-during-wait` fixture with the `acpdbg script` mode
   against the first OMP release that ships the primitive. Use the pause
   extension, the job gate, and the runtime marker from the
@@ -105,7 +101,7 @@ git diff --check
 
 ## Dependencies
 
-- Task 02.
+- Tasks 02 and 05.
 - The delivered OMP steering work, task "OMP mid-turn steering via
   \_session/steering".
 - An OMP release that ships the behavior proposed in

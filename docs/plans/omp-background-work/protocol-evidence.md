@@ -83,7 +83,13 @@ barrier. Model idleness is not proof of the pause either. The
   concurrently with the steer, to exercise the admission race.
 - Asks the agent, in the steer text, to repeat the job's output once it is
   known. A wake reply containing the runtime marker, before the prompt's
-  `end_turn`, proves that the wake ran inside the same prompt.
+  `end_turn`, is end-to-end evidence that the wake ran inside the same prompt.
+- Counts actual async-result deliveries for the job ID with the same
+  extension: it records each `async-result` handoff into the session
+  (`session/agent-session.ts`) together with the job ID. The model's echo
+  alone cannot prove exactly-once delivery. Two variants use the gate to
+  complete the job before and after the admission point, and both require
+  exactly one recorded delivery.
 
 The mock browser fixture is separate from this proof.
 

@@ -89,18 +89,28 @@ The orchestrator records their `WorkloadRunObservation` through
 `handleBackgroundWorkUpdatedEvent`, which persists and publishes the rows
 without accounting or admission effects (AC-012.7).
 
-The tracker reads frames after the adapter has normalized them, as a tap.
-While a session restore is in progress (`isLoadingSession`, during
-`session/resume` or `session/load`), frames can still settle or refresh
-bindings that already exist in the scope, but they cannot create a binding.
-This rule makes no assumption about which restore path OMP took:
+These events are workload-only. They are not foreground activity:
+`event_handlers_streaming.go` must not cancel clarification watchdogs
+(`cancelClarificationWatchdogsForSession`) or record foreground progress for
+a `BackgroundWorkUpdated` event. This fix applies to every adapter, because
+workload observations never prove that the foreground consumed a
+clarification answer. A stream-dispatcher test with an armed watchdog and a
+workload-only observation proves that the row updates and the fallback stays
+armed.
 
-- **Live frames:** OMP 19.0.0 prefers `session/resume`, which reuses the
-  managed session without replay. A live terminal frame from the still-open
-  prompt during the restore therefore settles its row.
-- **Replay frames:** a replayed frame either repeats evidence that is already
-  recorded, or reports a terminal state the job really reached. Neither can
-  create a phantom row (AC-012.6).
+The tracker reads frames after the adapter has normalized them, as a tap. It
+depends on which restore RPC actually ran, not on `isLoadingSession`. That
+flag is set before Kandev chooses between resume and load, and it stays set
+until the next prompt. The adapter records the RPC it sent:
+
+- **`session/resume`:** OMP 19.0.0 reuses the managed session without replay.
+  Frames are live and are observed normally, including new launches from a
+  still-open prompt.
+- **`session/load`:** replayed history is not evidence. During the load,
+  frames cannot create, mutate, or rebind any binding or invocation. If OMP
+  interleaves live frames with replay during a load, Kandev cannot tell them
+  apart and fails closed: a missed live terminal leaves the row `running`
+  until grace makes it `unknown` (AC-012.5, AC-012.6).
 
 A pure reader extracts `details.async` from `rawOutput`. It accepts the
 `{rawOutput: ...}` envelope. The value is valid only when all of these hold:
@@ -131,6 +141,10 @@ revision counter, and the last emitted state.
   frame means evidence was missed. The tracker fails closed.
 - **Indistinguishable repeat:** a `running` frame for a retired triple is
   dropped and logged, never merged into the old row.
+- **Fresh liveness:** live `running` evidence for a binding that is `unknown`
+  in the same scope returns it to `running` at a new revision. It does not
+  reopen the card. OMP emits such frames on fresh job output
+  (`tools/bash.ts`), for example during a later prompt after cancel and grace.
 - **Settle:** a terminal state emits one terminal observation:
   - `completed`, `failed`, or `interrupted` (for `cancelled`).
   - `FinishedAt` set to the observation time.
@@ -139,8 +153,9 @@ revision counter, and the last emitted state.
   - Snapshot output only where the job's own result is known (AC-012.7). The
     text comes from the job result inside `rawOutput`, never from the outer
     ACP `content`, which can prepend launch text. For `bash`, it is the
-    command output in the terminal async update, capped at 64 KiB with a
-    truncation flag. For `task`, OMP's terminal aggregate carries a status
+    command output in the terminal async update. `OutputTruncated` is set when
+    OMP's structured result records truncation, or when Kandev applies its
+    UTF-8-safe 64 KiB cap. For `task`, OMP's terminal aggregate carries a status
     line ("Background task … complete") or inline-child text, not the async
     result, so output stays unavailable. For `eval`, output stays unavailable
     unless the work order 01 fixture proves that the terminal frame carries
@@ -220,13 +235,17 @@ A scope is the tuple (adapter incarnation, native ACP session ID).
 - **Adapter incarnation:** a random ID generated when the ACP adapter starts
   its agent process. A restarted process gets a new incarnation, so a reused
   `bg_1` cannot match an earlier row.
-- **Native ACP session ID:** a context reset or replacement creates a new
-  native session with a new ID, and therefore a new scope.
-- **Same-ID reload:** a restore of an ID that is already loaded in the same
-  OMP process returns the existing managed session, and its jobs survive. The
-  scope does not change, so bindings continue and later live frames settle the
-  existing rows. During the restore, frames cannot create bindings (see Job
-  tracker).
+- **ACP session handle:** a Kandev-observed context reset or replacement
+  creates a new handle, and therefore a new scope. The ACP `sessionId` is a
+  stable handle. It is not always OMP's conversation identity: OMP keeps the
+  handle when an extension switches the underlying session (`newSession` or
+  `switchSession`) and stamps live updates with the handle. Kandev cannot
+  observe such an internal switch. Jobs keep their scope across it, and that
+  case is out of scope (AC-012.6).
+- **Same-handle resume:** `session/resume` of a handle that is already loaded
+  in the same OMP process returns the existing managed session, and its jobs
+  survive. The scope does not change, and frames are observed normally. A
+  `session/load` cannot create, mutate, or rebind bindings (see Job tracker).
 
 Workload identity:
 
@@ -249,6 +268,16 @@ Fencing:
 - Each frame is attributed to the native session ID it names, read when the
   adapter accepts the notification. Frames from an earlier native session go
   to that session's retired scope and change nothing.
+- Observations already emitted under an old handle can reach lifecycle after
+  the reset drain. To fence them, every tracker observation sets an additive
+  `RequiresCurrentNativeSession` flag and carries the native session ID it was
+  emitted for. At the lifecycle boundary (`handleAgentEventState`), a flagged
+  `BackgroundWorkUpdated` event is dropped unless that ID equals the
+  execution's current native session. Reset projections stamped with the
+  committed ID pass this check. The flag is generic, with no provider branch,
+  and adapters that do not set it keep today's behavior. The regression test
+  injects an observation created under the old handle after the final drain
+  and asserts that it changes nothing.
 
 ## Liveness and settlement
 
@@ -350,10 +379,17 @@ advertises `steering.backgroundWait`, not only when a work order closes:
   admission.
 - `failed` is retry-safe only when the advertisement also carries
   `steering.failedIsNonAdmission: true`, which is requested upstream. Without
-  it, the steering work maps `failed` from such a peer to uncertain: no
-  resend, and the existing uncertain feedback. This rule belongs to the
-  steering contract. The background-work package requests it there and tests
-  it through the client boundary.
+  it, `failed` from such a peer maps to uncertain: no resend, no queue insert,
+  and the existing uncertain feedback.
+- The rule is a runtime fence, independent of work order 03. Work order 05
+  implements it at the steering outcome mapping in the ACP adapter, as an
+  additive rule on the delivered steering code. It is not blocked on upstream,
+  and it must land before Kandev supports any OMP release that advertises
+  `backgroundWait`. If the steering work has already shipped an equivalent
+  rule, work order 05 only adds the background-work regression test. The
+  test drives a supporting fake peer that omits the guarantee through the
+  full path: a `failed` reply becomes uncertain, nothing is inserted in the
+  queue, and the message appears once.
 - Work order 03 additionally stays blocked until upstream confirms both
   guarantees for the release it verifies.
 

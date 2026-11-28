@@ -33,20 +33,31 @@ liveness as the design specifies.
 
 - `omp_background.go`: the `ompAgentID` constant, a pure `details.async`
   reader, and the tracker, gated on `omp-acp` and
-  `features.agentBackgroundWork`. While `isLoadingSession` is set, frames can
-  refresh or settle existing bindings but cannot create one.
+  `features.agentBackgroundWork`. The adapter records which restore RPC ran.
+  During `session/resume`, frames are observed normally. During
+  `session/load`, frames cannot create, mutate, or rebind anything.
 - Bindings and observations, keyed by the launch triple (type, launching tool
   call ID, `jobId`):
   - Create a binding only when an unseen triple first arrives as `running`.
     An unseen triple that first arrives terminal creates nothing, and a
     `running` frame for a retired triple is dropped.
+  - Live `running` evidence for an `unknown` binding returns it to
+    `running`.
   - On a terminal state, emit one terminal observation, mapping cancelled to
     interrupted. Include the exit code only when it is an integer. Take
-    snapshot output from the job result in `rawOutput`, capped at 64 KiB, for
-    `bash` only, and for `eval` only if the fixture proves it. For `task`,
-    output is unavailable.
-  - Increase the revision on every observation.
+    snapshot output from the job result in `rawOutput` for `bash` only, and
+    for `eval` only if the fixture proves it. For `task`, output is
+    unavailable. Set `OutputTruncated` from OMP's structured truncation detail
+    or from the UTF-8-safe 64 KiB cap.
+  - Increase the revision on every observation, and set
+    `RequiresCurrentNativeSession` with the emitting native session ID.
   - Keep the scope's seen triples with no eviction.
+- Lifecycle fence: `handleAgentEventState` drops flagged
+  `BackgroundWorkUpdated` events whose native session ID is not the
+  execution's current one.
+- Stream dispatch: `BackgroundWorkUpdated` events stop cancelling
+  clarification watchdogs and recording foreground progress in
+  `event_handlers_streaming.go`. This change is generic.
 - Serialize everything under one tracker mutex, through to enqueue on the
   ordered event channel: frames, prompt open and close, token-checked grace
   expiry, and scope changes.
@@ -102,9 +113,14 @@ stamping, and any new card-mutation path.
      A settles without any tool update being forwarded. B's tool events and
      its persisted transcript are the same as with no late A. This is driven
      through lifecycle and the persisted transcript.
-   - Session-load replay creates nothing. A live terminal frame that arrives
-     before a same-ID resume response settles the row. A same-ID reload keeps
-     the row, and a later live frame settles it.
+   - `session/load` replay creates, mutates, and rebinds nothing, including
+     replay of an already-bound triple. During a held `session/resume`, a new
+     launch creates its row and a live terminal frame settles its row.
+   - Cancel, then grace to `unknown`, then a later prompt with a fresh
+     `running` frame returns the same row to `running`, and a terminal frame
+     then settles it.
+   - Truncation is flagged both from OMP's structured detail and from the
+     local cap, each independently.
    - The same `jobId` after a restart creates a distinct row.
    - Grace expiry yields `unknown` and allows later settlement, and a prompt
      inside the grace keeps jobs `running`. With two jobs, A settling at the
@@ -120,10 +136,15 @@ stamping, and any new card-mutation path.
    - The origin turn comes from the launch generation.
    - On the real different-ID reset path, OMP rows become `unknown`, including
      when grace fires while `session/new` is blocked. A late old-session
-     delivery after the final drain is rejected. The existing stale-monitor
-     test and the Claude, Cursor, and OpenCode reset results are unchanged.
+     delivery after the final drain is rejected. An observation created under
+     the old handle and injected after the final drain changes nothing. The
+     existing stale-monitor test and the Claude, Cursor, and OpenCode reset
+     results are unchanged.
    - Verified process death yields `ended`. A backend-only restart with
      retained processes keeps rows, and later evidence settles them.
+   - A workload-only observation through the real stream dispatcher, with an
+     armed clarification watchdog, updates the row and leaves the fallback
+     armed.
    - Accounting and session state are unchanged.
    - Persisted transcript rows match today's behavior for the same frames.
 
@@ -134,7 +155,7 @@ From the Kandev root:
 ~~~bash
 (cd apps/backend && go test -trimpath -race ./internal/agentctl/server/adapter/transport/acp -run 'TestOMP' -count=1)
 (cd apps/backend && go test -trimpath -race ./internal/agent/runtime/lifecycle -run 'Test(OMPBackground|ContextReset)' -count=1)
-(cd apps/backend && go test -trimpath -race ./internal/orchestrator ./internal/task/service ./internal/task/repository/sqlite -run 'Test(OMPBackground|BackgroundWork)' -count=1)
+(cd apps/backend && go test -trimpath -race ./internal/orchestrator ./internal/task/service ./internal/task/repository/sqlite -run 'Test(OMPBackground|BackgroundWork|ClarificationWatchdog)' -count=1)
 (cd apps/web && pnpm exec vitest run hooks/domains/session/use-background-work-race.test.ts)
 make -C apps/backend lint
 git diff --check

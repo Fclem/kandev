@@ -65,7 +65,7 @@ liveness as the design specifies.
 
 ## Out of scope
 
-The release branch (task 03), `backgroundlaunch` registration, payload
+Delivery during a wait (task 03), `backgroundlaunch` registration, payload
 stamping, and any new card-mutation path.
 
 ## Acceptance

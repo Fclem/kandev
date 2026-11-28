@@ -3113,7 +3113,7 @@
   "sessionCatalogChoiceUnavailable": "現在のセッションの検出結果からは選択できません。",
   "sessionCatalogNoticeLabel": "セッションの選択肢",
   "sessionCatalogNoticeHost": "プロファイルの選択肢が更新されました。このセッションを更新して、実行環境の選択肢を確認してください。",
-  "sessionCatalogNoticeExecutor": "保存済みプロファイルが更新されました。この実行環境では独自の選択肢を確認する必要があります。",
+  "sessionCatalogNoticeExecutor": "保存済みプロファイルが更新されました。この実行環境独自の選択肢を確認するには、このセッションを更新してください。",
   "sessionCatalogChecking": "この実行環境の選択肢を確認しています...",
   "sessionCatalogRestarting": "選択肢を確認するため、エージェントを再起動しています...",
   "sessionCatalogUnavailable": "この実行環境の選択肢を確認できませんでした。更新通知は保持されます。再試行できます。",

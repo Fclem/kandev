@@ -650,7 +650,8 @@ The Resume acknowledgment is not a discovery result. Kandev waits for an explici
 result owned by the accepted execution. An empty model list or a mode-only result
 retires stale model choices; unsupported and failed discovery remain distinct.
 If no matching result reaches the browser within **60 seconds after Resume is
-acknowledged**, checking ends and the notice remains unavailable for manual retry.
+acknowledged**, checking ends with an unavailable status: the executor's choices
+could not be checked. The notice stays, and you can choose **Refresh session** again.
 A later matching result can still update it. Timeout never starts another
 restart or claims that an empty or unsupported catalog was received.
 

@@ -3113,7 +3113,7 @@
   "sessionCatalogChoiceUnavailable": "无法从当前会话的发现结果中选择此选项。",
   "sessionCatalogNoticeLabel": "会话选项",
   "sessionCatalogNoticeHost": "配置文件选项已刷新。刷新此会话以检查其执行器的选项。",
-  "sessionCatalogNoticeExecutor": "已保存的配置文件已刷新。此执行器必须检查自己的选项。",
+  "sessionCatalogNoticeExecutor": "已保存的配置文件已刷新。请刷新此会话以检查此执行器自己的选项。",
   "sessionCatalogChecking": "正在检查此执行器的选项...",
   "sessionCatalogRestarting": "正在重启代理以检查其选项...",
   "sessionCatalogUnavailable": "无法检查此执行器的选项。刷新提示仍会保留。您可以重试。",

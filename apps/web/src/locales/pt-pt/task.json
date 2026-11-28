@@ -3113,7 +3113,7 @@
   "sessionCatalogChoiceUnavailable": "Não é possível selecionar esta opção a partir da descoberta da sessão atual.",
   "sessionCatalogNoticeLabel": "Opções da sessão",
   "sessionCatalogNoticeHost": "As opções do perfil foram atualizadas. Atualize esta sessão para verificar as opções do respetivo executor.",
-  "sessionCatalogNoticeExecutor": "O perfil guardado foi atualizado. Este executor tem de verificar as suas próprias opções.",
+  "sessionCatalogNoticeExecutor": "O perfil guardado foi atualizado. Atualize esta sessão para verificar as opções próprias deste executor.",
   "sessionCatalogChecking": "A verificar as opções deste executor...",
   "sessionCatalogRestarting": "A reiniciar o agente para verificar as suas opções...",
   "sessionCatalogUnavailable": "Não foi possível verificar as opções deste executor. O aviso de atualização mantém-se. Pode tentar novamente.",

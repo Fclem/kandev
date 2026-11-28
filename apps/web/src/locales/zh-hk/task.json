@@ -3113,7 +3113,7 @@
   "sessionCatalogChoiceUnavailable": "無法從目前工作階段的發現結果中選擇此選項。",
   "sessionCatalogNoticeLabel": "工作階段選項",
   "sessionCatalogNoticeHost": "設定檔選項已刷新。刷新此工作階段以檢查其執行器的選項。",
-  "sessionCatalogNoticeExecutor": "已儲存的設定檔已刷新。此執行器必須檢查自己的選項。",
+  "sessionCatalogNoticeExecutor": "已儲存的設定檔已刷新。請刷新此工作階段以檢查此執行器自己的選項。",
   "sessionCatalogChecking": "正在檢查此執行器的選項...",
   "sessionCatalogRestarting": "正在重啓代理以檢查其選項...",
   "sessionCatalogUnavailable": "無法檢查此執行器的選項。刷新提示仍會保留。您可以重試。",

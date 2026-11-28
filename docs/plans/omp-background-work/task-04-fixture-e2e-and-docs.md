@@ -18,6 +18,7 @@ acceptance_criteria:
   - AC-AGENTS-BACKGROUND-WORK-013.3
 system_design:
   - ../../specs/agents/system-design/background-work-omp.md
+  - ../../specs/agents/system-design/background-work-omp-wait-delivery.md
 ---
 
 # Task 04: OMP background fixture, E2E, docs, and real-binary smoke

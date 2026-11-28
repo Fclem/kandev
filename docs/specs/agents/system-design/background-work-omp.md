@@ -4,7 +4,6 @@ system: agents
 created: 2026-11-28
 requirements:
   - REQ-AGENTS-BACKGROUND-WORK-012
-  - REQ-AGENTS-BACKGROUND-WORK-013
 ---
 
 # OMP background work
@@ -17,15 +16,9 @@ existing workload observation event, task-store projection, and responsive
 viewer. It adds no table, websocket event, frontend state slice, or React
 provider branch.
 
-The separate OMP session steering work owns `_session/steering`, the
-`features.acpSessionSteering` gate, `SteerEligible`, outcome routing, and
-declined-steer requeue. Its documents are
-`docs/specs/platform/{requirements,system-design}/acp-session-steering.md`,
-designed on branch `feature/omp-mid-turn-steerin-83e`; this package assumes
-that work is delivered. Delivery during a background wait depends on an
-upstream OMP primitive (see the section on delivery during a background
-wait). Kandev adds no release code. Orchestrator admission, queueing,
-Send Now, turn capacity, and workflow placement do not change.
+Delivery of a user message during OMP's background wait is designed in
+[OMP delivery during a background wait](background-work-omp-wait-delivery.md).
+This design changes no steering, admission, or queueing behavior.
 
 ## Requirement mapping
 
@@ -34,7 +27,6 @@ Requirements: [OMP background work](../requirements/omp-background-work.md).
 | Requirement | Design sections |
 | --- | --- |
 | REQ-AGENTS-BACKGROUND-WORK-012 | Verified provider behavior; Job tracker; Card routing; Identity, scope, and fencing; Liveness and settlement |
-| REQ-AGENTS-BACKGROUND-WORK-013 | Verified provider behavior; Delivery during a background wait; Gating and compatibility |
 
 ## Verified provider behavior
 
@@ -92,34 +84,50 @@ without accounting or admission effects (AC-012.7).
 These events are workload-only inspection observations. They carry an
 additive `InspectionOnly` flag and never take part in foreground ownership:
 
-- **Transport and durability:** they use the ordinary sequenced agent-event
-  path and the delivery journal, like every other adapter's
-  `BackgroundWorkUpdated` event. The negotiated durable stream therefore
-  accepts them (`durableAgentEventIdentity` in `lifecycle/streams_events.go`).
-  Journal replay delivers them across reconnects and backend restarts,
-  including a reset retirement emitted just before a connection break. No
-  side channel, transient frame, or tracker resync is added.
+- **Transport:** they use the ordinary sequenced agent-event path and the
+  delivery journal, like every other adapter's `BackgroundWorkUpdated` event,
+  so the negotiated durable stream accepts them (`durableAgentEventIdentity`
+  in `lifecycle/streams_events.go`). No side channel or transient frame is
+  added.
   - `deliverySubmissionIDForEvent` treats them like
-    `EventTypeMCPStartupWarning`: no submission owner. They therefore never
-    cancel a specific prompt.
-  - A journal write failure means agentctl storage itself is failing. The
-    existing global storage-failure state then applies to every event, and
-    inspection events add no new trigger to it.
-  - The tracker coalesces before emitting. It holds at most one pending
-    observation per binding, newest revision wins, and emits outside its
-    mutex. Inspection volume is therefore bounded by the scope's job count
-    and cannot crowd out foreground frames.
-- **Store writes:** the observation's adapter revision is the version. For
-  observations with a positive adapter revision, the task store applies a
-  conditional write: the incoming revision must be greater than the stored
-  one. An equal revision is an idempotent no-op, and a lower one is dropped.
-  The check runs before any reconciliation and updates the workload and its
-  run in one transaction. Today `background_work.go` promotes a stale
-  nonterminal observation to the stored revision; observations without an
-  adapter revision keep that behavior. The orchestrator publishes the
-  committed projection only. On a task-store refusal it keeps the latest
-  observation per work ID in a retry set and retries with bounded backoff.
-  The conditional write makes an in-flight older retry harmless.
+    `EventTypeMCPStartupWarning`: no submission owner, so they never cancel a
+    specific prompt. A journal write failure is agentctl storage failure, and
+    the existing global storage-failure state applies to every event.
+  - The tracker holds at most one pending observation per binding, newest
+    revision wins, and a drainer emits slots outside the tracker mutex.
+  - **Capacity:** an inspection append never waits for journal capacity
+    (`waitForDeliveryCapacity` in `delivery_pressure.go`). The ordered writer
+    admits it only while the stream and the journal stay within half of
+    their logical limits after the append. Otherwise, or on `ErrStreamFull`
+    or `ErrJournalFull`, the writer hands the observation back to its
+    binding's pending slot and moves on. Foreground text and completion
+    therefore never wait behind it. The tracker re-offers held slots when
+    the journal reports freed capacity (`applyDeliveryCapacityLocked`).
+- **Store writes:** for observations with a positive adapter revision, the
+  task store applies a conditional write before any reconciliation. A greater
+  revision applies. An equal one is a no-op, except that it may fill an unset
+  origin. A lower one is dropped. Workload and run update in one transaction.
+  Today `background_work.go` promotes a stale nonterminal observation to the
+  stored revision; observations without an adapter revision keep that
+  behavior. The orchestrator publishes the committed projection only.
+- **Snapshot reconcile:** stream acknowledgement follows the lifecycle
+  callback, not the workload commit (`stream_event_processor.go`). A reset
+  buffer or a task-store refusal can therefore leave an acknowledged
+  observation uncommitted. While its process lives, the tracker is the
+  authority.
+  - It implements the existing optional
+    `BackgroundWorkProvider.BackgroundWorkSnapshot`: the latest observation
+    of every binding it holds, including retired scopes' final projections.
+    It keeps those for the adapter's life, bounded by the jobs the process
+    launched. Work order 02 wires the missing pull path: an agentctl route,
+    a client method, and lifecycle `GetBackgroundWorkSnapshot`.
+  - The orchestrator applies each entry through the conditional write. It
+    reconciles an `omp-acp` execution when a durable stream attaches to a
+    retained process, after a reset commits, with bounded backoff after a
+    task-store refusal, and when a submission settles while a row of that
+    execution has an unresolved origin. There is no in-memory retry set.
+  - When the process is dead, process-end settlement owns existing rows. A
+    job whose first observation never committed has no row.
 - **Prompt generation:** `AgentEvent.PromptGeneration` is 0 on these events,
   so the orchestrator's stream-generation and cancellation-ownership fences
   (`event_handlers_streaming.go`, `task_operations.go`) cannot drop them. The
@@ -369,10 +377,14 @@ Workload identity:
     equals `LaunchCounterEpoch`. A rebuilt object can reuse generation
     numbers, so a generation from an earlier epoch is never resolved. The
     recorder keeps a stored origin.
-  - When neither reference resolves, for example after the generation aged
-    out of the latest 128 (`execution_store.go`) with no submission record,
-    the origin stays unset. There is no fallback to a card found by raw call
-    ID, because that lookup can return an older invocation's card.
+  - When neither reference resolves yet, the origin stays unset and the
+    orchestrator remembers the row's `LaunchSubmissionID`. When that
+    submission settles, a snapshot reconcile fills the origin from the
+    settled record through an equal-revision write, with no new OMP frame.
+    The attach reconcile rebuilds that memory after a backend restart. A
+    reference that never resolves leaves the origin unset. There is no
+    fallback to a card found by raw call ID, because that lookup can return
+    an older invocation's card.
 
 Fencing:
 
@@ -388,11 +400,11 @@ Fencing:
   `RequiresCurrentNativeSession` flag and carries the native session ID it was
   emitted for. At the lifecycle boundary (`handleAgentEventState`), a flagged
   `BackgroundWorkUpdated` event is dropped unless that ID equals the
-  execution's current native session. Reset projections stamped with the
-  committed ID pass this check. The flag is generic, with no provider branch,
-  and adapters that do not set it keep today's behavior. The regression test
-  injects an observation created under the old handle after the final drain
-  and asserts that it changes nothing.
+  execution's current native session. `ResetRetirement` projections follow
+  their own rule (see Liveness and settlement). The flag is generic, with no
+  provider branch, and adapters that do not set it keep today's behavior. The
+  regression test injects an observation created under the old handle after
+  the final drain and asserts that it changes nothing.
 
 ## Liveness and settlement
 
@@ -423,136 +435,44 @@ OMP reports job evidence only while a prompt is open (facts 3 and 5).
     they land in the in-flight reset buffer. Each one sets an additive
     `ResetRetirement` flag. `isContextResetRetiredWorkProjection` accepts a
     flagged projection in any state (terminal or `unknown`) and of any kind.
-    Both drains accept it when it is stamped with the committed replacement
-    ID. Unflagged old-session frames are still rejected, as
-    `execution_context_test.go` asserts.
+  - Retirement authority belongs to the retired scope, not to the receiver's
+    current handle. A retirement can only end a row, so lifecycle accepts a
+    flagged terminal or `unknown` projection from the execution's own stream
+    whatever its current native session is, in both drains of any later
+    reset and after it. A flagged `running` projection is rejected. A
+    retirement delayed past a second reset (A to B, then B to C) therefore
+    still ends A's rows. Unflagged old-session frames are still rejected, as
+    `execution_context_test.go` asserts. Snapshot entries for retired scopes
+    carry the same flag.
 
 - Verified process death and idle reclaim use the shared process-end
   settlement. Rows become `ended` with an unknown outcome, never `unknown`.
+  Every OMP observation write, snapshot entries included, and process-end
+  settlement for a session hold the per-session lock that
+  `settleBackgroundWorkLocked` runs under. Once settlement ended an
+  execution, a later write for it records `ended` with an unknown outcome
+  when the row is missing or not terminal, and never `running` or `unknown`.
 - A backend-only restart is not process-death evidence. When the agentctl
   process and OMP process are retained, startup reconciliation leaves the rows
   as they are (`event_handlers_background_work.go` skips live processes and
-  failed probes). The adapter's tracker keeps its scope, so later terminal
-  evidence settles the rows. When the process is verified dead, rows settle as
-  `ended`.
+  failed probes). The attach reconcile then restores any observation that was
+  acknowledged but not committed. The tracker keeps its scope, so later
+  terminal evidence settles the rows. When the process is verified dead, rows
+  settle as `ended`.
 - `Adapter.Close` emits nothing, because sends are rejected after close. A
   browser reconnect changes nothing.
 - The generic prompt-end sweep in `adapter_prompt.go` and
   `settleUnverifiedOpenCodeBackgroundWork` do not touch OMP bindings.
 
-## Delivery during a background wait
-
-### Why Kandev does not release the wait itself
-
-A Kandev-side release would send `session/cancel` and then a new
-`session/prompt` (facts 5 and 6). Plan review round 3 checked this against the
-`omp` 19.0.0 source and showed it cannot be made correct over ACP:
-
-- OMP's cancel calls `AgentSession.abort` as a user interrupt. That pauses an
-  active OMP goal (`goals/runtime.ts`, `onTaskAborted`), so the user's goal
-  would stop while the Kandev turn looked uninterrupted.
-- The cancelled prompt unsubscribes at once. The new prompt subscribes only
-  after the predecessor's cleanup finishes. A job that ends in that gap folds
-  into context with no wake and no live frame.
-- The pinned ACP SDK cannot acknowledge a bounded write separately from the
-  full RPC response. The steering reply could therefore not report the
-  successor's delivery definitely.
-
-The user chose an upstream primitive instead.
-
-### Proposed OMP primitive
-
-In OMP 19.0.0, the native agent run stays open while it is paused for async
-work, and OMP tracks that pause explicitly (`awaitingAsyncWork` in
-`session/agent-session.ts`). Model idleness (`ctx.isIdle()`) is a different
-thing: it is only the negation of `isStreaming`. The primitive therefore
-targets the explicit async-wait pause, not idleness:
-
-- When `_session/steering` arrives while the ACP prompt turn is open,
-  unsettled, and not cancel-requested, and its run is paused at the
-  async-work wait, OMP admits the message into that paused run. It resumes
-  the run at the wait boundary, as a job delivery does. It does not open a
-  second logical run. It returns `{ outcome: "injected", queue }`.
-- The run continues to wait for the remaining jobs afterward. The prompt ends
-  with `end_turn` as usual.
-- Admission happens on OMP's event loop. A job that completes at the moment
-  of admission is delivered exactly once, either together with the message or
-  as a wake in the same prompt.
-- OMP advertises the behavior as `_meta.steering.backgroundWait: true` beside
-  `supported`. Outside an async-wait pause, the existing `promptRequired`
-  meaning is unchanged.
-
-The proposal, evidence, and acceptance tests are filed upstream; the plan
-links the issue.
-
-Non-admission contract: Kandev resends a declined OMP steer only on positive
-proof of non-admission. The rule applies at runtime to every peer that uses
-`_session/steering`, whatever its `backgroundWait` advertisement says. The
-upstream discussion notes that older catch-all `failed` replies do not prove
-non-admission. Delivery of `injected` does not depend on the flag, so a peer
-with a missing or malformed advertisement could still admit a message and
-then reply `failed`.
-
-- `promptRequired` is retry-safe, because OMP returns it before any
-  admission.
-- `failed` is retry-safe only when the initialize result carries a
-  well-formed `steering.failedIsNonAdmission: true`, which is requested
-  upstream. Otherwise, including for OMP 19.0.0 and for any absent or
-  malformed metadata, `failed` maps to uncertain: no resend, no queue insert,
-  and the existing uncertain feedback.
-- This changes the steering contract's AC-PLATFORM-ACP-SESSION-STEERING-002.3,
-  which requeues every `failed`. The change is requested from the steering
-  task. Work order 05 implements the fence at the adapter's steering outcome
-  mapping if the steering code lacks it. It is not blocked on upstream.
-- The work order 05 regression uses a fake peer that records admission
-  before replying `failed`. It covers absent, malformed, and `false` metadata.
-  It counts provider submissions as well as transcript rows, because
-  `wsAddMessage` records the row before dispatch: exactly one submission, one
-  row, and no queue insert.
-- Work order 03 additionally stays blocked until upstream confirms both
-  guarantees for the release it verifies.
-
-### Kandev behavior
-
-- **With the primitive:** the steering work's `injected` path already
-  delivers the message into the running Kandev turn. It records one user
-  message, returns a dispatched result, and completes the turn once. Jobs
-  keep their bindings, and the automatic reply arrives in the same turn
-  (AC-013.1 to AC-013.3, AC-013.7). Kandev adds no adapter, lifecycle, or
-  orchestrator code for the delivery itself. It reads `steering.backgroundWait`
-  only for diagnostics.
-- **Without the primitive** (OMP 19.0.0 and earlier): OMP returns
-  `promptRequired`, and the steering work inserts the message at the queue
-  head. From there, the existing auto-run, cancel, and workflow queue policy
-  decides when it is sent (AC-013.4). This package adds no rule of its own.
-  That includes the race between an explicit cancel and the declined insert:
-  the steering and queue contracts own it.
-- **Explicit cancel:** the ordinary cancel path applies. This package starts
-  no job-triggered or synthetic wake. Queued messages keep the configured
-  queue behavior (AC-013.6).
-- **Delivery guarantees:** at most once and uncertain-outcome handling follow
-  the steering work's contract (AC-013.8).
-
-Steering eligibility requires the steering work's `Generating` foreground
-activity. OMP sends no yield frame, so activity stays `Generating` during the
-wait. Work order 03 tests this through the real event path.
-
 ## Activity and UI
 
 No UI component changes. The shared chip, tabs, desktop detail tabs, and
 phone drawer render OMP rows. The coarse session stays `RUNNING` during the
-native wait. A message delivered during the wait appears in the running turn
-through the steering work's injected-message presentation.
+native wait.
 
 ## Gating and compatibility
 
 - `features.agentBackgroundWork` gates the tracker.
-- `features.acpSessionSteering` and the initialize result's top-level
-  `_meta.steering.supported` gate every steering attempt (steering work). This
-  package never enables that flag implicitly. E2E and smoke runs enable it
-  explicitly.
-- Delivery during a wait depends only on OMP's reply. An OMP without the
-  primitive queues the message, which is today's behavior.
 - Without `details.async`, no workload appears. Recognition never depends on
   a version string or display name.
 
@@ -560,6 +480,6 @@ through the steering work's injected-message presentation.
 
 The work orders own the tests. Every rule in this design has a named
 regression in work order 02 (tracker, routing, identity, restore, reset,
-inspection transport), 03 (delivery during a wait), 04 (browser and smoke),
-or 05 (non-admission). Fixtures come from the `acpdbg script` mode (work
-order 01). Real-binary results are labelled separately from fixture results.
+inspection transport, reconcile) or 04 (browser and smoke). Fixtures come
+from the `acpdbg script` mode (work order 01). Real-binary results are
+labelled separately from fixture results.

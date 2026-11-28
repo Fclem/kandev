@@ -68,23 +68,43 @@ liveness as the design specifies.
     prompt. `AgentEvent.PromptGeneration` stays 0.
   - Coalesce: one pending slot per binding, newest revision wins, emitted by
     a drainer outside the tracker mutex.
-  - Keep the scope's seen triples with no eviction.
+  - Keep the scope's seen triples with no eviction, and keep retired scopes'
+    final projections for the adapter's life.
+  - Implement `BackgroundWorkProvider.BackgroundWorkSnapshot`: the latest
+    observation of every held binding, retired scopes included.
 - Lifecycle fence: `handleAgentEventState` drops flagged
   `BackgroundWorkUpdated` events whose native session ID is not the
-  execution's current one.
+  execution's current one. A `ResetRetirement` projection in a terminal or
+  `unknown` state is accepted from the execution's own stream whatever the
+  current native session is, including during and after a later reset; a
+  flagged `running` projection is rejected.
 - Stream dispatch: `BackgroundWorkUpdated` events stop cancelling
   clarification watchdogs and recording foreground progress in
   `event_handlers_streaming.go`. This change is generic.
 - Inspection transport: `InspectionOnly` events use the ordinary sequenced
-  event path and the delivery journal, so they are durable and replayed like
-  other adapters' observations. They have no submission owner, like
-  `EventTypeMCPStartupWarning` in `deliverySubmissionIDForEvent`.
+  event path and the delivery journal. They have no submission owner, like
+  `EventTypeMCPStartupWarning` in `deliverySubmissionIDForEvent`. The ordered
+  writer never calls `waitForDeliveryCapacity` for them: it admits one only
+  while the stream and journal stay within half of their logical limits
+  after the append, and otherwise, or on `ErrStreamFull` or `ErrJournalFull`,
+  hands it back to the binding's pending slot and continues. Held slots are
+  re-offered when `applyDeliveryCapacityLocked` reports freed capacity.
 - Task store: for observations with a positive adapter revision, apply a
   conditional write before reconciliation. A greater revision applies, an
-  equal one is a no-op, and a lower one is dropped. Workload and run are
-  updated in one transaction. The orchestrator publishes only the committed
-  projection. On a refusal, it keeps the latest observation per work ID in a
-  retry set with bounded backoff.
+  equal one is a no-op except that it may fill an unset origin, and a lower
+  one is dropped. Workload and run are updated in one transaction. The
+  orchestrator publishes only the committed projection.
+- Snapshot reconcile: wire the pull path (agentctl route, client method,
+  lifecycle `GetBackgroundWorkSnapshot`). The orchestrator applies snapshot
+  entries through the conditional write when a durable stream attaches to a
+  retained process, after a reset commits, with bounded backoff after a
+  task-store refusal, and when a submission settles while a row of that
+  execution has an unresolved origin. No in-memory retry set.
+- Settlement serialization: OMP observation writes, snapshot entries
+  included, and process-end settlement hold the per-session lock that
+  `settleBackgroundWorkLocked` runs under. After settlement ended an
+  execution, a later write for it records `ended` with an unknown outcome,
+  never `running` or `unknown`.
 - Serialize validation, state, and revision under one tracker mutex: frames,
   prompt open and close, token-checked grace expiry, and scope changes.
 - Card routing: read raw `details.async` before the normalizer mutates call
@@ -106,7 +126,9 @@ liveness as the design specifies.
   the submission record for `LaunchSubmissionID`, using a validated
   `TerminalTurnID` as positive evidence. It uses `LaunchPromptGeneration`
   only when the current counter epoch equals `LaunchCounterEpoch`.
-  Otherwise the origin stays unset, with no card fallback.
+  Otherwise the origin stays unset, with no card fallback, and the
+  orchestrator remembers the submission ID so the reconcile that follows its
+  settlement fills the origin.
 - Liveness:
   - Run `ompJobPromptGrace` after the prompt's notification barrier. Only a
     prompt opening, a native session change, or close invalidates the timer's
@@ -117,9 +139,8 @@ liveness as the design specifies.
     `opencode_plugin_claims.go`. Retired bindings re-emit their terminal
     observation, and all others are emitted as `unknown`. These projections
     carry a `ResetRetirement` flag. `isContextResetRetiredWorkProjection`
-    admits flagged projections in any state and of any kind, and both drains
-    accept them under the committed ID. Unflagged old-session events stay
-    rejected.
+    admits flagged projections in any state and of any kind. Unflagged
+    old-session events stay rejected.
   - Exclude OMP bindings from the generic prompt-end sweep and from the
     OpenCode settle.
   - A backend-only restart with retained processes leaves rows and tracker
@@ -133,12 +154,14 @@ stamping, and any new card-mutation path.
 
 ## Acceptance
 
-1. Replaying the fixtures yields exactly one running and one terminal
-   observation per job, with the mapped state, snapshot output, and strictly
-   increasing revisions. After the card is terminal, no frame for its job is
-   forwarded as a tool update. A real terminal job frame, arriving while a
-   later prompt's clarification watchdog is armed, settles the workload, emits
-   no tool update, and leaves the watchdog armed.
+1. Replaying the fixtures, with each emission drained before the next frame,
+   yields exactly one running and one terminal observation per job, with the
+   mapped state, snapshot output, and strictly increasing revisions. With the
+   drainer blocked while `running` and terminal coalesce, one final row
+   persists with the original launch association. After the card is terminal,
+   no frame for its job is forwarded as a tool update. A real terminal job
+   frame, arriving while a later prompt's clarification watchdog is armed,
+   settles the workload, emits no tool update, and leaves the watchdog armed.
 2. Fencing holds:
    - A terminal-first frame creates nothing.
    - Late `running` and terminal frames after retirement change nothing.
@@ -193,22 +216,35 @@ stamping, and any new card-mutation path.
      reused raw ID, leaves the origin unset. Retained remote recovery with the
      same `AgentExecutionID`, a missing launch origin, and a reused generation
      resolves through the submission or stays unset, and never takes the
-     later turn.
+     later turn. On a rebuilt execution, launch and terminal observations that
+     arrive before the originating submission settles leave the origin unset;
+     after settlement the origin appears with no further OMP frame.
    - Launch and settlement observations travel on the real negotiated durable
      stream, and ordinary text and completion that arrive after them still
      deliver.
    - Store ordering: with `unknown@2` committed, a stalled older write and an
      out-of-order delivery of `running@1` leave both SQLite and the browser on
      `unknown@2`.
-   - A terminal-only task-store refusal, then storage recovery: a fresh viewer
-     read shows the terminal row without a reset or a second provider
-     terminal.
+   - Acknowledged but uncommitted: the backend dies after stream projection
+     and before the workload commits, once on the reset-buffer path and once
+     on a task-store refusal. After restart, the attach reconcile against the
+     retained process restores the latest row.
+   - A terminal-only task-store refusal, then storage recovery: the backoff
+     reconcile commits the terminal row, and a fresh viewer read shows it
+     without a reset or a second provider terminal.
+   - Refused `running@1`, then verified process death and settlement, then
+     the delayed reconcile write: the row is `ended`, never `running`.
    - A disconnect after the reset reply and before the retirement observation
      is delivered: after reconnect, journal replay settles the old row with no
      further provider frame.
-   - More pending inspection updates than the agent event channel holds,
-     with the backend detached: foreground text and completion still journal,
-     and reconnect completes.
+   - Reset A to B with A's retirement held, then B to C: the retirement
+     released during the second reset's drains, and separately after it,
+     ends A's rows. An unflagged A frame and a flagged `running` are rejected.
+   - The real journal held at its logical capacity boundary with the backend
+     detached, plus pending inspection updates and a reset that reprojects
+     every historical binding: foreground text and completion still journal,
+     inspection updates are held rather than awaited, and reconnect delivers
+     the held updates.
    - A terminal observation for a job launched in prompt A, delivered while
      cancellation of prompt B is in progress, settles the row.
    - On the real different-ID reset path, OMP rows become `unknown`, including
@@ -239,7 +275,7 @@ From the Kandev root:
 ~~~bash
 (cd apps/backend && go test -trimpath -race ./internal/agentctl/server/adapter/transport/acp -run 'Test(OMP|CursorShellWatchNativeResetRetiresRunningBinding|OpenCodePluginClaimsAreClearedOnSessionTransition)' -count=1)
 (cd apps/backend && go test -trimpath -race ./internal/agent/runtime/lifecycle -run 'Test(OMPBackground|ContextReset|FinishContextResetReturnsEventsBufferedDuringFinalization|Manager_ResetAgentContext_ReappliesSessionRuntimeConfig|Manager_ResetAgentContext_DelayedProviderSessionIsFenced)' -count=1)
-(cd apps/backend && go test -trimpath -race ./internal/orchestrator ./internal/task/service ./internal/task/repository/sqlite ./internal/agentctl/server/process -run 'Test(OMPBackground|BackgroundWork|ClarificationWatchdog|HandleAgentStreamEvent_CancelsClarificationWatchdogs|DeliverySubmission|InspectionOnly)' -count=1)
+(cd apps/backend && go test -trimpath -race ./internal/orchestrator ./internal/task/service ./internal/task/repository/sqlite ./internal/agentctl/server/process ./internal/agentctl/server/api ./internal/agent/runtime/agentctl -run 'Test(OMPBackground|BackgroundWork|ClarificationWatchdog|HandleAgentStreamEvent_CancelsClarificationWatchdogs|DeliverySubmission|InspectionOnly)' -count=1)
 (cd apps/web && pnpm exec vitest run hooks/domains/session/use-background-work-race.test.ts)
 make -C apps/backend lint
 git diff --check

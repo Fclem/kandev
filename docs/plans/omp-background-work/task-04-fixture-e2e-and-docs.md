@@ -5,7 +5,6 @@ status: pending
 wave: 4
 depends_on:
   - "02-omp-job-tracker"
-  - "03-background-wait-release"
 plan: "plan.md"
 requirements:
   - REQ-AGENTS-BACKGROUND-WORK-012
@@ -40,34 +39,40 @@ fixture results.
   mechanism. Keep `KANDEV_FEATURES_CLAUDE_MID_TURN_STEERING` off, and have the fixture
   omit the mock's `claudeCode.promptQueueing` advertisement, so eligibility
   comes only from OMP steering.
-- Mock-agent fixture `/omp-background-fixture`:
-  - It advertises top-level `_meta.steering.supported`, replays a recorded
-    launch, and holds the prompt open.
-  - It answers `_session/steering` with `promptRequired` while waiting, and
-    honors `session/cancel`.
-  - It answers the follow-up `session/prompt` and holds job completion behind
-    `e2e:await_file(<path>)`. It then emits the terminal frame and wake text
-    inside that prompt.
-  - It records the methods it received, so specs can assert that
-    `_session/steering`, `session/cancel`, and the second `session/prompt`
-    happened in order.
+- Mock-agent fixture `/omp-background-fixture`, with two modes:
+  - Both modes advertise top-level `_meta.steering.supported`, replay a
+    recorded launch, and hold the prompt open.
+  - `wait-injected` mode also advertises `steering.backgroundWait`. It answers
+    `_session/steering` during the wait with `injected` and streams a reply on
+    the open prompt.
+  - `wait-legacy` mode answers `promptRequired`, as 19.0.0 does.
+  - In both modes, job completion is held behind `e2e:await_file(<path>)`. The
+    fixture then emits the terminal frame and wake text on the open prompt.
+  - It records the methods it received, so specs can assert that no
+    `session/cancel` and no second `session/prompt` were sent.
   - Document it in `SCENARIOS.md`.
 - Playwright specs, on desktop and `mobile-chrome`:
   1. Launch the job. Assert that the chip shows one running job and the card
      is terminal.
-  2. Send a message. Assert that the agent's reply is visible in the same
-     running turn, the job is still running, no cancellation is shown, and the
-     draft is preserved.
+  2. In `wait-injected` mode, send a message. Assert that the reply is visible
+     in the same running turn, the job is still running, no cancellation is
+     shown, and the draft is preserved.
   3. Release the gate. Assert that the row is in History with its result text,
      the wake reply is in the same turn, and the turn completes once.
+  4. In `wait-legacy` mode, assert that the message shows as queued and is
+     delivered after the job and the turn end.
 - Public docs in `docs/public/agents-and-profiles.md`, using
   `/docs-maintainer`. Cover:
   - what Kandev shows for OMP jobs
-  - message delivery during a wait, and that it requires OMP steering
+  - that messages during a wait are delivered immediately only with OMP
+    steering enabled and an OMP release that supports steering during a
+    background wait; otherwise they queue
   - the limits: no job controls and no live output
   - the card limitation for mixed task batches
 - Real-binary smoke through Kandev with both gates enabled and the evidence
-  settings, covering runs A and E. Record the `omp` version, steps, and
+  settings. Run A (visibility and settlement) runs now. Steering during a wait
+  runs once a supporting OMP release exists; until then, record it as pending
+  on can1357/oh-my-pi#20967. Record the `omp` version, steps, and
   observations under Results.
 
 ## Out of scope
@@ -106,7 +111,7 @@ git diff --check
 
 ## Dependencies
 
-Tasks 02 and 03. The fixture's steering response follows the steering work's
+Task 02 and the delivered steering work. The fixture's steering response follows the steering work's
 mock-agent support if it exists. Otherwise the fixture adds only the
 `_session/steering` reply it needs.
 

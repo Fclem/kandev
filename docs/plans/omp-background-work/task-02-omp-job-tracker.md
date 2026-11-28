@@ -35,26 +35,30 @@ liveness as the design specifies.
   reader, and the tracker, gated on `omp-acp` and
   `features.agentBackgroundWork`. The tracker ignores frames while
   `isLoadingSession` is set.
-- Bindings and observations:
-  - Create a binding only from a `running` first frame. A terminal first frame
-    creates nothing.
-  - Drop job evidence whose `jobId` or type does not match the binding.
+- Bindings and observations, keyed by `jobId`:
+  - Create a binding only when an unseen `jobId` first arrives as `running`.
+    An unseen `jobId` that first arrives terminal creates nothing.
+  - Drop job evidence whose type or launching tool call ID does not match the
+    binding.
   - On a terminal state, emit one terminal observation, mapping cancelled to
     interrupted. Include the exit code only when it is an integer, and the
     frame's text as snapshot output, capped at 64 KiB.
-  - Keep a seen-and-retired set per scope with no eviction.
+  - Keep the scope's seen `jobId` set with no eviction.
 - Card routing: forward everything until the card is terminal. After that,
-  suppress `in_progress` frames for bound or retired jobs. Terminal-status
-  frames keep today's ordinary path.
-- Scope: an adapter incarnation ID plus a native session epoch, bumped on
-  `session/new`, `session/load`, reset, and replacement. IDs are `omp:` plus a
-  hash of (incarnation, epoch, tool call ID). The creating observation carries
-  the launch prompt generation; later observations carry no origin.
+  suppress `in_progress` frames that carry a bound or retired `jobId`.
+  Terminal-status frames keep today's ordinary handling. No card content is
+  promised.
+- Scope: (adapter incarnation ID, native ACP session ID). IDs are `omp:` plus
+  a hash of (incarnation, native session ID, type, `jobId`). A same-ID reload
+  keeps the scope. The creating observation carries the launch prompt
+  generation; later observations carry no origin.
 - Liveness:
   - Run `ompJobPromptGrace` after the prompt's notification barrier. A prompt
-    opening, a scope change, or close cancels the timer.
-  - On a scope change, emit `unknown` for the old scope's running jobs, and
-    extend `isContextResetRetiredWorkProjection` to cover shell.
+    opening, a native session change, or close cancels the timer.
+  - On a context reset or replacement, emit `unknown` for the old native
+    session's running jobs. Extend `isContextResetRetiredWorkProjection` to
+    shell, and let `drainContextResetEvents` and `finishContextReset` accept
+    retired-work projections from the old native session.
   - Exclude OMP bindings from the generic prompt-end sweep and from the
     OpenCode settle.
 - Titles from structured input with fallbacks.
@@ -67,17 +71,19 @@ stamping, and any new card-mutation path.
 ## Acceptance
 
 1. Replaying the fixtures yields exactly one running and one terminal
-   observation per job with the mapped state and snapshot output. Cards are
-   never reopened after they are terminal, and terminal card content matches
-   today's ordinary path, including the mixed batch.
+   observation per job, with the mapped state and snapshot output. Cards are
+   never reopened after they are terminal. Terminal-status frames after that
+   produce the same tool events as before this change.
 2. Fencing holds:
    - A terminal-first frame creates nothing.
-   - A mismatched `jobId` is dropped.
+   - A type or launch-call mismatch is dropped.
    - Late `running` and terminal frames after retirement change nothing.
    - Session-load replay changes nothing.
-   - The same raw tool call ID across a restart and across a same-ID reload
-     produces distinct rows.
-   - Grace expiry yields `unknown` and allows later settlement; a prompt
+   - A same-ID reload keeps the row, and a later live frame settles it.
+   - The same `jobId` after a restart creates a distinct row.
+   - A distinct later launch that reuses a raw tool call ID creates its own
+     row.
+   - Grace expiry yields `unknown` and allows later settlement, and a prompt
      inside the grace keeps jobs `running`.
 3. Integration through lifecycle into the SQLite task store:
    - The origin turn comes from the launch generation.
@@ -85,7 +91,7 @@ stamping, and any new card-mutation path.
      existing Claude, Cursor, and OpenCode reset results are unchanged.
    - Process end yields `ended`.
    - Accounting and session state are unchanged.
-   - Card content after reload is correct.
+   - Persisted transcript rows match today's behavior for the same frames.
 
 ## Verification
 
@@ -110,8 +116,8 @@ Use TDD with `TestOMPJobTrackerReplay`, `TestOMPJobCardRouting`,
   suppression).
 - `acp/adapter_prompt.go` (prompt open and close hooks, barrier, sweep
   exclusion).
-- `acp/adapter.go` and `acp/adapter_updates.go` (incarnation, epoch, and the
-  load guard).
+- `acp/adapter.go` and `acp/adapter_updates.go` (incarnation, native session
+  attribution, and the load guard).
 - `internal/agent/runtime/lifecycle/execution_context_reset.go` and its tests.
 - An orchestrator or task-service integration test.
 

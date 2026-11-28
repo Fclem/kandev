@@ -12,9 +12,12 @@ An Oh My Pi (`omp-acp`) agent can start async `bash`, `eval`, and `task` jobs.
 OMP keeps its turn open while those jobs run and wakes the agent when they
 finish. Users need to see those jobs and to message the agent during that wait,
 as the OMP terminal UI allows. The agents system owns OMP job identity and
-state. The [shared Background Work requirements](background-work.md) own the
-viewer, and [explicit turn steering](../../platform/requirements/explicit-turn-steering.md)
-owns same-turn delivery.
+state, and the [shared Background Work requirements](background-work.md) own
+the viewer. Delivery during a turn follows the
+[opportunistic mid-turn steering contract](../../platform/requirements/mid-turn-steering.md)
+as extended by the OMP session steering work, not the explicit same-turn
+contract. The immediate path applies only to a message whose steer was
+admitted; messages that are already queued keep FIFO order.
 
 ## Terms
 
@@ -34,21 +37,21 @@ owns same-turn delivery.
 - **AC-AGENTS-BACKGROUND-WORK-012.3:** Job progress that OMP reports before the launch tool's own result shall count as that tool's activity. After the launch card reaches a terminal status, later non-terminal updates for its job shall not reopen the card or count as foreground tool activity.
 - **AC-AGENTS-BACKGROUND-WORK-012.4:** When OMP reports a job as completed, failed, or cancelled, the system shall settle that workload once as completed, failed, or interrupted, including when the report arrives during a later prompt. Duplicate or later updates shall not change a settled workload.
 - **AC-AGENTS-BACKGROUND-WORK-012.5:** When a job is still running and no prompt has been open on the session for longer than a short grace period, the workload shall become unknown. Later actual outcome evidence for the same launch in the same OMP process and native session can settle it.
-- **AC-AGENTS-BACKGROUND-WORK-012.6:** When the OMP process ends or restarts, or the session's native OMP session is reset, reloaded, or replaced, earlier job identities shall not match jobs or updates from the new process or native session, even when OMP reuses a tool call ID or job ID. History replayed by a session load shall not create or change workloads.
+- **AC-AGENTS-BACKGROUND-WORK-012.6:** When the OMP process ends or restarts, or a context reset or replacement gives the session a new native OMP session, earlier job identities shall not match jobs or updates from the new process or native session, even when OMP reuses a tool call ID or job ID. Reloading the same native session in the same process shall keep its existing workloads. History replayed by a session load shall not create or change workloads.
 - **AC-AGENTS-BACKGROUND-WORK-012.7:** OMP workloads shall offer no stop, interrupt, or input control, shall not stream live output, and shall not add background-work accounting or prompt-admission effects. A settled workload shall show the final result text OMP reported, as snapshot output when available.
 
 ### REQ-AGENTS-BACKGROUND-WORK-013: OMP input during a background wait
 
 **Intent:** Let users message an OMP agent that waits only on its jobs.
 
-- **AC-AGENTS-BACKGROUND-WORK-013.1:** When OMP answers a message's steering attempt with "no run is active" while the session's running turn has at least one running OMP workload, the message shall be delivered into that running turn without waiting for the jobs to finish.
-- **AC-AGENTS-BACKGROUND-WORK-013.2:** When a message is delivered this way, the turn shall continue: no cancellation shall be shown, and the turn shall complete once, with its usual workflow actions, when OMP ends it. The jobs shall remain running workloads under their original launch calls.
+- **AC-AGENTS-BACKGROUND-WORK-013.1:** When OMP accepts a message's steering attempt during a background wait, the message shall be delivered into the running turn without waiting for the jobs to finish. This requires an OMP version that supports steering during a background wait.
+- **AC-AGENTS-BACKGROUND-WORK-013.2:** When a message is delivered this way, the turn shall continue: no cancellation shall be shown, no OMP goal or job shall be interrupted, and the turn shall complete once, with its usual workflow actions, when OMP ends it. The jobs shall remain running workloads under their original launch calls.
 - **AC-AGENTS-BACKGROUND-WORK-013.3:** When a job finishes after such a delivery, the agent's automatic response shall appear in the same turn without a second user action.
-- **AC-AGENTS-BACKGROUND-WORK-013.4:** When OMP answers "no run is active" but the running turn has no running OMP workload, the message shall follow the steering contract's declined behavior.
-- **AC-AGENTS-BACKGROUND-WORK-013.5:** When OMP steering is not negotiated or not enabled, or the shared background-work feature is disabled, input during an OMP turn shall keep the existing behavior.
+- **AC-AGENTS-BACKGROUND-WORK-013.4:** When OMP answers "no run is active" during a background wait, as OMP versions without that support do, the message shall follow the steering contract's declined behavior and be delivered after the wait ends.
+- **AC-AGENTS-BACKGROUND-WORK-013.5:** When OMP steering is not negotiated or not enabled, input during an OMP turn shall keep the existing queue behavior.
 - **AC-AGENTS-BACKGROUND-WORK-013.6:** When the user explicitly cancels a turn that waits on jobs, the system shall not start an automatic turn. Completed job results shall reach the agent with the user's next message.
-- **AC-AGENTS-BACKGROUND-WORK-013.7:** A delivery during a background wait shall affect only the turn that the steering attempt targeted. A turn that ended, was cancelled, or was replaced before the delivery started shall not be resumed, and no other turn shall be cancelled.
-- **AC-AGENTS-BACKGROUND-WORK-013.8:** Each message shall reach the agent at most once. When delivery fails before the message is written to OMP, the message shall follow the steering contract's declined behavior. When the write outcome is uncertain, the message shall be reported as uncertain and not resent.
+- **AC-AGENTS-BACKGROUND-WORK-013.7:** Kandev shall not cancel, re-prompt, or otherwise interrupt OMP to deliver a message during a background wait.
+- **AC-AGENTS-BACKGROUND-WORK-013.8:** Each message shall reach the agent at most once, following the steering contract's uncertain-outcome rules.
 
 ## Exclusions
 

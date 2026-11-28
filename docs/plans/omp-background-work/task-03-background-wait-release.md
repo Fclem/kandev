@@ -1,7 +1,7 @@
 ---
 id: "03-background-wait-release"
-title: "Release an OMP background wait inside the running turn"
-status: pending
+title: "Verify delivery during an OMP background wait"
+status: blocked
 wave: 3
 depends_on:
   - "02-omp-job-tracker"
@@ -21,99 +21,82 @@ system_design:
   - ../../specs/agents/system-design/background-work-omp.md
 ---
 
-# Task 03: Release an OMP background wait inside the running turn
+# Task 03: Verify delivery during an OMP background wait
 
 ## Summary
 
-In the steering work's `Adapter.SteerSession`, handle a `promptRequired`
-reply while running OMP jobs exist. End OMP's wait with `session/cancel`, then
-write the message as a new `session/prompt` owned by the same prompt turn.
-Report the result as `injected` with `Via: "background_release"`.
+Prove that a message sent during an OMP background wait reaches the agent
+through the steering work's existing `injected` path. This holds once OMP
+ships the primitive proposed in
+[can1357/oh-my-pi#20967](https://github.com/can1357/oh-my-pi/issues/20967).
+Also prove that OMP versions without the primitive keep today's queue
+behavior. Kandev adds no release code.
 
 ## In scope
 
-- The release branch, with every precondition re-checked under `a.mu` and
-  `promptTurnMu` against the turn `T` captured before the extension call:
-  - same turn, not finishing or cancel-requested, and gate owned
-  - same native session and scope epoch
-  - at least one running tracker binding
-  - `features.agentBackgroundWork` enabled
-- The prompt-turn state:
-  - a releasing mark and a superseded physical RPC
-  - the successor RPC finalizes `T`
-  - the superseded `cancelled` reply adds its usage and does nothing else
-- Failure handling:
-  - a session change, a user cancel, or a definite write failure before the
-    write returns `prompt_required` and sends no successor
-  - an uncertain write returns an uncertain error with no resend
-- `Cancel` during a release: before the write, it stops the successor; after
-  the write, it cancels the successor.
-- The additive `Via` diagnostic on `types.SteerResult`, logged and carried
-  through the agentctl response. Lifecycle handles it exactly like `injected`.
+- Diagnostics: record the initialize result's
+  `_meta.steering.backgroundWait` in the capability span and the adapter
+  initialized log only. No behavior branches on it.
+- Record a `steering-during-wait` fixture with the `acpdbg script` mode
+  against the first OMP release that ships the primitive. Also record a
+  19.0.0 fixture of `promptRequired` during a wait.
+- Contract tests through adapter and lifecycle with the delivered steering
+  code:
+  - With `injected` during a wait: one user message in the running turn, a
+    dispatched result, jobs still `running`, a wake in the same turn, one turn
+    completion, and workflow completion once.
+  - With `promptRequired` during a wait: the steering work's declined path, so
+    the message reaches the queue head and is delivered after the turn.
+  - `SteerEligible` stays true during an OMP background wait, because
+    foreground activity stays `Generating`.
+  - No `session/cancel` and no second `session/prompt` is sent in either case.
 
 ## Out of scope
 
-Steering negotiation, the `features.acpSessionSteering` flag, queue routing,
-orchestrator changes, UI changes, and any change to the steering work's other
-outcomes.
+Any Kandev-side cancel-and-reprompt release, steering negotiation, queue
+routing, and UI changes.
 
 ## Acceptance
 
-1. Against a fake ACP peer:
-   - The order is extension reply `promptRequired`, then `session/cancel`,
-     then `session/prompt` with the message.
-   - `T` completes once with summed usage, with the predecessor's `cancelled`
-     arriving either before or after the successor write.
-   - Jobs stay `running` and later settle inside `T`.
-2. Fallbacks:
-   - With no running job, a finishing turn, a changed session or epoch, or the
-     feature disabled, the branch returns `prompt_required` and sends no
-     cancel.
-   - A user cancel or session change after the release cancel but before the
-     write sends no successor and returns `prompt_required`.
-   - A write failure is definite or uncertain as specified.
-   - A wake just before the cancel aborts only work inside `T`.
-3. A lifecycle test with the delivered steering code:
-   - A released steer records one user message in the running turn.
-   - It returns `PromptStopReasonDispatched`.
-   - The turn completes once, and workflow completion runs once at its end.
-   - `SteerEligible` stays true during an OMP background wait, because
-     foreground activity stays `Generating`.
+1. The `injected` fixture passes the contract test, and no extra RPC is sent.
+2. The `promptRequired` fixture shows queue-head delivery after the wait,
+   with no message lost or duplicated.
+3. Eligibility during the wait is proven through the real event path.
 
 ## Verification
 
 From the Kandev root:
 
 ~~~bash
-(cd apps/backend && go test -trimpath -race ./internal/agentctl/server/adapter/transport/acp -run 'TestOMP(BackgroundWaitRelease|Release)' -count=1)
-(cd apps/backend && go test -trimpath -race ./internal/agent/runtime/lifecycle ./internal/agentctl/server/api -run 'Test(OMPRelease|SessionSteer)' -count=1)
-(cd apps/backend && go test -trimpath -race ./internal/orchestrator -run 'Test(SteerEligible|OMPRelease)' -count=1)
+(cd apps/backend && go test -trimpath -race ./internal/agentctl/server/adapter/transport/acp -run 'TestOMPSteeringDuringWait' -count=1)
+(cd apps/backend && go test -trimpath -race ./internal/agent/runtime/lifecycle ./internal/orchestrator -run 'Test(OMPSteeringDuringWait|SteerEligible)' -count=1)
 make -C apps/backend lint
 git diff --check
 ~~~
 
 ## Files likely touched
 
-- The steering work's `acp/session_steering.go` (release branch) and
-  `internal/agentctl/types/steer.go` (`Via`).
-- `acp/adapter_prompt.go` and `acp/adapter_prompt_cancel.go` (releasing mark,
-  superseded RPC, successor finalization, cancel interplay).
-- `acp/omp_background.go` (running-binding query).
-- New `acp/omp_release_test.go` and lifecycle test.
+- `acp/session_steering.go` from the steering work (diagnostic only).
+- New `acp/testdata/omp/steering-during-wait*` fixtures and
+  `acp/omp_steering_wait_test.go`.
+- A lifecycle or orchestrator contract test.
 
 ## Dependencies
 
-Task 02, and the delivered OMP steering work (`SessionSteerer`,
-`SteerSession`, `types.SteerResult`). If that work is absent, stop and report.
+- Task 02.
+- The delivered OMP steering work, task "OMP mid-turn steering via
+  \_session/steering".
+- An OMP release that ships the behavior proposed in
+  [can1357/oh-my-pi#20967](https://github.com/can1357/oh-my-pi/issues/20967).
+
+Status stays `blocked` until that release exists. The 19.0.0 queueing
+contract can be tested before then.
 
 ## Risks
 
-- The release is the single exception to "`SteerSession` never changes
-  completion state". Keep it isolated in one function with exhaustive
-  ordering tests.
-- The successor write must happen within the steering work's 4 s
-  `sessionSteeringTimeout`. Reply as soon as the write completes, and never
-  wait for the successor's result.
+Upstream may choose a different wire shape. If so, update the design,
+requirements, and this work order before implementation. Do not adapt
+silently.
 
 ## Parallelism
 

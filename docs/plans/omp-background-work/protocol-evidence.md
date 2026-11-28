@@ -61,6 +61,7 @@ discarded and retried.
 | task-mixed | custom agent with `blocking: true` in the isolated agent directory | batch with one blocking and one async child → record whether async terminal precedes the tool result |
 | cancel-wait | defaults | launch `sleep 20; <marker>` → await agent text → yield barrier → cancel → await_result cancelled → await job end (sleep past it) → prompt "Which value did the job print?" → reply contains the marker |
 | cancel-then-prompt | defaults | launch `sleep 20; <marker>` → await agent text → yield barrier → cancel → prompt "Reply STEERED" (no wait) → await STEERED text → await_frame async completed for the original call → await both results |
+| steering-during-wait | first OMP release with can1357/oh-my-pi#20967 (work order 03) | launch `sleep 20; <marker>` → await agent text → ext `_session/steering` "Reply STEERED" expecting `injected` → await STEERED text on the same prompt → await_frame async completed → await wake text → await_result `end_turn`, with no cancel sent |
 
 A real-binary smoke run through Kandev (work order 04) uses the same OMP
 settings and markers. It is reported separately from fixture replay results.

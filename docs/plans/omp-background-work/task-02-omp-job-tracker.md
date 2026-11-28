@@ -48,8 +48,12 @@ liveness as the design specifies.
   call ID, `jobId`):
   - Create a binding only when an unseen triple first arrives as `running`
     and ownership is unambiguous: one live-started invocation on that raw call
-    ID in the scope. An unseen triple that first arrives terminal creates
-    nothing, and a `running` frame for a retired triple is dropped.
+    ID in the scope. A `running` frame for a retired triple is dropped. An
+    unseen triple that first arrives terminal creates nothing; on a uniquely
+    owned live invocation its terminal is held until the matching `running`
+    launch arrives, which then binds and settles at once. The held terminal
+    is dropped when the invocation's own launch result has no matching
+    `running`, the raw call ID becomes ambiguous, or the scope ends.
   - Live `running` evidence for an `unknown` binding returns it to
     `running`.
   - On a terminal state, emit one terminal observation, mapping cancelled to
@@ -71,40 +75,58 @@ liveness as the design specifies.
   - Keep the scope's seen triples with no eviction, and keep retired scopes'
     final projections for the adapter's life.
   - Implement `BackgroundWorkProvider.BackgroundWorkSnapshot`: the latest
-    observation of every held binding, retired scopes included.
+    observation of every held binding, retired scopes included. The process
+    manager keeps earlier subprocess incarnations' final projections until
+    agentctl exits.
+  - Subprocess end: on `Stop` or a verified subprocess exit inside a live
+    agentctl, before the adapter is discarded, the process manager appends
+    the tracker's final projections: every nonterminal binding as `ended`
+    with an unknown outcome at a new revision, flagged `ScopeRetirement`.
 - Lifecycle fence: `handleAgentEventState` drops flagged
   `BackgroundWorkUpdated` events whose native session ID is not the
-  execution's current one. A `ResetRetirement` projection in a terminal or
-  `unknown` state is accepted from the execution's own stream whatever the
-  current native session is, including during and after a later reset; a
-  flagged `running` projection is rejected.
+  execution's current one. A `ScopeRetirement` projection in a terminal,
+  `unknown`, or `ended` state is accepted from the execution's own stream
+  whatever the current native session is: at the reset buffer, in both
+  drains of any later reset, and at normal ingress. A flagged `running`
+  projection is rejected at each of those points.
 - Stream dispatch: `BackgroundWorkUpdated` events stop cancelling
   clarification watchdogs and recording foreground progress in
   `event_handlers_streaming.go`. This change is generic.
 - Inspection transport: `InspectionOnly` events use the ordinary sequenced
   event path and the delivery journal. They have no submission owner, like
   `EventTypeMCPStartupWarning` in `deliverySubmissionIDForEvent`. The ordered
-  writer never calls `waitForDeliveryCapacity` for them: it admits one only
-  while the stream and journal stay within half of their logical limits
-  after the append, and otherwise, or on `ErrStreamFull` or `ErrJournalFull`,
-  hands it back to the binding's pending slot and continues. Held slots are
-  re-offered when `applyDeliveryCapacityLocked` reports freed capacity.
-- Task store: for observations with a positive adapter revision, apply a
-  conditional write before reconciliation. A greater revision applies, an
-  equal one is a no-op except that it may fill an unset origin, and a lower
-  one is dropped. Workload and run are updated in one transaction. The
-  orchestrator publishes only the committed projection.
+  writer never calls `waitForDeliveryCapacity` for them. It admits one only
+  while the stream's and journal's unacknowledged bytes plus the event stay
+  within the inspection budget: half of each logical limit when set,
+  otherwise a fixed 4 MiB (the production journal sets none). Otherwise, or
+  on `ErrStreamFull` or `ErrJournalFull`, it hands the event back to the
+  binding's pending slot and continues. Held slots are re-offered after each
+  successful `Journal.Acknowledge` in the delivery ACK handler and when
+  `applyDeliveryCapacityLocked` reports freed capacity.
+- Task store: add an additive `adapter_revision` column; `revision` stays
+  the public projection revision and advances on every committed change,
+  settlement and origin enrichment included. Inside `beginBackgroundWorkTx`,
+  an observation with a positive adapter revision applies only when it
+  exceeds `adapter_revision`; an equal one may only fill an unset origin; a
+  lower one is dropped. A nonterminal observation never replaces a terminal
+  row; a real outcome may replace `ended`; nothing replaces a real outcome.
+  Workload and run update together, and only the committed projection is
+  published.
 - Snapshot reconcile: wire the pull path (agentctl route, client method,
-  lifecycle `GetBackgroundWorkSnapshot`). The orchestrator applies snapshot
-  entries through the conditional write when a durable stream attaches to a
-  retained process, after a reset commits, with bounded backoff after a
-  task-store refusal, and when a submission settles while a row of that
-  execution has an unresolved origin. No in-memory retry set.
-- Settlement serialization: OMP observation writes, snapshot entries
-  included, and process-end settlement hold the per-session lock that
-  `settleBackgroundWorkLocked` runs under. After settlement ended an
-  execution, a later write for it records `ended` with an unknown outcome,
-  never `running` or `unknown`.
+  lifecycle `GetBackgroundWorkSnapshot`). One single-flight worker per live
+  execution pulls and applies entries through the conditional write when a
+  durable stream attaches to a retained process, after a reset commits,
+  after a task-store refusal, and when a submission settles while a row of
+  that execution has an unresolved origin. Pull failures and refused writes
+  both retry with exponential backoff capped at 30 s until a pass commits or
+  the execution ends. No in-memory retry set.
+- Settlement serialization: settlement and OMP observation writes, snapshot
+  entries included, serialize on `beginBackgroundWorkTx`, a leaf lock never
+  held across lifecycle or event-bus calls; publication follows commit. No
+  projection takes the orchestrator's session lifecycle lock. Inside the
+  transaction a write re-reads the executor-running record that
+  `backgroundWorkProcessGone` uses; when it no longer shows the execution as
+  live, a nonterminal entry is stored as `ended`.
 - Serialize validation, state, and revision under one tracker mutex: frames,
   prompt open and close, token-checked grace expiry, and scope changes.
 - Card routing: read raw `details.async` before the normalizer mutates call
@@ -138,9 +160,8 @@ liveness as the design specifies.
     replacement session, following Cursor's pattern in
     `opencode_plugin_claims.go`. Retired bindings re-emit their terminal
     observation, and all others are emitted as `unknown`. These projections
-    carry a `ResetRetirement` flag. `isContextResetRetiredWorkProjection`
-    admits flagged projections in any state and of any kind. Unflagged
-    old-session events stay rejected.
+    carry a `ScopeRetirement` flag. Unflagged old-session events stay
+    rejected.
   - Exclude OMP bindings from the generic prompt-end sweep and from the
     OpenCode settle.
   - A backend-only restart with retained processes leaves rows and tracker
@@ -154,16 +175,25 @@ stamping, and any new card-mutation path.
 
 ## Acceptance
 
-1. Replaying the fixtures, with each emission drained before the next frame,
-   yields exactly one running and one terminal observation per job, with the
-   mapped state, snapshot output, and strictly increasing revisions. With the
-   drainer blocked while `running` and terminal coalesce, one final row
-   persists with the original launch association. After the card is terminal,
-   no frame for its job is forwarded as a tool update. A real terminal job
-   frame, arriving while a later prompt's clarification watchdog is armed,
-   settles the workload, emits no tool update, and leaves the watchdog armed.
+1. Fixture replay, with each emission drained before the next frame:
+   `bash-complete`, `bash-failed`, `job-cancelled`, `eval-auto-background`,
+   `task-batch`, and `cancel-then-prompt` each yield exactly one `running`
+   and one real terminal observation per job, with the mapped state,
+   snapshot output, and strictly increasing revisions. `cancel-wait` yields
+   `running`, then a grace-driven `unknown`, and no terminal, because its job
+   ends with no prompt open. `task-mixed` follows its recorded order. With
+   the drainer blocked while `running` and terminal coalesce, one final row
+   persists with the original launch association. After the card is
+   terminal, no frame for its job is forwarded as a tool update. A real
+   terminal job frame, arriving while a later prompt's clarification
+   watchdog is armed, settles the workload, emits no tool update, and leaves
+   the watchdog armed.
 2. Fencing holds:
-   - A terminal-first frame creates nothing.
+   - A terminal-first frame without an unambiguous live invocation creates
+     nothing. `bash-complete` frames reordered so the terminal precedes the
+     launch result, as a gated `tool_result` hook allows, yield one settled
+     row once the launch arrives. A held terminal whose invocation's launch
+     result has no matching `running` creates no row.
    - Late `running` and terminal frames after retirement change nothing.
    - Within one scope, a task launch that reuses a retired bash `jobId` gets
      its own row.
@@ -228,23 +258,37 @@ stamping, and any new card-mutation path.
    - Acknowledged but uncommitted: the backend dies after stream projection
      and before the workload commits, once on the reset-buffer path and once
      on a task-store refusal. After restart, the attach reconcile against the
-     retained process restores the latest row.
+     retained process restores the latest row. With the first attach pull
+     failing and no later event, the reconcile worker's retry still converges.
    - A terminal-only task-store refusal, then storage recovery: the backoff
      reconcile commits the terminal row, and a fresh viewer read shows it
      without a reset or a second provider terminal.
    - Refused `running@1`, then verified process death and settlement, then
      the delayed reconcile write: the row is `ended`, never `running`.
+   - Revisions: `running@1`, then store-side settlement to `ended`, then a
+     delayed real `completed@2` stores `completed`. A later `unknown` never
+     replaces it. An origin fill advances the public revision, and a slower
+     HTTP read without the origin does not replace the enriched row in the
+     browser.
+   - The real orchestrator reset path with `MemoryEventBus` and a buffered
+     retirement completes without deadlock, and the retirement commits.
+   - Context-reset fallback restart within one `AgentExecution`: the
+     predecessor incarnation's running rows become `ended`, the successor's
+     first row stays `running`, and a delayed predecessor snapshot changes
+     nothing.
    - A disconnect after the reset reply and before the retirement observation
      is delivered: after reconnect, journal replay settles the old row with no
      further provider frame.
    - Reset A to B with A's retirement held, then B to C: the retirement
      released during the second reset's drains, and separately after it,
      ends A's rows. An unflagged A frame and a flagged `running` are rejected.
-   - The real journal held at its logical capacity boundary with the backend
-     detached, plus pending inspection updates and a reset that reprojects
-     every historical binding: foreground text and completion still journal,
-     inspection updates are held rather than awaited, and reconnect delivers
-     the held updates.
+   - Inspection budget, once with the production journal configuration (no
+     logical limit) and once with a finite limit held at its boundary, with
+     the backend detached, pending inspection updates, and a reset that
+     reprojects every historical binding: foreground text and completion
+     still journal, and inspection updates are held rather than awaited.
+     With ACK as the only action after a hold, the held terminal is
+     delivered.
    - A terminal observation for a job launched in prompt A, delivered while
      cancellation of prompt B is in progress, settles the row.
    - On the real different-ID reset path, OMP rows become `unknown`, including

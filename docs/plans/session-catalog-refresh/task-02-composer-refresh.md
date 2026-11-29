@@ -1306,6 +1306,37 @@ Review round 24 raised one blocker and one suggestion; both are fixed.
   changed web file; `list-docs.py validate`, `lint-spec-files.py --all` and
   `git diff --check`.
 
+### Review round 26 fixes (2026-11-29)
+
+Review round 26 raised one suggestion; it is fixed.
+
+- **The refresh marker no longer joins descriptions with an ASCII `. `.**
+  Host-only models, catalog nodes and groups, and modes joined the provider
+  description and `task:sessionCatalogChoiceRequiresRefresh` with `". "`, so
+  sentence descriptions rendered `..` and CJK rows mixed ASCII punctuation into
+  the visible and `aria-describedby` text. `withRefreshRequirement` in
+  `model-selector-catalog-refresh.ts` now renders one interpolated key,
+  `task:sessionCatalogChoiceDescriptionRequiresRefresh`, whose per-locale
+  template owns the punctuation (full-width parentheses in CJK), and falls back
+  to the bare phrase without a description. Every description consumer
+  (model rows, config values, catalog groups and compositions, desktop and
+  mobile modes) shares it. A separate row badge was not used: catalog nodes
+  are the shared wire type and have no refresh flag.
+- **RED/GREEN.** New cases in `model-selector-catalog-presentation.test.ts` and
+  `mode-selector-catalog-refresh.test.ts` use descriptions ending in `.`; RED
+  received `Fast frontier model.. Requires session refresh` and
+  `Reviews the diff.. Requires session refresh`. GREEN asserts the template
+  output, no `..`, no `. R`, the bare phrase without a description, and no
+  marker on provider-advertised rows.
+- **Checks.** Vitest on the catalog presentation, mode, model-selector catalog
+  refresh and modes-routing suites plus `model-config-selector` (8 files,
+  101 tests); `tsrs --noEmit --fast`; `oxlint --deny-warnings` (main and
+  i18n); `prettier --check`; `i18n:check` and `i18n:parity` (pseudo generator
+  drift in `agents.json` and `diff.json` reverted). Fresh managed host build:
+  desktop `session-catalog-refresh.spec.ts` 13 passed, mobile
+  `mobile-session-catalog-refresh.spec.ts` 11 passed; output under
+  `~/.cache/tmp/e2e-5237-r26`. `list-docs.py validate` and `git diff --check`.
+
 ### Historical generic-candidate evidence
 
 In progress. Root formatting/typecheck, earlier scoped backend/PostgreSQL/race

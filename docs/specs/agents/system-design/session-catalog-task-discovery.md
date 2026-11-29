@@ -233,9 +233,10 @@ Each `@openai/codex` version stays notice-only until it has its own evidence
 under this contract. The managed runtime pin updater changes every package in
 one grouped PR and runs
 `TestSessionCatalogTaskDiscoveryQualifiesReviewedDefaultCodex` before it writes
-the delivery record. An unqualified Codex default therefore blocks every
-grouped runtime pin refresh, not only the Codex pin, until the version is
-requalified on `main`.
+the delivery record. The updater pins npm `latest` at run time, so an
+unqualified Codex default blocks every grouped runtime pin refresh, not only
+the Codex pin. Requalify the version named in the failing updater run:
+`reviewed default @openai/codex@<version> is not a qualified catalog capability`.
 
 Required evidence for the exact version:
 
@@ -273,7 +274,10 @@ Update these files in one change:
 
 Then run the updater's qualification command from `apps/backend`:
 `go test -trimpath -tags fts5 ./internal/agentctl/server/process -run '^TestSessionCatalogTaskDiscovery(QualifiesReviewedDefaultCodex|CapabilityTable)$'`.
-The next scheduled or manually dispatched updater run then passes the gate.
+The next scheduled or manually dispatched updater run passes the gate only if
+`@openai/codex` `latest` still resolves to the requalified version. If `latest`
+has moved, that run names the newer version, and it needs its own
+requalification.
 
 ## Verification
 

@@ -87,7 +87,7 @@ Kandev offers **Codex app server** as a separate native Codex profile. It uses t
 
 Enable **Codex app server** in **Settings > System > Feature Toggles**, then restart Kandev. The toggle is off by default and requires a restart. The native profile is hidden from new-session selectors while the toggle is off. Keep it enabled while native sessions need to resume.
 
-Kandev currently uses `@openai/codex` version `0.166.0` as its managed default. Sign in to Codex as the operating-system user that runs Kandev, or provide `OPENAI_API_KEY` to the executor. The profile uses the same workspace and MCP configuration as other structured sessions.
+Kandev runs a pinned `@openai/codex` version as its managed default, and Kandev releases update that pin. Sign in to Codex as the operating-system user that runs Kandev, or provide `OPENAI_API_KEY` to the executor. The profile uses the same workspace and MCP configuration as other structured sessions.
 
 Native sessions show response and turn token usage in the chat footer. A provider thread usage estimate may appear when Codex reports one. It is an estimate, not a promise of the billed charge. Kandev keeps provider estimates separate from calculated cost.
 
@@ -616,8 +616,8 @@ profile editor can show a third list. Kandev checks at most two sessions at a
 time and stops checking after 60 seconds.
 
 Candidates appear only for providers whose fresh catalog reader is supported.
-Currently, this is native Codex app-server versions 0.169.0 and 0.171.0 (the
-default managed version) without a wrapper or custom CLI flags, and it reports
+Currently, this is native Codex app-server versions 0.169.0 and 0.171.0
+without a wrapper or custom CLI flags, and it reports
 models only. Each version is qualified individually, so a newer Codex version
 receives a notice until it is checked. Other providers, custom commands,
 wrappers, and older sessions that predate the reader receive a notice and keep

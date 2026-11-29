@@ -970,3 +970,17 @@ Review round 30 raised one suggestion; it is fixed.
   removing the command from `VALIDATION_COMMANDS`.
 - **GREEN.** The contract test (15 tests), the record test (9), the updater
   test (9) and the qualification `go test` command passed.
+
+### Review round 34 fixes (2026-11-29)
+
+- **Moving `latest`.** The updater pins npm `latest` at run time, so a
+  requalified version clears the gate only while `latest` still names it.
+  The requalification procedure now says to requalify the version named in
+  the failing run, and that a newer `latest` needs its own requalification.
+- **One public default statement.** `agents-and-profiles.md` named `0.166.0`
+  as the managed default in one place and `0.171.0` in another. The Codex
+  app-server section now gives no version: Kandev runs a pinned version and
+  its releases update the pin. The catalog section lists only the qualified
+  versions, which the requalification procedure maintains.
+- **Checks.** `list-docs.py validate`, `lint-spec-files.py --all` and
+  `git diff --check` passed.

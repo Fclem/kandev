@@ -157,7 +157,10 @@ type Adapter struct {
 	// backgroundWorkEnabled is the effective shared background-work feature
 	// value resolved by the backend for this launch.
 	backgroundWorkEnabled bool
-	claudeShellOutput     *claudeShellOutputFollower
+	// omp tracks OMP async jobs as inspection-only workloads. Nil unless the
+	// agent is omp-acp with shared background work enabled.
+	omp               *ompAdapterState
+	claudeShellOutput *claudeShellOutputFollower
 
 	// Normalizer for converting tool data to NormalizedPayload
 	normalizer *Normalizer
@@ -636,6 +639,7 @@ func NewAdapter(cfg *shared.Config, log *logger.Logger) *Adapter {
 		lifetimeCancel:                    cancel,
 		closedCh:                          make(chan struct{}),
 	}
+	a.omp = newOMPAdapterState(cfg.AgentID, cfg.AgentBackgroundWorkEnabled)
 	a.claudeShellOutput = newClaudeShellOutputFollower(ctx, a.sendUpdate)
 	a.shellSnapshotTimer = time.NewTimer(shellSnapshotInterval)
 	a.shellSnapshotTimer.Stop()

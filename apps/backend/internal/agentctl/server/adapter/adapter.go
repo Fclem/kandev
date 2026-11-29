@@ -516,3 +516,11 @@ type SteerablePrompter interface {
 		promptGeneration uint64,
 	) error
 }
+
+// Inspection-only workload contracts live in the shared transport package so
+// adapters can implement them without importing this package.
+type (
+	InspectionHost       = shared.InspectionHost
+	InspectionSource     = shared.InspectionSource
+	NativeRestoreClaimer = shared.NativeRestoreClaimer
+)

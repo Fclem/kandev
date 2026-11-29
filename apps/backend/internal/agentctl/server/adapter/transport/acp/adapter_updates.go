@@ -38,6 +38,9 @@ type notifWork struct {
 	sync             chan struct{}
 	afterBarrier     func()
 	promptGeneration uint64
+	// ompMode and attachEpoch are stamped at ingress for the OMP tracker.
+	ompMode     ompIngressMode
+	attachEpoch uint64
 }
 
 // enqueueACPUpdate is the SDK-facing notification handler. It pushes the
@@ -53,10 +56,11 @@ type notifWork struct {
 // means we're in a catastrophic stall and slowing the SDK is preferable to
 // silently losing notifications.
 func (a *Adapter) enqueueACPUpdate(n acp.SessionNotification) {
+	mode, epoch := a.omp.stamp()
 	select {
 	case <-a.lifetimeCtx.Done():
 		return
-	case a.notifQueue <- notifWork{notif: n, promptGeneration: a.currentPromptGeneration()}:
+	case a.notifQueue <- notifWork{notif: n, promptGeneration: a.currentPromptGeneration(), ompMode: mode, attachEpoch: epoch}:
 	}
 }
 
@@ -172,6 +176,9 @@ func (a *Adapter) runUpdateWorker() {
 			}
 			if item.native != nil {
 				a.handleCopilotNativeWork(*item.native)
+				continue
+			}
+			if a.observeOMPFrame(item.notif, item) {
 				continue
 			}
 			a.handleACPUpdate(item.notif, item.promptGeneration)

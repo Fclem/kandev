@@ -269,6 +269,7 @@ func (a *Adapter) installNativeBindingBarrier(
 	var startupWarnings []AgentEvent
 	bind := func() {
 		a.mu.Lock()
+		previousSessionID := a.sessionID
 		if a.sessionID != sessionID {
 			a.clearVerifiedClaudeShellBindingsLocked()
 		}
@@ -288,6 +289,7 @@ func (a *Adapter) installNativeBindingBarrier(
 			a.loadingSessionID = ""
 		}
 		a.mu.Unlock()
+		a.ompBindScope(previousSessionID, sessionID)
 		for _, event := range startupWarnings {
 			a.sendUpdate(event)
 		}

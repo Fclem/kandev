@@ -206,6 +206,7 @@ func (a *Adapter) sendPrompt(
 	var err error
 	monitorReaderPrompt := a.beginClaudeMonitorPrompt(sessionID)
 	defer a.endClaudeMonitorPrompt(sessionID, monitorReaderPrompt)
+	a.ompPromptOpened()
 	go func() {
 		defer close(turn.rpcDone)
 		resp, err = conn.Prompt(traceCtx, acp.PromptRequest{
@@ -215,11 +216,16 @@ func (a *Adapter) sendPrompt(
 	}()
 
 	if waitErr := a.waitForPromptRPCAfterUserCancel(turn, sessionID); waitErr != nil {
+		a.ompPromptClosed(false, errors.Is(waitErr, errPromptAbandonedAfterCancel))
 		promptSpan.RecordError(waitErr)
 		promptSpan.End()
 		a.clearPromptTraceCtx(turn)
 		return waitErr
 	}
+	// A locally abandoned request leaves the remote prompt possibly open, so it
+	// closes the launch window exactly as an unacknowledged cancel does.
+	responseObserved := promptResponseObserved(nil, err)
+	a.ompPromptClosed(responseObserved, !responseObserved)
 
 	ownsCompletion := a.claimPromptTurnCompletion(turn)
 	// Clear prompt context and end span regardless of outcome. A transferred

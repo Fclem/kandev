@@ -212,6 +212,9 @@ invocation, not to one job ID:
   in the same scope returns it to `running` at a new revision. It does not
   reopen the card. OMP emits such frames on fresh job output
   (`tools/bash.ts`), for example during a later prompt after cancel and grace.
+  After a stream detach, the first `running` frame of a binding in the new
+  attach epoch is emitted as a refresh even when the binding is still
+  locally `running` ([freshness boundary](background-work-omp-settlement.md)).
 - **Settle:** a terminal state emits one terminal observation:
   - `completed`, `failed`, or `interrupted` (for `cancelled`).
   - `FinishedAt` set to the observation time.

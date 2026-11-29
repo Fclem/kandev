@@ -258,6 +258,11 @@ reset buffer:
   not an owner: it derives from session incarnation and harness generation
   (`executor_delivery_identity.go`), and an ordinary resume or Docker
   replacement keeps it (`executor_docker.go`, `process/manager.go`).
+- An additive `fresh_epoch` column holds the freshness boundary set when a
+  row goes `unknown` on backend start or transport loss. Each inspection
+  observation carries the attach epoch at which the OMP frame arrived.
+  Stale nonterminal observations advance `adapter_revision` only
+  ([freshness boundary](background-work-omp-settlement.md)).
 - `sessionHasCancellableWork` (`task_operations.go`) ignores
   `inspection_only` rows. An idle explicit cancel therefore behaves exactly
   as it would without the row: no reconciliation, queue pause, or

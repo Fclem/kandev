@@ -152,10 +152,17 @@ liveness as the design specifies.
     chooses disposal. A stop that keeps the instance runs an owner-scoped
     flush of the reaped incarnation while the client is attached. Paths
     that delete a previous instance before a replacement (Docker reconnect,
-    the broker-backed branch, standalone reconnect) do not drain it: after
-    the delete succeeds, the backend records verified death for the
-    producer ID it captured, which fences and settles that producer's rows
-    as `ended`. `DeleteSession` takes an exclusive deletion token that every
+    the broker-backed branch, standalone reconnect) do not drain it. The
+    authenticated inventory gains the producer ID and a `guarded_dispose`
+    capability. On a supporting peer, replacement uses the guarded dispose
+    endpoint and records verified death only from a disposal result naming
+    the expected producer, or from inventory showing that producer absent.
+    A guarded 404, mismatch, or transport failure never falls back to the
+    legacy DELETE. Only a positively identified older peer gets the legacy
+    DELETE, and no death is recorded from it. A `closing` stop result is
+    completed by one bounded lifecycle waiter per exact owner, and agentctl
+    owns the attempt independent of the request context. `DeleteSession`
+    takes an exclusive deletion token that every
     other stop entry point honors, releases its cancel-in-flight mutex while
     the drain waits, and deletes only with the token-bound disposal result.
   - Reap covers every scope of the process incarnation: nonterminal
@@ -200,9 +207,11 @@ liveness as the design specifies.
   is sent without output, with `OutputTruncated` set, and then with a
   UTF-8-safe title cut that ends in a visible truncation marker.
 - Task store: add additive `adapter_revision`, `origin_submission_id`,
-  `inspection_only`, and `owner_producer_id` (agentctl's UUID
-  process-manager ID, carried on every journaled inspection observation)
-  columns with idempotent SQLite and PostgreSQL migrations; `revision` stays
+  `inspection_only`, `owner_producer_id` (agentctl's UUID process-manager
+  ID, carried on every journaled inspection observation), and `fresh_epoch`
+  columns with idempotent SQLite and PostgreSQL migrations;
+  inspection observations carry the attach epoch of their OMP frame, and a
+  stale nonterminal advances only `adapter_revision`; `revision` stays
   the public projection revision and advances on every committed change,
   settlement and origin enrichment included. Inside `beginBackgroundWorkTx`,
   an observation with a positive adapter revision applies only when it
@@ -505,8 +514,11 @@ stamping, and any new card-mutation path.
      ordinary and a forced Docker stop: lifecycle does not record
      `AgentStopFailed`, the container is not torn down or sent SIGKILL, the
      owner's `draining` fence and execution record stay, and a retried stop
-     joins the same attempt. Past the 60 s hard limit, the destructive
-     fallback runs.
+     joins the same attempt. With no second stop request, the bounded
+     waiter completes the stop when the transaction returns, and past the
+     60 s hard limit the destructive fallback runs. Through direct deletion
+     on a shared helper, the same timeout marks the instance `abandoned`,
+     drops it from inventory, and the waiter removes the owner.
    - Task ID collision: with a live bash `bg_1`, a task named `bg_1` whose
      adopted speculative child already reported progress yields
      `running/bg_1`, then `running/bg_1-2`, then a terminal for `bg_1-2`.
@@ -556,9 +568,11 @@ stamping, and any new card-mutation path.
      real outcome persists. A never-started instance is deleted the same
      way; it owns no projection. With the instance ID reused by B before the
      request, the server refuses and B is not stopped. With a lost response,
-     death is recorded only from verified absence. Against an older peer
-     without the guarded endpoint, replacement uses today's legacy DELETE
-     and records no death from its response.
+     death is recorded only from verified absence. A guarded 404, and
+     separately a mismatch, with B present sends no legacy request and
+     records no death. Against a positively identified older peer,
+     replacement uses today's legacy DELETE and records no death from its
+     response.
    - Reap barrier: A's terminal is refused by capacity through a reset A to
      B, with A's retirement still parked. At reap, the terminal still
      emerges with its real outcome, and the slot is released only after
@@ -705,6 +719,13 @@ stamping, and any new card-mutation path.
      retained helper and no fresh evidence from the same producer makes the
      rows `unknown`, not `ended`; a later observation from that producer
      returns a row to `running` or settles it.
+   - Freshness, through a backend restart and separately a same-producer
+     reconnect: a committed `running@1` goes `unknown`, and a never-applied
+     pre-disconnect `running@2` replayed by the sweeper advances
+     `adapter_revision` but leaves the row `unknown`. A pre-disconnect
+     terminal still settles. A tracker still locally `running` emits a
+     refresh on its first `running` frame after reattach, which returns the
+     row to `running`.
    - A workload-only observation through the real stream dispatcher, with an
      armed clarification watchdog, updates the row and leaves the fallback
      armed.

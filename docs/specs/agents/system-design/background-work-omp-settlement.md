@@ -136,9 +136,27 @@ tracker design).
     not take its failure path, so there is no container teardown and no
     forced SIGKILL (`executor_docker.go`). A retried or forced stop joins
     the same attempt instead of starting a destructive fallback.
+  - **Attempt owner:** callers such as `scheduleStop` stop once and only log
+    an error (`executor_interaction.go`), and the control DELETE runs under
+    a detached 15 s request context (`control_server.go`). So neither a
+    caller retry nor the request may own completion:
+    - Inside agentctl, the instance manager owns the attempt, independent
+      of any request context. A `closing` instance stays in inventory with
+      that state until the I/O returns. It is then removed as usual.
+    - In the backend, lifecycle starts one bounded waiter per exact owner
+      when it receives `closing`. The waiter polls that instance's
+      inventory state. When the attempt completes, it closes the client,
+      clears `draining`, removes the owner, and calls `StopInstance`, as
+      the stop would have.
   - **Hard limit:** if the in-flight I/O has not returned 60 s after the
-    drain began, the attempt gives up. The executor's existing destructive
-    fallback then runs, and the abrupt-teardown loss limit applies.
+    drain began, the waiter gives up:
+    - Where the executor can dispose of the container, its existing
+      destructive fallback runs.
+    - Where it cannot, as with direct deletion on a shared helper, agentctl
+      marks the instance `abandoned`. It drops the instance from inventory
+      and keeps the journal handle until the agentctl process exits. The
+      waiter then removes the owner as on completion.
+    - Either way the abrupt-teardown loss limit applies.
   - **Cutoff:** the drain first freezes every tracker of the instance, so no
     observation is produced after it. The flush target is the journal
     high-water after the frozen trackers' held slots and final projections
@@ -170,24 +188,32 @@ tracker design).
       owner (`agent_delivery_owner.go`), transcript effects without the
       successor's foreground state, and a detached ACK path. None of those
       exists, and each would be a new delivery contract.
-    - **Guarded endpoint:** replacement deletion uses a new guarded dispose
-      endpoint that older agentctl peers cannot execute. The legacy DELETE
-      reads only the path ID and stops whichever instance it finds
-      (`control_server.go`), and Docker reconnect explicitly permits older
-      peers (`executor_docker_reconnect_owner.go`). So a moved ID could
-      dispose of the wrong instance before the backend saw a mismatched
-      result. The guarded request carries a `no-drain` intent and the
-      expected producer ID, captured from authenticated inventory. The
-      server compares that producer with the instance it holds under its
-      stop claim, and disposes of it only on a match. It returns a disposal
-      result naming the producer. Ordinary direct deletion keeps the legacy
-      endpoint and its drain.
-    - **Older peers:** when the peer does not support the guarded endpoint,
-      replacement keeps today's legacy DELETE unchanged. Its reused-ID
-      hazard predates this package and stays out of scope. No death is
-      recorded from that response.
-    - A 404 or a lost response is not proof. The backend then verifies
-      independently that the producer is absent before recording death.
+    - **Support and identity:** the authenticated inventory (`InstanceInfo`
+      from `control.go`) gains the instance's producer ID and a
+      `guarded_dispose` capability. Every new agentctl reports both, so an
+      older peer is positively identified by a successful inventory
+      response that lacks the capability field. The backend reads the
+      expected producer from that same inventory.
+    - **Guarded endpoint:** replacement deletion on a supporting peer uses
+      a new guarded dispose endpoint. The legacy DELETE reads only the path
+      ID and stops whichever instance it finds (`control_server.go`), and
+      Docker reconnect explicitly permits older peers
+      (`executor_docker_reconnect_owner.go`). So a moved ID could dispose of
+      the wrong instance before the backend saw a mismatched result. The
+      guarded request carries a `no-drain` intent and the expected producer
+      ID. The server compares that producer with the instance it holds
+      under its stop claim, and disposes of it only on a match. It returns
+      a disposal result naming the producer. Ordinary direct deletion keeps
+      the legacy endpoint and its drain.
+    - **No fallback:** a guarded 404, mismatch, or transport failure never
+      falls back to the legacy DELETE. The replacement reports the failure
+      for retry, and records death only from verified absence: a supporting
+      peer's inventory no longer lists that producer.
+    - **Older peers:** on a positively identified older peer, replacement
+      keeps today's legacy DELETE unchanged. Its reused-ID hazard predates
+      this package and stays out of scope. No death is recorded from that
+      response, and an older peer's inventory cannot show absence, so its
+      rows wait for the shared settlement when agentctl ends.
     - **Death and settlement:** death of that producer is recorded only
       from that exact disposal result, or from verified absence. That
       installs the death fence and runs producer-scoped settlement, so the
@@ -271,8 +297,8 @@ tracker design).
       target or the deadline passes.
     - When the stop result is not `closing`, it re-takes the exclusive lock,
       closes the client, clears `draining`, and calls `StopInstance`. On
-      `closing`, it keeps the fence and the client, and a retry joins the
-      same attempt.
+      `closing`, it keeps the fence and the client and hands completion to
+      the bounded waiter above. A retry joins the same attempt.
   - **Direct instance deletion:** today `CloseAdmission`
     (`instance/manager.go`) cancels owned work and the hijacked stream
     websocket through one manager lifetime (`process/manager.go`,
@@ -387,11 +413,26 @@ tracker design).
   become `unknown` until fresh evidence arrives, because a live helper probe
   does not prove the same OMP subprocess and binding survived. Startup
   reconciliation does not settle them while the process is live or a probe
-  fails (`event_handlers_background_work.go`). The sweeper's start pass
-  applies any observation that was acknowledged but not committed. A later
-  `running` or terminal observation from the same producer returns a row to
-  `running` or settles it. When the producer is verified dead, rows settle
-  as `ended`.
+  fails (`event_handlers_background_work.go`). Verified producer death
+  settles rows as `ended`.
+- **Freshness boundary:** freshness is decided at provider observation, not
+  at journal append, because an old slot can be appended or applied later.
+  - agentctl keeps an attach epoch per producer. It increments the epoch
+    whenever the backend delivery stream detaches (`api/agent.go`), and
+    returns the current epoch in the attach handshake. The tracker stamps
+    each observation with the epoch current when the OMP frame arrived.
+  - When the backend marks a row `unknown` on start or transport loss, it
+    sets an additive `fresh_epoch` boundary on the row. The boundary stays
+    unset, meaning every earlier epoch is stale, until the next attach for
+    that producer supplies the epoch.
+  - A nonterminal observation stamped below the boundary, including one
+    the sweeper's start pass replays, advances `adapter_revision` but
+    leaves the row `unknown`. A real outcome settles whatever its epoch.
+    A `running` observation at or above the boundary returns the row to
+    `running` and clears the boundary.
+  - The tracker emits a refresh observation, at a new adapter revision, for
+    the first `running` frame of a binding in a new epoch, even when its
+    local state is still `running`.
 - `Adapter.Close` itself emits nothing, because sends are rejected after
   close; the process manager emits subprocess-end projections as above. A
   browser reconnect changes nothing.

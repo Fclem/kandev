@@ -6,25 +6,25 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"slices"
 	"sort"
 
 	"github.com/google/uuid"
 	"github.com/kandev/kandev/internal/agent/agents"
 	agentctl "github.com/kandev/kandev/internal/agent/runtime/agentctl"
+	settingsmodels "github.com/kandev/kandev/internal/agent/settings/models"
 	"github.com/kandev/kandev/internal/agentruntime"
 	"github.com/kandev/kandev/internal/common/sessioncatalog"
 	v1 "github.com/kandev/kandev/pkg/api/v1"
 )
 
 // catalogSavedSourceInput is the saved launch-input revision of one concrete
-// profile: its resolved definition, flags, wrapper, plugins, provider binding
-// and managed runtime selection. Its digest is an in-memory equality token; it
-// is never persisted, logged or sent to a browser.
+// profile: its resolved definition, flags, wrapper, plugins, environment and
+// provider bindings and managed runtime selection. Its digest is an in-memory
+// equality token; it is never persisted, logged or sent to a browser.
 type catalogSavedSourceInput struct {
 	AgentID                string                `json:"agent_id"`
 	ProfileID              string                `json:"profile_id"`
-	Env                    [][2]string           `json:"env"`
+	Env                    []catalogEnvBinding   `json:"env"`
 	CLIFlags               []string              `json:"cli_flags"`
 	CommandPrefix          []string              `json:"command_prefix"`
 	CopilotPlugins         []string              `json:"copilot_plugins"`
@@ -34,35 +34,50 @@ type catalogSavedSourceInput struct {
 	Runtime                agents.CommandOptions `json:"runtime"`
 }
 
-// catalogSavedSource derives the saved-source token from the same resolvers an
-// ordinary launch uses. A failed resolution yields no token, never a guess.
-func (m *Manager) catalogSavedSource(ctx context.Context, profile *AgentProfileInfo, agent agents.Agent, runtime agentruntime.Runtime) (string, error) {
+// catalogEnvBinding is one saved profile environment entry. A secret entry is
+// identified by its binding, as the provider key is, so the token needs no
+// secret reveal.
+type catalogEnvBinding struct {
+	Key      string `json:"key"`
+	Value    string `json:"value,omitempty"`
+	SecretID string `json:"secret_id,omitempty"`
+}
+
+// catalogEnvBindings mirrors the launch environment's precedence: entries
+// without a key or without a value or secret are skipped, a secret wins over a
+// literal value and a later entry for the same key wins.
+func catalogEnvBindings(envVars []settingsmodels.ProfileEnvVar) []catalogEnvBinding {
+	byKey := make(map[string]catalogEnvBinding, len(envVars))
+	for _, ev := range envVars {
+		switch {
+		case ev.Key == "":
+		case ev.SecretID != "":
+			byKey[ev.Key] = catalogEnvBinding{Key: ev.Key, SecretID: ev.SecretID}
+		case ev.Value != "":
+			byKey[ev.Key] = catalogEnvBinding{Key: ev.Key, Value: ev.Value}
+		}
+	}
+	bindings := make([]catalogEnvBinding, 0, len(byKey))
+	for _, binding := range byKey {
+		bindings = append(bindings, binding)
+	}
+	sort.Slice(bindings, func(i, j int) bool { return bindings[i].Key < bindings[j].Key })
+	return bindings
+}
+
+// catalogSavedSource digests saved launch inputs that were already resolved by
+// resolveProfileLaunchTokens and resolveManagedRuntimeCommandOptions, so a
+// launch and a fresh resolution of the same saved inputs yield the same token.
+func catalogSavedSource(profile *AgentProfileInfo, agent agents.Agent, flags, prefix []string, runtimeOptions agents.CommandOptions) (string, error) {
 	if profile == nil || agent == nil || profile.ProfileID == "" {
 		return "", errors.New("catalog saved source is unavailable")
 	}
-	flags, prefix, err := m.resolveProfileLaunchTokens(profile)
-	if err != nil {
-		return "", err
-	}
-	env, err := m.resolveAgentProfileEnvVars(ctx, profile.EnvVars)
-	if err != nil {
-		return "", err
-	}
-	options, err := m.resolveManagedRuntimeCommandOptions(ctx, runtime, agent)
-	if err != nil {
-		return "", err
-	}
-	input := catalogSavedSourceInput{
-		AgentID: agent.ID(), ProfileID: profile.ProfileID, CLIFlags: flags, CommandPrefix: prefix,
-		CopilotPlugins: slices.Clone(profile.CopilotSelectedPlugins), ProviderKind: profile.ProviderKind,
-		ProviderBaseURL: profile.ProviderBaseURL, ProviderAPIKeySecretID: profile.ProviderAPIKeySecretID,
-		Runtime: options,
-	}
-	for key, value := range env {
-		input.Env = append(input.Env, [2]string{key, value})
-	}
-	sort.Slice(input.Env, func(i, j int) bool { return input.Env[i][0] < input.Env[j][0] })
-	payload, err := json.Marshal(input)
+	payload, err := json.Marshal(catalogSavedSourceInput{
+		AgentID: agent.ID(), ProfileID: profile.ProfileID, Env: catalogEnvBindings(profile.EnvVars),
+		CLIFlags: flags, CommandPrefix: prefix, CopilotPlugins: profile.CopilotSelectedPlugins,
+		ProviderKind: profile.ProviderKind, ProviderBaseURL: profile.ProviderBaseURL,
+		ProviderAPIKeySecretID: profile.ProviderAPIKeySecretID, Runtime: runtimeOptions,
+	})
 	if err != nil {
 		return "", err
 	}
@@ -71,19 +86,22 @@ func (m *Manager) catalogSavedSource(ctx context.Context, profile *AgentProfileI
 }
 
 // launchCatalogSavedSource records the token only for host processes, the
-// only executions that can enter fresh task-context acquisition.
-func (m *Manager) launchCatalogSavedSource(ctx context.Context, profile *AgentProfileInfo, agent agents.Agent, runtime agentruntime.Runtime) string {
+// only executions that can enter fresh task-context acquisition. The flags
+// are the profile's own tokens, before any per-request route override.
+func launchCatalogSavedSource(profile *AgentProfileInfo, agent agents.Agent, runtime agentruntime.Runtime, flags, prefix []string, runtimeOptions agents.CommandOptions) string {
 	if runtime != agentruntime.RuntimeStandalone {
 		return ""
 	}
-	source, err := m.catalogSavedSource(ctx, profile, agent, runtime)
+	source, err := catalogSavedSource(profile, agent, flags, prefix, runtimeOptions)
 	if err != nil {
 		return ""
 	}
 	return source
 }
 
-// CurrentCatalogSavedSource resolves the profile's current saved-source token.
+// CurrentCatalogSavedSource resolves the profile's current saved-source token
+// afresh with the resolvers an ordinary standalone launch uses. A failed
+// resolution yields no token, never a guess.
 func (m *Manager) CurrentCatalogSavedSource(ctx context.Context, profileID string) (string, error) {
 	if m.profileResolver == nil {
 		return "", errors.New("catalog saved source is unavailable")
@@ -99,7 +117,15 @@ func (m *Manager) CurrentCatalogSavedSource(ctx context.Context, profileID strin
 	if err != nil {
 		return "", err
 	}
-	return m.catalogSavedSource(ctx, profile, agent, agentruntime.RuntimeStandalone)
+	flags, prefix, err := m.resolveProfileLaunchTokens(profile, agent.ID())
+	if err != nil {
+		return "", err
+	}
+	options, err := m.resolveManagedRuntimeCommandOptions(ctx, agentruntime.RuntimeStandalone, agent)
+	if err != nil {
+		return "", err
+	}
+	return catalogSavedSource(profile, agent, flags, prefix, options)
 }
 
 // CatalogRefreshExecution reads the actual initialized execution after task

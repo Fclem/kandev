@@ -3,9 +3,16 @@ package lifecycle
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"strings"
 	"testing"
 
+	"github.com/kandev/kandev/internal/agent/agents"
 	settingsmodels "github.com/kandev/kandev/internal/agent/settings/models"
+	"github.com/kandev/kandev/internal/agentruntime"
 	"github.com/kandev/kandev/internal/common/sessioncatalog"
 	v1 "github.com/kandev/kandev/pkg/api/v1"
 	"github.com/stretchr/testify/require"
@@ -115,4 +122,76 @@ func TestSessionCatalogTaskDiscoveryRequiresCurrentRuntimeEvidence(t *testing.T)
 
 	_, err = manager.DiscoverTaskCatalogCandidates(ctx, execution.SessionID, evidence.Owner)
 	require.True(t, errors.Is(err, sessioncatalog.ErrTaskProbeUnavailable), "absent handshake epoch evidence is unavailable, not a guessed owner: %v", err)
+}
+
+// @covers AC-AGENTS-SESSION-CATALOG-001.7
+func TestSessionCatalogLaunchTokenReusesResolvedLaunchInputs(t *testing.T) {
+	ctx := context.Background()
+	versionRuns := writeCountingNativeOpenCodeFixture(t, "1.18.32")
+	profile := &AgentProfileInfo{
+		ProfileID: "profile-opencode-catalog", AgentName: agents.OpenCodeACPAgentID,
+		CLIFlags:               []settingsmodels.CLIFlag{{Flag: "--catalog before", Enabled: true}},
+		CommandPrefix:          `"/before wrapper" --`,
+		EnvVars:                []settingsmodels.ProfileEnvVar{{Key: "ACCOUNT_SCOPE", Value: "before"}},
+		ProviderAPIKeySecretID: "provider-secret",
+	}
+	resolver := &countingProfileResolver{info: profile}
+	manager, _ := newEnvironmentExecutionTestManagerWithProfileResolver(t, nil, resolver)
+	manager.SetManagedRuntimeSelectionStore(nativeOpenCodeAdmissionManager("1.18.32").managedRuntimeSelections)
+	agent, err := manager.resolveLaunchableAgent(profile.AgentName)
+	require.NoError(t, err)
+	launchToken := func(profile *AgentProfileInfo) string {
+		t.Helper()
+		before := versionRuns()
+		commands, err := manager.buildAgentCommandWithContext(ctx, &LaunchRequest{}, profile, agent,
+			agentruntime.RuntimeStandalone, true)
+		require.NoError(t, err)
+		require.Equal(t, 1, versionRuns()-before, "one standalone command build runs the native version probe once")
+		require.NotEmpty(t, commands.catalogSavedSource)
+		current, err := manager.CurrentCatalogSavedSource(ctx, profile.ProfileID)
+		require.NoError(t, err)
+		require.Equal(t, commands.catalogSavedSource, current,
+			"the launch token and the fresh saved-source token agree for the same saved inputs")
+		return current
+	}
+	literal := launchToken(profile)
+
+	bound := *profile
+	bound.EnvVars = append(slices.Clone(profile.EnvVars),
+		settingsmodels.ProfileEnvVar{Key: "ACCOUNT_TOKEN", SecretID: "account-secret"})
+	resolver.info = &bound
+	secret := launchToken(&bound)
+	require.NotEqual(t, literal, secret)
+
+	rebound := bound
+	rebound.EnvVars = []settingsmodels.ProfileEnvVar{
+		{Key: "ACCOUNT_SCOPE", Value: "before"},
+		{Key: "ACCOUNT_TOKEN", SecretID: "rebound-secret"},
+	}
+	resolver.info = &rebound
+	after, err := manager.CurrentCatalogSavedSource(ctx, profile.ProfileID)
+	require.NoError(t, err)
+	require.NotEqual(t, secret, after, "rebinding an environment secret changes the saved source")
+}
+
+// writeCountingNativeOpenCodeFixture puts an opencode executable on PATH that
+// answers the version probe and records each run.
+func writeCountingNativeOpenCodeFixture(t *testing.T, version string) func() int {
+	t.Helper()
+	dir := t.TempDir()
+	runs := filepath.Join(dir, "runs")
+	name, body := "opencode", "#!/bin/sh\nprintf 'run\\n' >> '"+runs+"'\nprintf 'opencode "+version+"\\n'\n"
+	if runtime.GOOS == "windows" {
+		name, body = "opencode.cmd", "@echo run>>\""+runs+"\"\r\n@echo opencode "+version+"\r\n"
+	}
+	require.NoError(t, os.WriteFile(filepath.Join(dir, name), []byte(body), 0o755))
+	t.Setenv("PATH", dir)
+	return func() int {
+		data, err := os.ReadFile(runs)
+		if errors.Is(err, os.ErrNotExist) {
+			return 0
+		}
+		require.NoError(t, err)
+		return strings.Count(string(data), "run")
+	}
 }

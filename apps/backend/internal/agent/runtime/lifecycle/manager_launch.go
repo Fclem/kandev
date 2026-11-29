@@ -778,6 +778,7 @@ func (m *Manager) buildAgentCommandWithRuntimeOptions(
 	if err != nil {
 		return agentCommands{}, err
 	}
+	catalogSource := launchCatalogSavedSource(profileInfo, agentConfig, runtime, cliFlagTokens, commandPrefixTokens, managedRuntimeOptions)
 	if agentConfig.ID() == agents.CopilotACPAgentID && profileInfo != nil && len(profileInfo.CopilotSelectedPlugins) > 0 {
 		// Native-binary preference is not version-qualified. Typed plugin
 		// selections must use the selected managed package so inventory and
@@ -830,7 +831,7 @@ func (m *Manager) buildAgentCommandWithRuntimeOptions(
 		Family: cmdOpts.ManagedRuntimeFamily, Source: cmdOpts.ManagedRuntimeSource, Version: cmdOpts.ManagedRuntimeVersion,
 	}
 	commands.wrapper = launchwrapper.Profile(commandPrefixTokens)
-	commands.catalogSavedSource = m.launchCatalogSavedSource(ctx, profileInfo, agentConfig, runtime)
+	commands.catalogSavedSource = catalogSource
 	return commands, nil
 }
 

@@ -87,7 +87,8 @@ New UI components, new translations, and the steering UX.
 ## Acceptance
 
 1. Desktop and phone specs pass. They prove immediate delivery while the job
-   is still running, not eventual delivery.
+   is still running, not eventual delivery. A bash job whose command is
+   longer than 1 KiB shows the full command in the details view on both.
 2. Public docs describe the behavior and its limits accurately.
 3. A labelled real-`omp` smoke result is recorded with its exact version.
 

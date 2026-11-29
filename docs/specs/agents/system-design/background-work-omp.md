@@ -84,7 +84,7 @@ The orchestrator records their `WorkloadRunObservation` through
 without accounting or admission effects (AC-012.7).
 
 These events are workload-only inspection observations (`InspectionOnly`).
-Their transport, task-store projection, snapshot repair, liveness, and
+Their transport, durable hand-off, task-store projection, liveness, and
 settlement are designed in
 [OMP background work projection and settlement](background-work-omp-projection.md).
 
@@ -213,7 +213,7 @@ transcript content (AC-012.2).
 
 Titles come from structured launch input:
 
-- `bash`: the command.
+- `bash`: the full command (see the projection design for transport size).
 - `eval`: the cell title, or else the language and the first code line.
 - `task`: the agent name when all items share one, plus the item count;
   otherwise "N subagents".
@@ -347,13 +347,10 @@ Workload identity:
     equals `LaunchCounterEpoch`. A rebuilt object can reuse generation
     numbers, so a generation from an earlier epoch is never resolved. The
     recorder keeps a stored origin.
-  - When neither reference resolves yet, the origin stays unset and the
-    orchestrator registers the row's `LaunchSubmissionID`, then re-checks the
-    submission record once, so a settlement that landed first is not missed.
-    When the submission settles later, the projection worker's snapshot
-    pass fills the origin through an equal-adapter-revision write, which
-    advances the public revision, with no new OMP frame.
-    The attach pass rebuilds that memory after a backend restart. A
+  - When neither reference resolves yet, the origin stays unset and the row
+    stores the `LaunchSubmissionID`. When that submission settles, the
+    projection design's origin fill sets the origin and advances the public
+    revision, with no new OMP frame. A
     reference that never resolves leaves the origin unset. There is no
     fallback to a card found by raw call ID, because that lookup can return
     an older invocation's card.

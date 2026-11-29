@@ -97,6 +97,15 @@ tracker design).
     the reap pending. At `Stop`, or at a spontaneous exit, the process
     manager freezes the old tracker: it accepts no more frames and keeps its
     evidence, including observations still held in pending slots.
+  - **Ingress cutoff:** ACP notifications are queued by
+    `enqueueACPUpdate`, and a separate worker reduces them through
+    `handleACPUpdate`. Today that worker can exit on lifetime cancellation
+    with an accepted prefix unprocessed (`adapter_updates.go`,
+    `adapter.go`). The cutoff is therefore at ingress: the adapter stops
+    accepting notifications, and the worker drains the accepted inspection
+    prefix into the tracker before the freeze, within the teardown
+    deadline. A `completed` that was already enqueued is not lost to a
+    reap that writes `ended`.
   - Only verified exit (reap) produces the final projections, before any
     replacement adapter starts. Reap ownership covers the whole process
     incarnation, not only its current scope: the tracker keeps the

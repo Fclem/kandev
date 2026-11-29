@@ -527,6 +527,10 @@ stamping, and any new card-mutation path.
      first row stays `running`, and a delayed predecessor observation changes
      nothing. With agentctl retained and the replacement failing before any
      new adapter writer opens, the final projections are still delivered.
+   - Ingress cutoff: the ACP worker is paused after a `completed` is
+     enqueued, then a connected Stop starts, and separately a verified child
+     reap. The enqueued terminal is drained into the tracker before the
+     freeze and stored with its real outcome, not `ended`.
    - Teardown drain with a held terminal retirement, the peer connected,
      and the stream writer paused between wake and replay: once through
      `StopAgentWithReason` on a real negotiated stream, and once through
@@ -552,14 +556,17 @@ stamping, and any new card-mutation path.
      flush on a plain Docker Stop, released after the deadline, leaves the
      container, the instance, and its journal for a Resume that succeeds.
      An append blocked beyond 60 s on a retained flush, with inventory
-     reachable: the attempt becomes `retained` with `flush_incomplete`,
-     `draining` clears, and Resume is admitted; once unblocked, with no
-     second Stop, the held slots are appended and `flush_incomplete`
-     clears. The same holds with a backend restart across the 60 s
-     boundary, which keeps the persisted deadline. With a bbolt remap held,
-     several real Resumes each return typed retryable `retained storage
-     busy`, with no child start, no journal read on the server, and no
-     disposal; after the I/O returns, a retry succeeds.
+     reachable: the attempt becomes `retained` with `journal_io_stalled`,
+     and `draining` clears. With a bbolt remap held, several real Resumes,
+     through the requested-ID Docker path, the predecessor-candidate path,
+     and the broker path, each return typed retryable `retained storage
+     busy` at candidate selection, with no status or delivery probe, no
+     journal read on the server, no child start, and no disposal. The same
+     holds with a backend restart across the 60 s boundary, which keeps the
+     persisted deadline. Once the I/O returns, with no second Stop, on a
+     finite journal whose backlog needs an ACK before the next held slot
+     fits: Resume attaches with the slots parked, replay and its ACK free
+     space, and the held slots are appended and delivered.
    - `DeleteSession` with a stalled append: deletion returns retryable
      incomplete and releases its token, the caller's request exits, the
      waiter finishes exact disposal, and a fresh deletion deletes with that
@@ -853,7 +860,10 @@ stamping, and any new card-mutation path.
      through a focus-only registration. After B hydrates over A on the same
      socket with another subscription ref outstanding, the membership is
      refreshed with B's incarnation, B's snapshot is fetched after the
-     subscribe ACK, and a later B update is received.
+     subscribe ACK, and a later B update is received. With separate
+     barriers for A's denial, B's refresh ACK, and A's eviction, the
+     released A eviction removes only A's registration, and B still
+     receives later updates.
    - A workload-only observation through the real stream dispatcher, with an
      armed clarification watchdog, updates the row and leaves the fallback
      armed.

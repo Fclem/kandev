@@ -318,6 +318,12 @@ reset buffer:
     a background-work event only to recipients with the event's
     incarnation. Private command and output never reach a B-only
     recipient.
+  - **Qualified eviction:** `authorizedSessionRecipients` snapshots
+    clients, authorizes outside `h.mu`, and later deletes subscription and
+    focus by bare session ID (`hub.go`). A delayed denial for A could then
+    evict B's refreshed membership on the same socket. Each denial removes
+    only the exact subscription or focus registration it checked; a newer
+    registration for the same ID survives.
   - Every background-work notification and list response carries the
     `queue_incarnation_id` it was committed or read under. The list read
     today authorizes the textual ID and then reads workloads in a separate

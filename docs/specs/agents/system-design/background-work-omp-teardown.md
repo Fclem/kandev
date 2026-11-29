@@ -123,24 +123,33 @@ Requirements: [OMP background work](../requirements/omp-background-work.md).
   - **Hard limit:** agentctl gives up on an attempt whose I/O has not
     returned 60 s after the drain began:
     - A retained flush stops waiting. agentctl moves the attempt to
-      `retained` with `flush_incomplete` set. The instance and its journal
-      stay, so held slots are appended when the I/O returns and delivered on
-      the next attach. agentctl clears `flush_incomplete` then. The backend
+      `retained` and sets `journal_io_stalled` while the stuck journal I/O
+      is still in flight. The instance and its journal stay. The backend
       waiter finishes the retained stop as a plain Docker Stop does and
-      clears `draining`. That restores admission, not readiness. Resume's
-      preflight needs `GetDeliveryStatus` (`delivery_stream_preflight.go`)
-      through `db.View` (`journal/recovery.go`). A bbolt append blocked at
-      remap can hold `mmaplock`, and bbolt takes that lock before it checks
-      the context, so a bounded caller would still leave readers stuck. The
-      preflight also runs only after the retained child has started
-      (`manager_startup.go`). So while `flush_incomplete` is set, agentctl
-      inventory reports it, and lifecycle checks it before child start
-      without any journal read. Resume then returns a typed retryable
-      `retained storage busy` outcome through the launch and rollback path,
-      with no child start, bbolt read, or destructive fallback. A later
-      Resume, after the I/O returns, proceeds. The deadline is persisted as
-      an absolute time with the attempt, so a waiter restarted after a
-      backend restart keeps it.
+      clears `draining`. That restores admission, not readiness:
+      - **Unsafe I/O:** a bbolt append blocked at remap can hold
+        `mmaplock`, which a read transaction also takes before it checks
+        the context. Status reads reach bbolt too: `/api/v1/status` calls
+        `DeliveryHealth`, which reads `Journal.Capacity` through `db.View`
+        (`api/server.go`, `process/delivery_pressure.go`,
+        `journal/pressure.go`), and Resume's preflight calls
+        `GetDeliveryStatus` (`delivery_stream_preflight.go`).
+      - **Gate at selection:** so while `journal_io_stalled` is set,
+        lifecycle refuses a retained Resume as soon as it selects the
+        requested or predecessor candidate from authenticated inventory.
+        That is before any status probe, broker preflight, replacement,
+        launch registration, or child start (`executor_docker.go`,
+        `executor_docker_reconnect_owner.go`). Resume returns a typed
+        retryable `retained storage busy` outcome through the launch and
+        rollback path, with no bbolt read and no disposal.
+      - **Pending flush is not a gate:** agentctl clears
+        `journal_io_stalled` when the I/O returns. Held slots may still be
+        parked, because a finite journal can refuse them until an ACK
+        frees retained records (`journal/journal.go`). Resume then attaches
+        normally with the slots parked; replay and its ACKs advance the
+        capacity generation, and the arbiter appends the slots.
+      - The deadline is persisted as an absolute time with the attempt, so
+        a waiter restarted after a backend restart keeps it.
     - A terminal disposal where the executor can dispose of the container:
       the waiter runs the executor's existing destructive fallback, and
       releases ownership only after it succeeds.

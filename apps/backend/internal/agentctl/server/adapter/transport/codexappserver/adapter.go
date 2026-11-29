@@ -31,7 +31,6 @@ const (
 )
 
 var errNoActiveThread = errors.New("codex app-server thread is not active")
-var errMissingModelListData = errors.New("codex model/list response is missing the required data array")
 
 type serverRequestDisposition uint8
 
@@ -463,28 +462,13 @@ func (a *Adapter) getClient() *protocol.Client {
 }
 
 func (a *Adapter) fetchModels(ctx context.Context) ([]streams.SessionModelInfo, error) {
-	client := a.getClient()
-	var response protocol.ModelListResponse
-	if err := client.Call(ctx, protocol.MethodModelList, protocol.ModelListParams{}, &response); err != nil {
+	choices, err := ReadModelCatalog(ctx, a.getClient())
+	if err != nil {
 		return nil, err
 	}
-	if response.Data == nil {
-		return nil, errMissingModelListData
-	}
-	models := make([]streams.SessionModelInfo, 0, len(response.Data))
-	for _, model := range response.Data {
-		id := model.Model
-		if id == "" {
-			id = model.ID
-		}
-		if strings.TrimSpace(id) == "" {
-			continue
-		}
-		name := model.DisplayName
-		if name == "" {
-			name = id
-		}
-		models = append(models, streams.SessionModelInfo{ModelID: id, Name: name, Description: model.Description})
+	models := make([]streams.SessionModelInfo, 0, len(choices))
+	for _, choice := range choices {
+		models = append(models, streams.SessionModelInfo{ModelID: choice.ID, Name: choice.Name, Description: choice.Description})
 	}
 	return models, nil
 }

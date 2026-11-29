@@ -984,3 +984,18 @@ Review round 30 raised one suggestion; it is fixed.
   versions, which the requalification procedure maintains.
 - **Checks.** `list-docs.py validate`, `lint-spec-files.py --all` and
   `git diff --check` passed.
+
+### Review round 36 fixes (2026-11-29)
+
+- **A session torn down during fan-out is excluded, not a failure.** Suppose a
+  listed session stopped, or was idle-reclaimed, before its evidence read.
+  `CatalogRefreshExecution` returned `lifecycle.ErrNoExecutionForSession`,
+  and the publication reported `failed` even though every still-eligible
+  session published. `publishSession` now treats that error as leaving the
+  eligible set, the same as a rotated owner or an uninitialized execution.
+  Every other evidence error still fails the publication.
+- **RED/GREEN.**
+  `TestSessionCatalogRefreshExcludesSessionTornDownDuringFanout` makes the
+  sibling session's evidence read return `ErrNoExecutionForSession`. RED: the
+  publication returned an error. GREEN: nil, the own session published, the
+  sibling has no record and no probe, and no failure is logged.

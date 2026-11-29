@@ -11,6 +11,7 @@ import (
 
 	"go.uber.org/zap"
 
+	agentruntime "github.com/kandev/kandev/internal/agent/runtime"
 	"github.com/kandev/kandev/internal/common/modelcatalog"
 	"github.com/kandev/kandev/internal/common/sessioncatalog"
 	"github.com/kandev/kandev/internal/task/models"
@@ -162,6 +163,9 @@ const (
 
 func (r *catalogRefresh) publishSession(ctx context.Context, observed *models.TaskSession) (string, error) {
 	evidence, err := r.runtime.CatalogRefreshExecution(ctx, observed.ID, r.savedSource)
+	if errors.Is(err, agentruntime.ErrNoExecutionForSession) {
+		return "", nil
+	}
 	if err != nil {
 		return catalogPublishReasonEvidence, err
 	}

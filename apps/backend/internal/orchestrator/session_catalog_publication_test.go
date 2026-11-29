@@ -9,6 +9,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/kandev/kandev/internal/agent/runtime/lifecycle"
 	"github.com/kandev/kandev/internal/common/logger"
 	"github.com/kandev/kandev/internal/common/sessioncatalog"
 	"github.com/kandev/kandev/internal/events"
@@ -33,6 +34,7 @@ type catalogFanoutManager struct {
 	probes      map[string]int
 	savedSource string
 	observed    func(string)
+	evidenceErr map[string]error
 	probe       func(context.Context, string) (sessioncatalog.TaskProbeReply, error)
 }
 
@@ -46,6 +48,9 @@ func (m *catalogFanoutManager) CatalogRefreshExecution(_ context.Context, sessio
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if err := m.evidenceErr[sessionID]; err != nil {
+		return sessioncatalog.ExecutionEvidence{}, err
+	}
 	evidence := m.evidence[sessionID]
 	evidence.SavedSourceCurrent = evidence.SavedSourceCurrent && savedSource == m.savedSource
 	return evidence, nil
@@ -315,6 +320,27 @@ func TestSessionCatalogRefreshAuthorizationLookupFailureFailsPublication(t *test
 			requireNoCatalogErrorText(t, logs, tc.accessErr.Error())
 		})
 	}
+}
+
+// A session torn down between listing and its evidence read has left the
+// eligible set. It is excluded like any other recheck loss, so the remaining
+// sessions still publish and the publication reports success.
+// @covers AC-AGENTS-SESSION-CATALOG-001.4
+// @covers AC-AGENTS-SESSION-CATALOG-001.7
+func TestSessionCatalogRefreshExcludesSessionTornDownDuringFanout(t *testing.T) {
+	service, repo, manager := catalogFanoutFixture(t, 1)
+	seedCatalogSiblingTask(t, repo, manager)
+	manager.evidenceErr = map[string]error{"other-000": lifecycle.ErrNoExecutionForSession}
+	ctx := context.WithValue(context.Background(), catalogWorkspaceContextKey{}, "ws1")
+	logs := observeCatalogFailures(t, service)
+
+	err := service.PublishProfileCatalog(ctx, "catalog-profile", "codex-app-server", catalogFanoutGuard)
+
+	require.NoError(t, err)
+	requireCatalogRecord(t, repo, "own-000", true)
+	requireCatalogRecord(t, repo, "other-000", false)
+	require.Zero(t, manager.probeCount("other-000"))
+	require.Empty(t, logs.FilterMessage("session catalog publication failed").All())
 }
 
 // catalogAccessLookupErr is the shape the task access service returns when a

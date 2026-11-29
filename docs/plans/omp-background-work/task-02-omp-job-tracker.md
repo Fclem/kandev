@@ -1128,14 +1128,30 @@ Done:
   republished every 5 s. Tests: `TestInspectionBudget`,
   `TestSampleInspectionHeadroomRequiresMarginAboveGuard`,
   `TestInspectionAppendWaitsForPhysicalHeadroom`.
+- Inspection transport remainder:
+  - `journal.ForegroundCapacity` measures the pressure flags on foreground
+    bytes; the manager passes a lower bound on committed, unacknowledged
+    inspection bytes (encoded payloads only), so foreground pressure is
+    never under-measured. Test: `TestForegroundCapacityExcludesInspectionBytes`.
+  - `journal.MaxInspectionEventBytes` adds the single-item replay page to
+    the size ceiling. Test: `TestMaxInspectionEventBytesFitsReplayPage`.
+  - Capacity wakes use the writer's level-triggered wake channel instead of
+    a generation counter. An ACK that lands between a refused pass and the
+    writer parking leaves a pending wake, so the held slot is re-offered at
+    once. Test: `TestInspectionACKBetweenRefusalAndParkingReoffersSlot`.
+  - Ingress cutoff (`acp/omp_background_cutoff.go`): each frame is stamped
+    and queued under a shared intake lock and numbered in ingress order.
+    The worker reduces each item under one short claim. `FreezeInspection`
+    (from `Close`, after the worker exits) and `ReapInspection` close
+    intake, wait only for an item the worker dequeued but has not reduced,
+    reduce the queued items' evidence in order, and hand them back to the
+    worker with their card routing for the foreground part. Frames stamped
+    after the cutoff carry no evidence. Test:
+    `TestOMPAdapterReapReducesFramesQueuedBehindBlockedWorker`; removing the
+    cutoff from `ReapInspection` made it fail.
 
 Not done:
 
-- Inspection transport remainder: excluding inspection bytes from the
-  foreground pressure guard inside the journal, the replay-page term of the
-  size ceiling, and the teardown ingress cutoff reducer before the freeze.
-  ACK wakes rely on the writer's level-triggered wake channel rather than a
-  separate generation counter.
 - Durable hand-off: the inspection projector at admission and in
   received-prefix recovery, the `background_work.observation` effect,
   commit-before-callback ordering, the typed retryable projection error,

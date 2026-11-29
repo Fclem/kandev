@@ -1390,3 +1390,45 @@ Fourth session (producer settlement):
 - Settlement code: `b3c8652aab` (parent `bba4fa34c5`). Active
   pre-commit and commit-msg hooks accepted the commit without bypass.
   Prior attempts hit the hook's 5-minute deadline or the shared linter lock.
+
+Fifth session (PostgreSQL baseline classification):
+
+- Ran each named test in its own invocation against PostgreSQL 18.6 from a
+  detached worktree at `8e0d003da8` under `~/.cache/tmp`; removed the
+  worktree after the three runs. Each used:
+
+  ```bash
+  go test -trimpath -v ./internal/task/repository/sqlite -run "^${name}$" -count=1 -timeout 30m
+  ```
+
+  | Test | Base `8e0d003da8` | Branch `d5d6734713` |
+  | --- | --- | --- |
+  | `TestDeliveryRetentionStorageReloadCanceledPreparation` | Pass (2.13 s) | Pass (2.22 s) |
+  | `TestDeliveryRetentionConcurrencySharedSessionMutationFences` | Pass (17.43 s) | Pass (17.18 s) |
+  | `TestPostgresWorkspaceSourceParentGuard` | Pass (2.11 s) | Pass (1.88 s) |
+
+  Neither checkout reproduced the reported failures in isolation. The
+  parent-guard test completed all assertions and its schema drop on both
+  checkouts. The original broad-run timeout stack was in the schema drop;
+  a standalone parent-guard hang was not reproduced.
+
+- An initial broad rerun was canceled after a diagnostic `PGOPTIONS` setting
+  leaked a 2 s PostgreSQL statement timeout into the test shell. That run
+  failed while seeding the ownership-index fixture, before its index
+  assertions. The comparison rerun uses the same filter with
+  `-timeout 30m` and PostgreSQL's default `statement_timeout=0`.
+- The comparison broad run passed all three named tests:
+  canceled preparation (2.15 s), shared-session mutation fences (16.09 s;
+  all nine subtests), and workspace source parent guard (1.77 s). No
+  code changed between the broad attempts. The named failures are not
+  reproducible branch regressions and are not classified as pre-existing.
+  The suite itself was not green: `TestDeliveryRetentionStorageSteadyState`
+  exhausted three PostgreSQL worker-deadline retries and the package hit
+  its 30-minute timeout later in
+  `TestManagedDeletionAdmissionPostgresWaits/admit_detach`, one second into
+  that subtest. This distinguishes the first timeout from a
+  `TestPostgresWorkspaceSourceParentGuard` hang.
+- `TestDeliveryRetentionStorageSteadyState/Postgres` also passed alone on
+  base (15.56 s) and branch (19.41 s); the branch recovered from one
+  worker-deadline retry. The broad-only failure has no confirmed cause.
+  No retention change was justified by these runs.

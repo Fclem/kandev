@@ -4583,7 +4583,7 @@ func (s *Service) handleSessionModelsEvent(ctx context.Context, payload *lifecyc
 		configOptionsSource = stringFromMap(data, "config_options_source")
 	}
 	if err := s.persistProviderCatalogFromEvent(ctx, payload); err != nil {
-		s.logCatalogSettlementFailure(payload, err)
+		s.logCatalogSettlementFailure(payload, catalogSettleReasonProviderAdvertisement, err)
 	}
 	if providerRestored {
 		s.persistProviderRestoredSessionModelsSnapshot(

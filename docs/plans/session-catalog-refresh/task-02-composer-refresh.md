@@ -1043,6 +1043,22 @@ Review round 15 made five suggestions; all are applied.
     built without the projection change failed the new assertion with the
     full probe choices, which confirms that the E2E detects the stored shape.
 
+### Review round 16 fixes (2026-11-29)
+
+- **Category-only settlement logs.** `logCatalogSettlementFailure` no longer
+  logs error text. Each caller passes a stable reason (`availability_failed`,
+  `provider_delivery_failed`, `settlement_failed`,
+  `settlement_delivery_failed`, `provider_advertisement_failed`) and the log
+  records `sessioncatalog.FailureCause(err)` plus the existing correlation ids.
+  A scan of the branch diff under `apps/backend` and `apps/agentctl` found no
+  other catalog log that carries `zap.Error` or raw error text.
+- **Test.** `TestSessionCatalogSettlementFailureLogsCategoryOnly` injects
+  `TOKEN=private-storage-detail` into settlement and availability storage. It
+  failed before the fix (no `reason` field) and passes after it.
+- **Checks.** `go build ./...`, `go test -tags fts5 ./internal/orchestrator -run
+  Catalog`, `scripts/lint-go-changed` (0 issues), `list-docs.py validate` and
+  `git diff --check` passed.
+
 ### Historical generic-candidate evidence
 
 In progress. Root formatting/typecheck, earlier scoped backend/PostgreSQL/race

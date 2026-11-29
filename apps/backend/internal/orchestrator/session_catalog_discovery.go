@@ -12,6 +12,15 @@ import (
 	"go.uber.org/zap"
 )
 
+// Stable settlement failure reasons; error text can carry private detail.
+const (
+	catalogSettleReasonAvailability          = "availability_failed"
+	catalogSettleReasonProviderDelivery      = "provider_delivery_failed"
+	catalogSettleReasonSettlement            = "settlement_failed"
+	catalogSettleReasonSettlementDelivery    = "settlement_delivery_failed"
+	catalogSettleReasonProviderAdvertisement = "provider_advertisement_failed"
+)
+
 type catalogDiscoverySettlementStore interface {
 	SettleSessionCatalogDiscovery(context.Context, string, string, string, any, sessioncatalog.Observation) (*sessioncatalog.Observation, error)
 	PersistSessionCatalogAvailability(context.Context, string, sessioncatalog.Owner, sessioncatalog.Discovery) (*sessioncatalog.ProviderCatalog, error)
@@ -38,12 +47,12 @@ func (s *Service) handleSessionCatalogDiscovery(ctx context.Context, payload *ag
 	owner := sessioncatalog.Owner{ExecutionID: payload.ExecutionID, AttemptID: payload.AttemptID, SourceGeneration: payload.SessionSettingsSourceGeneration}
 	provider, err := store.PersistSessionCatalogAvailability(ctx, session.ID, owner, *payload.Data.CatalogDiscovery)
 	if err != nil {
-		s.logCatalogSettlementFailure(payload, err)
+		s.logCatalogSettlementFailure(payload, catalogSettleReasonAvailability, err)
 		return
 	}
 	if provider != nil {
 		if err := s.publishProviderCatalog(ctx, session.TaskID, session.ID, *provider); err != nil {
-			s.logCatalogSettlementFailure(payload, err)
+			s.logCatalogSettlementFailure(payload, catalogSettleReasonProviderDelivery, err)
 		}
 	}
 	s.settleCatalogDiscovery(ctx, store, session, payload, &owner)
@@ -66,19 +75,19 @@ func (s *Service) settleCatalogDiscovery(ctx context.Context, store catalogDisco
 	}
 	stored, err := store.SettleSessionCatalogDiscovery(ctx, session.ID, payload.ExecutionID, previous.ProfileID, prior, next)
 	if err != nil {
-		s.logCatalogSettlementFailure(payload, err)
+		s.logCatalogSettlementFailure(payload, catalogSettleReasonSettlement, err)
 		return
 	}
 	if stored == nil {
 		return
 	}
 	if err := s.publishCatalogObservation(ctx, session.TaskID, session.ID, *stored); err != nil {
-		s.logCatalogSettlementFailure(payload, err)
+		s.logCatalogSettlementFailure(payload, catalogSettleReasonSettlementDelivery, err)
 	}
 }
 
-func (s *Service) logCatalogSettlementFailure(payload *agentruntime.AgentStreamEventPayload, err error) {
-	s.logger.Warn("session catalog settlement failed", zap.String("task_id", payload.TaskID), zap.String("session_id", payload.SessionID), zap.String("execution_id", payload.ExecutionID), zap.String("attempt_id", payload.AttemptID), zap.Uint64("source_generation", payload.SessionSettingsSourceGeneration), zap.Error(err))
+func (s *Service) logCatalogSettlementFailure(payload *agentruntime.AgentStreamEventPayload, reason string, err error) {
+	s.logger.Warn("session catalog settlement failed", zap.String("task_id", payload.TaskID), zap.String("session_id", payload.SessionID), zap.String("execution_id", payload.ExecutionID), zap.String("attempt_id", payload.AttemptID), zap.Uint64("source_generation", payload.SessionSettingsSourceGeneration), zap.String("reason", reason), zap.String("cause", sessioncatalog.FailureCause(err)))
 }
 
 func (s *Service) publishCatalogObservation(ctx context.Context, taskID, sessionID string, record sessioncatalog.Observation) error {

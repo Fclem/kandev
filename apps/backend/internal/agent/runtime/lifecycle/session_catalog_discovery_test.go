@@ -92,6 +92,42 @@ func TestSessionCatalogDiscoveryResult(t *testing.T) {
 	}
 }
 
+func TestSessionCatalogDiscoveryResultObservationUnavailable(t *testing.T) {
+	handshake := &sessioncatalog.Discovery{Outcome: "complete", Models: sessioncatalog.Surface{Present: true, Supported: true, Choices: []sessioncatalog.Choice{{ID: "live-model", Name: "Live model"}}}}
+	mock := newMockAgentServer(t)
+	t.Cleanup(mock.Close)
+	mock.handler = func(message ws.Message) *ws.Message {
+		switch message.Action {
+		case "agent.session.load":
+			response, err := ws.NewResponse(message.ID, message.Action, map[string]any{"success": true, "session_id": "native-conversation", "catalog_discovery": handshake})
+			require.NoError(t, err)
+			return response
+		case "agent.session.catalog_discovery":
+			response, err := ws.NewError(message.ID, message.Action, ws.ErrorCodeConflict, "session catalog source changed", nil)
+			require.NoError(t, err)
+			return response
+		}
+		return mock.defaultHandler(message)
+	}
+	client := createTestClient(t, mock.server.URL)
+	connectAgentStream(t, mock, client)
+	t.Cleanup(client.Close)
+	events := &MockEventBusWithTracking{}
+	sessions := NewSessionManager(newSessionTestLogger(), newTestStopCh(t))
+	sessions.SetDependencies(NewEventPublisher(events, newSessionTestLogger()), nil, nil, nil)
+	execution := &AgentExecution{ID: "execution", TaskID: "task", SessionID: "session", ExecutionProfileID: "profile", ACPSessionID: "native-conversation", agentctl: client, promptDoneCh: make(chan PromptCompletionSignal, 1)}
+	execution.beginStartupAttemptWithID("accepted-attempt")
+	config := &testAgent{id: "test-agent", enabled: true, runtimeConfig: &agents.RuntimeConfig{Cmd: agents.NewCommand("test-agent"), Protocol: agent.ProtocolACP, SessionConfig: agents.SessionConfig{NativeSessionResume: true}}}
+	require.NoError(t, sessions.InitializeAndPromptWithLayers(context.Background(), execution, config, "", nil, nil, func(string) error { return nil }, "", "", nil, "", "", nil, StartModelPolicy{}))
+	require.True(t, execution.isSessionInitialized())
+	require.Contains(t, mock.getActionLog(), "agent.session.catalog_discovery")
+	for _, event := range events.getStreamEvents() {
+		if event.Data != nil && event.Data.Type == "session_catalog_discovery" {
+			t.Fatalf("an unavailable observation after a live startup must not publish a terminal, got %+v", event.Data.CatalogDiscovery)
+		}
+	}
+}
+
 type replacedCatalogStartupStore struct{}
 
 func (*replacedCatalogStartupStore) SetSessionModelStateKeepingProviderCatalog(context.Context, string, any) error {

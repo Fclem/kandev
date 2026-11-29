@@ -1167,3 +1167,41 @@ Review round 30 raised one suggestion; it is fixed.
   `-race` in `./internal/agent/runtime/lifecycle`. `go build ./...`, `go vet`
   of the lifecycle package, `sqlguard ./internal`, `golangci-lint` on both
   packages from the resolved lint base, and the docs validators were clean.
+
+### Review round 44 fix (2026-11-29)
+
+Starting HEAD `0013470e0f`.
+
+- **An unreadable adapter retired live choices.** After a successful
+  handshake and startup, `finalSessionCatalogDiscovery` turned an
+  observation RPC error or an absent agentctl client into
+  `OutcomeFailed`, so the live session's provider choices were retired on
+  transport evidence alone. It now reports whether the adapter was observed.
+  For a startup that succeeded, an unobserved adapter publishes no terminal
+  result; the frontend's existing bounded deadline and owner scoping settle
+  the pending attempt. The handshake result is not used as a fallback: it can
+  predate saved-settings settlement, which
+  `TestSessionCatalogDiscoveryResultAfterSettingsSettlement` forbids from
+  overwriting the settled catalog.
+- **Unchanged.** An adapter-reported `failed` outcome is still published.
+  A startup that fails before the handshake reports discovery, or fails with
+  an unobservable adapter, still publishes `failed`; a failed startup whose
+  adapter is observed still publishes that observation. Owner and attempt
+  fencing in `publishSessionCatalogDiscovery` is unchanged, and the
+  observation is still read once without retry.
+- **RED/GREEN.** `TestSessionCatalogDiscoveryResultObservationUnavailable`
+  uses the discovery integration fixture: the handshake reports a complete
+  catalog, `agent.session.catalog_discovery` returns a conflict error, and
+  startup succeeds. RED: a `failed` terminal was published. GREEN: startup
+  initializes the session, the observation is attempted, and no terminal is
+  published. The `failed` and `restore-rejected` cases of
+  `TestSessionCatalogDiscoveryResult` keep covering a genuine adapter failure
+  and a pre-handshake startup failure.
+- **Checks.** With cache-backed `TMPDIR`/`GOTMPDIR`, `go test -tags fts5
+  -race ./internal/agent/runtime/lifecycle -run Catalog` passed, including
+  all `TestSessionCatalogDiscoveryResult*` tests. `go vet -tags fts5` and
+  `golangci-lint --build-tags fts5` on the lifecycle package were clean. The
+  whole lifecycle package run failed only in eight retained-repository and
+  launch-reconciliation tests with `get process failed with status 404` from
+  the agentctl process API; none of them reaches the changed code, matching
+  the process/API failures previously seen on base in this environment.

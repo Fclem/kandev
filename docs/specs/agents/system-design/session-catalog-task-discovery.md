@@ -8,40 +8,23 @@ requirements:
 
 # Fresh task-context catalog discovery
 
-## Review boundary
+## Boundary
 
-The user selected this design direction after provider-contract research failed
-to qualify generic utility-to-task catalog transfer. It replaces the acquisition
-path of AC-AGENTS-SESSION-CATALOG-001.1; a later explicit user request authorized
-its implementation. The [parent design](session-catalog-refresh.md) retains
-publication, provider availability, restart, consent, recovery and desktop/phone
-ownership.
+This design defines the acquisition path of AC-AGENTS-SESSION-CATALOG-001.1.
+The [parent design](session-catalog-refresh.md) retains publication, provider
+availability, restart, consent, recovery and desktop/phone ownership.
 
 Agents owns acquisition and provenance; Tasks owns authorization, execution and
 publication. A successful saved-profile probe gates the operation but supplies
 **no session candidate payload**. Each eligible host execution supplies its own
 fresh observation. Installer identity and generic environment equivalence are
-removed from candidate admission. No MAC/challenge or environment-attestation
-transport is needed or approved.
+not candidate admission inputs. Live-adapter catalog reads, borrowed warm
+caches, copied task secrets and conversation create/load are not acquisition
+methods.
 
-## Evidence and rejected alternatives
+Related decisions:
 
-Research found directory, environment, credential, project configuration and
-session dependencies. OpenCode consumes GitLab credentials for provider/model
-activation and directory agents for modes. Claude and Codex ACP also derive
-permission modes from project/session settings. These inputs cannot be ignored
-by a generic generated-key or credential-name exclusion.
-
-Native Codex 0.169.0 research used the actual binary: replacing its configured
-catalog file changed a new process's result, but not a retained process's
-`model/list`. Its [catalog processor](https://github.com/openai/codex/blob/d32063f96c2dff1dc96af839b3952abb6acfeda4/codex-rs/app-server/src/request_processors/catalog_processor.rs#L304-L360)
-uses a warm-cache strategy. Calling the live adapter again is not forced-fresh
-configuration discovery. A fresh helper is therefore required for this native
-implementation. A request to restart the live process remains separately consented.
-
-Reject generic utility result transfer, installer-digest equality, snapshot hash
-attestation, borrowed warm caches, copying task secrets to the settings utility,
-and creating/loading a conversation to manufacture a catalog.
+- [Session catalog task-context discovery](../../../decisions/2026-11-29-session-catalog-task-context-discovery.md)
 
 ## Supported acquisition contract
 
@@ -60,13 +43,12 @@ is not evidence of the process implementation.
 | Deterministic mock adapter | Real helper/protocol fixture with distinct task-specific models and modes | Tests only; never production-provider qualification |
 | Docker/SSH/Sprites/Kubernetes/plugin remote or unknown locality | No automatic task probe | Notice-only, regardless of a provider capability |
 
-This matrix is a visible review constraint: it does not promise automatic candidate
-publication for every ACP provider. It preserves a required ordinary production
-host path rather than universal notice-only. Before completion, prove native
-Local and Worktree positive paths with the actual qualified runtime. Additional
-versions/providers require their own same-contract evidence, not permissive
-version ranges. A supported empty model list is complete; unsupported mode
-surface is explicit, never a fabricated empty supported mode catalog.
+This matrix does not promise automatic candidate publication for every ACP
+provider. Native Local and Worktree positive paths require proof with the actual
+qualified runtime. Additional versions/providers require their own
+same-contract evidence, not permissive version ranges. A supported empty model
+list is complete; unsupported mode surface is explicit, never a fabricated
+empty supported mode catalog.
 
 ## Saved refresh and admission
 

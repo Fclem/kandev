@@ -453,8 +453,8 @@ Capture direction and unapproved evidence proposal:
   inheritance and duplicate-key semantics. Also compare actual executable,
   final argv and cwd context. The earlier suggestion to derive this protocol
   from `hostutility.profileKey` is superseded: the
-  [unapproved transport proposal](../../specs/agents/system-design/session-catalog-launch-context-evidence.md)
-  uses an independent fresh batch seed and explicitly reviewed key domains,
+  [rejected attestation proposal](../../decisions/2026-11-29-session-catalog-task-context-discovery.md#alternatives-considered)
+  used an independent fresh batch seed and explicitly reviewed key domains,
   control-purpose grants and owner binding. No new transport/key contract is
   approved. No raw environment or derived material may enter browser metadata.
 - Include actual key presence and exact empty/nonempty values, HOME, PATH,
@@ -483,7 +483,7 @@ is settled; do not wait for another answer to the same exclusion question.
 
 That safety default does not fulfill AC-AGENTS-SESSION-CATALOG-001.1 if every
 ordinary host path is ineligible. The
-[normal-host feasibility assessment](../../specs/agents/system-design/session-catalog-refresh.md#unresolved-normal-host-feasibility)
+[normal-host feasibility assessment](../../decisions/2026-11-29-session-catalog-task-context-discovery.md#context)
 traces built-in Claude and native Codex through their actual probe/live paths:
 ordinary utility/task cwd differs, generated/model environment can differ, and
 executable/argv equality must be measured rather than inferred. This is

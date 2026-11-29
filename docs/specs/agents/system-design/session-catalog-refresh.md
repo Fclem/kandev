@@ -107,7 +107,7 @@ Candidate publication requires actual `local` or `worktree`, with `local_pc`
 only as a legacy alias, and a qualified task-probe capability with sealed current
 execution context. [Fresh task-context discovery](session-catalog-task-discovery.md)
 defines provider support, launch/source ownership, authentication and admission.
-It replaces utility-to-task launch equivalence, not installer-sharing behavior.
+Installer sharing between the utility and tasks is unchanged.
 Unknown locality, legacy evidence, unsupported capability or a changed saved
 source yields notice-only. Physical host/profile equality and installer digests
 are not qualifying proof. Do not use `isHostLocalExecutor`'s empty-type allowance.
@@ -344,32 +344,15 @@ executor rediscovery. Tests must prove the adapter-cache boundary, not merely
 that the frontend received more options. See the [work package](../../../plans/session-catalog-refresh/plan.md)
 for exact commands, provider/executor matrix, race cases, and browser flows.
 
-Related decisions remain unchanged:
+Related decisions:
 
+- [Session catalog task-context discovery](../../../decisions/2026-11-29-session-catalog-task-context-discovery.md)
 - [Explicit profile model strictness](../../../decisions/2026-09-15-explicit-profile-model-strictness.md)
 - [Provider-neutral catalog](../../../decisions/2026-11-03-provider-neutral-model-catalog.md)
 - [Explicit resume settings](../../../decisions/2026-09-29-explicit-resume-settings.md)
+
+Related designs:
+
 - [Session restart composition](../../tasks/system-design/session-tab-restart.md)
-
-The existing selection/recovery design remains unchanged. The revised acquisition
-boundary and its rationale live in
-[Fresh task-context discovery](session-catalog-task-discovery.md), including
-provider capability limits, fresh helper ownership and rollout cutover. The old
-[attestation proposal](session-catalog-launch-context-evidence.md) is superseded,
-not an authorized implementation dependency.
-
-## Superseded generic-transfer feasibility
-
-Provider research found cwd/project, credentials, permission modes, protocol
-and configuration/cache dependencies omitted by installer identity. Ordinary
-utility and task working directories differ even without wrappers. Native
-Codex's retained `model/list` can remain stale after a catalog-file update, while
-a fresh process observes it. These findings invalidate earlier generic-candidate
-qualification; they do not invalidate independent restart/terminal/UI evidence.
-
-The user selected task-context design after completing provider-contract research.
-The revised design preserves AC001.1 through qualified fresh task-side acquisition,
-not universal notice-only, blanket generated-variable exclusions, copying task
-secrets into the utility or adding cryptographic equality proofs. Initial native
-support and explicitly unqualified ACP/custom surfaces follow the linked
-compatibility matrix; production-native proof is recorded in the work orders.
+- [Fresh task-context discovery](session-catalog-task-discovery.md) defines the
+  acquisition boundary, provider capability limits and fresh helper ownership.

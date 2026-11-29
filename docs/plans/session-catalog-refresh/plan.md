@@ -392,8 +392,9 @@ predicate still needs correction: installer identity does not prove equality of
 the actual final probe and agent contexts. No additional generated-key exclusion
 is approved. The source-grounded normal-host feasibility assessment leaves
 AC-AGENTS-SESSION-CATALOG-001.1 unresolved; the
-[separate attestation proposal](../../specs/agents/system-design/session-catalog-launch-context-evidence.md)
-is a security-review draft, not implementation authorization or a solution to
+[attestation proposal](../../decisions/2026-11-29-session-catalog-task-context-discovery.md#alternatives-considered),
+since rejected in the task-context discovery ADR,
+was a security-review draft, not implementation authorization or a solution to
 that feasibility blocker.
 Review acknowledged the blocker, not the transport. Further transport/crypto
 implementation is not the next step. The user-owned decision is a supported

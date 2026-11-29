@@ -1059,6 +1059,40 @@ Review round 15 made five suggestions; all are applied.
   Catalog`, `scripts/lint-go-changed` (0 issues), `list-docs.py validate` and
   `git diff --check` passed.
 
+### Review round 19 fixes (2026-11-29)
+
+Review round 19 made three suggestions; all are applied.
+
+- **Rationale moved to an ADR.**
+  [ADR-2026-11-29-session-catalog-task-context-discovery](../../decisions/2026-11-29-session-catalog-task-context-discovery.md)
+  records the saved-only gate, the fresh sealed per-session task probe,
+  exact-version capabilities, notice-only remote/isolated/unknown executors,
+  candidates without provider authority and consented restart. It also records
+  the rejected alternatives with their evidence: generic settings-probe
+  transfer, the installer-digest predicate, launch-context attestation,
+  universal notice-only and automatic restart. The surviving facts of the
+  superseded attestation proposal are in the ADR, and
+  `session-catalog-launch-context-evidence.md` is deleted. Both catalog designs
+  lost their evidence, rejected-alternative and superseded-feasibility sections
+  and now link the ADR under Related decisions. Links in `plan.md` and Task 01
+  point to the ADR, including a Task 01 anchor to a design section that no
+  longer existed.
+- **Tautological installer assertion removed.**
+  `session_catalog_refresh_test.go` no longer declares
+  `catalogPublisherInstaller` or asserts it on `*Controller`; both sites call
+  `ctrl.SetCatalogRefreshPublisher` directly.
+- **Draft assertion made meaningful.** The composer test types into the draft,
+  applies a newer catalog record (revision 2, a different reason) inside `act`,
+  then requires the same textarea node with the typed value. Sensitivity: a
+  temporary change that keyed `ChatInputContainer` by catalog revision made the
+  test fail on node identity; the change was reverted and the test passes.
+- **Checks.** `go test -tags fts5 -count=1 ./internal/agent/settings/controller
+  -run 'TestSavedRefresh|TestSavedProfileCatalogRefresh'`, `go vet` on that
+  package, vitest on `chat-input-area-catalog-refresh.test.tsx` (1/1),
+  `oxlint --deny-warnings` and `prettier --check` on it, `list-docs.py
+  validate`, `lint-spec-files.py --all`, `list-docs.py decisions --format
+  paths` (lists the ADR) and `git diff --check` passed.
+
 ### Historical generic-candidate evidence
 
 In progress. Root formatting/typecheck, earlier scoped backend/PostgreSQL/race

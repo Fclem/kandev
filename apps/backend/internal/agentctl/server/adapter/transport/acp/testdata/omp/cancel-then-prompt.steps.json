@@ -1,0 +1,38 @@
+{
+  "description": "Prompt A launches a gated job and yields into the background wait; A is cancelled and prompt B is sent at once. After B's STEERED text the job is released, and its terminal update carries A's launch tool call ID while B is still open.",
+  "settings": {
+    "omp_version": "19.0.0",
+    "approval_mode": "always-ask",
+    "guard": {
+      "capture_dir": "/capture",
+      "allow": [],
+      "capture_dir_launch": [
+        {"tool": "bash", "input": {"command": "while [ ! -f /capture/gate ]; do sleep 0.1; done; head -c 12 /dev/urandom | od -An -tx1 | tr -d ' \\n'", "async": true}}
+      ]
+    }
+  },
+  "metadata": {"acpdbg_timeout": "120s"},
+  "invalid_if_files": ["hook-timeout"],
+  "permissions": [
+    {"kind": "execute", "input": {"command": "while [ ! -f /capture/gate ]; do sleep 0.1; done; head -c 12 /dev/urandom | od -An -tx1 | tr -d ' \\n'", "async": true}}
+  ],
+  "steps": [
+    {"action": "await_file", "file": "approval-mode.always-ask", "timeout": "10s"},
+    {"action": "prompt", "name": "a", "wait": false,
+     "text": "Call the bash tool once with async set to true and exactly this command: while [ ! -f /capture/gate ]; do sleep 0.1; done; head -c 12 /dev/urandom | od -An -tx1 | tr -d ' \\n'\nThen end your reply with one short sentence and do not wait for the job."},
+    {"action": "await_frame", "since": "a", "timeout": "60s",
+     "match": {"params.update.rawOutput.details.async.type": "bash", "params.update.rawOutput.details.async.state": "running"},
+     "capture": {"callA": {"path": "params.update.toolCallId"}}},
+    {"action": "await_frame", "since": "a", "timeout": "60s",
+     "match": {"params.update.sessionUpdate": "agent_message_chunk"}},
+    {"action": "await_file", "file": "pause.json", "timeout": "60s"},
+    {"action": "cancel"},
+    {"action": "prompt", "name": "b", "wait": false, "text": "Reply with exactly the word STEERED."},
+    {"action": "await_result", "prompt": "a", "expect_stop_reason": "cancelled", "timeout": "15s"},
+    {"action": "await_text_contains", "prompt": "b", "contains": ["STEERED"], "timeout": "60s"},
+    {"action": "write_file", "name": "gate", "file": "gate"},
+    {"action": "await_frame", "since": "gate", "timeout": "60s",
+     "match": {"params.update.toolCallId": "${callA}", "params.update.rawOutput.details.async.state": "completed"}},
+    {"action": "await_result", "prompt": "b", "expect_stop_reason": "end_turn", "timeout": "90s"}
+  ]
+}

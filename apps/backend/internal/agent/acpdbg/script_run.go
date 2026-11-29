@@ -1,0 +1,530 @@
+package acpdbg
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+)
+
+// scriptPollInterval bounds how long the engine sleeps between checks of
+// prompt results, files, and the frame log.
+const scriptPollInterval = 20 * time.Millisecond
+
+// ScriptOptions configures RunScript.
+type ScriptOptions struct {
+	// Scratch is the capture-local directory for file actions. It is outside
+	// the agent workspace so the model cannot read gate or marker files.
+	Scratch string
+}
+
+// ScriptResult summarizes a completed script run.
+type ScriptResult struct {
+	ProbeResult
+	Steps    int
+	Captures []string
+}
+
+// scriptPrompt is one session/prompt sent by the script.
+type scriptPrompt struct {
+	name     string
+	id       int
+	response chan Frame
+	// sentAt and doneAt are frame-log indexes. Text chunks in [sentAt, doneAt)
+	// belong to this prompt; doneAt is -1 while the prompt is open.
+	sentAt int
+	doneAt int
+	result Frame
+	err    error
+}
+
+// scriptRun is the single goroutine that drives a script. It owns the frame
+// log, the captures, and every write to the child, so frames are written in
+// step order and permission replies never race a step's request.
+type scriptRun struct {
+	r         *Runner
+	script    *Script
+	scratch   string
+	sessionID string
+
+	log      []Frame
+	marks    map[string]int
+	captures map[string]string
+	saved    map[string]Frame
+	prompts  map[string]*scriptPrompt
+	open     []*scriptPrompt
+	failure  error
+}
+
+// RunScript runs initialize and session/new, then every step in order. Every
+// frame is written to the runner's JSONL recorder.
+func RunScript(ctx context.Context, r *Runner, script *Script, opts ScriptOptions) (*ScriptResult, error) {
+	if err := checkScratch(script, opts.Scratch); err != nil {
+		return nil, err
+	}
+	probe, err := Probe(ctx, r)
+	if err != nil {
+		return nil, err
+	}
+	_ = r.rec.Meta("agent_info", map[string]any{"agent_name": probe.AgentName, keyVersion: probe.AgentVersion})
+	run := &scriptRun{
+		r: r, script: script, scratch: opts.Scratch, sessionID: probe.SessionID,
+		marks: map[string]int{}, captures: map[string]string{},
+		saved: map[string]Frame{}, prompts: map[string]*scriptPrompt{},
+	}
+	result := &ScriptResult{ProbeResult: *probe}
+	for i, step := range script.Steps {
+		err := run.runStep(ctx, step)
+		outcome := "passed"
+		if err != nil {
+			outcome = "failed"
+		}
+		_ = r.rec.Meta("script_step", map[string]any{"index": i + 1, "action": step.Action, keyOutcome: outcome})
+		if err != nil {
+			return result, fmt.Errorf("%s: %w", step.label(i), err)
+		}
+		result.Steps++
+	}
+	for name := range run.captures {
+		result.Captures = append(result.Captures, name)
+	}
+	return result, nil
+}
+
+func checkScratch(script *Script, scratch string) error {
+	needsScratch := len(script.InvalidIfFiles) > 0
+	for _, step := range script.Steps {
+		if step.File != "" || len(step.FailIfFiles) > 0 {
+			needsScratch = true
+		}
+	}
+	if !needsScratch {
+		return nil
+	}
+	if scratch == "" {
+		return errors.New("steps use files: --scratch is required")
+	}
+	info, err := os.Stat(scratch)
+	if err != nil {
+		return fmt.Errorf("scratch directory: %w", err)
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("scratch %s is not a directory", scratch)
+	}
+	return nil
+}
+
+func (s *scriptRun) runStep(ctx context.Context, step ScriptStep) error {
+	if err := s.drain(); err != nil {
+		return err
+	}
+	if step.Name != "" {
+		s.marks[step.Name] = len(s.log)
+	}
+	switch step.Action {
+	case actionPrompt:
+		return s.stepPrompt(ctx, step)
+	case actionExt:
+		return s.stepExt(ctx, step)
+	case actionCancel:
+		return s.send(Frame{keyJSONRPC: jsonRPCVersion, keyMethod: "session/cancel",
+			keyParams: map[string]any{keySessionID: s.sessionID}})
+	case actionAwaitFrame:
+		return s.stepAwaitFrame(ctx, step)
+	case actionAwaitResult:
+		return s.stepAwaitResult(ctx, step)
+	case actionAwaitFile, actionWriteFile, actionReadFile:
+		return s.stepFile(ctx, step)
+	case actionAssertReplyContains:
+		return s.stepAssertReply(step)
+	case actionAssertFrameContains:
+		return s.stepAssertFrame(step)
+	case actionAwaitTextContains:
+		return s.stepAwaitText(ctx, step)
+	case actionSleep:
+		return s.waitUntil(ctx, time.Duration(step.Duration)+time.Second, nil, sleepUntil(time.Duration(step.Duration)))
+	}
+	return fmt.Errorf("unknown action %q", step.Action)
+}
+
+func sleepUntil(d time.Duration) func() (bool, error) {
+	deadline := time.Now().Add(d)
+	return func() (bool, error) { return !time.Now().Before(deadline), nil }
+}
+
+// send records and writes a frame. Only the script goroutine writes.
+func (s *scriptRun) send(frame Frame) error {
+	if err := s.r.rec.Sent(frame); err != nil {
+		return err
+	}
+	return s.r.framer.Write(frame)
+}
+
+// sendRequest registers a response waiter before writing the request so the
+// read loop can never deliver the response to nobody.
+func (s *scriptRun) sendRequest(method string, params map[string]any) (*scriptPrompt, error) {
+	frame, id := s.r.Framer().NewRequest(method, params)
+	ch, err := s.r.registerPending(id)
+	if err != nil {
+		return nil, err
+	}
+	call := &scriptPrompt{id: id, response: ch, sentAt: len(s.log), doneAt: -1}
+	if err := s.send(frame); err != nil {
+		s.r.mu.Lock()
+		delete(s.r.pending, id)
+		s.r.mu.Unlock()
+		return nil, err
+	}
+	s.open = append(s.open, call)
+	return call, nil
+}
+
+func (s *scriptRun) stepPrompt(ctx context.Context, step ScriptStep) error {
+	prompt, err := s.sendRequest("session/prompt", map[string]any{
+		keySessionID: s.sessionID,
+		keyPrompt:    []any{map[string]any{keyType: keyText, keyText: step.Text}},
+	})
+	if err != nil {
+		return err
+	}
+	prompt.name = step.Name
+	if step.Name != "" {
+		s.prompts[step.Name] = prompt
+	}
+	if !step.waits() {
+		return nil
+	}
+	return s.awaitCall(ctx, prompt, step)
+}
+
+func (s *scriptRun) stepExt(ctx context.Context, step ScriptStep) error {
+	params := map[string]any{}
+	for key, value := range step.Params {
+		params[key] = value
+	}
+	if _, ok := params[keySessionID]; !ok {
+		params[keySessionID] = s.sessionID
+	}
+	call, err := s.sendRequest(step.Method, params)
+	if err != nil {
+		return err
+	}
+	if err := s.waitUntil(ctx, step.timeout(), step.FailIfFiles, func() (bool, error) {
+		return call.doneAt >= 0, nil
+	}); err != nil {
+		return err
+	}
+	if call.err != nil {
+		return call.err
+	}
+	if errMap, ok := call.result["error"].(map[string]any); ok {
+		return fmt.Errorf("%s returned error: %v", step.Method, errMap["message"])
+	}
+	if step.ExpectOutcome == "" {
+		return nil
+	}
+	outcome, _ := resolveJSONPath(call.result, "result.outcome")
+	if outcome != step.ExpectOutcome {
+		return fmt.Errorf("%s returned outcome %q, want %q", step.Method, outcome, step.ExpectOutcome)
+	}
+	return nil
+}
+
+func (s *scriptRun) stepAwaitResult(ctx context.Context, step ScriptStep) error {
+	return s.awaitCall(ctx, s.prompts[step.Prompt], step)
+}
+
+// awaitCall waits for a prompt's response and checks its stop reason.
+func (s *scriptRun) awaitCall(ctx context.Context, prompt *scriptPrompt, step ScriptStep) error {
+	if err := s.waitUntil(ctx, step.timeout(), step.FailIfFiles, func() (bool, error) {
+		return prompt.doneAt >= 0, nil
+	}); err != nil {
+		return err
+	}
+	if prompt.err != nil {
+		return prompt.err
+	}
+	if errMap, ok := prompt.result["error"].(map[string]any); ok {
+		return fmt.Errorf("session/prompt returned error: %v", errMap["message"])
+	}
+	if step.ExpectStopReason == "" {
+		return nil
+	}
+	reason, _ := resolveJSONPath(prompt.result, "result.stopReason")
+	if reason != step.ExpectStopReason {
+		return fmt.Errorf("stop reason %q, want %q", reason, step.ExpectStopReason)
+	}
+	return nil
+}
+
+func (s *scriptRun) stepAwaitFrame(ctx context.Context, step ScriptStep) error {
+	next := len(s.log)
+	if step.Since != "" {
+		next = s.marks[step.Since]
+	}
+	return s.waitUntil(ctx, step.timeout(), step.FailIfFiles, func() (bool, error) {
+		for ; next < len(s.log); next++ {
+			frame := s.log[next]
+			matched, err := frameMatches(frame, step.Match, s.captures)
+			if err != nil || !matched {
+				if err != nil {
+					return false, err
+				}
+				continue
+			}
+			return true, s.captureFrame(step, frame)
+		}
+		return false, nil
+	})
+}
+
+// captureFrame stores a matched frame's captures. A capture that cannot be
+// taken from the matched frame fails the step instead of waiting for another.
+func (s *scriptRun) captureFrame(step ScriptStep, frame Frame) error {
+	for name, spec := range step.Capture {
+		value, err := spec.extract(frame)
+		if err != nil {
+			return fmt.Errorf("capture %q: %w", name, err)
+		}
+		s.captures[name] = value
+	}
+	if step.Save != "" {
+		s.saved[step.Save] = frame
+	}
+	return nil
+}
+
+func (s *scriptRun) stepAssertReply(step ScriptStep) error {
+	wants, err := s.resolveContains(step.Contains)
+	if err != nil {
+		return err
+	}
+	prompt := s.prompts[step.Prompt]
+	reply := s.promptText(prompt, prompt.sentAt)
+	for _, want := range wants {
+		if !strings.Contains(reply, want) {
+			return fmt.Errorf("assert_reply_contains: reply of %q does not contain %q", step.Prompt, want)
+		}
+	}
+	return nil
+}
+
+func (s *scriptRun) stepAssertFrame(step ScriptStep) error {
+	wants, err := s.resolveContains(step.Contains)
+	if err != nil {
+		return err
+	}
+	if err := frameStringContains(s.saved[step.Frame], step.Path, wants); err != nil {
+		return fmt.Errorf("assert_frame_contains %q: %w", step.Frame, err)
+	}
+	return nil
+}
+
+func (s *scriptRun) stepAwaitText(ctx context.Context, step ScriptStep) error {
+	wants, err := s.resolveContains(step.Contains)
+	if err != nil {
+		return err
+	}
+	prompt := s.prompts[step.Prompt]
+	from := prompt.sentAt
+	if step.Since != "" && s.marks[step.Since] > from {
+		from = s.marks[step.Since]
+	}
+	return s.waitUntil(ctx, step.timeout(), step.FailIfFiles, func() (bool, error) {
+		text := s.promptText(prompt, from)
+		for _, want := range wants {
+			if !strings.Contains(text, want) {
+				if prompt.doneAt >= 0 {
+					return false, fmt.Errorf("prompt %q ended without text containing %q", step.Prompt, want)
+				}
+				return false, nil
+			}
+		}
+		return true, nil
+	})
+}
+
+func (s *scriptRun) resolveContains(values []string) ([]string, error) {
+	out := make([]string, 0, len(values))
+	for _, value := range values {
+		resolved, err := substituteCaptures(value, s.captures)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, resolved)
+	}
+	return out, nil
+}
+
+// promptText concatenates assistant text chunks logged in the prompt's window
+// starting at from.
+func (s *scriptRun) promptText(prompt *scriptPrompt, from int) string {
+	end := len(s.log)
+	if prompt.doneAt >= 0 {
+		end = prompt.doneAt
+	}
+	var text strings.Builder
+	for i := from; i < end; i++ {
+		text.WriteString(extractTextChunk(s.log[i]))
+	}
+	return text.String()
+}
+
+func (s *scriptRun) stepFile(ctx context.Context, step ScriptStep) error {
+	path := filepath.Join(s.scratch, step.File)
+	switch step.Action {
+	case actionWriteFile:
+		return os.WriteFile(path, []byte(step.Content), 0o600)
+	case actionAwaitFile:
+		if err := s.waitUntil(ctx, step.timeout(), step.FailIfFiles, func() (bool, error) {
+			return fileExists(path)
+		}); err != nil {
+			return err
+		}
+	}
+	if step.CaptureAs == "" {
+		return nil
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	s.captures[step.CaptureAs] = strings.TrimSpace(string(data))
+	return nil
+}
+
+func fileExists(path string) (bool, error) {
+	_, err := os.Stat(path)
+	if err == nil {
+		return true, nil
+	}
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	return false, err
+}
+
+// waitUntil services the child until done reports true. Every iteration logs
+// new frames, answers permission requests, collects prompt responses, and
+// checks failure records, so permissions are serviced while any step waits.
+func (s *scriptRun) waitUntil(ctx context.Context, timeout time.Duration, failIfFiles []string, done func() (bool, error)) error {
+	deadline := time.NewTimer(timeout)
+	defer deadline.Stop()
+	ticker := time.NewTicker(scriptPollInterval)
+	defer ticker.Stop()
+	for {
+		if err := s.drain(); err != nil {
+			return err
+		}
+		if err := s.checkFailureFiles(failIfFiles); err != nil {
+			return err
+		}
+		finished, err := done()
+		if err != nil || finished {
+			return err
+		}
+		select {
+		case <-s.r.oobWake:
+		case <-ticker.C:
+		case <-deadline.C:
+			return fmt.Errorf("timed out after %s", timeout)
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+}
+
+func (s *scriptRun) checkFailureFiles(stepFiles []string) error {
+	for _, name := range s.script.InvalidIfFiles {
+		if exists, err := fileExists(filepath.Join(s.scratch, name)); err != nil || exists {
+			if err != nil {
+				return err
+			}
+			return fmt.Errorf("capture invalidated: record %s exists", name)
+		}
+	}
+	for _, name := range stepFiles {
+		if exists, err := fileExists(filepath.Join(s.scratch, name)); err != nil || exists {
+			if err != nil {
+				return err
+			}
+			return fmt.Errorf("record %s appeared before the awaited condition", name)
+		}
+	}
+	return nil
+}
+
+// drain moves every queued out-of-band frame into the log, answers agent
+// requests, and then collects any prompt or ext responses. The read loop
+// queues every notification before the response that follows it, so a
+// response observed after a drain closes its prompt's text window exactly.
+func (s *scriptRun) drain() error {
+	if s.failure != nil {
+		return s.failure
+	}
+	if err := s.drainFrames(); err != nil {
+		s.failure = err
+		return err
+	}
+	for i := 0; i < len(s.open); {
+		call := s.open[i]
+		if !s.collect(call) {
+			i++
+			continue
+		}
+		s.open = append(s.open[:i], s.open[i+1:]...)
+	}
+	return s.drainFrames()
+}
+
+func (s *scriptRun) drainFrames() error {
+	for {
+		frame, ok, _ := s.r.popOOB()
+		if !ok {
+			return nil
+		}
+		if isHumanQuestionFrame(s.r.cfg.AgentID, frame) {
+			return ErrHumanQuestionPending
+		}
+		if frame.Method() != "" && frame.ID() != nil {
+			if err := s.answerRequest(frame); err != nil {
+				return err
+			}
+			continue
+		}
+		s.log = append(s.log, frame)
+	}
+}
+
+// collect records a response that arrived for call. It reports whether the
+// call is now complete.
+func (s *scriptRun) collect(call *scriptPrompt) bool {
+	select {
+	case resp, ok := <-call.response:
+		if err := s.drainFrames(); err != nil && s.failure == nil {
+			s.failure = err
+		}
+		call.doneAt = len(s.log)
+		if !ok {
+			call.err = s.readLoopError()
+			return true
+		}
+		call.result = resp
+		return true
+	default:
+		return false
+	}
+}
+
+func (s *scriptRun) readLoopError() error {
+	s.r.mu.Lock()
+	defer s.r.mu.Unlock()
+	if s.r.readLoopEr != nil {
+		return fmt.Errorf("read loop exited: %w", s.r.readLoopEr)
+	}
+	return fmt.Errorf("read loop exited: %w", io.EOF)
+}

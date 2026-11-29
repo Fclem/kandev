@@ -29,6 +29,7 @@ Or invoke the binary directly: `apps/backend/bin/acpdbg <subcommand> [flags]`.
 | `mcp-probe [flags] <agent>` | Inject a temporary HTTP MCP sentinel into `session/new` and report delivery separately from observed initialize, `tools/list`, and tool use. |
 | `prompt --prompt "..." [--model M] [--mode M] <agent>` | Full prompt round-trip, collects text chunks from `session/update` |
 | `session-load --session-id <id> [--prompt "..."] <agent>` | Load an existing session in `--workdir`, then optionally verify it with a prompt |
+| `script --steps <file.json> [--scratch DIR] <agent>` | Run a steps file of scripted actions against one session and record every frame |
 | `matrix` | Probe every registered ACP agent in parallel, write one JSONL per agent + `matrix-summary.json` |
 
 > **Flags go before the agent name.** Parsing uses the standard library `flag`
@@ -112,6 +113,54 @@ that is not a portable failure because agents may attach lazily or use a
 different transport. Sentinel JSONL metadata includes only opaque connection
 IDs and timestamps, while ordinary raw frames remain available because this is
 an explicit developer command.
+
+### Scripted captures
+
+`script` runs `initialize` and `session/new`, then the steps in a JSON file,
+in order. It records every frame to the JSONL file. The start entry carries
+the whole steps file, and an `agent_info` entry records the agent version.
+Each step also writes a `script_step` meta entry with its result.
+
+```bash
+apps/backend/bin/acpdbg script --steps steps.json --scratch /capture \
+  --workdir /work --timeout 120s omp-acp
+```
+
+A steps file has `steps` and, optionally, `settings` and `metadata` (recorded
+only), `permissions`, and `invalid_if_files`. Actions:
+
+| Action | Fields | Behavior |
+| --- | --- | --- |
+| `prompt` | `text`, `name`, `wait` (default `true`), `timeout` | Sends `session/prompt`. With `"wait": false` it continues at once; a non-blocking prompt needs a `name`. |
+| `ext` | `method`, `params`, `expect_outcome` | Sends an extension request (`sessionId` is added) and checks `result.outcome`. |
+| `cancel` | | Sends the `session/cancel` notification. |
+| `await_frame` | `match`, `since`, `capture`, `save`, `timeout` | Waits for a notification whose JSON paths equal the given values. It scans every frame recorded since the named `since` step started, buffered frames included. |
+| `await_result` | `prompt`, `expect_stop_reason` | Waits for a named prompt's response. |
+| `await_file` / `write_file` / `read_file` | `file`, `content`, `capture_as` | Wait for, create, or read a file in `--scratch`. Paths cannot leave it. |
+| `assert_reply_contains` | `prompt`, `contains` | Checks the named prompt's assistant text. |
+| `assert_frame_contains` | `frame`, `path`, `contains` | Checks the string at one exact path of a saved frame. An object or array value fails. |
+| `await_text_contains` | `prompt`, `since`, `contains` | Accumulates the prompt's text deltas from the `since` step on, so a value split across chunks matches. |
+| `sleep` | `duration` | Bounded delay, only where no frame or file can serve as a barrier. |
+
+JSON paths are dotted with array indexes, such as
+`params.update.rawOutput.content[0].text`. A `capture` stores a string from
+the matched frame, optionally through a `regex` with exactly one group and
+bounded repetition (`([0-9a-f]{24})`). Later `match` values and `contains`
+entries refer to it as `${name}`. Captures stay in the harness: a `prompt`
+text or `ext` params that reference one are rejected when the file loads.
+
+Waiting steps accept `fail_if_files`, which fails the step as soon as a
+named record exists. `invalid_if_files` applies to the whole run, for
+example to an extension's hook-timeout record.
+
+Permission requests are serviced while any step waits. A request whose
+`toolCall.rawInput` exactly equals a rule's `input` (and whose `kind`
+matches, when given) is approved with its `allow_once` option. Any other
+request is rejected with `reject_once`, or cancelled, and the run fails.
+`allow_always` is never sent. Other agent requests get method-not-found.
+
+The OMP background-work fixtures and their isolated capture container live in
+`internal/agentctl/server/adapter/transport/acp/testdata/omp/`.
 
 ## JSONL format
 

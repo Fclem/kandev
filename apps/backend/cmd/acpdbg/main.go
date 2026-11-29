@@ -48,6 +48,8 @@ func run() int {
 		err = runPrompt(ctx, args)
 	case "session-load":
 		err = runSessionLoad(ctx, args)
+	case "script":
+		err = runScript(ctx, args)
 	case "matrix":
 		err = runMatrix(ctx, args)
 	case "-h", "--help", "help":
@@ -75,6 +77,7 @@ Usage:
   acpdbg mcp-probe [flags] <agent>
   acpdbg prompt --prompt TEXT [--model M] [--mode M] [--linger DUR] [flags] <agent>
   acpdbg session-load --session-id ID [--prompt TEXT] [flags] <agent>
+  acpdbg script --steps FILE [--scratch DIR] [flags] <agent>
   acpdbg matrix [flags]
 
 Flags must precede the agent name: parsing uses the standard library flag
@@ -377,6 +380,50 @@ func runSessionLoad(ctx context.Context, args []string) error {
 		fmt.Println("--- response ---")
 		fmt.Println(res.Text)
 	}
+	return nil
+}
+
+// --- script ---
+
+func runScript(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("script", flag.ExitOnError)
+	shared := registerShared(fs)
+	stepsPath := fs.String("steps", "", "steps file (required)")
+	scratch := fs.String("scratch", "", "capture-local directory for file actions, outside the agent workspace")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *stepsPath == "" {
+		return errors.New("--steps is required")
+	}
+	script, err := acpdbg.LoadScript(*stepsPath)
+	if err != nil {
+		return err
+	}
+	cfg, err := resolveRunConfig(fs, shared, "script")
+	if err != nil {
+		return err
+	}
+	cfg.StartMeta = script.HeaderMeta()
+
+	jsonlPath := resolveJSONLPath(shared, cfg.AgentID, "script")
+	runCtx, cancel := context.WithTimeout(ctx, shared.timeout)
+	defer cancel()
+	runner, err := acpdbg.NewRunner(runCtx, jsonlPath, cfg)
+	if err != nil {
+		return err
+	}
+	defer runner.Close("completed")
+
+	res, err := acpdbg.RunScript(runCtx, runner, script, acpdbg.ScriptOptions{Scratch: *scratch})
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "script failed: %v\n", err)
+		fmt.Fprintf(os.Stderr, "jsonl: %s\n", runner.Path())
+		return err
+	}
+	printProbeSummary(cfg.AgentID, runner.Path(), &res.ProbeResult)
+	fmt.Printf("steps_passed:     %d\n", res.Steps)
+	fmt.Printf("captures:         %s\n", strings.Join(res.Captures, ", "))
 	return nil
 }
 

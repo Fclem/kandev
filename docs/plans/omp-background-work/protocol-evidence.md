@@ -168,6 +168,14 @@ The mock browser fixture is separate from this proof.
 A real-binary smoke run through Kandev (work order 04) uses the same OMP
 settings and markers. It is reported separately from fixture replay results.
 
+Fixture results (2026-11-29): the `acpdbg script` mode, the steps files, and
+the capture recipe exist under
+`apps/backend/internal/agentctl/server/adapter/transport/acp/testdata/omp/`.
+No fixture is recorded yet: the isolated container needs a dedicated,
+spend-limited key, which was not available. Work order 01's Results list
+each unrecorded fixture. Until they exist, tests build synthetic frames from
+the shapes on this page and label them synthetic.
+
 ## Run A: native wait (N = 8 and N = 75)
 
 | t (s) | Frame |

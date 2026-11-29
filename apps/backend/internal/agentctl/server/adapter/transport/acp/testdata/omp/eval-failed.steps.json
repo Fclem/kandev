@@ -1,0 +1,32 @@
+{
+  "description": "An auto-backgrounded eval cell raises an error that carries a marker it also wrote to the capture-local directory. The terminal frame's own failure text is checked.",
+  "settings": {
+    "omp_version": "19.0.0",
+    "approval_mode": "always-ask",
+    "omp_config": {"eval": {"autoBackground": {"enabled": true, "thresholdMs": 2000}}},
+    "guard": {
+      "capture_dir": "/capture",
+      "allow": [
+        {"tool": "eval", "input": {"language": "py", "code": "import os, time\nm = os.urandom(12).hex()\ntime.sleep(6)\nopen('/capture/eval-marker', 'w').write(m)\nraise RuntimeError('KANDEV_EVAL_FAILED ' + m)"}}
+      ],
+      "capture_dir_launch": [
+        {"tool": "eval", "input": {"language": "py", "code": "import os, time\nm = os.urandom(12).hex()\ntime.sleep(6)\nopen('/capture/eval-marker', 'w').write(m)\nraise RuntimeError('KANDEV_EVAL_FAILED ' + m)"}}
+      ]
+    }
+  },
+  "metadata": {"acpdbg_timeout": "120s", "eval_auto_background_threshold": "2s"},
+  "invalid_if_files": ["hook-timeout"],
+  "steps": [
+    {"action": "await_file", "file": "approval-mode.always-ask", "timeout": "10s"},
+    {"action": "prompt", "name": "launch", "wait": false,
+     "text": "Call the eval tool once with language py and exactly this code:\nimport os, time\nm = os.urandom(12).hex()\ntime.sleep(6)\nopen('/capture/eval-marker', 'w').write(m)\nraise RuntimeError('KANDEV_EVAL_FAILED ' + m)\nThen end your reply with one short sentence."},
+    {"action": "await_frame", "since": "launch", "timeout": "60s",
+     "match": {"params.update.rawOutput.details.async.type": "eval", "params.update.rawOutput.details.async.state": "running"},
+     "capture": {"call": {"path": "params.update.toolCallId"}, "job": {"path": "params.update.rawOutput.details.async.jobId"}}},
+    {"action": "await_frame", "since": "launch", "timeout": "60s", "save": "done",
+     "match": {"params.update.toolCallId": "${call}", "params.update.rawOutput.details.async.jobId": "${job}", "params.update.rawOutput.details.async.state": "failed"}},
+    {"action": "read_file", "file": "eval-marker", "capture_as": "marker"},
+    {"action": "assert_frame_contains", "frame": "done", "path": "params.update.rawOutput.content[0].text", "contains": ["KANDEV_EVAL_FAILED", "${marker}"]},
+    {"action": "await_result", "prompt": "launch", "expect_stop_reason": "end_turn", "timeout": "60s"}
+  ]
+}

@@ -1,7 +1,7 @@
 ---
 id: "01-scripted-capture"
 title: "Scripted ACP capture and OMP replay fixtures"
-status: pending
+status: blocked
 wave: 1
 depends_on: []
 plan: "plan.md"
@@ -182,4 +182,65 @@ sequential
 
 ## Results
 
-Not started.
+Partially done on 2026-11-29. The harness is implemented and unit-tested.
+Fixture recording, the container dry runs, and acceptance items 2 and 3 are
+blocked: no isolated capture container with a dedicated, spend-limited
+provider key was available, and the isolation rules forbid using any other
+credential. No fixture was fabricated.
+
+Done:
+
+- `acpdbg script --steps <file.json> [--scratch DIR] [shared flags] <agent>`
+  (`internal/agent/acpdbg/script.go`, `script_match.go`, `script_run.go`,
+  `script_permission.go`; `cmd/acpdbg/main.go`). All actions in scope,
+  named regex captures with one group and bounded repetition, `save` plus
+  `assert_frame_contains` on an exact string path, `await_text_contains`
+  from a start step, `fail_if_files` per waiting step, and run-wide
+  `invalid_if_files` for the hook-timeout record. Prompt text and `ext`
+  params that reference a capture are rejected at load time. Permission
+  requests are serviced while any step waits: an exact `rawInput` match is
+  approved with `allow_once` by option ID, anything else is rejected and
+  fails the run, and `allow_always` is never sent. Other agent requests keep
+  method-not-found. The JSONL start entry records the steps file, and an
+  `agent_info` entry records the agent version (`RunConfig.StartMeta`).
+- Steps files for every fixture in the capture table except
+  `steering-during-wait`, in
+  `apps/backend/internal/agentctl/server/adapter/transport/acp/testdata/omp/`.
+- Capture container recipe in `testdata/omp/capture/`: `Dockerfile` (only
+  `omp`, `acpdbg`, the extension, settings, and steps; no host mounts),
+  `config.yml` (`always-ask`; `eval`, `task`, `write` approved only for the
+  guard), restricted custom agents, `run-capture.sh`, and the capture-only
+  extension `kandev-capture.ts` (guard, approval-mode record, pause-tagged
+  `agent_end` yield barrier, idle `async-result` record, first-request
+  record, per-job context deliveries, task return gate, hook-timeout
+  record). The pause tag (`willContinue` plus `awaitingAsyncWork`) and the
+  `async-result` entry shape were read from the 19.0.0 binary's bundled
+  source; the extension has not run.
+- `cmd/acpdbg/README.md` documents the mode; `testdata/omp/README.md`
+  documents the procedure, dry runs, and the unrecorded status.
+
+Unrecorded, all for the reason above: `bash-complete`, `bash-failed`,
+`job-cancelled`, `eval-auto-background`, `eval-failed`, `task-batch`,
+`task-mixed`, `cancel-wait`, `cancel-then-prompt`. The steps files and the
+extension still need their dry runs; tool input shapes for `eval` and `task`
+in the guard allowlists are unverified against 19.0.0.
+
+Verification run on 2026-11-29:
+
+- `(cd apps/backend && go test -trimpath ./cmd/acpdbg ./internal/agent/acpdbg -count=1)`:
+  pass. Also passed with `-race`.
+- `make -C apps/backend build-acpdbg`: pass.
+- `(cd apps/backend && go vet ./cmd/acpdbg ./internal/agent/acpdbg)`: pass.
+- `git diff --check`: pass.
+- `golangci-lint run ./internal/agent/acpdbg ./cmd/acpdbg --new-from-rev=<base>`: 0 issues.
+
+Unit tests cover acceptance item 1: ordering, buffered `await_frame`
+matching and timeout, non-blocking prompts, `ext` outcome and `cancel`, the
+file actions, `assert_reply_contains`, two runs of one steps file with
+different markers and call IDs, a reference that does not match another
+frame, captures never sent, regex extraction from an OMP-shaped block with a
+wall-time footer, `assert_frame_contains` failing for metadata-only and
+outer-content markers and for object paths, split-delta matching and
+pre-start text exclusion, exact one-shot permission approval and
+out-of-scope failure, and the committed `task-mixed` steps failing when the
+inline child returns without its entry record.

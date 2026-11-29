@@ -1,0 +1,37 @@
+{
+  "description": "An async task batch with two detached children. The capture-only tool_result hook holds the task call's own result on a return gate, so the running frame is proven to precede the invocation result. The committed fixture strips details.kandevCaptureReturn and records that it did.",
+  "settings": {
+    "omp_version": "19.0.0",
+    "approval_mode": "always-ask",
+    "guard": {
+      "capture_dir": "/capture",
+      "allow": [
+        {"tool": "task", "input": {"context": "Kandev capture fixture.", "tasks": [
+          {"agent": "kandev-async-child", "name": "ChildOne", "task": "Reply ONE.", "solutionSpace": "fixed reply"},
+          {"agent": "kandev-async-child", "name": "ChildTwo", "task": "Reply TWO.", "solutionSpace": "fixed reply"}
+        ]}}
+      ],
+      "capture_dir_launch": [],
+      "task_return_gate": {"tool_call_input": {"context": "Kandev capture fixture.", "tasks": [
+        {"agent": "kandev-async-child", "name": "ChildOne", "task": "Reply ONE.", "solutionSpace": "fixed reply"},
+        {"agent": "kandev-async-child", "name": "ChildTwo", "task": "Reply TWO.", "solutionSpace": "fixed reply"}
+      ]}}
+    }
+  },
+  "metadata": {"acpdbg_timeout": "180s"},
+  "invalid_if_files": ["hook-timeout"],
+  "steps": [
+    {"action": "await_file", "file": "approval-mode.always-ask", "timeout": "10s"},
+    {"action": "prompt", "name": "run", "wait": false,
+     "text": "Call the task tool once with exactly this input: {\"context\": \"Kandev capture fixture.\", \"tasks\": [{\"agent\": \"kandev-async-child\", \"name\": \"ChildOne\", \"task\": \"Reply ONE.\", \"solutionSpace\": \"fixed reply\"}, {\"agent\": \"kandev-async-child\", \"name\": \"ChildTwo\", \"task\": \"Reply TWO.\", \"solutionSpace\": \"fixed reply\"}]}\nThen end your reply with one short sentence."},
+    {"action": "await_file", "file": "task-return", "capture_as": "call", "timeout": "90s"},
+    {"action": "await_frame", "since": "run", "timeout": "15s",
+     "match": {"params.update.toolCallId": "${call}", "params.update.rawOutput.details.async.state": "running"}},
+    {"action": "write_file", "name": "release", "file": "task-return-gate"},
+    {"action": "await_frame", "since": "run", "timeout": "60s",
+     "match": {"params.update.toolCallId": "${call}", "params.update.rawOutput.details.kandevCaptureReturn": true}},
+    {"action": "await_frame", "since": "run", "timeout": "90s",
+     "match": {"params.update.toolCallId": "${call}", "params.update.rawOutput.details.async.state": "completed"}},
+    {"action": "await_result", "prompt": "run", "expect_stop_reason": "end_turn", "timeout": "90s"}
+  ]
+}

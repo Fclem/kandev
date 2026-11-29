@@ -41,6 +41,9 @@ type RunConfig struct {
 	// initialize clientCapabilities._meta. Empty keeps the historical
 	// capabilities with no AIR block.
 	AIRCapabilities []string
+	// StartMeta adds fields to the JSONL start entry, such as a script's
+	// steps and settings, so the header records how the capture was made.
+	StartMeta map[string]any
 }
 
 // Runner owns a recorder and a spawned child process. Use NewRunner to
@@ -130,11 +133,14 @@ func NewRunner(ctx context.Context, jsonlPath string, cfg RunConfig) (*Runner, e
 
 	// Record start meta before spawning so the file always has something
 	// useful even if exec fails.
-	_ = rec.Meta("start", map[string]any{
-		"agent":   cfg.AgentID,
-		"command": cfg.Command,
-		"workdir": workdir,
-	})
+	start := map[string]any{}
+	for key, value := range cfg.StartMeta {
+		start[key] = value
+	}
+	start["agent"] = cfg.AgentID
+	start["command"] = cfg.Command
+	start["workdir"] = workdir
+	_ = rec.Meta("start", start)
 
 	cmd, tree, stdin, stdout, stderr, err := startChild(cfg, workdir)
 	if err != nil {

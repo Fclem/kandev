@@ -1,0 +1,14 @@
+# Isolated OMP settings for fixture captures. The parent session asks for
+# every write or exec call over ACP; the capture-only extension verifies the
+# effective mode at session start (record approval-mode.always-ask).
+#
+# eval, task, and write are exec-tier tools that OMP routes through generic
+# form elicitation, which carries no tool input the client could match. Only
+# these three are approved here; the extension's tool_call guard blocks every
+# call whose input is not the fixture's exact input.
+tools:
+  approvalMode: always-ask
+  approval:
+    eval: allow
+    task: allow
+    write: allow

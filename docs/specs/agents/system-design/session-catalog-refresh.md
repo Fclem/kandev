@@ -109,7 +109,12 @@ failure. The access seam still maps that last case to task not found, but marks
 it with `ErrAccessLookupUnavailable`. The execution-evidence read is a recheck
 under the same rule. A session whose execution or row disappears before that
 read has left the eligible set and is excluded without failing the
-publication. Do not enter an unscoped internal context for fan-out.
+publication. The same holds at the later owner rechecks: a session row missing
+at the pre-write read (`ErrTaskSessionNotFound`), and a task or session row
+deleted before the write transaction locks the task row (`ErrTaskRowNotFound`
+on PostgreSQL) or reads the owner, write nothing and report no failure. Any
+other storage error at those rechecks fails the publication. Do not enter an
+unscoped internal context for fan-out.
 
 Candidate publication requires actual `local` or `worktree`, with `local_pc`
 only as a legacy alias, and a qualified task-probe capability with sealed current

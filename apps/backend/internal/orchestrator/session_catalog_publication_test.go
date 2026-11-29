@@ -88,7 +88,15 @@ func taskOwnedReply(sessionID string) sessioncatalog.TaskProbeReply {
 type catalogFaultRepository struct {
 	*sqliterepo.Repository
 	failedSession string
+	failedRead    string
 	beforeWrite   func(context.Context, string)
+}
+
+func (r *catalogFaultRepository) GetTaskSession(ctx context.Context, sessionID string) (*models.TaskSession, error) {
+	if sessionID == r.failedRead {
+		return nil, errors.New("TOKEN=private-storage-detail")
+	}
+	return r.Repository.GetTaskSession(ctx, sessionID)
 }
 
 func (r *catalogFaultRepository) PublishSessionCatalog(ctx context.Context, sessionID, executionID, profileID string, expected any, next sessioncatalog.Observation) (*sessioncatalog.Observation, error) {
@@ -392,6 +400,59 @@ func TestSessionCatalogRefreshEvidenceLookupFailureFailsPublication(t *testing.T
 			requireNoCatalogErrorText(t, logs, tc.evidenceErr.Error())
 		})
 	}
+}
+
+// A session whose task and row are removed after its evidence read and probe,
+// before the pre-write read, has left the eligible set: the other session
+// still publishes and the publication succeeds without a failure log.
+// @covers AC-AGENTS-SESSION-CATALOG-001.4
+// @covers AC-AGENTS-SESSION-CATALOG-001.7
+func TestSessionCatalogRefreshExcludesSessionRemovedBeforeCommit(t *testing.T) {
+	service, repo, manager := catalogFanoutFixture(t, 1)
+	seedCatalogSiblingTask(t, repo, manager)
+	ctx := context.WithValue(context.Background(), catalogWorkspaceContextKey{}, "ws1")
+	manager.probe = func(probeCtx context.Context, sessionID string) (sessioncatalog.TaskProbeReply, error) {
+		if sessionID == "other-000" {
+			require.NoError(t, repo.DeleteTask(probeCtx, "catalog-other-task"))
+		}
+		return taskOwnedReply(sessionID), nil
+	}
+	logs := observeCatalogFailures(t, service)
+
+	err := service.PublishProfileCatalog(ctx, "catalog-profile", "codex-app-server", catalogFanoutGuard)
+
+	require.NoError(t, err)
+	_, readErr := repo.GetTaskSession(context.Background(), "other-000")
+	require.ErrorIs(t, readErr, models.ErrTaskSessionNotFound, "the sibling session is genuinely gone")
+	requireCatalogRecord(t, repo, "own-000", true)
+	require.Equal(t, 1, manager.probeCount("other-000"))
+	require.Empty(t, logs.FilterMessage("session catalog publication failed").All())
+}
+
+// A pre-write read that fails without a resolved absence leaves the session
+// unpublished and the publication incomplete, with a sanitized log.
+// @covers AC-AGENTS-SESSION-CATALOG-001.4
+// @covers AC-AGENTS-SESSION-CATALOG-001.7
+func TestSessionCatalogRefreshPreWriteReadFailureFailsPublication(t *testing.T) {
+	service, repo, manager := catalogFanoutFixture(t, 1)
+	seedCatalogSiblingTask(t, repo, manager)
+	ctx := context.WithValue(context.Background(), catalogWorkspaceContextKey{}, "ws1")
+	service.repo = &catalogFaultRepository{Repository: repo, failedRead: "other-000"}
+	logs := observeCatalogFailures(t, service)
+
+	err := service.PublishProfileCatalog(ctx, "catalog-profile", "codex-app-server", catalogFanoutGuard)
+
+	require.ErrorIs(t, err, errCatalogPublication)
+	require.NotContains(t, err.Error(), "TOKEN")
+	requireCatalogRecord(t, repo, "own-000", true)
+	requireCatalogRecord(t, repo, "other-000", false)
+	failures := logs.FilterMessage("session catalog publication failed").All()
+	require.Len(t, failures, 1)
+	fields := failures[0].ContextMap()
+	require.Equal(t, catalogPublishReasonCommit, fields["reason"])
+	require.Equal(t, sessioncatalog.FailureCauseError, fields["cause"])
+	require.Equal(t, "other-000", fields["session_id"])
+	requireNoCatalogErrorText(t, logs, "TOKEN")
 }
 
 // catalogAccessLookupErr is the shape the task access service returns when a

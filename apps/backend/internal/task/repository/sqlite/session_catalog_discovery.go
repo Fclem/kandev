@@ -75,7 +75,11 @@ func (r *Repository) lockCatalogSessionOwner(ctx context.Context, tx *sqlx.Tx, s
 	if err != nil {
 		return nil, err
 	}
-	if err := kandevdb.LockTaskRowInTx(ctx, tx, r.db.DriverName(), taskID); err != nil {
+	err = kandevdb.LockTaskRowInTx(ctx, tx, r.db.DriverName(), taskID)
+	if errors.Is(err, kandevdb.ErrTaskRowNotFound) {
+		return nil, nil
+	}
+	if err != nil {
 		return nil, err
 	}
 	if err := lockSessionTurnWrites(ctx, tx, r.db.DriverName(), sessionID); err != nil {

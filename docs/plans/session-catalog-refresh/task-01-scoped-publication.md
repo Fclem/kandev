@@ -1034,3 +1034,40 @@ Review round 30 raised one suggestion; it is fixed.
   test hook or a timing loop, and both are excluded.
 - **Checks.** Focused `fts5` `Catalog` tests passed in `./internal/orchestrator`
   and `./internal/agent/runtime/lifecycle`.
+
+### Review round 38 fixes (2026-11-29)
+
+- **A session removed before the pre-write read failed the publication.**
+  `commitSession` returned the wrapped `models.ErrTaskSessionNotFound` from
+  `GetTaskSession` as `commit_failed`. It now treats only that sentinel as
+  leaving the eligible set and writes nothing. A raw storage error still fails
+  the publication; authorization rechecks and the conditional write are
+  unchanged.
+- **The same departure inside the PostgreSQL write fence.**
+  `lockCatalogSessionOwner` read the session's `task_id` and then locked the
+  task row. A task deleted in between made `LockTaskRowInTx` return
+  `ErrTaskRowNotFound`, which every owner-fenced write reported as an error:
+  publication, discovery begin, discovery settlement and provider
+  availability. All four already treat a missing session or owner as a no-op,
+  so the fence now returns no owner for that typed absence. Other lock errors,
+  lock order and the owner query are unchanged.
+- **RED/GREEN.** `TestSessionCatalogRefreshExcludesSessionRemovedBeforeCommit`
+  deletes the sibling task from the existing probe hook with the real
+  repository. RED: the publication returned `errCatalogPublication`. GREEN:
+  nil, the sibling session is gone (`ErrTaskSessionNotFound`), the own session
+  committed, and no failure is logged.
+  `TestSessionCatalogRefreshPreWriteReadFailureFailsPublication` fails the
+  sibling's pre-write read with a storage error through the existing test fault
+  repository. It passed before the fix as a scope guard: `errCatalogPublication`,
+  one sanitized `commit_failed` log, the own session committed.
+  `TestSessionCatalogOwnerFenceTaskDeletedBeforeLockPostgres` holds an
+  uncommitted delete of the task and its session on a second connection, starts
+  each of the four writes, waits on `pg_locks` until the write blocks on the
+  task row lock, then commits the delete. RED: all four returned
+  `task row not found`. GREEN: nil with no write. SQLite has no task row lock,
+  so this window exists only on PostgreSQL.
+- **Checks.** Against the cache-backed disposable PostgreSQL 18.6 server,
+  `fts5` `Catalog` tests in `./internal/task/repository/sqlite` passed with no
+  skips, including the SQLite and PostgreSQL concurrent-CAS and
+  conditional-write cases. Focused `fts5` `Catalog` tests passed in
+  `./internal/orchestrator`.

@@ -235,6 +235,9 @@ func (r *catalogRefresh) commitSession(ctx context.Context, observed *models.Tas
 	lock.Lock()
 	defer lock.Unlock()
 	session, err := s.repo.GetTaskSession(ctx, observed.ID)
+	if errors.Is(err, models.ErrTaskSessionNotFound) {
+		return nil
+	}
 	if err != nil {
 		return err
 	}

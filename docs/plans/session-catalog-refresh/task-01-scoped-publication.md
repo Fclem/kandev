@@ -872,3 +872,49 @@ Review round 29 raised one suggestion; it is fixed.
   'SessionCatalog|Catalog'` (18 top-level tests) and the full orchestrator
   package (331s) passed; `list-docs.py validate`, `lint-spec-files.py --all`
   and `git diff --check`.
+
+### Review round 30 fixes (2026-11-29)
+
+Review round 30 raised one suggestion; it is fixed.
+
+- **A membership or unit-reach lookup failure is not a denial.** Round 29
+  left one case open. `workspaceDecision` turned a failed unit-reach lookup
+  (`inheritedRole`) or a failed `GetWorkspaceMember` into `authz.Denied()`.
+  `authorizeTaskScopeActionWorkspace` then returned
+  `repoerrors.ErrTaskNotFound`, so `catalogAccessDenied` still filtered the
+  session silently and the publication reported `published`.
+  `resolveWorkspaceDecision` now returns the decision plus a lookup-failed
+  flag; `workspaceDecision` wraps it, so its other callers are unchanged.
+  On a lookup-failed read denial, `authorizeTaskScopeActionWorkspace`
+  returns `taskAccessLookupError`. That error matches both
+  `repoerrors.ErrTaskNotFound` and the new exported
+  `taskservice.ErrAccessLookupUnavailable`, and its text is exactly the
+  not-found text. Fail-closed behavior, 404 mapping and disclosure are
+  unchanged for every caller; no caller compares the sentinel by equality.
+  `catalogAccessDenied` rejects `ErrAccessLookupUnavailable` first, so the
+  session fails the publication with `authorization_failed` at admission or
+  `commit_failed` at either pre-write recheck.
+- **Design.** The Eligibility paragraph of the session-catalog-refresh
+  system design names membership and unit-reach lookup failures.
+- **RED/GREEN.** New `task/service/service_access_lookup_test.go`:
+  `TestAuthorizeTaskAccessReportsAccessLookupFailure` gives a unit member
+  on a shared non-owner workspace a failing `GetWorkspaceMember` or a failing
+  `InheritedRole`. RED: both cases returned plain `ErrTaskNotFound`. GREEN:
+  both match `ErrTaskNotFound` and `ErrAccessLookupUnavailable`, with
+  not-found text only. `TestAuthorizeTaskAccessDenialIsNotLookupFailure`
+  keeps a genuine non-member denial as `ErrTaskNotFound` only. In
+  `session_catalog_publication_test.go`,
+  `TestSessionCatalogRefreshAuthorizationLookupFailureFailsPublication` is a
+  table over a storage error and the joined lookup error, and
+  `TestSessionCatalogRefreshReauthorizesObservedTaskBeforeCommit` gains the
+  joined error before commit and inside the commit fence. RED, with the
+  `catalogAccessDenied` guard removed: the three new cases failed and the
+  existing cases passed. GREEN: `errCatalogPublication`, one sanitized
+  failure log, the sibling record committed and no record for the failed
+  session.
+- **Checks.** `go build ./...`; `go test -tags fts5 -count=1` on the full
+  `./internal/task/service` (142s) and `./internal/task/handlers` (110s)
+  packages, which hold the access-error mapping, and on
+  `./internal/orchestrator -run 'SessionCatalog|Catalog'` passed;
+  `lint-go-changed` passed in the commit hook; `list-docs.py validate`,
+  `lint-spec-files.py --all` and `git diff --check` passed.

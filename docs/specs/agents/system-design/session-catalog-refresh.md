@@ -101,10 +101,12 @@ authorization immediately before writing.
 Authorize each session's owning task with the existing task/session access seam.
 Profile configuration authority does not grant access to every workspace using
 that global profile. Filter inaccessible sessions without disclosing their IDs
-or counts. Only an access denial (task not found or forbidden) filters a
-session, at admission and at each pre-write recheck. Any other authorization
-error, such as a task or workspace lookup failure, leaves that session
-unpublished and fails the publication. Do not enter an unscoped internal
+or counts. Only a resolved access denial (task not found or forbidden) filters
+a session, at admission and at each pre-write recheck. Any other authorization
+error leaves that session unpublished and fails the publication. This includes
+a task or workspace lookup failure, and a membership or unit-reach lookup
+failure. The access seam still maps that last case to task not found, but marks
+it with `ErrAccessLookupUnavailable`. Do not enter an unscoped internal
 context for fan-out.
 
 Candidate publication requires actual `local` or `worktree`, with `local_pc`

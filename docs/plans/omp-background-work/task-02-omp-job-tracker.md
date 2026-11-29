@@ -1386,7 +1386,7 @@ Fourth session (producer settlement):
 - `node --test scripts/validate-public-docs.test.mjs` (63 tests) and
   `node scripts/validate-public-docs.mjs` (56 pages): pass.
 - `golangci-lint run --new-from-rev` on all changed Go packages with
-  `--timeout=30m --concurrency=2`: 0 issues. The standard commit hook
-  uses a hardcoded 5-minute deadline. Attempts to commit the settlement
-  code so far hit that deadline or the shared linter lock; no hook was
-  bypassed.
+  `--timeout=30m --concurrency=2`: 0 issues.
+- Settlement code: `b3c8652aab` (parent `bba4fa34c5`). Active
+  pre-commit and commit-msg hooks accepted the commit without bypass.
+  Prior attempts hit the hook's 5-minute deadline or the shared linter lock.

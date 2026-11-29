@@ -548,7 +548,20 @@ stamping, and any new card-mutation path.
      is retried with no successor admitted in between. A blocked retained
      flush on a plain Docker Stop, released after the deadline, leaves the
      container, the instance, and its journal for a Resume that succeeds.
-     A direct control DELETE on a shared helper with no lifecycle waiter
+     An append blocked beyond 60 s on a retained flush, with inventory
+     reachable: the attempt becomes `retained` with `flush_incomplete`,
+     `draining` clears, and Resume proceeds; once unblocked, with no second
+     Stop, the held slots are appended and `flush_incomplete` clears. The
+     same holds with a backend restart across the 60 s boundary, which
+     keeps the persisted deadline.
+   - `DeleteSession` with a stalled append: deletion returns retryable
+     incomplete and releases its token, the caller's request exits, the
+     waiter finishes exact disposal, and a fresh deletion deletes with that
+     receipt. No token is stranded and no other incarnation is deleted.
+   - Agentctl idle reaper with its scan paused, A removed, and B published
+     at the same ID: B is not torn down, and a no longer idle instance is
+     skipped.
+   - A direct control DELETE on a shared helper with no lifecycle waiter
      ends at agentctl's own 60 s limit: the instance becomes an `abandoned`
      tombstone naming its producer and journal. A same-journal standalone
      Resume then gets the retryable `journal held` error, not a Create lock
@@ -628,7 +641,9 @@ stamping, and any new card-mutation path.
      refused with B untouched. With B served by an older listener that
      implements legacy `/api/v1/stop`, the guarded route answers 404 and the
      legacy handler is never called. A child-only stop for an old child
-     generation does not touch a newer child under the same producer.
+     generation does not touch a newer child under the same producer. With
+     a barrier between the generation check and teardown, a racing Start
+     cannot publish B inside the claim, so B is never stopped or repaired.
    - Backend restart with A's first stop request held before admission,
      and separately with A's attempt in `closing`: the new backend restores
      `draining` from the persisted attempt before reconnect, adoption, or
@@ -811,7 +826,9 @@ stamping, and any new card-mutation path.
    - List reads bind the incarnation: B replaces A between authorization
      and the row read, and separately between the row read and response
      construction. Neither returns A's rows labeled as B's or B's rows to an
-     A-authorized request; an empty list carries its incarnation too.
+     A-authorized request; an empty list carries its incarnation too. The
+     same swap barriers on workload detail over HTTP and over WS return no
+     B workload to an A-authorized read.
    - Browser: with a publish blocked after commit, the session is deleted
      and its ID reused; the released snapshot adds no row in the browser
      store. Without a removal event or a remount, B hydrates over A at the
@@ -833,7 +850,7 @@ From the Kandev root:
 ~~~bash
 (cd apps/backend && go test -trimpath -race ./internal/agentctl/server/adapter/transport/acp -run 'Test(OMP|CursorShellWatchNativeResetRetiresRunningBinding|OpenCodePluginClaimsAreClearedOnSessionTransition)' -count=1)
 (cd apps/backend && go test -trimpath -race ./internal/agent/runtime/lifecycle -run 'Test(OMPBackground|ContextReset|FinishContextResetReturnsEventsBufferedDuringFinalization|Manager_ResetAgentContext_ReappliesSessionRuntimeConfig|Manager_ResetAgentContext_DelayedProviderSessionIsFenced)' -count=1)
-(cd apps/backend && go test -trimpath -race ./internal/orchestrator ./internal/task/service ./internal/task/repository/sqlite ./internal/agentctl/server/process ./internal/agentctl/server/api ./internal/agentctl/journal ./internal/agent/runtime/agentctl -run 'Test(OMPBackground|BackgroundWork|ClarificationWatchdog|HandleAgentStreamEvent_CancelsClarificationWatchdogs|DeliverySubmission|DeliveryRetention|InspectionOnly)' -count=1)
+(cd apps/backend && go test -trimpath -race ./internal/orchestrator ./internal/task/service ./internal/task/repository/sqlite ./internal/task/handlers ./internal/agentctl/server/process ./internal/agentctl/server/api ./internal/agentctl/server/instance ./internal/agentctl/journal ./internal/agent/runtime/agentctl -run 'Test(OMPBackground|BackgroundWork|ClarificationWatchdog|HandleAgentStreamEvent_CancelsClarificationWatchdogs|DeliverySubmission|DeliveryRetention|InspectionOnly|IdleReaper)' -count=1)
 # With KANDEV_TEST_POSTGRES_DSN set (CI's postgres-boot job sets it); the new
 # cases must report PASS, not SKIP.
 (cd apps/backend && go test -trimpath -race ./internal/task/repository/sqlite -run 'TestPostgres(BackgroundWork|BackgroundSettlement|OMPBackground)' -count=1 -v)

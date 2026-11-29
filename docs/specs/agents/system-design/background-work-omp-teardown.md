@@ -59,8 +59,14 @@ Requirements: [OMP background work](../requirements/omp-background-work.md).
       stop, reap, drain, and seal therefore use new routes that an older
       listener cannot execute; it answers 404 with no side effect. The
       server compares the request's producer, and child generation where
-      given, with what it holds, under its stop claim, before any side
-      effect. A mismatch is refused with nothing stopped, reaped, drained,
+      given, with what it holds, before any side effect. The check is a
+      generation-qualified process-manager operation that takes `startMu`,
+      the lock `startWithGeneration` holds to replace a child
+      (`process/manager.go`). It holds that claim from the check until the
+      exact child is captured and fenced, before repair retirement or any
+      teardown step. `ProcessGeneration()` alone, under
+      `startupEvidenceMu`, is not enough. A mismatch is refused with nothing
+      stopped, reaped, drained,
       or sealed. The backend sends the legacy `/api/v1/stop` only to a
       positively identified older peer, as today.
     - agentctl records the attempt under its ID and reports its state in
@@ -116,8 +122,15 @@ Requirements: [OMP background work](../requirements/omp-background-work.md).
       successor is admitted early.
   - **Hard limit:** agentctl gives up on an attempt whose I/O has not
     returned 60 s after the drain began:
-    - A retained flush stops waiting. The instance stays, and its journal
-      stays owned by it.
+    - A retained flush stops waiting. agentctl moves the attempt to
+      `retained` with `flush_incomplete` set. The instance and its journal
+      stay, so held slots are appended when the I/O returns and delivered on
+      the next attach. agentctl clears `flush_incomplete` then. The backend
+      waiter finishes the retained stop as a plain Docker Stop does and
+      clears `draining`, so Resume may proceed on that instance. The
+      deadline is persisted as an absolute time with the attempt, so a
+      waiter restarted after a backend restart keeps it, and reloading a
+      `retained` attempt never blocks Resume.
     - A terminal disposal where the executor can dispose of the container:
       the waiter runs the executor's existing destructive fallback, and
       releases ownership only after it succeeds.
@@ -272,6 +285,19 @@ Requirements: [OMP background work](../requirements/omp-background-work.md).
     result. `NotFound` without it aborts and leaves the session intact, as
     does a different execution or session incarnation. The token is cleared
     on success, on abort, and when the stop fails, so a retry starts clean.
+    - **`closing` during deletion:** deletion returns a retryable
+      incomplete result and releases its token. Lifecycle keeps `draining`
+      for the exact owner and its bounded waiter finishes the exact cleanup.
+      A fresh `DeleteSession` claims a new token and deletes only with the
+      waiter's exact disposal receipt, or with verified no-owner evidence,
+      for the same session incarnation. No token is left stranded when the
+      caller exits.
+  - **Agentctl idle reaper:** the helper's own reaper snapshots bare IDs and
+    later calls `StopInstance(id)` (`instance/idle_reaper.go`,
+    `instance/manager.go`). It now captures the instance and its producer
+    with each candidate and, under the teardown claim, revalidates both the
+    owner and idleness before any side effect. A reused ID or a no longer
+    idle instance is skipped.
   - **Idle suspension:** the idle path calls the reason-less
     `stopExecutionAgentctl` and then, independently, `stopAgentViaBackend`
     (`manager_idle_parking.go`), and standalone suspension ends in

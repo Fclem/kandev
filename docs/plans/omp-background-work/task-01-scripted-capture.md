@@ -33,16 +33,20 @@ protocol evidence, so later work orders replay reproducible frames.
   - `ext`, with an expected outcome
   - `cancel`
   - `await_frame`, using JSON path equality plus a timeout. A match may
-    name captures, `capture: {name: json_path}`, that store values from
-    the matched frame, such as a job's marker or a prompt's launch call ID.
-    Later steps reference them as `${name}` in match values and
-    assertions. A capture is held only by the harness and is never put
-    into a model prompt.
+    name captures, `capture: {name: {path: json_path, regex: pattern}}`,
+    that store values from the matched frame, such as a job's marker or a
+    prompt's launch call ID. The optional `regex` has exactly one group and
+    a bounded pattern, such as `[0-9a-f]{24}` for a marker, so a value is
+    extracted from a text block that also carries OMP's notices and
+    wall-time footer (`tools/bash.ts`). Later steps reference captures as
+    `${name}` in match values and assertions. A capture is held only by the
+    harness and is never put into a model prompt.
   - `await_result`
   - `await_file`, `write_file`, and `read_file`, which wait on, create, and
     read files in the capture scratch directory, for gates, extension
     records, and out-of-band markers. `read_file` can also store its
-    content as a named capture.
+    content as a named capture, which is the independent expected value
+    for any assertion about a terminal frame's own output.
   - `assert_reply_contains`, which checks a prompt's reply against a named
     capture
   - `sleep`
@@ -95,7 +99,9 @@ upstream-dependent `steering-during-wait` fixture.
    - named captures: two runs of one steps file with different markers and
      call IDs both pass, a `${name}` reference to a value from another
      frame fails, and a capture never appears in any prompt the harness
-     sends
+     sends. A regex capture extracts the marker from a real-shaped OMP text
+     block with notices and a wall-time footer, across varying markers, and
+     an assertion against a wrong marker fails.
    - an exact-input permission request approved one-shot while a step waits,
      and an out-of-scope request that fails the capture
 

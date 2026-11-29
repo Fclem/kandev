@@ -316,7 +316,10 @@ reset buffer:
     at authorization and reads the rows in the same snapshot, so the
     incarnation is bound to the rows, including an empty list. If the
     session's incarnation changed since the caller authorized, it returns
-    no data.
+    no data. Workload detail, over HTTP and WS
+    (`background_work_handlers.go`), and any usage read that goes with it
+    use the same authorization-bound snapshot, so a detail read authorized
+    for A never returns B's workload under the reused ID.
   - The web handler (`ws/handlers/background-work.ts`) and
     `readBackgroundWorkloads` apply data only when that incarnation matches
     the session's known `queue_incarnation_id`. Otherwise, including when

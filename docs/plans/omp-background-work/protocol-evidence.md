@@ -72,15 +72,20 @@ Markers:
   The model can read files in its workspace (`always-ask` auto-approves
   read-tier tools, `omp://approval-mode.md`), so a marker file there would
   not be out of band. The harness obtains the expected value without one:
-  - Where a terminal ACP frame carries the job's output (`bash-complete`),
-    the script takes the marker from that frame on the harness side.
-  - Where no frame does (`cancel-wait`, whose job ends with no prompt open),
-    the job writes the value to a capture-local directory outside the
+  - Where a later reply is checked (`bash-complete`), the script extracts
+    the marker from the terminal frame's text on the harness side with a
+    bounded regex capture, so the reply is compared against provider output,
+    not against itself.
+  - Where a terminal frame's own output is checked (`eval-auto-background`,
+    `eval-failed`, `steering-during-wait`), or no frame carries it
+    (`cancel-wait`, whose job ends with no prompt open), the expected value
+    must be independent: the job also writes the value to a capture-local
+    directory outside the
     agent's workspace. Tagged OMP runs `tool_call` hooks before scheduling
     and ACP approval (`omp://hooks.md`), so an ACP allow-once cannot
     override the guard. The capture-only guard extension therefore blocks
     every tool call whose input references that directory, with one exact
-    exception: the fixture's own launch call, matched on its exact `bash`
+    exception: the fixture's own launch call, matched on its exact launch
     input. The dry run proves both that this job writes the marker and that
     a later model read of the directory is denied.
 - A later prompt asks for the job's output without passing the value. Only
@@ -149,16 +154,16 @@ The mock browser fixture is separate from this proof.
 
 | Fixture | Settings | Steps (barriers) |
 | --- | --- | --- |
-| bash-complete | defaults | launch `sleep 3; <marker>` → await_frame `type == "bash"` running, capturing `call` from its tool call ID → await_frame async completed with that `${call}`, capturing `marker` from its output → await_result → prompt "Which value did the job print?" → assert_reply_contains `${marker}` |
+| bash-complete | defaults | launch `sleep 3; <marker>` → await_frame `type == "bash"` running, capturing `call` from its tool call ID → await_frame async completed with that `${call}`, capturing `marker` from its text with regex `([0-9a-f]{24})` → await_result → prompt "Which value did the job print?" → assert_reply_contains `${marker}` |
 | bash-failed | defaults | launch `sleep 2; exit 3` → await_frame async failed → await_result |
 | job-cancelled | defaults; capture-only guard extension allowing the exact kill `write` | single prompt: launch `sleep 60`, then write empty content to `proc://<jobId>/kill` (OMP's job cancellation surface) → await_frame async cancelled while the prompt is still subscribed → assert no wake reaches the model for that job (extension record) → await_result |
-| eval-auto-background | `eval.autoBackground.enabled: true`, the auto-background threshold (`eval/settings.ts`, default 60 s) set to 2 s, and an explicit `acpdbg script` timeout of 120 s (its default is 30 s); both recorded in fixture metadata | launch an eval cell that runs well past 2 s and prints a runtime-only marker → await_frame `type == "eval"` with state running → await_frame completed → assert the terminal frame's `rawOutput` content holds the marker |
-| eval-failed | same settings and timeout as `eval-auto-background` | launch an eval cell that runs past 2 s and then raises an error containing a runtime-only marker → await_frame `type == "eval"` with state running → await_frame failed → assert the terminal frame's `rawOutput` content holds the failure text and the marker |
+| eval-auto-background | `eval.autoBackground.enabled: true`, the auto-background threshold (`eval/settings.ts`, default 60 s) set to 2 s, and an explicit `acpdbg script` timeout of 120 s (its default is 30 s); both recorded in fixture metadata; capture-only guard extension | launch an eval cell that runs well past 2 s and prints a runtime-only marker, also writing it to the capture-local directory → await_frame `type == "eval"` with state running → await_frame completed → read_file marker, capturing `marker` → assert the terminal frame's `rawOutput` content holds `${marker}` |
+| eval-failed | same settings, timeout, and extension as `eval-auto-background` | launch an eval cell that runs past 2 s, writes a runtime-only marker to the capture-local directory, and then raises an error containing it → await_frame `type == "eval"` with state running → await_frame failed → read_file marker, capturing `marker` → assert the terminal frame's `rawOutput` content holds the failure text and `${marker}` |
 | task-batch | defaults | async task with two children → await pre-return running frame → await tool result → await completion |
 | task-mixed | custom agent with `blocking: true` in the isolated agent directory | batch with one blocking and one async child → record whether async terminal precedes the tool result |
 | cancel-wait | defaults; capture-only extension | launch `while [ ! -f gate ]; do sleep 0.1; done; <marker to stdout and to the capture-local directory outside the workspace>` → await agent text → yield barrier → cancel → await_result cancelled → write_file gate → await_file context record (`async-result` for this job appended, no prompt open) → read_file marker, capturing `marker` → prompt "What did the background job print?" → assert_reply_contains `${marker}`, and the extension shows the first model request already held the result |
 | cancel-then-prompt | defaults; explicit `acpdbg script` timeout of 120 s, recorded in fixture metadata | launch `while [ ! -f gate ]; do sleep 0.1; done; <marker>` → await_frame `type == "bash"` running, capturing `callA` from prompt A's launch tool call ID → await agent text → yield barrier → cancel → prompt "Reply STEERED" (no wait) → await STEERED text → write_file gate → await_frame async completed with tool call ID `${callA}`, before prompt B's result → await both results |
-| steering-during-wait | first OMP release with can1357/oh-my-pi#20967; fixture-only pause extension (work order 03) | launch the gated job → await_file pause record → ext `_session/steering` "Reply STEERED; when the job finishes, repeat its output" expecting `injected` → await STEERED text on the same prompt → create the gate → await_frame async completed → await wake text containing the marker → await_result `end_turn`, with no cancel sent. The extension record shows paused-run admission and one model-context delivery. Concurrent-gate variant: smoke only. |
+| steering-during-wait | first OMP release with can1357/oh-my-pi#20967; fixture-only pause extension (work order 03); capture-only guard extension | launch the gated job, which also writes its marker to the capture-local directory → await_file pause record → ext `_session/steering` "Reply STEERED; when the job finishes, repeat its output" expecting `injected` → await STEERED text on the same prompt → create the gate → await_frame async completed → read_file marker, capturing `marker` → await wake text containing `${marker}` → await_result `end_turn`, with no cancel sent. The extension record shows paused-run admission and one model-context delivery. Concurrent-gate variant: smoke only. |
 
 A real-binary smoke run through Kandev (work order 04) uses the same OMP
 settings and markers. It is reported separately from fixture replay results.

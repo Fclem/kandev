@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -14,6 +15,7 @@ import (
 	"github.com/kandev/kandev/internal/agentctl/server/adapter"
 	"github.com/kandev/kandev/internal/agentctl/server/config"
 	"github.com/kandev/kandev/internal/agentctl/types/streams"
+	systemmetrics "github.com/kandev/kandev/internal/system/metrics"
 )
 
 // fakeInspectionSource is a capability-complete InspectionSource whose slots
@@ -182,5 +184,30 @@ func TestFitInspectionEventDropsOutputThenCutsTitle(t *testing.T) {
 	title := fitted.BackgroundWork.Title
 	if !ok || size > 4<<10 || !strings.HasSuffix(title, inspectionTitleMarker) || !utf8.ValidString(title) {
 		t.Fatalf("fitted title = %q (size %d, ok %v), want a UTF-8-safe cut with a marker", title, size, ok)
+	}
+}
+
+// Inside the physical margin inspection appends wait in their slots; the
+// off-lock recheck admits them once headroom returns, with no ACK.
+func TestInspectionAppendWaitsForPhysicalHeadroom(t *testing.T) {
+	var available atomic.Uint64
+	manager, store := newInspectionTestManager(t, journal.Config{
+		DiskCapacityReader: func(context.Context, string) (systemmetrics.DiskCapacity, error) {
+			return systemmetrics.DiskCapacity{TotalBytes: 1 << 40, AvailableBytes: available.Load()}, nil
+		},
+		DiskCapacityCacheTTL: time.Nanosecond,
+	})
+	available.Store(uint64(journal.InspectionHeadroomMargin))
+	manager.recheckInspectionHeadroom()
+	if manager.appendInspection(inspectionObservation("omp:a", 1)) {
+		t.Fatal("an inspection append was admitted inside the physical margin")
+	}
+	if events, _, _ := store.Replay(context.Background(), "stream-1", 0, 10); len(events) != 0 {
+		t.Fatalf("journal = %+v, want nothing appended", events)
+	}
+	available.Store(1 << 39)
+	manager.recheckInspectionHeadroom()
+	if !manager.appendInspection(inspectionObservation("omp:a", 1)) {
+		t.Fatal("headroom returned but the append was still held")
 	}
 }

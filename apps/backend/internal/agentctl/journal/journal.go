@@ -523,16 +523,6 @@ func (j *Journal) MaxEventBytes() int64 {
 	return j.config.MaxEventBytes
 }
 
-// LogicalLimits returns the stream and journal limits after the terminal
-// reserve. Zero means no logical limit.
-func (j *Journal) LogicalLimits() (stream, journal int64) {
-	if j == nil {
-		return 0, 0
-	}
-	return logicalLimit(j.config.MaxStreamBytes, j.config.ReserveBytes),
-		logicalLimit(j.config.MaxJournalBytes, j.config.ReserveBytes)
-}
-
 // MaxSubmissionBytes returns the independent prompt submission limit.
 func (j *Journal) MaxSubmissionBytes() int64 {
 	if j == nil {

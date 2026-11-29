@@ -10,6 +10,7 @@ import (
 
 	"go.uber.org/zap"
 
+	"github.com/kandev/kandev/internal/agentctl/journal"
 	"github.com/kandev/kandev/internal/agentctl/server/adapter"
 	"github.com/kandev/kandev/internal/agentctl/types/deliverylimits"
 	"github.com/kandev/kandev/internal/agentctl/types/streams"
@@ -67,6 +68,9 @@ func (a *appendArbiter) release() {
 type inspectionState struct {
 	arbiter     appendArbiter
 	attachEpoch atomic.Uint64
+	// headroomOK is the physical-margin hint published by the off-lock disk
+	// recheck; the journal still enforces its own guard at append.
+	headroomOK atomic.Bool
 
 	epochMu    sync.Mutex
 	epochs     map[uint64]string
@@ -138,6 +142,7 @@ func (m *Manager) registerInspectionSource(source adapter.InspectionSource) {
 	state.startOnce.Do(func() {
 		state.wake = make(chan struct{}, 1)
 		state.arbiter.onRelease = state.signal
+		state.headroomOK.Store(true)
 		go m.runInspectionWriter()
 	})
 	source.SetInspectionHost(m)
@@ -208,15 +213,32 @@ func (m *Manager) runInspectionWriter() {
 	state := &m.inspection
 	ticker := time.NewTicker(inspectionRecheckInterval)
 	defer ticker.Stop()
+	m.recheckInspectionHeadroom()
 	for {
 		m.flushInspection()
 		select {
 		case <-state.wake:
 		case <-ticker.C:
+			m.recheckInspectionHeadroom()
 		case <-m.lifetimeContext().Done():
 			return
 		}
 	}
+}
+
+// recheckInspectionHeadroom samples the disk without the journal's capacity
+// mutex and republishes the physical-margin hint, so held slots move once
+// headroom returns without an ACK or new traffic.
+func (m *Manager) recheckInspectionHeadroom() {
+	deliveryJournal, _, configured, _ := m.deliveryWriteState()
+	if !configured || deliveryJournal == nil {
+		return
+	}
+	ok, err := deliveryJournal.SampleInspectionHeadroom(m.lifetimeContext())
+	if err != nil {
+		return
+	}
+	m.inspection.headroomOK.Store(ok)
 }
 
 // flushInspection offers every pending slot in source order. A refused offer
@@ -278,12 +300,16 @@ func (m *Manager) appendInspection(obs streams.WorkloadRunObservation) bool {
 		m.logger.Warn("inspection observation cannot fit the journal event limit", zap.String("work_id", obs.WorkID))
 		return true
 	}
+	if !m.inspection.headroomOK.Load() {
+		// The off-lock recheck republishes headroom every few seconds.
+		return false
+	}
 	release, ok := m.inspection.arbiter.tryInspection()
 	if !ok {
 		return false
 	}
 	defer release()
-	if !m.reserveInspectionOccupancy(size) {
+	if !m.reserveInspectionOccupancy(deliveryJournal.InspectionBudget(deliveryWriterBatchBytes), size) {
 		return false
 	}
 	committed, err := m.persistDeliveryBatchRaw(m.lifetimeContext(), []adapter.AgentEvent{event})
@@ -296,30 +322,18 @@ func (m *Manager) appendInspection(obs streams.WorkloadRunObservation) bool {
 	return true
 }
 
-// deliveryJournalLogicalLimit is the smallest finite logical limit of the
-// stream and the journal, or zero when neither is set.
-func (m *Manager) deliveryJournalLogicalLimit() int64 {
-	deliveryJournal, _, _, _ := m.deliveryWriteState()
-	stream, journal := deliveryJournal.LogicalLimits()
-	switch {
-	case stream <= 0:
-		return journal
-	case journal <= 0 || stream < journal:
-		return stream
-	default:
-		return journal
-	}
-}
-
-func (m *Manager) reserveInspectionOccupancy(size int) bool {
-	limit := inspectionOccupancyNoLimit
-	if journalLimit := m.deliveryJournalLogicalLimit(); journalLimit > 0 {
-		limit = int(journalLimit / 2)
+// reserveInspectionOccupancy admits size bytes under the journal's
+// inspection budget, or the fixed cap when no logical limit is set. A zero
+// budget disables inspection appends for this configuration.
+func (m *Manager) reserveInspectionOccupancy(budget int64, size int) bool {
+	limit := int64(inspectionOccupancyNoLimit)
+	if budget != journal.InspectionBudgetUnlimited {
+		limit = budget
 	}
 	state := &m.inspection
 	state.mu.Lock()
 	defer state.mu.Unlock()
-	if state.occupied+size > limit {
+	if int64(state.occupied+size) > limit {
 		return false
 	}
 	state.occupied += size

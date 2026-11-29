@@ -44,19 +44,34 @@ Requirements: [OMP background work](../requirements/omp-background-work.md).
     not take its failure path, so there is no container teardown and no
     forced SIGKILL (`executor_docker.go`). A retried or forced stop joins
     the same attempt instead of starting a destructive fallback.
-  - **Attempt identity:** every stop, reap, drain, and dispose request
-    carries a backend-generated attempt ID and the captured producer ID,
-    both persisted with the exact owner before the RPC is sent.
-    - **Producer guard:** `/api/v1/stop` acts on the process manager bound
-      to the listener (`api/server.go`). Standalone clients can share a
-      helper credential (`executor_standalone_reconnect.go`), and a port
-      lease is released for reuse (`instance/manager.go`). So the server
-      compares the request's producer with the process manager it holds,
-      under its stop claim, before any side effect. A mismatch is refused
-      with nothing stopped, reaped, or drained.
+  - **Attempt identity:** every stop, reap, drain, dispose, and seal
+    request carries a backend-generated attempt ID and the captured
+    producer ID, both persisted with the exact owner before the RPC is
+    sent. A request that acts only on the OMP subprocess also carries the
+    child generation it targets: the producer outlives child generations
+    (`managed_startup_evidence.go`), so a stop for an old child can never
+    reach a newer one.
+    - **Guarded route:** today's `/api/v1/stop` ignores its body and calls
+      `procMgr.Stop` at once (`api/server.go`). Standalone clients can share
+      a helper credential (`executor_standalone_reconnect.go`), and a port
+      lease is released for reuse (`instance/manager.go`), so a delayed
+      request for A could reach an older listener now serving B. Guarded
+      stop, reap, drain, and seal therefore use new routes that an older
+      listener cannot execute; it answers 404 with no side effect. The
+      server compares the request's producer, and child generation where
+      given, with what it holds, under its stop claim, before any side
+      effect. A mismatch is refused with nothing stopped, reaped, drained,
+      or sealed. The backend sends the legacy `/api/v1/stop` only to a
+      positively identified older peer, as today.
     - agentctl records the attempt under its ID and reports its state in
       inventory with the producer ID: `running`, `closing`, `retained`,
       `disposed`, `abandoned`, or `sealed`.
+    - **Backend restart:** lifecycle reloads every persisted unresolved
+      attempt at startup, before any recovery path may admit work for that
+      owner: Docker requested-ID reconnect, adoption, and Resume
+      (`executor_docker.go`), and standalone recovery. It restores
+      `draining` for the exact owner and resolves the same attempt by
+      reading its state or sealing it, then continues as below.
     - An uncertain response is not a failure: a transport or context error
       (`agentctl/client.go`), or the stop caller's 5 s deadline
       (`manager_interaction.go`). Lifecycle keeps the `draining` fence and

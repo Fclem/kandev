@@ -210,14 +210,19 @@ reset buffer:
 - **Session incarnation:** every observation effect records the session's
   `queue_incarnation_id` at admission. Session deletion queues delivery
   retirement asynchronously and deletes the session row at once
-  (`purgeTaskSessionStateTx` in `sqlite/session.go`), so a replacement
-  session can reuse the textual ID before cleanup purges the old effect.
-  Every applicator (live path, sweeper, settlement) therefore checks,
-  inside its own write transaction, that `task_sessions` still holds that
-  ID with that incarnation. On PostgreSQL it reads the row `FOR SHARE`, so
-  the check serializes with the deleting transaction; SQLite's single
-  writer serializes them already. A missing row or another incarnation
-  completes the effect as a no-op, and nothing is written to the workload.
+  (`purgeTaskSessionStateTx` in `sqlite/session.go`). Session creation
+  keeps refusing the same textual ID while an old cleanup job, inbox,
+  cursor, submission, or owned effect remains
+  (`ensureAgentDeliveryIdentityAvailable`,
+  `agent_delivery_retention_admission.go`). The remaining race is an
+  applicator that captured A's effect before cleanup and mutates after B
+  is created. Every applicator (live path, sweeper, settlement) therefore
+  checks, inside its own write transaction, that `task_sessions` still
+  holds that ID with that incarnation. On PostgreSQL it reads the row
+  `FOR SHARE`, so the check serializes with the deleting transaction;
+  SQLite's single writer serializes them already. A missing row or another
+  incarnation completes the effect as a no-op, and nothing is written to
+  the workload.
 - **Ordering:** for these events the inbox projection, with its effect,
   commits before the lifecycle callback runs. The current noncanonical path
   calls back first (`stream_event_processor.go`); this order applies to
@@ -304,11 +309,18 @@ reset buffer:
   (`session_notifications.go`), and the web store inserts any missing
   `work_id` (`session-runtime-background-work.ts`).
   - Every background-work notification and list response carries the
-    `queue_incarnation_id` it was committed or read under. The web handler
-    (`ws/handlers/background-work.ts`) and `readBackgroundWorkloads` apply
-    data only when that incarnation matches the session's known
-    `queue_incarnation_id`. Otherwise, including when the incarnation is
-    not yet known, they drop it.
+    `queue_incarnation_id` it was committed or read under. The list read
+    today authorizes the textual ID and then reads workloads in a separate
+    query (`service/background_work.go`, `sqlite/background_work.go`). It
+    becomes one read transaction that captures the session's incarnation
+    at authorization and reads the rows in the same snapshot, so the
+    incarnation is bound to the rows, including an empty list. If the
+    session's incarnation changed since the caller authorized, it returns
+    no data.
+  - The web handler (`ws/handlers/background-work.ts`) and
+    `readBackgroundWorkloads` apply data only when that incarnation matches
+    the session's known `queue_incarnation_id`. Otherwise, including when
+    the incarnation is not yet known, they drop it.
   - **In-place change:** `setTaskSessionsForTask` can hydrate B over A at
     the same ID, and its reincarnation path clears only queue state
     (`session-slice.ts`). On an incarnation change, or when the

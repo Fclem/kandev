@@ -624,8 +624,16 @@ stamping, and any new card-mutation path.
      refused with no side effect. A reachable peer that cannot report
      attempts stays uncertain until the 60 s limit.
    - Producer guard: the instance's port and credential are reused by B
-     before A's first stop arrives. The stop, reap, and drain are refused
-     with B untouched.
+     before A's first stop arrives. The stop, reap, drain, and seal are
+     refused with B untouched. With B served by an older listener that
+     implements legacy `/api/v1/stop`, the guarded route answers 404 and the
+     legacy handler is never called. A child-only stop for an old child
+     generation does not touch a newer child under the same producer.
+   - Backend restart with A's first stop request held before admission,
+     and separately with A's attempt in `closing`: the new backend restores
+     `draining` from the persisted attempt before reconnect, adoption, or
+     Resume admits work, and resolves the same attempt by reading or
+     sealing it.
    - Synchronous stop: after a successful drain, `StopInstance` is blocked
      and then fails. No prompt or replacement enters before the retry
      succeeds, and `draining` clears only then.
@@ -792,17 +800,25 @@ stamping, and any new card-mutation path.
      the old disconnect is blocked: the recovered old-epoch `running`
      stays stale, the late old disconnect changes nothing, and only a
      post-handoff frame revives the row.
-   - Session reuse, on SQLite and PostgreSQL: with an observation effect
-     pending, the session is deleted and a replacement reuses its textual
-     ID; the sweeper runs before retirement cleanup. The effect completes as
-     a no-op, and the replacement gets no row, including for a death-fenced
-     producer's `ended` or real outcome. With a publish blocked after
-     commit, the session is deleted and its ID reused; the released
-     snapshot adds no row in the browser store. Without a removal event or
-     a remount, B hydrates over A at the same ID while A's list response is
-     held and an early B notification arrives before hydration: A's rows
-     are cleared, the held A response is dropped, the early notification is
-     dropped, and a new B snapshot is fetched.
+   - Session reuse, on SQLite and PostgreSQL, through production creation:
+     with an observation effect pending, the session is deleted, and
+     creating B with the same textual ID is refused until retirement
+     cleanup finishes, then succeeds. An applicator paused after capturing
+     A's effect and before its mutation is then released: it completes as
+     a no-op, and B gets no row, including for a death-fenced producer's
+     `ended` or real outcome. The mismatched-incarnation branch is also
+     tested directly with a synthetic repository fixture.
+   - List reads bind the incarnation: B replaces A between authorization
+     and the row read, and separately between the row read and response
+     construction. Neither returns A's rows labeled as B's or B's rows to an
+     A-authorized request; an empty list carries its incarnation too.
+   - Browser: with a publish blocked after commit, the session is deleted
+     and its ID reused; the released snapshot adds no row in the browser
+     store. Without a removal event or a remount, B hydrates over A at the
+     same ID while A's list response is held and an early B notification
+     arrives before hydration: A's rows are cleared, the held A response is
+     dropped, the early notification is dropped, and a new B snapshot is
+     fetched.
    - A workload-only observation through the real stream dispatcher, with an
      armed clarification watchdog, updates the row and leaves the fallback
      armed.

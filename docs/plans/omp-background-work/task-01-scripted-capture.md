@@ -32,13 +32,19 @@ protocol evidence, so later work orders replay reproducible frames.
   - `prompt`, optionally non-blocking and named
   - `ext`, with an expected outcome
   - `cancel`
-  - `await_frame`, using JSON path equality plus a timeout
+  - `await_frame`, using JSON path equality plus a timeout. A match may
+    name captures, `capture: {name: json_path}`, that store values from
+    the matched frame, such as a job's marker or a prompt's launch call ID.
+    Later steps reference them as `${name}` in match values and
+    assertions. A capture is held only by the harness and is never put
+    into a model prompt.
   - `await_result`
   - `await_file`, `write_file`, and `read_file`, which wait on, create, and
     read files in the capture scratch directory, for gates, extension
-    records, and out-of-band markers
-  - `assert_reply_contains`, which checks a prompt's reply against a value
-    read out of band
+    records, and out-of-band markers. `read_file` can also store its
+    content as a named capture.
+  - `assert_reply_contains`, which checks a prompt's reply against a named
+    capture
   - `sleep`
 
   Every frame is written to the existing JSONL recorder.
@@ -86,6 +92,10 @@ upstream-dependent `steering-during-wait` fixture.
      prompts
    - ext outcome assertions and cancel
    - the file actions and `assert_reply_contains`
+   - named captures: two runs of one steps file with different markers and
+     call IDs both pass, a `${name}` reference to a value from another
+     frame fails, and a capture never appears in any prompt the harness
+     sends
    - an exact-input permission request approved one-shot while a step waits,
      and an out-of-scope request that fails the capture
 

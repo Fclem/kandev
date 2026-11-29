@@ -313,8 +313,12 @@ liveness as the design specifies.
   boundary, and with it the durable last-known epoch, before any event of
   that attach is received into SQL; a refused write is retried under the
   same attachment. Every cumulative ACK route acknowledges only the SQL
-  projected cursor. While the boundary is pending, every nonterminal
-  effect in SQL is at or below that epoch and applies at once as stale.
+  projected cursor. Every journal-to-SQL route admits inspection events
+  with authenticated producer identity, and an event received by HTTP
+  recovery replay or resumed-bootstrap receipt is historical, so its
+  nonterminal observation is always stale. While the boundary is pending,
+  every nonterminal effect in SQL is at or below that epoch or historical
+  and applies at once as stale.
   Failed-but-live or unprobed executions are not settled.
 - Serialize validation, state, and revision under one tracker mutex: frames,
   prompt open and close, token-checked grace expiry, and scope changes.
@@ -662,11 +666,20 @@ stamping, and any new card-mutation path.
      ACKed first launch whose workload write was refused is inserted as
      `unknown` by the sweeper and does not pin the retention prefix.
    - Admission failure: only the inspection effect's insertion fails once,
-     once with an active submission, once between turns with none, and
-     once during received-prefix preflight with none. There is no early
-     ACK; lifecycle reconnects the current owner and replays with no user
-     action, exactly one inspection effect exists, and the foreground
+     once with an active submission and once between turns with none.
+     Separately, during received-prefix preflight with none: the fixture
+     seeds a real SQL receipt and a historical peer checkpoint that has
+     already pruned that sequence (as `delivery_stream_preflight_test.go`
+     does), and the failpoint fires before the stream dial. And separately
+     through real HTTP recovery replay (`ReplayRecoveredDelivery`), followed
+     by a foreground terminal, with the startup stop path not taken. In
+     each, there is no early ACK, lifecycle retries the same owner with no
+     user action, exactly one inspection effect exists, and the foreground
      completion behind it is delivered.
+   - HTTP recovery epoch: the old backend dies before committing attach E
+     with a frame stamped E already journaled. Startup HTTP replay receives
+     it as historical: a `running` is stale, not fresh, and a later live
+     frame under a committed attach revives the row.
    - Legacy delivery (no durable journal): an authorized observation applies
      through the legacy callback, an old-handle one is rejected, and a
      refused write is not retried. A verified reap with no successor
@@ -938,6 +951,10 @@ stamping, and any new card-mutation path.
      A bytes. Real workspace member removal, with the writer paused after
      its last allow result and before send admission, and with no ID reuse
      or subscription refresh: the frame is dropped and no A bytes are sent.
+     With a blocked socket: a frame admitted before the revocation finishes
+     writing afterwards, and the member removal commits without waiting on
+     that socket's I/O; a frame not yet admitted when the removal commits is
+     dropped.
    - Ordered membership: with A's focus held in the ordered path, B's focus
      from the same socket cannot overtake it. Separately, a stale
      generation-qualified A focus and A unfocus sent after B registers, and

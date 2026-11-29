@@ -276,19 +276,31 @@ tracker design).
       attachment itself is lost does a new attach allocate E+1, and then
       E's frames are below the new boundary and stale.
     - A superseded attach's late commit is ignored.
-    - No SQL receipt, projection, or effect ever holds an event from an
-      epoch above the durable K. Every cumulative ACK route acknowledges
-      only the SQL projected cursor: the ACK `streams.go` queues before
-      dialing, the recovered-replay ACK (`durable_delivery_stream.go`), and
-      the live ACK. So no route acknowledges an uncommitted epoch, and
-      SQL retention (`agent_delivery_retention_candidates.go`) never pins
-      on one.
+    - **HTTP recovery:** startup and remote recovery call
+      `ReplayRecoveredDelivery` before they reconnect
+      (`manager_lifecycle.go`, `remote_recovery.go`), and its pages go
+      through the normal SQL receipt and projection
+      (`durable_delivery_stream.go`). A frame stamped E can be journaled
+      while durable K is still E-1. Every journal-to-SQL route therefore
+      admits inspection events with the producer's authenticated identity
+      and marks how they arrived. An event received by HTTP replay, without
+      a live execution, or by resumed-bootstrap HTTP receipt is historical.
+      A historical nonterminal observation is stale whatever its epoch, so
+      historical replay never establishes live freshness; a real outcome
+      still settles.
+    - So the only nonterminal effects in SQL that are not stale are those
+      received live, under an attach whose boundary has committed. Every
+      cumulative ACK route acknowledges only the SQL projected cursor: the
+      ACK `streams.go` queues before dialing, the recovered-replay ACK
+      (`durable_delivery_stream.go`), and the live ACK. No route
+      acknowledges a live event of an uncommitted epoch, and SQL retention
+      (`agent_delivery_retention_candidates.go`) never pins on one.
     - While the boundary is pending, every nonterminal effect in SQL is
-      therefore at or below K, known to predate the loss, and stale. It
-      applies at once as below, with no attach needed. A retained helper
-      that is never reattached, as after a plain Docker Stop with lazy
-      recovery (`executor_docker.go`), does not strand acknowledged history
-      or pin the retention prefix.
+      therefore at or below K or historical, and stale. It applies at once
+      as below, with no attach needed. A retained helper that is never
+      reattached, as after a plain Docker Stop with lazy recovery
+      (`executor_docker.go`), does not strand acknowledged history or pin
+      the retention prefix.
   - **Backend transition before recovery:** lifecycle runs
     `initialDeliveryReplayCursor` before it dials or installs the new
     attachment (`streams.go`), and that preflight can project received

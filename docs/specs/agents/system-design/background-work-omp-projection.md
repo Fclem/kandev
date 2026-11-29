@@ -240,13 +240,16 @@ reset buffer:
   replay and queue overflow schedule a reconnect; other errors reconnect
   only through submission reconciliation (`streams.go`). An inspection
   event between turns has no submission. So the refusal raises an explicit
-  retryable inspection-projection error. Both paths that run the projector
-  route it to the same current-owner retry: a running stream, and
+  retryable inspection-projection error. Every path that runs the
+  projector routes it to a retry by the same owner: a running stream;
   received-prefix preflight, whose error today returns through
   `delivery_stream_preflight.go` to `streams.go` before any processor or
-  disconnect handler exists. Lifecycle reconnects the current owner and
-  replays from the SQL projected cursor with backoff, without requiring or
-  failing a foreground submission. The effect is
+  disconnect handler exists; and HTTP recovery replay
+  (`ReplayRecoveredDelivery`), whose projection error today can take the
+  startup stop path (`manager_lifecycle.go`). The typed error never takes
+  that unreconstructable-stop path. Lifecycle retries the same owner from
+  the SQL projected cursor with backoff, without requiring or failing a
+  foreground submission. The effect is
   keyed by stream and sequence, so a replay inserts exactly one.
   Foreground events behind it are delivered after the replay.
 - **Arming:** committing a `pending` effect also arms the sweeper, whether
@@ -361,12 +364,18 @@ reset buffer:
       access revocation, and a session incarnation change such as
       deletion, hold its write side across their commit.
     - The socket writer holds the read side, plus a short per-socket send
-      claim, across its authorization check and the start of the write.
+      claim, only across its authorization check and a nonblocking
+      admission step that marks the frame admitted. Gorilla's
+      `WriteMessage` runs through to `net.Conn.Write` with no start-only
+      boundary, so holding the fence across it would let one slow socket
+      pin revocation for the 10 s write budget (`wskeepalive`). The
+      admitted frame is written after the fence is released.
       Registration invalidation for that socket takes the same claim.
-    - So a send either starts before the revocation commits, while access
-      is still valid, or is admitted after it and sees the revocation and
-      drops the frame with no bytes sent. A merely dequeued frame has no
-      admission.
+    - So a frame is either admitted before the revocation commits, while
+      access is still valid, and may finish writing afterwards, or is
+      admitted after it and sees the revocation and is dropped with no
+      bytes sent. Revocation never waits on socket I/O. A merely dequeued
+      frame has no admission.
   - **Qualified eviction:** `authorizedSessionRecipients` snapshots
     clients, authorizes outside `h.mu`, and later deletes subscription and
     focus by bare session ID (`hub.go`). A delayed denial for A could then

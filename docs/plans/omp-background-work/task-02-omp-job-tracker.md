@@ -128,21 +128,11 @@ liveness as the design specifies.
     cancels ordinary owned work but not the delivery routes or stream
     websocket; the native subprocess is stopped and reaped, the drain runs,
     and the websocket and journal are closed explicitly before HTTP quiesce.
-  - One effective size ceiling, computed at zero occupancy, governs both
-    trimming and admission: `MaxEventBytes` for the payload, the logical
-    admission room (inspection occupancy capped at the gap between the
-    effective nonterminal ceiling after the reserve and the pressure guard's
-    threshold) for the record, and the
-    replay limit for a single-item response. A finite configuration too
-    small for the immutable fields disables inspection appends with a
-    startup log.
-  - Inspection bytes never count toward foreground delivery pressure:
-    `journal/pressure.go` and `refreshDeliveryPressure` measure
-    foreground-owned bytes only. The logical inspection cap is the gap
-    between the effective nonterminal ceiling and the guard threshold,
-    minus the largest encoded nonterminal foreground batch. The physical
-    guard reserves the full inspection budget up front; because bbolt page
-    reuse is shared, it may trip at most one inspection budget earlier.
+  - Capacity, size ceiling, and pressure: implement the canonical rules in
+    the projection design's Transport section (logical cap, terminal and
+    submission-record shortfall, physical charge, one effective size
+    ceiling). This work order does not restate the formulas. Inspection
+    bytes never count toward foreground delivery pressure.
   - Inspection observations never enter `sendUpdate` or `updatesCh`; the
     ordered writer takes bounded, low-priority offers from tracker-owned
     slots only when no foreground event waits, and a slot is marked emitted
@@ -186,27 +176,19 @@ liveness as the design specifies.
   event path and the delivery journal. They have no submission owner, like
   `EventTypeMCPStartupWarning` in `deliverySubmissionIDForEvent`. The ordered
   writer never calls `waitForDeliveryCapacity` for them and appends each in
-  its own `AppendBatch`, never mixed with foreground events. It admits one
-  only while the stream's and journal's unacknowledged bytes plus the event
-  stay within the inspection budget (half of each logical limit when set,
-  otherwise a fixed 4 MiB; the production journal sets none), and while the
-  physical inspection budget, which the foreground guard reserves up front,
-  has room.
-  Otherwise, or on `ErrStreamFull` or `ErrJournalFull`, it hands the event
-  back to the binding's pending slot and continues. A capacity generation
-  counter, advanced by each successful `Journal.Acknowledge` and by
+  its own `AppendBatch`, never mixed with foreground events, admitting it
+  only under the projection design's capacity and size rules. On refusal,
+  or on `ErrStreamFull` or `ErrJournalFull`, it hands the event back to the
+  binding's pending slot and continues. A capacity generation counter,
+  advanced by each successful `Journal.Acknowledge` and by
   `applyDeliveryCapacityLocked` freeing capacity, re-offers held slots; the
   writer re-checks it once after parking, and re-checks disk capacity every
   5 s while a slot is held for the physical check. Output is capped at
-  64 KiB; the title keeps the full command. Using the journal's own
-  encoders, the writer
-  checks the inner payload against `MaxEventBytes` (2 MiB), the outer
-  base64 record with its sequence against the empty inspection budget, and a
-  single-item replay response against the replay page limit. An event that
-  fails any check is sent without output, with `OutputTruncated` set, and
-  then with a UTF-8-safe title cut that ends in a visible truncation marker
-  if it still fails.
-- Task store: add additive `adapter_revision` and `origin_submission_id`
+  64 KiB; the title keeps the full command. An event over the size ceiling
+  is sent without output, with `OutputTruncated` set, and then with a
+  UTF-8-safe title cut that ends in a visible truncation marker.
+- Task store: add additive `adapter_revision`, `origin_submission_id`,
+  `inspection_only`, and `owner_stream_id`
   columns with idempotent SQLite and PostgreSQL migrations; `revision` stays
   the public projection revision and advances on every committed change,
   settlement and origin enrichment included. Inside `beginBackgroundWorkTx`,
@@ -216,7 +198,10 @@ liveness as the design specifies.
   row; a real outcome may replace `ended`; nothing replaces a real outcome.
   An observation with `OutputTruncated` and no output stores the flag set.
   Workload, run, and effect completion commit together, and only the
-  committed projection is published.
+  committed projection is published. `sessionHasCancellableWork` ignores
+  `inspection_only` rows. Settlement after a verified death is scoped to
+  the dead owner: its streams' pending effects and the open rows whose
+  `owner_stream_id` matches.
 - Durable hand-off: authorized events get a `pending`
   `background_work.observation` effect, keyed by stream and sequence;
   rejected events get the same effect already `completed`. For these events
@@ -531,13 +516,16 @@ stamping, and any new card-mutation path.
    - In-process reset A to B leaves A's rows `unknown`; a verified reap then
      ends both A's and B's rows, and a successor scope C started afterwards is
      untouched.
-   - Plain Docker Stop, then Resume through the production Docker reconnect
-     branch, with a final terminal projection held at the inspection cap: the
-     owner-scoped flush delivers it while the client is attached, or the
-     reconnect path replays it before deleting the previous owner. Its real
-     outcome persists without any successor frame, and no instance-wide
-     cutoff happens. A plain Docker Stop with a verified reap, a pending
-     terminal projection, and an auxiliary cleanup error that makes the
+   - Plain Docker Stop, then Resume with the reconnect fallback forced, and
+     separately the broker-backed direct-delete branch, with a final
+     terminal projection held at the inspection cap and the owner-scoped
+     flush prevented: the predecessor drain refuses a peer that is
+     `stopping` or has `mainReapPending`, then opens the old owner's own
+     stream, flushes its slots, and ACKs its high-water before deletion. The
+     real outcome persists without any successor frame, and no
+     instance-wide cutoff happens. A plain Docker Stop with a verified reap,
+     a pending terminal projection, and an auxiliary cleanup error that makes
+     the
      executor dispose: the terminal is drained and acknowledged before the
      client closes.
    - Grace per binding: with A's late `running` updates repeating after a
@@ -562,11 +550,19 @@ stamping, and any new card-mutation path.
    - Retirement allowlist: flagged `waiting`, empty, and unrecognized states
      from a superseded handle are rejected no-ops at admission, legacy
      ingress, and both reset drains, as `running` is.
-   - Physical pressure boundary, production no-logical-limit configuration,
-     including reused bbolt pages and an ACK without compaction: the same
-     admitted prompt runs its first foreground writes near the physical
-     guard with and without inspection occupancy, and the guard trips no
-     more than one inspection budget of disk earlier with inspection.
+   - Physical pressure boundary, production no-logical-limit configuration:
+     at a bbolt growth boundary, with reused pages, and over repeated
+     append/ACK cycles without compaction, the conservative charge covers
+     the measured growth and lost reuse credit, ACK refunds nothing physical
+     without compaction, and the same admitted prompt's guard trips no more
+     than one inspection budget of disk earlier with inspection.
+   - Idle explicit cancel with only an OMP `running` or `unknown` row left:
+     the cancel RPC result, transcript, and queue behavior are identical to
+     a session without the row.
+   - Owner-scoped settlement: A is fenced, its settlement pass is refused
+     and separately interrupted, and B starts before the retry with both
+     pending and committed work. The retry ends only A's rows and effects,
+     and B's work is untouched.
    - Reset burst with the ordered writer paused: inspection offers queue
      outside `updatesCh`, and a following foreground completion is journaled
      first. On reconnect after an already-committed inspection burst, the
@@ -579,9 +575,10 @@ stamping, and any new card-mutation path.
      observation generated by verified reap is acknowledged before the client
      closes, and `DeleteInstance` opens no second drain window. Run through
      `DeleteSession` on the real stream, with a held retirement: deletion
-     installs its admission fence, releases the cancel-in-flight mutex while
-     the drain waits, and revalidates the session and execution before
-     deleting.
+     takes its token, releases the cancel-in-flight mutex while the drain
+     waits, accepts its own stop's removal of the target, and deletes. A
+     concurrent reset during the wait is refused by the token. After a
+     failed stop, the token is cleared and a retry succeeds.
    - An empty finite journal and a record that fits the nominal half-limit
      but not the effective ceiling: it is trimmed to fit and delivered.
    - Inspection budget, once with the production journal configuration (no

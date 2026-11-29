@@ -104,15 +104,26 @@ additive `InspectionOnly` flag and never take part in foreground ownership.
     further capped at half of each logical limit. With no logical limit, as
     in the production journal (`process/manager.go`), the cap is a fixed
     4 MiB.
-  - **Physical:** the physical guard (`journal/disk_capacity.go`, fed into
-    `Guarded` by `journal/pressure.go`) reserves the full inspection budget
-    up front: it measures free space minus the unused part of that budget.
-    An inspection append is admitted only within that budget. bbolt page
-    reuse and file growth are not partitioned per writer: an inspection
-    write can consume reusable pages the guard credits, and an ACK compacts
-    only conditionally (`journal.go`). The guarantee is therefore bounded:
-    with inspection, the physical guard trips at most one inspection budget
-    of disk earlier than without it. Public docs record this limit.
+  - **Physical:** the inspection budget is charged in physical terms. The
+    physical guard (`journal/disk_capacity.go`, fed into `Guarded` by
+    `journal/pressure.go`) measures free space minus the unused part of
+    that charged budget.
+    - Before an append, the writer reserves a conservative charge: the
+      encoded size rounded up to bbolt's file-growth step (pinned bbolt
+      `db.go` allocation chunk), plus the reusable-page credit the append
+      may consume.
+    - After commit, the file growth and lost reuse credit that
+      `disk_capacity.go` actually measured replace the reservation when they
+      are larger.
+    - An ACK refunds only what `disk_capacity.go` proves recovered, through
+      compaction or restored reuse credit. An ACK without compaction refunds
+      nothing physical.
+
+    An append whose conservative charge does not fit the remaining budget
+    is held. bbolt page reuse is not partitioned per writer, so the
+    guarantee is bounded: with inspection, the physical guard trips at most
+    one inspection budget of disk earlier than without it. Public docs
+    record this limit.
 
   Otherwise, or on `ErrStreamFull` or `ErrJournalFull`, the writer hands the
   observation back to its binding's pending slot and moves on. Foreground
@@ -221,6 +232,15 @@ reset buffer:
   and increases on every committed change, including settlement and origin
   enrichment. A new additive `adapter_revision` column keeps the last
   applied adapter revision.
+- Two more additive columns mark OMP rows. `inspection_only` is set by every
+  inspection write. `owner_stream_id` records the delivery stream of the
+  execution whose observation created the row; it is the row's durable
+  owner provenance for settlement.
+- `sessionHasCancellableWork` (`task_operations.go`) ignores
+  `inspection_only` rows. An idle explicit cancel therefore behaves exactly
+  as it would without the row: no reconciliation, queue pause, or
+  cancellation transcript entry. The viewer and settlement still see the
+  rows.
 - Each write is one bounded transaction in the store's per-session
   background-work transaction (`beginBackgroundWorkTx`): one workload row,
   its run, and the effect completion. An observation with a positive adapter
@@ -238,12 +258,12 @@ reset buffer:
   writes (`BEGIN IMMEDIATE` in `internal/db/sqlite.go`), so a stalled store
   delays both, as it does for every adapter today. A refusal never blocks
   the stream.
-- Both new columns ship with idempotent SQLite and PostgreSQL migrations.
+- All new columns ship with idempotent SQLite and PostgreSQL migrations.
   The orchestrator publishes the committed projection only.
 
 ### Origin
 
-- A second additive column, `origin_submission_id`, stores the binding's
+- Another additive column, `origin_submission_id`, stores the binding's
   `LaunchSubmissionID`. When the origin is unresolved at write time, the
   write re-reads the submission record inside its transaction.
 - When a submission settles with a `TerminalTurnID`, a following

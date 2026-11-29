@@ -151,7 +151,7 @@ The mock browser fixture is separate from this proof.
 | --- | --- | --- |
 | bash-complete | defaults | launch `sleep 3; <marker>` → await_frame async completed → await_result → prompt "Which value did the job print?" → reply contains the marker |
 | bash-failed | defaults | launch `sleep 2; exit 3` → await_frame async failed → await_result |
-| job-cancelled | defaults; capture-only guard extension allowing the exact kill `write` | single prompt: launch `sleep 60`, then write empty content to `proc://<jobId>/kill` (OMP's job cancellation surface) → await_frame async cancelled → await_result |
+| job-cancelled | defaults; capture-only guard extension allowing the exact kill `write` | single prompt: launch `sleep 60`, then write empty content to `proc://<jobId>/kill` (OMP's job cancellation surface) → await_frame async cancelled while the prompt is still subscribed → assert no wake reaches the model for that job (extension record) → await_result |
 | eval-auto-background | `eval.autoBackground.enabled: true` | launch a long eval cell → await_frame `type == "eval"` with state running → await_frame completed |
 | task-batch | defaults | async task with two children → await pre-return running frame → await tool result → await completion |
 | task-mixed | custom agent with `blocking: true` in the isolated agent directory | batch with one blocking and one async child → record whether async terminal precedes the tool result |

@@ -133,17 +133,30 @@ tracker design).
     subprocess-only reap and projection, with no instance-wide cutoff.
     Two examples: a context-reset restart, and a plain Docker Stop, which
     keeps the container and agentctl for Resume (`executor_docker.go`).
-  - **Retained-instance flush:** the next reader is not guaranteed. The
-    Docker reconnect path deletes a stopped previous same-session journal
-    owner before opening its replacement
-    (`executor_docker_reconnect_owner.go`). A stop that keeps the instance
-    therefore runs an owner-scoped flush of the reaped incarnation's final
-    projections while the client is still attached, under the same 5 s
-    deadline, without freezing anything else in the instance. Before the
-    reconnect path deletes a previous owner, it replays that owner's
-    unacknowledged events to the backend and waits for their ACK, under the
-    same deadline. Only then does it delete. What remains unacknowledged at
-    either deadline falls under the loss limit.
+  - **Retained-instance flush:** the next reader is not guaranteed. A stop
+    that keeps the instance therefore runs an owner-scoped flush of the
+    reaped incarnation's final projections while the client is still
+    attached, under the same 5 s deadline, without freezing anything else in
+    the instance.
+  - **Predecessor-owner drain:** every Docker path that deletes a previous
+    same-session instance runs one predecessor drain first. That covers the
+    reconnect path, which deletes a stopped previous journal owner before
+    opening its replacement (`executor_docker_reconnect_owner.go`), and the
+    broker-backed branch, which deletes an existing instance directly
+    (`executor_docker.go`). The drain:
+    - Verifies the reap. `!IsAgentRunning()` is not enough, because it also
+      matches `stopping`, and `stopped` with `mainReapPending`
+      (`agentctl/client.go`, `process/manager.go`). The drain requires a
+      stopped state with no reap pending.
+    - Obtains the old peer's authenticated descriptor and native identity,
+      and opens that owner's own delivery stream. Replay and ACK are
+      enforced per peer stream (`api/durable_delivery.go`), so the resume
+      request's stream cannot stand in for it.
+    - Flushes the old owner's pending final slots, then projects and ACKs
+      that owner's high-water, all under one 5 s deadline. Only then does
+      deletion proceed.
+
+    What remains unacknowledged at the deadline falls under the loss limit.
   - Disposal can be decided only after the first stop RPC: Docker keeps the
     helper only when that stop did not fail (`AgentStopFailed`). The stop
     result therefore separates a verified native reap from an auxiliary
@@ -165,12 +178,17 @@ tracker design).
     (`task_operations.go`, `executor_interaction.go`), and
     `handleAgentStreamEvent` takes that mutex before it handles a
     retirement (`event_handlers_streaming.go`). Waiting for the drain's ACK
-    under the mutex would therefore always time out. Deletion first
-    installs a deletion admission fence on the session, which refuses new
-    prompts, steering, and queue dispatch, and then releases the mutex for
-    the drain wait. It reacquires the mutex afterwards and revalidates that
-    the session and execution are the ones it fenced before deleting. If
-    they changed, it aborts the deletion.
+    under the mutex would therefore always time out. Deletion takes an
+    exclusive deletion token for the session and captures the exact stop
+    target (execution ID and agentctl instance) and the session's
+    incarnation. While the token stands, new prompts, steering, queue
+    dispatch, context reset, resume, and a second deletion are refused. It
+    then releases the mutex for the drain wait. When it reacquires the mutex,
+    the stop's own removal of the target from tracking
+    (`StopAgentWithReason`, `GetExecutionIDForSession`) is the expected
+    state. Any other change aborts the deletion: a different execution, or
+    a different session incarnation. The token is cleared on success, on
+    abort, and when the stop fails, so a retry starts clean.
   - **Idle suspension:** the idle path calls the reason-less
     `stopExecutionAgentctl` and then, independently, `stopAgentViaBackend`
     (`manager_idle_parking.go`), and standalone suspension ends in
@@ -219,13 +237,18 @@ tracker design).
   - Settlement runs only after its negative runtime probe
     (`backgroundWorkProcessGone`). A failed execution whose process is live
     or unprobed is not settled, and its rows keep their states.
-  - Settlement applies every pending `background_work.observation` effect
-    of the session and completes it, in bounded pages of at most 200
-    effects, each its own `beginBackgroundWorkTx` committed before the next.
-    The death fence below already blocks `running`, so a pass interrupted
-    between pages resumes on retry without losing progress. A nonterminal
-    observation is stored as `ended` with an unknown outcome, and a real
-    outcome is kept.
+  - Settlement is scoped to the dead owner, not the whole session. It
+    applies the pending `background_work.observation` effects of the dead
+    owner's delivery streams and settles the open OMP rows whose
+    `owner_stream_id` is one of those streams (projection design, store
+    writes). It works in bounded pages of at most 200, each its own
+    `beginBackgroundWorkTx` committed before the next. A successor owner's
+    pending or committed work is never selected, even when a failed or
+    interrupted pass retries after the successor starts. Rows without OMP
+    provenance keep the shared session-wide `SettleBackgroundWorkloads`. The
+    death fence below already blocks `running`, so an interrupted pass
+    resumes on retry without losing progress. A nonterminal observation is
+    stored as `ended` with an unknown outcome, and a real outcome is kept.
   - **Death fence:** a verified-death decision first writes a durable
     `background_work.stream_settled` effect for each delivery stream of the
     execution, at sequence 0, before settlement runs. The fence write is

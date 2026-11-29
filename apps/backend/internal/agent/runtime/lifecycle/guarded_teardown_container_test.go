@@ -1,0 +1,125 @@
+package lifecycle
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+
+	"github.com/kandev/kandev/internal/agent/executor"
+	agentctl "github.com/kandev/kandev/internal/agent/runtime/agentctl"
+	"github.com/kandev/kandev/internal/agentctl/types"
+	"github.com/kandev/kandev/internal/common/config"
+	"github.com/kandev/kandev/internal/task/models"
+	v1 "github.com/kandev/kandev/pkg/api/v1"
+)
+
+func TestTerminalContainerFallbackFencesProducerOnlyAfterExactStop(t *testing.T) {
+	ctx := t.Context()
+	request := types.TeardownRequest{AttemptID: "original-stop", ProducerID: "original-producer", Intent: types.TeardownTerminal}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v1/agent/teardown" || r.Method != http.MethodGet {
+			t.Errorf("fallback unexpectedly sent %s %s", r.Method, r.URL.Path)
+			http.NotFound(w, r)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(types.TeardownInventory{
+			ProducerID: request.ProducerID, GuardedDispose: true,
+			TeardownAttempts: []types.TeardownResult{{TeardownRequest: request, State: types.TeardownClosing}},
+		})
+	}))
+	t.Cleanup(server.Close)
+	host, rawPort, err := net.SplitHostPort(server.Listener.Addr().String())
+	require.NoError(t, err)
+	port, err := strconv.Atoi(rawPort)
+	require.NoError(t, err)
+	repo, _ := openRetentionLifecycleRepository(t, filepath.Join(t.TempDir(), "delivery.db"))
+	require.NoError(t, repo.CreateTask(ctx, &models.Task{ID: "task", Title: "Stop the exact stuck container"}))
+	require.NoError(t, repo.CreateTaskSession(ctx, &models.TaskSession{ID: "session", TaskID: "task"}))
+	stopFailure := errors.New("daemon could not remove the exact container")
+	docker := &MockExecutor{name: executor.NameDocker, stopInstanceErr: stopFailure}
+	manager, _ := newRuntimeSelectionManager(t, docker)
+	manager.SetExecutorRunningWriter(repo)
+	manager.closeStopCh() // drive retries explicitly
+	execution := &AgentExecution{
+		ID: "execution", TaskID: "task", SessionID: "session", ContainerID: "exact-container",
+		RuntimeName: executor.NameDocker, Status: v1.AgentStatusRunning, agentctl: agentctl.NewClient(host, port, newTestLogger()),
+	}
+	execution.teardownAttempt.Store(&executionTeardownAttempt{
+		Request: request, Reason: StopReasonSessionDeleted, Force: true, HardDeadline: time.Now().Add(-time.Second),
+	})
+	require.NoError(t, manager.executionStore.Add(execution))
+	require.NoError(t, manager.persistExecutorRunningResult(ctx, execution))
+	var dead []string
+	manager.backgroundWorkProducerDisposed = func(_ context.Context, _, producer string) error {
+		dead = append(dead, producer)
+		return nil
+	}
+	require.ErrorIs(t, manager.StopAgentWithReason(ctx, execution.ID, StopReasonSessionDeleted, true), stopFailure)
+	require.Empty(t, dead, "failed fallback cannot prove producer death")
+	stillTracked, exists := manager.executionStore.Get(execution.ID)
+	require.True(t, exists)
+	require.Same(t, execution, stillTracked)
+	docker.stopInstanceErr = nil
+	require.NoError(t, manager.StopAgentWithReason(ctx, execution.ID, StopReasonSessionDeleted, true))
+	require.Equal(t, []string{request.ProducerID}, dead)
+	require.Len(t, docker.stopInstanceCalls, 2)
+	for _, stop := range docker.stopInstanceCalls {
+		require.Equal(t, execution.ContainerID, stop.ContainerID)
+		require.True(t, stop.AgentStopFailed)
+		require.True(t, stop.verifyContainerTeardown)
+	}
+	stored, err := repo.GetExecutorRunningBySessionID(ctx, execution.SessionID)
+	require.NoError(t, err)
+	attempt, err := loadExecutionTeardown(stored)
+	require.NoError(t, err)
+	require.NotNil(t, attempt)
+	require.True(t, attempt.Disposed)
+	require.Equal(t, request, attempt.Request)
+}
+
+func TestGuardedDockerFallbackWaitsForRemovalAlreadyInProgress(t *testing.T) {
+	const exactID = "exact-container"
+	var absent atomic.Bool
+	daemon := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.URL.Path == "/_ping":
+			w.WriteHeader(http.StatusOK)
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/containers/"+exactID+"/kill"):
+			w.WriteHeader(http.StatusNoContent)
+		case r.Method == http.MethodDelete && strings.HasSuffix(r.URL.Path, "/containers/"+exactID):
+			w.WriteHeader(http.StatusConflict)
+			_, _ = w.Write([]byte(`{"message":"removal of container exact-container is already in progress"}`))
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/containers/"+exactID+"/json"):
+			if absent.Load() {
+				w.WriteHeader(http.StatusNotFound)
+				_, _ = w.Write([]byte(`{"message":"No such container: exact-container"}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"Id":"exact-container","State":{"Status":"removing"}}`))
+		default:
+			t.Errorf("daemon received unexpected %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(daemon.Close)
+	logger := newTestLogger()
+	cfg := config.DockerConfig{Host: "tcp://" + strings.TrimPrefix(daemon.URL, "http://"), APIVersion: "1.44"}
+	runtime := NewDockerExecutor(cfg, "", logger)
+	t.Cleanup(func() { _ = runtime.Close() })
+	instance := &ExecutorInstance{ContainerID: exactID, AgentStopFailed: true, verifyContainerTeardown: true}
+	require.ErrorIs(t, runtime.StopInstance(t.Context(), instance, true), ErrExecutionTeardownClosing)
+	absent.Store(true)
+	require.NoError(t, runtime.StopInstance(t.Context(), instance, true))
+}

@@ -616,7 +616,7 @@ func (r *RemoteDockerExecutor) StopInstance(ctx context.Context, instance *Execu
 	// through a fresh connection from the persisted target.
 	defer r.releaseSession(instance.InstanceID)
 	defer r.forgetTarget(instance.InstanceID)
-	teardown := force || shouldTeardownDockerContainer(instance.StopReason) ||
+	teardown := instance.verifyContainerTeardown || force || shouldTeardownDockerContainer(instance.StopReason) ||
 		(instance.AgentStopFailed && !shouldPreserveRemoteDockerStopReason(instance.StopReason))
 
 	r.removeLegacySessionDir(ctx, instance)

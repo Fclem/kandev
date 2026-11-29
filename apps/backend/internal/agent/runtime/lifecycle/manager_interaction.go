@@ -3604,6 +3604,9 @@ func (m *Manager) stopAgentViaBackend(ctx context.Context, executionID string, e
 		runtimeInstance.producerDisposed = func(ctx context.Context, sessionID string, result agentctltypes.TeardownResult) error {
 			return m.recordExecutionTeardownDisposal(ctx, execution, sessionID, result)
 		}
+		runtimeInstance.verifyContainerTeardown = attempt.AgentStopFailed &&
+			attempt.Request.Intent != agentctltypes.TeardownRetained && execution.ContainerID != "" &&
+			(execution.RuntimeName == executor.NameDocker || execution.RuntimeName == executor.NameRemoteDocker)
 	}
 	if execution.RuntimeName == executor.NameKubernetes {
 		metadata, resolveErr := m.currentKubernetesConnectionMetadata(ctx, runtimeInstance.Metadata)
@@ -3625,6 +3628,9 @@ func (m *Manager) stopAgentViaBackend(ctx context.Context, executionID string, e
 				zap.Error(err))
 		}
 		return err
+	}
+	if runtimeInstance.verifyContainerTeardown {
+		return m.recordExecutionTeardownEvidence(ctx, execution, runtimeInstance.SessionID, attempt.Request.ProducerID, true)
 	}
 	return nil
 }

@@ -847,7 +847,7 @@ func (r *DockerExecutor) StopInstance(ctx context.Context, instance *ExecutorIns
 	// The container holds the cloned workspace and agentctl process for fast
 	// resume; destructive lifecycle events or failed agentctl stops should tear
 	// it down.
-	if !force && !instance.AgentStopFailed && !teardownContainer {
+	if !force && !instance.AgentStopFailed && !teardownContainer && !instance.verifyContainerTeardown {
 		r.logger.Info("preserving docker container after agent stop",
 			zap.String("container_id", instance.ContainerID),
 			zap.String("instance_id", instance.InstanceID),
@@ -860,37 +860,7 @@ func (r *DockerExecutor) StopInstance(ctx context.Context, instance *ExecutorIns
 		return fmt.Errorf("docker unavailable: %w", err)
 	}
 
-	cleanupCtx, cancel := dockerCleanupContext(ctx, instance.AgentStopFailed)
-	defer cancel()
-
-	if force {
-		if killErr := dockerClient.KillContainer(cleanupCtx, instance.ContainerID, "SIGKILL"); killErr != nil {
-			r.logger.Warn("failed to kill docker container before forced removal",
-				zap.String("container_id", instance.ContainerID),
-				zap.Error(killErr))
-		}
-		if removeErr := dockerClient.RemoveContainer(cleanupCtx, instance.ContainerID, true); removeErr != nil {
-			return fmt.Errorf("failed to remove container after kill: %w", removeErr)
-		}
-		return nil
-	}
-
-	if shouldRunExecutorCleanup(instance.StopReason) {
-		if err := containerMgr.StopContainer(cleanupCtx, instance.ContainerID, dockerStopContainerTimeout); err != nil {
-			return fmt.Errorf("failed to stop and remove container: %w", err)
-		}
-		return nil
-	}
-
-	// Stale execution cleanup deliberately stops but preserves the container.
-	// A page refresh may still recover the durable task environment by starting
-	// that same container; only destructive task/session lifecycle reasons own
-	// removal. Failed-launch rollback uses the force branch above.
-	if err := dockerClient.StopContainer(cleanupCtx, instance.ContainerID, dockerStopContainerTimeout); err != nil {
-		return fmt.Errorf("failed to stop container: %w", err)
-	}
-
-	return nil
+	return stopDockerContainer(ctx, dockerClient, containerMgr, instance, force, r.logger)
 }
 
 // shouldTeardownDockerContainer extends terminal cleanup with stale execution

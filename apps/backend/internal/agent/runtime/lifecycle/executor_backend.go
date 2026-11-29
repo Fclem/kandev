@@ -865,7 +865,8 @@ type ExecutorInstance struct {
 	teardownRequest  agentctltypes.TeardownRequest
 	producerDisposed producerDisposalNotifier
 
-	recoveredDisposal *agentctltypes.TeardownResult
+	recoveredDisposal       *agentctltypes.TeardownResult
+	verifyContainerTeardown bool
 
 	// Env is the adopted instance's own runtime environment, read back rather
 	// than pushed (AC-EXECUTORS-SURVIVAL-002.14's "runtime environment" row:

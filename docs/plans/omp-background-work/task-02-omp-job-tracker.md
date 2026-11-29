@@ -1299,6 +1299,10 @@ Done:
     the instance is gone. It fences that producer, conditionally records
     disposal on the same runtime row without overwriting resume data, and
     only then acknowledges the receipt.
+  - A terminal Docker or Remote Docker fallback keeps ownership until the
+    daemon proves the exact container is absent, or exited for a stop
+    that preserves the container. The producer fence and disposal marker
+    commit before releasing the execution.
 
 Not done:
 
@@ -1306,8 +1310,8 @@ Not done:
   lifecycle/retained-helper owner, including direct runtime admission;
   resolving unresolved attempts before Docker/remote startup adoption and
   Resume, and standalone recovery when neither a peer nor a receipt is
-  reachable;
-  sealed terminal and hard-limit fallback; and persisted idle restart.
+  reachable; the sealed terminal path, the unreachable retained-stop
+  limit, and persisted idle restart.
 - Teardown validation: deterministic blocked-bbolt hard-limit and
   forced-retry cases, token-bound retained-owner deletion, and the real
   transport acceptance matrix. Focused checks below cover only the
@@ -1568,3 +1572,15 @@ Ninth session (standalone disposal receipts):
   resume token survives, and that startup does not acknowledge or mark
   stopped a row rotated while it records the old producer's death.
 - Changed-package lint: 0 issues.
+
+Tenth session (terminal container fallback):
+
+- Before the change, retrying a failed terminal container fallback released
+  the execution without recording the producer's death. The focused race
+  test now verifies that failed cleanup stays tracked, the same container
+  is retried, and exact death is committed only after success.
+- The Docker HTTP fixture holds removal in progress and then returns
+  exact absence. The first stop returns retryable `closing`; the second
+  succeeds. The focused suite also passed Remote Docker redial and
+  guarded ACK admission tests. This is not a blocked-bbolt or live Docker
+  end-to-end test.

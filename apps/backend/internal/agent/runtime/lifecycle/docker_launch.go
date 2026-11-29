@@ -2,11 +2,13 @@ package lifecycle
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 
 	"go.uber.org/zap"
 
+	"github.com/containerd/errdefs"
 	"github.com/docker/go-units"
 	"github.com/kandev/kandev/internal/agent/docker"
 	"github.com/kandev/kandev/internal/agent/executor"
@@ -297,27 +299,50 @@ func stopDockerContainer(
 ) error {
 	cleanupCtx, cancel := dockerCleanupContext(ctx, instance.AgentStopFailed)
 	defer cancel()
+	remove := force || shouldRunExecutorCleanup(instance.StopReason)
+	if err := requestDockerContainerStop(cleanupCtx, dockerClient, containerMgr, instance.ContainerID, force, remove, log); err != nil ||
+		!instance.verifyContainerTeardown {
+		return err
+	}
+	// The daemon may accept removal already in progress. Ownership is not
+	// released until the exact container is absent or, for stop-only, exited.
+	info, err := dockerClient.GetContainerInfo(cleanupCtx, instance.ContainerID)
+	switch {
+	case errdefs.IsNotFound(err):
+		return nil
+	case err != nil:
+		return errors.Join(ErrExecutionTeardownClosing, err)
+	case !remove && info != nil && info.ID == instance.ContainerID && info.State == containerStateExited:
+		return nil
+	default:
+		return ErrExecutionTeardownClosing
+	}
+}
 
+func requestDockerContainerStop(
+	ctx context.Context, dockerClient *docker.Client, containerMgr *ContainerManager,
+	containerID string, force, remove bool, log *logger.Logger,
+) error {
 	if force {
-		if killErr := dockerClient.KillContainer(cleanupCtx, instance.ContainerID, "SIGKILL"); killErr != nil {
+		if killErr := dockerClient.KillContainer(ctx, containerID, "SIGKILL"); killErr != nil {
 			log.Warn("failed to kill docker container before forced removal",
-				zap.String("container_id", instance.ContainerID),
+				zap.String("container_id", containerID),
 				zap.Error(killErr))
 		}
-		if removeErr := dockerClient.RemoveContainer(cleanupCtx, instance.ContainerID, true); removeErr != nil {
+		if removeErr := dockerClient.RemoveContainer(ctx, containerID, true); removeErr != nil {
 			return fmt.Errorf("failed to remove container after kill: %w", removeErr)
 		}
 		return nil
 	}
 
-	if shouldRunExecutorCleanup(instance.StopReason) {
-		if err := containerMgr.StopContainer(cleanupCtx, instance.ContainerID, dockerStopContainerTimeout); err != nil {
+	if remove {
+		if err := containerMgr.StopContainer(ctx, containerID, dockerStopContainerTimeout); err != nil {
 			return fmt.Errorf("failed to stop and remove container: %w", err)
 		}
 		return nil
 	}
 
-	if err := dockerClient.StopContainer(cleanupCtx, instance.ContainerID, dockerStopContainerTimeout); err != nil {
+	if err := dockerClient.StopContainer(ctx, containerID, dockerStopContainerTimeout); err != nil {
 		return fmt.Errorf("failed to stop container: %w", err)
 	}
 	return nil

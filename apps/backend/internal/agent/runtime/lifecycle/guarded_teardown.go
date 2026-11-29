@@ -305,13 +305,19 @@ func (m *Manager) retryExecutionTeardown(ctx context.Context, execution *AgentEx
 func (m *Manager) recordExecutionTeardownDisposal(
 	ctx context.Context, execution *AgentExecution, sessionID string, result types.TeardownResult,
 ) error {
+	return m.recordExecutionTeardownEvidence(ctx, execution, sessionID, result.ProducerID, result.State == types.TeardownDisposed)
+}
+
+func (m *Manager) recordExecutionTeardownEvidence(
+	ctx context.Context, execution *AgentExecution, sessionID, producerID string, disposed bool,
+) error {
 	if m.backgroundWorkProducerDisposed != nil && execution.Owner.Kind != ExecutionOwnerRun {
-		if err := m.backgroundWorkProducerDisposed(ctx, sessionID, result.ProducerID); err != nil {
+		if err := m.backgroundWorkProducerDisposed(ctx, sessionID, producerID); err != nil {
 			return err
 		}
 	}
 	attempt := execution.teardownAttempt.Load()
-	if attempt == nil || result.State != types.TeardownDisposed {
+	if attempt == nil || !disposed {
 		return nil
 	}
 	next := *attempt

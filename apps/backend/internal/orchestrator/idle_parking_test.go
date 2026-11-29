@@ -410,6 +410,24 @@ func TestIdleParkingReconcilesStoppedAgentWithCurrentIdentity(t *testing.T) {
 	}
 }
 
+func TestIdleParkingRestartDoesNotProbeAdmittedGuardedStop(t *testing.T) {
+	svc, agent, row := newIdleParkingFixture(t, false, 1, "claude-acp")
+	row.IdleSuspensionState = models.ExecutorIdleSuspensionInProgress
+	row.Metadata = map[string]interface{}{"guarded_teardown": map[string]interface{}{"reason": "idle suspension"}}
+	agent.isAgentRunningFn = func(context.Context, string) bool {
+		t.Error("idle scan used a potentially blocked liveness probe on the closing owner")
+		return true
+	}
+	if !svc.reconcileIdleSuspensionAfterRestart(t.Context(), row) {
+		t.Fatal("admitted idle teardown was not handed to its exact continuation")
+	}
+	calls := agent.suspensionCalls()
+	if len(calls) != 1 || calls[0].SessionID != row.SessionID || calls[0].ExecutionID != row.AgentExecutionID ||
+		calls[0].RequireCurrentPolicy {
+		t.Fatalf("reconciliation must continue the admitted attempt without requiring the old policy: %+v", calls)
+	}
+}
+
 func TestIdleParkingClockHonorsPolicyChangeAndFocus(t *testing.T) {
 	svc := &Service{}
 	now := time.Now().UTC()

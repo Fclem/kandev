@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"time"
 
 	"github.com/google/uuid"
@@ -40,12 +41,14 @@ func (a *executionTeardownAttempt) disposalRequest() types.TeardownRequest {
 	}
 }
 
-func hasPersistedExecutionTeardown(row *models.ExecutorRunning) bool {
+// HasPersistedExecutionTeardown also treats unreadable metadata as an
+// owned teardown, so recovery cannot bypass it with an ordinary stop.
+func HasPersistedExecutionTeardown(row *models.ExecutorRunning) bool {
 	return row != nil && row.Metadata[executionTeardownMetadataKey] != nil
 }
 
 func loadExecutionTeardown(row *models.ExecutorRunning) (*executionTeardownAttempt, error) {
-	if !hasPersistedExecutionTeardown(row) {
+	if !HasPersistedExecutionTeardown(row) {
 		return nil, nil
 	}
 	body, err := json.Marshal(row.Metadata[executionTeardownMetadataKey])
@@ -196,6 +199,9 @@ func readOrSealExecutionTeardown(ctx context.Context, client *agentctl.Client, r
 	if inventory.ProducerID != request.ProducerID {
 		return types.TeardownResult{}, errTeardownPeerChanged
 	}
+	if request.ChildGeneration != 0 && inventory.ChildGeneration != request.ChildGeneration {
+		return types.TeardownResult{}, errTeardownPeerChanged
+	}
 	for _, attempt := range inventory.TeardownAttempts {
 		if attempt.TeardownRequest == request {
 			return attempt, nil
@@ -209,6 +215,9 @@ func (m *Manager) stopAfterSealedAttempt(
 ) (bool, error) {
 	attempt := *prior
 	attempt.Request.AttemptID = uuid.NewString()
+	if attempt.Request.Intent != types.TeardownDrainOnly {
+		attempt.Request.Intent = types.TeardownTerminal
+	}
 	if err := m.persistExecutionTeardown(ctx, execution, &attempt); err != nil {
 		m.armExecutionTeardownWaiter(execution)
 		return false, err
@@ -260,6 +269,10 @@ func (m *Manager) completeExecutionTeardown(
 func executionTeardownCanForceContainer(execution *AgentExecution, attempt *executionTeardownAttempt, stopErr error) bool {
 	// A container ID is an exact destructive target, unlike a reusable
 	// listener address or standalone instance ID.
+	var rejected *agentctl.TeardownHTTPError
+	if errors.As(stopErr, &rejected) && rejected.Status == http.StatusConflict {
+		return false
+	}
 	return execution.ContainerID != "" && attempt.Request.Intent != types.TeardownRetained &&
 		(execution.RuntimeName == executor.NameDocker || execution.RuntimeName == executor.NameRemoteDocker) &&
 		!time.Now().Before(attempt.HardDeadline) && !errors.Is(stopErr, errTeardownPeerChanged)
@@ -323,4 +336,83 @@ func (m *Manager) recordExecutionTeardownEvidence(
 	next := *attempt
 	next.Disposed = true
 	return m.persistExecutionTeardown(ctx, execution, &next)
+}
+
+type sessionDeletionContextKey struct{}
+
+type sessionDeletionIdentity struct {
+	sessionID, taskID, incarnationID string
+}
+
+// WithSessionDeletionIdentity qualifies a forced stop with the session
+// incarnation authorized for deletion.
+func WithSessionDeletionIdentity(ctx context.Context, session *models.TaskSession) context.Context {
+	return context.WithValue(ctx, sessionDeletionContextKey{}, sessionDeletionIdentity{
+		sessionID: session.ID, taskID: session.TaskID, incarnationID: session.QueueIncarnationID,
+	})
+}
+
+func (m *Manager) checkScopedDeletionStop(
+	ctx context.Context, identity sessionDeletionIdentity, executionID, reason string, force bool,
+) (bool, error) {
+	if reason != StopReasonSessionDeleted || !force {
+		return false, errors.New("deletion identity is restricted to forced session deletion")
+	}
+	row, err := m.deletionStopInventory(ctx, identity, executionID)
+	if err != nil {
+		return false, err
+	}
+	if tracked, exists := m.executionStore.Get(executionID); exists {
+		if tracked.TaskID != identity.taskID || tracked.SessionID != identity.sessionID {
+			return false, models.ErrExecutionRotated
+		}
+		return false, nil
+	}
+	if row == nil {
+		return false, ErrExecutionNotFound
+	}
+	return hasPersistedDeletionDisposal(row)
+}
+
+func (m *Manager) deletionStopInventory(ctx context.Context, identity sessionDeletionIdentity, executionID string) (*models.ExecutorRunning, error) {
+	if identity.incarnationID == "" {
+		return nil, errors.New("session deletion requires a queue incarnation")
+	}
+	store, ok := m.runningWriter.(interface {
+		GetTaskSession(context.Context, string) (*models.TaskSession, error)
+	})
+	if !ok {
+		return nil, errors.New("session deletion runtime inventory is unavailable")
+	}
+	current, err := store.GetTaskSession(ctx, identity.sessionID)
+	if err != nil {
+		return nil, err
+	}
+	if current == nil || current.TaskID != identity.taskID || current.QueueIncarnationID != identity.incarnationID {
+		return nil, models.ErrExecutionRotated
+	}
+	row, available, err := m.readRetainedInventory(ctx, identity.sessionID)
+	if err != nil {
+		return nil, err
+	}
+	if !available {
+		return nil, errors.New("session deletion runtime inventory is unavailable")
+	}
+	if row != nil && (row.TaskID != identity.taskID || row.AgentExecutionID != executionID) {
+		return nil, models.ErrExecutionRotated
+	}
+	return row, nil
+}
+
+// A deletion retry may arrive after the waiter removed the live execution.
+// An exact persisted disposal is evidence; an absent execution alone isn't.
+func hasPersistedDeletionDisposal(row *models.ExecutorRunning) (bool, error) {
+	if row == nil || row.Status != models.ExecutorRunningStatusStopped {
+		return false, nil
+	}
+	attempt, err := loadExecutionTeardown(row)
+	if err != nil {
+		return false, err
+	}
+	return attempt != nil && attempt.Disposed && attempt.Confirmed, nil
 }

@@ -2,8 +2,11 @@ package lifecycle
 
 import (
 	"testing"
+	"time"
 
 	"github.com/kandev/kandev/internal/agent/executor"
+	"github.com/kandev/kandev/internal/agentctl/types"
+	"github.com/kandev/kandev/internal/task/models"
 	v1 "github.com/kandev/kandev/pkg/api/v1"
 	"github.com/stretchr/testify/require"
 )
@@ -59,4 +62,45 @@ func newIdleActivitySuspensionFixture(t *testing.T) (*Manager, *AgentExecution, 
 	require.NoError(t, repo.UpsertExecutorRunning(ctx, row))
 	return mgr, e, backend, IdleSuspensionIdentity{ExecutionID: e.ID, SessionID: e.SessionID,
 		WorkspaceID: workspace.ID, PolicyUpdatedAt: workspace.UpdatedAt, PromptGeneration: 3, ActivityEpoch: 5}
+}
+
+func TestRestartedIdleSuspensionUsesPersistedDisposal(t *testing.T) {
+	t.Run("closing", func(t *testing.T) { testRestartedIdleSuspension(t, false) })
+	t.Run("disposed", func(t *testing.T) { testRestartedIdleSuspension(t, true) })
+}
+
+func testRestartedIdleSuspension(t *testing.T, disposed bool) {
+	mgr, e, backend, identity := newIdleActivitySuspensionFixture(t)
+	ctx := t.Context()
+	store := mgr.runningWriter.(idleSuspensionInventory)
+	row, err := store.GetExecutorRunningBySessionID(ctx, e.SessionID)
+	require.NoError(t, err)
+	claimed, err := store.ClaimExecutorRunningIdleSuspension(
+		ctx, e.SessionID, e.ID, row.UpdatedAt, identity.WorkspaceID, identity.PolicyUpdatedAt,
+	)
+	require.NoError(t, err)
+	require.True(t, claimed)
+	e.teardownAttempt.Store(&executionTeardownAttempt{
+		Request: types.TeardownRequest{AttemptID: "idle-stop", ProducerID: "original-child", Intent: types.TeardownTerminal},
+		Reason:  StopReasonIdleSuspension, HardDeadline: time.Now().Add(time.Minute), IdleSuspension: &identity,
+		Confirmed: disposed, Disposed: disposed,
+	})
+	require.NoError(t, mgr.persistExecutorRunningResult(ctx, e))
+	mgr.executionStore.Remove(e.ID)
+	// Policy was checked before the original stop was admitted. A later policy
+	// edit must not discard the admitted teardown or resurrect a disposed owner.
+	identity.PolicyUpdatedAt = identity.PolicyUpdatedAt.Add(time.Minute)
+	identity.RequireCurrentPolicy = true
+	err = mgr.SuspendIdle(ctx, identity)
+	current, readErr := store.GetExecutorRunningBySessionID(ctx, e.SessionID)
+	require.NoError(t, readErr)
+	require.Equal(t, "preserved-conversation", current.ResumeToken)
+	require.Empty(t, backend.stoppedID, "never issue a separate stop for an admitted guarded attempt")
+	if disposed {
+		require.NoError(t, err)
+		require.Equal(t, models.ExecutorIdleSuspensionSuspended, current.IdleSuspensionState)
+		return
+	}
+	require.ErrorIs(t, err, ErrExecutionTeardownClosing)
+	require.Equal(t, models.ExecutorIdleSuspensionInProgress, current.IdleSuspensionState)
 }

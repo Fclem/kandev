@@ -465,11 +465,18 @@ func (m *Manager) finishPersistedIdleSuspension(
 	if err != nil {
 		return fmt.Errorf("read persisted idle suspension: %w", err)
 	}
-	if running.AgentExecutionID != identity.ExecutionID || running.TaskID == "" ||
+	if running == nil || running.AgentExecutionID != identity.ExecutionID || running.TaskID == "" ||
 		!running.Resumable || strings.TrimSpace(running.ResumeToken) == "" ||
 		(running.IdleSuspensionState != models.ExecutorIdleSuspensionInProgress &&
 			running.IdleSuspensionState != models.ExecutorIdleSuspensionAgentStopped) {
 		return fmt.Errorf("persisted idle suspension identity changed: %w", ErrIdleSuspensionRejected)
+	}
+	attempt, err := loadExecutionTeardown(running)
+	if err != nil {
+		return errors.Join(ErrExecutionTeardownClosing, err)
+	}
+	if attempt != nil {
+		return finishGuardedIdleSuspension(ctx, store, running, attempt)
 	}
 	if err := validatePersistedIdleSuspensionPolicy(ctx, store, identity, running); err != nil {
 		return err
@@ -510,6 +517,23 @@ func (m *Manager) finishPersistedIdleSuspension(
 		return fmt.Errorf("persist recovered idle suspension: %w", err)
 	}
 	return nil
+}
+
+func finishGuardedIdleSuspension(
+	ctx context.Context, store idleSuspensionInventory, running *models.ExecutorRunning, attempt *executionTeardownAttempt,
+) error {
+	identity := attempt.IdleSuspension
+	if identity == nil || identity.SessionID != running.SessionID || identity.ExecutionID != running.AgentExecutionID {
+		return ErrIdleSuspensionRejected
+	}
+	if !attempt.Disposed {
+		return ErrExecutionTeardownClosing
+	}
+	// Confirmed disposal can win after policy changes, but only for this row.
+	return store.CompareAndSetExecutorRunningIdleSuspension(
+		ctx, identity.SessionID, identity.ExecutionID, running.UpdatedAt,
+		running.IdleSuspensionState, models.ExecutorIdleSuspensionSuspended,
+	)
 }
 
 func validatePersistedIdleSuspensionPolicy(

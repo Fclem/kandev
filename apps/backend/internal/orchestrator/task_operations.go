@@ -6436,7 +6436,8 @@ func (s *Service) stopClaimedSessionForDeletion(
 	}
 	// The delivery callback takes the same guard before it can release an ACK.
 	guard.unlock()
-	if err := s.executor.StopExecution(ctx, claim.executionID, lifecycle.StopReasonSessionDeleted, true); err != nil {
+	stopCtx := agentruntime.WithSessionDeletionIdentity(ctx, session)
+	if err := s.executor.StopExecution(stopCtx, claim.executionID, lifecycle.StopReasonSessionDeleted, true); err != nil {
 		return fmt.Errorf("failed to stop session execution before deletion: %w", err)
 	}
 	if err := guard.relockWithContext(ctx); err != nil {

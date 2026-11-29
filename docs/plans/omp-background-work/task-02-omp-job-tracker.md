@@ -1303,6 +1303,16 @@ Done:
     daemon proves the exact container is absent, or exited for a stop
     that preserves the container. The producer fence and disposal marker
     commit before releasing the execution.
+  - A forced deletion retry after the waiter releases the execution
+    can reuse its stopped-row disposal evidence only for the task,
+    session incarnation, and execution that deletion authorized.
+  - A sealed retained attempt is replaced by a new terminal attempt with
+    the original child identity and hard deadline. A terminally closed
+    Docker helper is not kept for Resume, and an authenticated conflict
+    does not authorize destructive fallback.
+  - An admitted idle suspension bypasses startup liveness and policy
+    reclassification. A pending stop remains retryable; a persisted
+    disposal completes suspension by CAS without stopping another owner.
 
 Not done:
 
@@ -1310,8 +1320,8 @@ Not done:
   lifecycle/retained-helper owner, including direct runtime admission;
   resolving unresolved attempts before Docker/remote startup adoption and
   Resume, and standalone recovery when neither a peer nor a receipt is
-  reachable; the sealed terminal path, the unreachable retained-stop
-  limit, and persisted idle restart.
+  reachable; the unreachable retained-stop limit; and idle restart
+  without an attachable owner or committed receipt.
 - Teardown validation: deterministic blocked-bbolt hard-limit and
   forced-retry cases, token-bound retained-owner deletion, and the real
   transport acceptance matrix. Focused checks below cover only the
@@ -1487,6 +1497,14 @@ Fifth session (PostgreSQL baseline classification):
   base (15.56 s) and branch (19.41 s); the branch recovered from one
   worker-deadline retry. The broad-only failure has no confirmed cause.
   No retention change was justified by these runs.
+- `TestManagedDeletionAdmissionPostgresWaits/admit_detach` passed alone
+  with `-timeout 30m` on PostgreSQL 18.6: base `8e0d003da8` in 2.26 s and
+  branch `d42ac1c593` in 2.14 s. Both observed a physical transaction lock
+  wait and verified that detach left no deletion or committed marker. The
+  initially inherited DSN refused connections on both checkouts; these
+  results use a fresh local cluster with `statement_timeout=0`. Removed
+  the comparator worktrees and temporary cluster. Did not rerun the broad
+  filter. The isolated check did not reproduce a hang or branch regression.
 
 Fifth session (teardown checkpoint):
 
@@ -1584,3 +1602,34 @@ Tenth session (terminal container fallback):
   succeeds. The focused suite also passed Remote Docker redial and
   guarded ACK admission tests. This is not a blocked-bbolt or live Docker
   end-to-end test.
+
+Eleventh session (deletion retry after terminal waiter):
+
+- With the live execution gone, a retry previously returned bare
+  `ErrExecutionNotFound` despite the completed disposal in inventory.
+  Focused lifecycle race tests now verify the authorized incarnation
+  can reuse that proof without a second stop, and a different
+  incarnation is refused.
+- Focused orchestrator `TestDeleteSession` tests passed. The standard
+  Go lint hook exceeded its five-minute package-loading deadline; the
+  unchanged checks were retried with a longer deadline.
+
+Twelfth session (sealed stop continuation):
+
+- The red lifecycle test observed a second retained request for a sealed
+  attempt. The focused race run now checks a new, persisted terminal
+  attempt against the same child and deadline, exact container disposition
+  after a confirmed reap, and refusal to force a different child even
+  after the deadline. Remote Docker redial and idle-suspension tests in
+  that filter passed.
+
+Thirteenth session (idle restart disposition):
+
+- Before the change, changing the workspace policy after guarded idle
+  stop admission caused restart recovery to reject both a closing owner
+  and a completed disposal. Focused lifecycle race tests now confirm
+  the closing row is preserved, and completed disposal moves to
+  `suspended` while retaining the same resume token.
+- Focused orchestrator idle-restart and deletion tests passed. The
+  guarded idle reconciliation test rejects a liveness RPC and verifies
+  that it goes directly to the captured execution's continuation.

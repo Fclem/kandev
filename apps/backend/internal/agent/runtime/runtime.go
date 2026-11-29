@@ -22,6 +22,7 @@ import (
 	client "github.com/kandev/kandev/internal/agent/runtime/agentctl"
 	"github.com/kandev/kandev/internal/agent/runtime/lifecycle"
 	"github.com/kandev/kandev/internal/agentctl/types/streams"
+	"github.com/kandev/kandev/internal/task/models"
 	v1 "github.com/kandev/kandev/pkg/api/v1"
 )
 
@@ -38,6 +39,17 @@ type AgentStreamEventPayload = lifecycle.AgentStreamEventPayload
 // it never reconstructs identity from current profile settings.
 func CapturedResourceCircuitKey(metadata map[string]interface{}, executionID, profileID string) string {
 	return lifecycle.CapturedResourceCircuitKey(metadata, executionID, profileID)
+}
+
+// HasPersistedExecutionTeardown reports whether recovery must continue an
+// admitted teardown instead of classifying the runtime by agent liveness.
+func HasPersistedExecutionTeardown(row *models.ExecutorRunning) bool {
+	return lifecycle.HasPersistedExecutionTeardown(row)
+}
+
+// WithSessionDeletionIdentity qualifies a stop for the authorized session incarnation.
+func WithSessionDeletionIdentity(ctx context.Context, session *models.TaskSession) context.Context {
+	return lifecycle.WithSessionDeletionIdentity(ctx, session)
 }
 
 type AgentExecution = lifecycle.AgentExecution

@@ -86,6 +86,16 @@ func TestTerminalContainerFallbackFencesProducerOnlyAfterExactStop(t *testing.T)
 	require.NotNil(t, attempt)
 	require.True(t, attempt.Disposed)
 	require.Equal(t, request, attempt.Request)
+	session, err := repo.GetTaskSession(ctx, execution.SessionID)
+	require.NoError(t, err)
+	deletionCtx := WithSessionDeletionIdentity(ctx, session)
+	require.NoError(t, manager.StopAgentWithReason(deletionCtx, execution.ID, StopReasonSessionDeleted, true),
+		"deletion retry must resolve the exact durable disposal")
+	require.Len(t, docker.stopInstanceCalls, 2, "completed disposal must not stop the container again")
+	stale := *session
+	stale.QueueIncarnationID = "different-incarnation"
+	require.ErrorIs(t, manager.StopAgentWithReason(WithSessionDeletionIdentity(ctx, &stale), execution.ID,
+		StopReasonSessionDeleted, true), models.ErrExecutionRotated)
 }
 
 func TestGuardedDockerFallbackWaitsForRemovalAlreadyInProgress(t *testing.T) {

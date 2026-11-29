@@ -606,7 +606,7 @@ func recoveredStandaloneDisposals(
 	}
 	var recovered []*ExecutorInstance
 	for _, row := range records {
-		if !hasPersistedExecutionTeardown(row) || row.Runtime != executor.NameStandalone {
+		if !HasPersistedExecutionTeardown(row) || row.Runtime != executor.NameStandalone {
 			continue
 		}
 		attempt, err := loadExecutionTeardown(row)
@@ -636,14 +636,14 @@ func guardStandaloneRecoveryCandidates(
 	correlation *RecoveryCorrelationResult, records map[string]*models.ExecutorRunning, instances []*agentctl.InstanceInfo,
 ) {
 	for sessionID, candidate := range correlation.Winners {
-		if hasPersistedExecutionTeardown(records[sessionID]) || checkRetainedTeardownCandidate(candidate) != nil {
+		if HasPersistedExecutionTeardown(records[sessionID]) || checkRetainedTeardownCandidate(candidate) != nil {
 			delete(correlation.Winners, sessionID)
 		}
 	}
 	// An unresolved attempt must not go through orphan/duplicate disposal.
 	// In particular an instance ID can have been reused by a different producer.
 	correlation.ToStop = slices.DeleteFunc(correlation.ToStop, func(candidate *agentctl.InstanceInfo) bool {
-		return hasPersistedExecutionTeardown(records[candidate.SessionID])
+		return HasPersistedExecutionTeardown(records[candidate.SessionID])
 	})
 	var exact map[string]*agentctl.InstanceInfo
 	for _, candidate := range instances {
@@ -667,7 +667,7 @@ func guardStandaloneRecoveryCandidates(
 }
 
 func matchesPersistedStandaloneTeardown(row *models.ExecutorRunning, candidate *agentctl.InstanceInfo) bool {
-	if !hasPersistedExecutionTeardown(row) || row.Runtime != executor.NameStandalone ||
+	if !HasPersistedExecutionTeardown(row) || row.Runtime != executor.NameStandalone ||
 		row.TaskID == "" || row.TaskID != candidate.TaskID || row.AgentExecutionID != candidate.ID ||
 		!candidate.GuardedDispose || candidate.Port <= 0 {
 		return false
@@ -714,7 +714,7 @@ func (r *StandaloneExecutor) classifyNonWinningOutcomes(
 		if _, isWinner := winners[rec.SessionID]; isWinner {
 			continue
 		}
-		if hasPersistedExecutionTeardown(rec) {
+		if HasPersistedExecutionTeardown(rec) {
 			outcomes[rec.SessionID] = RecoveryOutcomeUnknown
 			continue
 		}
@@ -1010,7 +1010,7 @@ func (r *StandaloneExecutor) buildRecoveredInstancesWithLease(
 		var deliveryStatus *agentctl.DeliveryStatus
 		var legacyEvidence bool
 		var deliveryErr error
-		if !hasPersistedExecutionTeardown(record) {
+		if !HasPersistedExecutionTeardown(record) {
 			deliveryStatus, legacyEvidence, deliveryErr = r.discoverDeliveryStatus(ctx, client)
 		}
 

@@ -319,7 +319,7 @@ func testStandaloneStartupDisposalReceipt(t *testing.T, rotate bool) {
 		require.NoError(t, err)
 		require.Equal(t, "replacement", row.AgentExecutionID)
 		require.Equal(t, models.ExecutorRunningStatusRunning, row.Status)
-		require.False(t, hasPersistedExecutionTeardown(row), "old proof was applied to the replacement")
+		require.False(t, HasPersistedExecutionTeardown(row), "old proof was applied to the replacement")
 		return
 	}
 	select {

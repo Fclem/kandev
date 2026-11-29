@@ -748,6 +748,9 @@ func (s *Service) reconcileIdleSuspensionAfterRestart(ctx context.Context, row *
 	if s.idleParkingSessionInFlight(row.SessionID) {
 		return false
 	}
+	if agentruntime.HasPersistedExecutionTeardown(row) {
+		return s.finishRestartedIdleSuspension(ctx, row, false)
+	}
 	live, err := s.probeAgentRunning(ctx, row.SessionID)
 	if err != nil {
 		return false

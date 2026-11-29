@@ -1486,6 +1486,13 @@ func (m *Manager) StopAgentWithReason(ctx context.Context, executionID string, r
 		reportStopWaitDiagnostic(m.logger, executionID, phase)
 	})
 	defer stopWatch.finish()
+	identity, scopedDeletion := ctx.Value(sessionDeletionContextKey{}).(sessionDeletionIdentity)
+	if scopedDeletion {
+		done, err := m.checkScopedDeletionStop(ctx, identity, executionID, reason, force)
+		if done || err != nil {
+			return err
+		}
+	}
 	var pendingRecovery *remoteRecoveryRetry
 	var attemptDone <-chan struct{}
 	if reason == StopReasonBackendShutdown || reason == StopReasonRecoverableAgentFailure {
@@ -1548,6 +1555,9 @@ func (m *Manager) StopAgentWithReason(ctx context.Context, executionID string, r
 	defer execution.remoteInstanceLifecycleMu.Unlock()
 	if current, currentExists := m.executionStore.Get(executionID); !currentExists || current != execution {
 		return fmt.Errorf("execution %q not found: %w", executionID, ErrExecutionNotFound)
+	}
+	if scopedDeletion && (execution.TaskID != identity.taskID || execution.SessionID != identity.sessionID) {
+		return models.ErrExecutionRotated
 	}
 	if pendingRecovery != nil && pendingRecovery.record.SessionID != execution.SessionID {
 		return fmt.Errorf("execution %q no longer owns the pending remote recovery", executionID)
@@ -3604,8 +3614,8 @@ func (m *Manager) stopAgentViaBackend(ctx context.Context, executionID string, e
 		runtimeInstance.producerDisposed = func(ctx context.Context, sessionID string, result agentctltypes.TeardownResult) error {
 			return m.recordExecutionTeardownDisposal(ctx, execution, sessionID, result)
 		}
-		runtimeInstance.verifyContainerTeardown = attempt.AgentStopFailed &&
-			attempt.Request.Intent != agentctltypes.TeardownRetained && execution.ContainerID != "" &&
+		runtimeInstance.verifyContainerTeardown = attempt.Request.Intent != agentctltypes.TeardownRetained &&
+			execution.ContainerID != "" &&
 			(execution.RuntimeName == executor.NameDocker || execution.RuntimeName == executor.NameRemoteDocker)
 	}
 	if execution.RuntimeName == executor.NameKubernetes {

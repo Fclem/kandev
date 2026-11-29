@@ -480,7 +480,7 @@ func (m *Manager) Start(ctx context.Context) error {
 				if durableRecoveryHasPendingWork(execution) {
 					m.publishRecoveredExecutionRunning(recoveryCtx, execution)
 				}
-				if err := m.streamManager.ReplayRecoveredDelivery(recoveryCtx, execution); err != nil {
+				if err := m.replayRecoveredDeliveryAtStartup(recoveryCtx, execution); err != nil {
 					m.logger.Error("refusing to re-track recovered execution: durable delivery replay could not be reconciled",
 						zap.String("instance_id", execution.ID),
 						zap.String("session_id", execution.SessionID),

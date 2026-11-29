@@ -523,90 +523,140 @@ func (r *Repository) ListUnprojectedAgentDeliveryEvents(ctx context.Context, str
 	return scanAgentDeliveryEvents(rows)
 }
 
+// ProjectAgentDeliveryEvent marks an inbox event projected with its effects.
+// An inspection-only background-work event still gets a disposition here,
+// validated against the delivery owner's persisted native session.
 func (r *Repository) ProjectAgentDeliveryEvent(ctx context.Context, event *models.AgentDeliveryEvent, effect *models.AgentDeliveryEffect) (bool, error) {
+	projected, _, err := r.projectAgentDeliveryEvent(ctx, event, effect, models.InspectionAdmission{})
+	return projected, err
+}
+
+func (r *Repository) projectAgentDeliveryEvent(
+	ctx context.Context, event *models.AgentDeliveryEvent, effect *models.AgentDeliveryEffect, admission models.InspectionAdmission,
+) (projected, observationPending bool, err error) {
 	if event == nil {
-		return false, fmt.Errorf("event is required")
+		return false, false, fmt.Errorf("event is required")
 	}
 	if err := r.prepareAgentDeliveryReceiptStatement(ctx); err != nil {
-		return false, err
+		return false, false, err
 	}
 	tx, err := r.db.BeginTxx(ctx, nil)
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
 	defer func() { _ = tx.Rollback() }()
-	if err := lockSessionTurnWrites(ctx, tx, r.db.DriverName(), event.SessionID); err != nil {
-		return false, err
-	}
-	if err := lockAgentDeliveryWrites(ctx, tx, r.db.DriverName(), []string{event.SessionID}, []string{event.StreamID}); err != nil {
-		return false, err
-	}
-	stored, projectedAt, err := r.loadAgentDeliveryEventTx(ctx, tx, event.StreamID, event.Sequence)
+	stored, projectedAt, err := r.lockProjectableAgentDeliveryEventTx(ctx, tx, event)
 	if err != nil {
-		return false, err
-	}
-	matches, err := sameAgentDeliveryEvent(&stored, event)
-	if err != nil {
-		return false, err
-	}
-	if !matches {
-		return false, repoerrors.ErrAgentDeliveryEventConflict
+		return false, false, err
 	}
 	terminalEffect, err := deliveryTerminalSettlementEffect(&stored)
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
 	if projectedAt.Valid {
-		return false, commitProjectedTerminalEffect(ctx, tx, r.db.Rebind, terminalEffect)
+		// The observation effect was decided when the event was first projected.
+		return false, false, commitProjectedTerminalEffect(ctx, tx, r.db.Rebind, terminalEffect)
 	}
+	observation, err := r.inspectionObservationEffectTx(ctx, tx, &stored, admission)
+	if err != nil {
+		return false, false, err
+	}
+	boundarySequence, err := r.projectionBoundarySequenceTx(ctx, tx, &stored)
+	if err != nil {
+		return false, false, err
+	}
+	if err := insertProjectionEffects(ctx, tx, r.db.Rebind, effect, terminalEffect, observation); err != nil {
+		return false, false, err
+	}
+	if err := r.markAgentDeliveryEventProjectedTx(ctx, tx, event, boundarySequence); err != nil {
+		return false, false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return false, false, err
+	}
+	r.refreshAgentDeliveryLag(ctx)
+	pending := observation != nil && observation.State == models.DeliveryEffectPending
+	if pending {
+		r.armBackgroundWorkObservations()
+	}
+	return true, pending, nil
+}
+
+// lockProjectableAgentDeliveryEventTx takes the projection locks and loads
+// the stored inbox event, which must match event.
+func (r *Repository) lockProjectableAgentDeliveryEventTx(
+	ctx context.Context, tx *sqlx.Tx, event *models.AgentDeliveryEvent,
+) (models.AgentDeliveryEvent, sql.NullTime, error) {
+	if err := lockSessionTurnWrites(ctx, tx, r.db.DriverName(), event.SessionID); err != nil {
+		return models.AgentDeliveryEvent{}, sql.NullTime{}, err
+	}
+	if err := lockAgentDeliveryWrites(ctx, tx, r.db.DriverName(), []string{event.SessionID}, []string{event.StreamID}); err != nil {
+		return models.AgentDeliveryEvent{}, sql.NullTime{}, err
+	}
+	stored, projectedAt, err := r.loadAgentDeliveryEventTx(ctx, tx, event.StreamID, event.Sequence)
+	if err != nil {
+		return models.AgentDeliveryEvent{}, sql.NullTime{}, err
+	}
+	matches, err := sameAgentDeliveryEvent(&stored, event)
+	if err != nil {
+		return models.AgentDeliveryEvent{}, sql.NullTime{}, err
+	}
+	if !matches {
+		return models.AgentDeliveryEvent{}, sql.NullTime{}, repoerrors.ErrAgentDeliveryEventConflict
+	}
+	return stored, projectedAt, nil
+}
+
+// markAgentDeliveryEventProjectedTx marks the inbox event projected and
+// advances the projected cursor and message-segment boundary.
+func (r *Repository) markAgentDeliveryEventProjectedTx(
+	ctx context.Context, tx *sqlx.Tx, event *models.AgentDeliveryEvent, boundarySequence int64,
+) error {
+	now := r.nowUTC()
+	if _, err := tx.ExecContext(ctx, r.db.Rebind(`
+		UPDATE agent_delivery_inbox SET projected_at = ? WHERE stream_id = ? AND sequence = ?`),
+		now, event.StreamID, event.Sequence); err != nil {
+		return err
+	}
+	if err := advanceProjectedCursorTx(ctx, tx, r.db.Rebind, event.StreamID, now); err != nil {
+		return err
+	}
+	_, err := tx.ExecContext(ctx, r.db.Rebind(`
+		UPDATE agent_delivery_cursors
+		SET message_segment_boundary_sequence = ?, updated_at = ?
+		WHERE stream_id = ?`), boundarySequence, now, event.StreamID)
+	return err
+}
+
+// projectionBoundarySequenceTx returns the message-segment boundary after
+// projecting stored: a top-level tool start becomes the new boundary and must
+// be the next projected sequence.
+func (r *Repository) projectionBoundarySequenceTx(ctx context.Context, tx *sqlx.Tx, stored *models.AgentDeliveryEvent) (int64, error) {
 	var projectedSequence int64
 	var boundary sql.NullInt64
 	if err := tx.QueryRowxContext(ctx, r.db.Rebind(`
 		SELECT projected_sequence, message_segment_boundary_sequence
-		FROM agent_delivery_cursors WHERE stream_id = ?`), event.StreamID).Scan(&projectedSequence, &boundary); err != nil {
-		return false, err
+		FROM agent_delivery_cursors WHERE stream_id = ?`), stored.StreamID).Scan(&projectedSequence, &boundary); err != nil {
+		return 0, err
 	}
 	boundarySequence := projectedSequence
 	if boundary.Valid {
 		boundarySequence = boundary.Int64
 	}
-	topLevelToolStart := false
-	if stored.EventType == streams.EventTypeToolCall {
-		var agentEvent streams.AgentEvent
-		if err := json.Unmarshal(stored.Payload, &agentEvent); err != nil {
-			return false, fmt.Errorf("decode agent tool boundary event: %w", err)
-		}
-		topLevelToolStart = agentEvent.Type == streams.EventTypeToolCall && agentEvent.ParentToolCallID == ""
+	if stored.EventType != streams.EventTypeToolCall {
+		return boundarySequence, nil
 	}
-	if topLevelToolStart {
-		if stored.Sequence != projectedSequence+1 {
-			return false, fmt.Errorf("top-level tool boundary sequence gap: expected %d, got %d", projectedSequence+1, stored.Sequence)
-		}
-		boundarySequence = stored.Sequence
+	var agentEvent streams.AgentEvent
+	if err := json.Unmarshal(stored.Payload, &agentEvent); err != nil {
+		return 0, fmt.Errorf("decode agent tool boundary event: %w", err)
 	}
-	if err := insertProjectionEffects(ctx, tx, r.db.Rebind, effect, terminalEffect); err != nil {
-		return false, err
+	if agentEvent.Type != streams.EventTypeToolCall || agentEvent.ParentToolCallID != "" {
+		return boundarySequence, nil
 	}
-	now := r.nowUTC()
-	if _, err := tx.ExecContext(ctx, r.db.Rebind(`
-		UPDATE agent_delivery_inbox SET projected_at = ? WHERE stream_id = ? AND sequence = ?`),
-		now, event.StreamID, event.Sequence); err != nil {
-		return false, err
+	if stored.Sequence != projectedSequence+1 {
+		return 0, fmt.Errorf("top-level tool boundary sequence gap: expected %d, got %d", projectedSequence+1, stored.Sequence)
 	}
-	if err := advanceProjectedCursorTx(ctx, tx, r.db.Rebind, event.StreamID, now); err != nil {
-		return false, err
-	}
-	if _, err := tx.ExecContext(ctx, r.db.Rebind(`
-		UPDATE agent_delivery_cursors
-		SET message_segment_boundary_sequence = ?, updated_at = ?
-		WHERE stream_id = ?`), boundarySequence, now, event.StreamID); err != nil {
-		return false, err
-	}
-	if err := tx.Commit(); err != nil {
-		return false, err
-	}
-	r.refreshAgentDeliveryLag(ctx)
-	return true, nil
+	return stored.Sequence, nil
 }
 
 func commitProjectedTerminalEffect(
@@ -622,9 +672,9 @@ func commitProjectedTerminalEffect(
 
 func insertProjectionEffects(
 	ctx context.Context, tx *sqlx.Tx, rebind func(string) string,
-	effect, terminal *models.AgentDeliveryEffect,
+	effects ...*models.AgentDeliveryEffect,
 ) error {
-	for _, candidate := range []*models.AgentDeliveryEffect{effect, terminal} {
+	for _, candidate := range effects {
 		if candidate == nil {
 			continue
 		}

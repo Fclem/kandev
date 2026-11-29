@@ -128,6 +128,12 @@ var agentDeliveryRetentionIndexes = []struct {
 			ON agent_delivery_effects(effect_type, submission_id, stream_id, sequence)`,
 	},
 	{
+		name: "idx_agent_delivery_effects_pending_observations",
+		query: `CREATE INDEX IF NOT EXISTS idx_agent_delivery_effects_pending_observations
+			ON agent_delivery_effects(stream_id, sequence)
+			WHERE effect_type = 'background_work.observation' AND state = 'pending'`,
+	},
+	{
 		name: "idx_agent_delivery_cleanup_jobs_phase",
 		query: `CREATE INDEX IF NOT EXISTS idx_agent_delivery_cleanup_jobs_phase
 			ON agent_delivery_cleanup_jobs(phase, session_id, incarnation_id)`,

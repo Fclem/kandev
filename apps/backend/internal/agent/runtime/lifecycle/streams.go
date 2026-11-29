@@ -426,6 +426,16 @@ func (sm *StreamManager) connectUpdatesStream(execution *AgentExecution, ready c
 		streamID = execution.SessionID
 	}
 	after, cursorErr := sm.initialDeliveryReplayCursor(ctx, execution, delivery, client, streamID)
+	if errors.Is(cursorErr, ErrInspectionProjectionRetryable) {
+		// A refused inspection projection in the received prefix is retried
+		// by this owner; it is not a stream connection failure.
+		releaseClient()
+		if ready != nil {
+			close(ready)
+		}
+		sm.reconnectAfterInspectionRefusal(execution)
+		return
+	}
 	execution.recordDeliveryStreamFailure(startupGeneration, cursorErr)
 	if cursorErr != nil {
 		sm.logger.Error("failed to load durable delivery replay cursor",
@@ -466,6 +476,10 @@ func (sm *StreamManager) connectUpdatesStream(execution *AgentExecution, ready c
 			}
 		}
 		if disconnectErr != nil {
+			if errors.Is(disconnectErr, ErrInspectionProjectionRetryable) {
+				sm.reconnectAfterInspectionRefusal(execution)
+				return
+			}
 			if errors.Is(disconnectErr, errDeliveryReplayReconciled) {
 				sm.reconnectAfterExpiredDeliveryReplay(execution)
 				return

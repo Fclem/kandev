@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/jmoiron/sqlx"
@@ -38,6 +39,9 @@ type Repository struct {
 	// bulk move) needs this held across the whole sequence — see
 	// LockStepArrivalsForBatch.
 	stepArrivalLocks sync.Map
+	// backgroundWorkObservationArm runs after a commit that leaves a pending
+	// background-work observation effect.
+	backgroundWorkObservationArm atomic.Pointer[func()]
 	// clockNow is a test-only clock seam. Set it before any concurrent
 	// repository call; it carries no synchronization.
 	clockNow func() time.Time

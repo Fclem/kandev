@@ -857,6 +857,7 @@ type Service struct {
 	taskEvents                  TaskEventPublisher
 	feederPulls                 FeederPullReconciler
 	backgroundWorkObserver      BackgroundWorkObserver
+	backgroundWorkSweeper       backgroundWorkSweeper
 	backgroundWorkSettleMu      sync.Mutex
 	backgroundWorkSettleCtx     context.Context
 	backgroundWorkSettleCancel  context.CancelFunc
@@ -3489,6 +3490,7 @@ func (s *Service) Start(ctx context.Context) (startErr error) {
 	}
 	s.reconcileExecutorSessionsOnStartup(ctx)
 	s.settleOrphanedBackgroundWorkOnStartup(ctx)
+	s.startBackgroundWorkSweeper(s.recoveryLifecycleContext())
 	s.reconcileCIAutoFixAttemptsOnStartup(ctx)
 	if err := s.startWatcherAndScheduler(ctx); err != nil {
 		s.setNotRunning()

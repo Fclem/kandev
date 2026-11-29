@@ -22,8 +22,34 @@ func (s *Service) recordInspectionObservation(
 	obs streams.WorkloadRunObservation,
 	taskID, sessionID string,
 ) (streams.WorkloadRunObservation, error) {
+	committed, applied, err := s.applyInspectionObservation(ctx, obs, taskID, sessionID, nil)
+	if err == nil && !applied {
+		err = errors.New("inspection observation produced no workload")
+	}
+	return committed, err
+}
+
+// ApplyBackgroundWorkObservation applies one observation effect and
+// completes it in the same transaction. applied is false when the effect was
+// no longer runnable: already completed, or its session is gone or
+// reincarnated. Then nothing is published.
+func (s *Service) ApplyBackgroundWorkObservation(
+	ctx context.Context,
+	obs streams.WorkloadRunObservation,
+	taskID, sessionID string,
+	ref models.BackgroundWorkObservationRef,
+) (streams.WorkloadRunObservation, bool, error) {
+	return s.applyInspectionObservation(ctx, obs, taskID, sessionID, &ref)
+}
+
+func (s *Service) applyInspectionObservation(
+	ctx context.Context,
+	obs streams.WorkloadRunObservation,
+	taskID, sessionID string,
+	ref *models.BackgroundWorkObservationRef,
+) (streams.WorkloadRunObservation, bool, error) {
 	workID := strings.TrimSpace(obs.WorkID)
-	work, _, err := s.backgroundWork.ApplyInspectionObservation(ctx, sessionID, workID,
+	work, _, err := s.backgroundWork.ApplyInspectionObservation(ctx, sessionID, workID, ref,
 		func(existing *models.BackgroundWorkload) (*models.BackgroundWorkload, *models.BackgroundRun, bool) {
 			next, changed := reduceInspectionObservation(existing, obs, taskID, sessionID, workID)
 			if !changed {
@@ -31,13 +57,40 @@ func (s *Service) recordInspectionObservation(
 			}
 			return next, inspectionRun(next, obs), true
 		})
+	if err != nil || work == nil {
+		return streams.WorkloadRunObservation{}, false, err
+	}
+	return committedWorkloadObservation(work), true, nil
+}
+
+// ListPendingBackgroundWorkObservations returns runnable observation effects.
+func (s *Service) ListPendingBackgroundWorkObservations(ctx context.Context, limit int) ([]models.PendingBackgroundWorkObservation, error) {
+	return s.backgroundWork.ListPendingBackgroundWorkObservations(ctx, limit)
+}
+
+// CompleteBackgroundWorkObservation completes an effect that cannot apply.
+func (s *Service) CompleteBackgroundWorkObservation(ctx context.Context, ref models.BackgroundWorkObservationRef) error {
+	return s.backgroundWork.CompleteBackgroundWorkObservation(ctx, ref)
+}
+
+// FillBackgroundWorkOrigins fills settled origins on the session's rows and
+// returns the committed projections to publish.
+func (s *Service) FillBackgroundWorkOrigins(ctx context.Context, sessionID string) ([]streams.WorkloadRunObservation, error) {
+	filled, err := s.backgroundWork.FillBackgroundWorkOrigins(ctx, sessionID)
 	if err != nil {
-		return streams.WorkloadRunObservation{}, err
+		return nil, err
 	}
-	if work == nil {
-		return streams.WorkloadRunObservation{}, errors.New("inspection observation produced no workload")
+	committed := make([]streams.WorkloadRunObservation, 0, len(filled))
+	for _, work := range filled {
+		committed = append(committed, committedWorkloadObservation(work))
 	}
-	return committedWorkloadObservation(work), nil
+	return committed, nil
+}
+
+// ListSessionsWithUnresolvedBackgroundWorkOrigins lists sessions whose rows
+// await an origin fill.
+func (s *Service) ListSessionsWithUnresolvedBackgroundWorkOrigins(ctx context.Context, limit int) ([]string, error) {
+	return s.backgroundWork.ListSessionsWithUnresolvedBackgroundWorkOrigins(ctx, limit)
 }
 
 // reduceInspectionObservation decides the row an inspection observation

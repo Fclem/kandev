@@ -383,6 +383,11 @@ type AgentStreamEventData struct {
 
 	// BackgroundWorkOutput contains background workload output chunk data.
 	BackgroundWorkOutput *streams.WorkloadOutputChunk `json:"background_work_output,omitempty"`
+
+	// BackgroundWorkEffectStreamID and BackgroundWorkEffectSequence name the
+	// pending observation effect a durable inspection callback completes.
+	BackgroundWorkEffectStreamID string `json:"background_work_effect_stream_id,omitempty"`
+	BackgroundWorkEffectSequence uint64 `json:"background_work_effect_sequence,omitempty"`
 }
 
 // AgentStreamEventPayload is the payload for agent stream events (WebSocket streaming).

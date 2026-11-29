@@ -31,7 +31,23 @@ func (s *Service) handleBackgroundWorkUpdatedEvent(ctx context.Context, payload 
 	}
 	obs := *payload.Data.BackgroundWork
 	obs.SessionID = sessionID
+	if payload.Data.BackgroundWorkEffectStreamID != "" {
+		ref := models.BackgroundWorkObservationRef{
+			StreamID: payload.Data.BackgroundWorkEffectStreamID,
+			Sequence: int64(payload.Data.BackgroundWorkEffectSequence),
+		}
+		if err := s.applyBackgroundWorkObservationEffect(ctx, obs, payload.TaskID, sessionID, ref); err != nil {
+			s.logger.Warn("background work observation effect stays pending",
+				zap.String("session_id", sessionID), zap.String("work_id", obs.WorkID), zap.Error(err))
+			s.failBackgroundWorkSweep()
+		}
+		return
+	}
 	published := s.recordBackgroundWorkObservation(ctx, obs, payload.TaskID, sessionID)
+	s.publishBackgroundWorkObservation(ctx, sessionID, published)
+}
+
+func (s *Service) publishBackgroundWorkObservation(ctx context.Context, sessionID string, published streams.WorkloadRunObservation) {
 	if s.eventBus != nil {
 		subject := events.BuildBackgroundWorkUpdatedSubject(sessionID)
 		_ = s.eventBus.Publish(ctx, subject, bus.NewEvent(events.BackgroundWorkUpdated, "orchestrator", &published))
@@ -59,20 +75,21 @@ func (s *Service) recordBackgroundWorkObservation(
 				zap.Error(err))
 			return obs
 		}
-		// An adapter declaration wins over the projected row; a frame without
-		// one keeps the declaration already recorded for this workload. Dynamic
-		// availability always follows the committed state.
-		if obs.Capabilities.HasDeclaration() {
-			committed.Capabilities = obs.Capabilities
-		}
-		committed.Capabilities = streams.ApplyWorkloadActionAvailability(
-			committed.Capabilities,
-			committed.State,
-		)
-		return committed
+		return withCommittedCapabilities(obs, committed)
 	}
 	_ = s.backgroundWorkObserver.RecordBackgroundWorkloadObservation(ctx, obs, taskID, sessionID)
 	return obs
+}
+
+// withCommittedCapabilities lets an adapter declaration win over the
+// projected row; a frame without one keeps the declaration already recorded
+// for this workload. Dynamic availability always follows the committed state.
+func withCommittedCapabilities(obs, committed streams.WorkloadRunObservation) streams.WorkloadRunObservation {
+	if obs.Capabilities.HasDeclaration() {
+		committed.Capabilities = obs.Capabilities
+	}
+	committed.Capabilities = streams.ApplyWorkloadActionAvailability(committed.Capabilities, committed.State)
+	return committed
 }
 
 func (s *Service) handleBackgroundWorkOutputEvent(ctx context.Context, payload *runtime.AgentStreamEventPayload) {

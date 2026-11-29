@@ -24,6 +24,10 @@ type preparedAgentEvent struct {
 	skipAcknowledgement bool
 	staleTerminal       bool
 	duplicate           bool
+	// staleOwnerOrApplied is the ownership check's own verdict, before a
+	// route suppresses callbacks: the event's stream owner is stale, or the
+	// event was already applied.
+	staleOwnerOrApplied bool
 }
 
 type agentDeliveryEventPeer interface {
@@ -114,12 +118,13 @@ func (sm *StreamManager) prepareAgentEventWithReceipt(
 		return preparedAgentEvent{event: event, duplicate: true}, nil
 	}
 	return preparedAgentEvent{
-		event:           event,
-		durableEvent:    durableEvent,
-		deliveryEffect:  effect,
-		receiptDeferred: deferred,
-		skipCallback:    skipCallback,
-		staleTerminal:   staleTerminal,
+		event:               event,
+		durableEvent:        durableEvent,
+		deliveryEffect:      effect,
+		receiptDeferred:     deferred,
+		skipCallback:        skipCallback,
+		staleOwnerOrApplied: skipCallback,
+		staleTerminal:       staleTerminal,
 	}, nil
 }
 

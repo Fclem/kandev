@@ -267,6 +267,7 @@ func (r *bgWorkMockRepo) SettleBackgroundWorkloads(context.Context, string, time
 func (r *bgWorkMockRepo) ApplyInspectionObservation(
 	ctx context.Context,
 	sessionID, workID string,
+	_ *models.BackgroundWorkObservationRef,
 	decide func(*models.BackgroundWorkload) (*models.BackgroundWorkload, *models.BackgroundRun, bool),
 ) (*models.BackgroundWorkload, bool, error) {
 	existing, _ := r.GetBackgroundWorkload(ctx, sessionID, workID)
@@ -276,6 +277,22 @@ func (r *bgWorkMockRepo) ApplyInspectionObservation(
 	}
 	r.workloads[work.ID] = work
 	return work, true, nil
+}
+
+func (r *bgWorkMockRepo) ListPendingBackgroundWorkObservations(context.Context, int) ([]models.PendingBackgroundWorkObservation, error) {
+	return nil, nil
+}
+
+func (r *bgWorkMockRepo) CompleteBackgroundWorkObservation(context.Context, models.BackgroundWorkObservationRef) error {
+	return nil
+}
+
+func (r *bgWorkMockRepo) FillBackgroundWorkOrigins(context.Context, string) ([]*models.BackgroundWorkload, error) {
+	return nil, nil
+}
+
+func (r *bgWorkMockRepo) ListSessionsWithUnresolvedBackgroundWorkOrigins(context.Context, int) ([]string, error) {
+	return nil, nil
 }
 
 func (r *bgWorkMockRepo) SessionHasOpenCancellableBackgroundWork(context.Context, string) (bool, error) {

@@ -283,6 +283,9 @@ func (sm *StreamManager) processPreparedAgentEvent(
 		}
 		return nil
 	}
+	if prepared.durableEvent != nil && isInspectionDeliveryEvent(prepared.event) {
+		return sm.processInspectionDeliveryEvent(ctx, execution, client, delivery, prepared, startupGeneration)
+	}
 	if prepared.durableEvent != nil && prepared.durableEvent.Terminal {
 		if err := sm.projectDurableAgentDeliveryEventWithEffect(
 			ctx, prepared.durableEvent, delivery, prepared.deliveryEffect,

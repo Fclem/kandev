@@ -1,0 +1,176 @@
+package sqlite
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"time"
+
+	"github.com/jmoiron/sqlx"
+
+	"github.com/kandev/kandev/internal/agentctl/types/streams"
+	"github.com/kandev/kandev/internal/db/dialect"
+	"github.com/kandev/kandev/internal/task/models"
+)
+
+// forShareClause is the Postgres shared row-lock suffix for a conditionally
+// built SELECT.
+const forShareClause = " FOR SHARE"
+
+// scopeRetirementStates is the positive allowlist of states a ScopeRetirement
+// projection may carry. Every other flagged state is rejected.
+var scopeRetirementStates = map[streams.RunState]bool{
+	streams.RunStateUnknown:     true,
+	streams.RunStateEnded:       true,
+	streams.RunStateCompleted:   true,
+	streams.RunStateFailed:      true,
+	streams.RunStateInterrupted: true,
+}
+
+// ScopeRetirementStateAllowed reports whether a ScopeRetirement projection
+// may carry state. Admission, legacy ingress, and the reset drains share it.
+func ScopeRetirementStateAllowed(state streams.RunState) bool {
+	return scopeRetirementStates[state]
+}
+
+// SetBackgroundWorkObservationArm installs the callback run after any commit
+// that leaves a pending observation effect, so the sweeper always has an
+// applicator whether or not a lifecycle callback follows.
+func (r *Repository) SetBackgroundWorkObservationArm(arm func()) {
+	r.backgroundWorkObservationArm.Store(&arm)
+}
+
+func (r *Repository) armBackgroundWorkObservations() {
+	if arm := r.backgroundWorkObservationArm.Load(); arm != nil && *arm != nil {
+		(*arm)()
+	}
+}
+
+// ProjectInspectionDeliveryEvent projects an inbox event with the projecting
+// route's admission facts and reports whether it left a pending observation
+// effect, which the caller's callback then completes.
+func (r *Repository) ProjectInspectionDeliveryEvent(
+	ctx context.Context,
+	event *models.AgentDeliveryEvent,
+	effect *models.AgentDeliveryEffect,
+	admission models.InspectionAdmission,
+) (bool, error) {
+	_, pending, err := r.projectAgentDeliveryEvent(ctx, event, effect, admission)
+	return pending, err
+}
+
+// inspectionObservationEffectTx is the inspection projector: it decides once,
+// inside the transaction that projects the inbox event, whether an
+// inspection-only background-work event may apply. An authorized event gets
+// a pending effect; a rejected one gets the same effect already completed.
+// Any other event gets none.
+func (r *Repository) inspectionObservationEffectTx(
+	ctx context.Context, tx *sqlx.Tx, stored *models.AgentDeliveryEvent, admission models.InspectionAdmission,
+) (*models.AgentDeliveryEffect, error) {
+	obs := inspectionObservationPayload(stored)
+	if obs == nil {
+		return nil, nil
+	}
+	incarnation, found, err := r.sessionQueueIncarnationTx(ctx, tx, stored.SessionID)
+	if err != nil {
+		return nil, err
+	}
+	now := time.Now().UTC()
+	effect := &models.AgentDeliveryEffect{
+		EffectKey:         models.BackgroundWorkObservationEffectKey(stored.StreamID, stored.Sequence),
+		StreamID:          stored.StreamID,
+		Sequence:          stored.Sequence,
+		EffectType:        models.DeliveryBackgroundWorkObservationEffectType,
+		State:             models.DeliveryEffectCompleted,
+		SessionID:         stored.SessionID,
+		IncarnationID:     incarnation,
+		HarnessGeneration: stored.HarnessGeneration,
+		CreatedAt:         now,
+		CompletedAt:       &now,
+	}
+	if !found || incarnation != stored.IncarnationID || admission.StaleOwner {
+		return effect, nil
+	}
+	authorized, err := r.inspectionObservationAuthorizedTx(ctx, tx, stored.SessionID, obs, admission)
+	if err != nil {
+		return nil, err
+	}
+	if authorized {
+		effect.State = models.DeliveryEffectPending
+		effect.CompletedAt = nil
+	}
+	return effect, nil
+}
+
+func (r *Repository) inspectionObservationAuthorizedTx(
+	ctx context.Context, tx *sqlx.Tx, sessionID string, obs *streams.WorkloadRunObservation, admission models.InspectionAdmission,
+) (bool, error) {
+	settled, err := r.inspectionOwnerSettledTx(ctx, tx, sessionID, obs.ProducerID)
+	if err != nil || settled {
+		return false, err
+	}
+	if obs.ScopeRetirement {
+		return ScopeRetirementStateAllowed(obs.State), nil
+	}
+	if !obs.RequiresCurrentNativeSession {
+		return true, nil
+	}
+	current := admission.LiveNativeSessionID
+	if current == "" {
+		current, err = r.persistedNativeSessionTx(ctx, tx, sessionID)
+		if err != nil {
+			return false, err
+		}
+	}
+	return current != "" && current == obs.NativeSessionID, nil
+}
+
+// inspectionOwnerSettledTx is the death-fence hook: it reports whether the
+// producer's ownership of the session has been settled, in which case its
+// observations no longer apply. Settlement records no fence yet, so no
+// producer is settled.
+func (r *Repository) inspectionOwnerSettledTx(_ context.Context, _ *sqlx.Tx, _, _ string) (bool, error) {
+	return false, nil
+}
+
+// inspectionObservationPayload decodes an inspection-only background-work
+// observation from a stored inbox event, or returns nil.
+func inspectionObservationPayload(stored *models.AgentDeliveryEvent) *streams.WorkloadRunObservation {
+	if stored == nil || stored.EventType != streams.EventTypeBackgroundWorkUpdated {
+		return nil
+	}
+	var wire streams.AgentEvent
+	if json.Unmarshal(stored.Payload, &wire) != nil || wire.BackgroundWork == nil || !wire.BackgroundWork.InspectionOnly {
+		return nil
+	}
+	return wire.BackgroundWork
+}
+
+// sessionQueueIncarnationTx reads the session's current incarnation. On
+// PostgreSQL the row is read FOR SHARE so the check serializes with a
+// deleting transaction; SQLite's single writer serializes them already.
+func (r *Repository) sessionQueueIncarnationTx(ctx context.Context, tx *sqlx.Tx, sessionID string) (string, bool, error) {
+	query := `SELECT queue_incarnation_id FROM task_sessions WHERE id = ?`
+	if dialect.IsPostgres(r.db.DriverName()) {
+		query += forShareClause
+	}
+	var incarnation string
+	err := tx.QueryRowxContext(ctx, r.db.Rebind(query), sessionID).Scan(&incarnation)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", false, nil
+	}
+	return incarnation, err == nil, err
+}
+
+// persistedNativeSessionTx reads the delivery owner's persisted native
+// session handle.
+func (r *Repository) persistedNativeSessionTx(ctx context.Context, tx *sqlx.Tx, sessionID string) (string, error) {
+	var token sql.NullString
+	err := tx.QueryRowxContext(ctx, r.db.Rebind(
+		`SELECT resume_token FROM executors_running WHERE session_id = ?`), sessionID).Scan(&token)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	return token.String, err
+}

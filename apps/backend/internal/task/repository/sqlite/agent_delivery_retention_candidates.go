@@ -107,10 +107,17 @@ const agentDeliveryRetentionCandidateSQL = `
 					WHERE effect.stream_id = i.stream_id AND effect.sequence = i.sequence
 					  AND effect.effect_type NOT IN (
 						'agent_delivery.event', 'agent_delivery.terminal_settlement',
-						'workflow.on_turn_complete'
+						'workflow.on_turn_complete', 'background_work.observation'
 					  )
 					LIMIT 1
-				) IS NOT NULL THEN 1 ELSE 0 END AS has_unknown_effect
+				) IS NOT NULL THEN 1 ELSE 0 END AS has_unknown_effect,
+				CASE WHEN i.event_type = 'background_work_updated' AND (
+					SELECT 1 FROM agent_delivery_effects effect
+					WHERE effect.stream_id = i.stream_id AND effect.sequence = i.sequence
+					  AND effect.effect_type = 'background_work.observation'
+					  AND effect.state = 'completed' AND effect.completed_at IS NOT NULL
+					LIMIT 1
+				) IS NOT NULL THEN 1 ELSE 0 END AS observation_effect_complete
 			FROM agent_delivery_inbox i
 			LEFT JOIN agent_delivery_cursors c ON c.stream_id = i.stream_id
 			WHERE 1 = 1 /* source filters */
@@ -123,8 +130,9 @@ const agentDeliveryRetentionCandidateSQL = `
 					AND cursor_harness_generation = harness_generation
 					AND sequence <= projected_sequence
 					AND projected_at IS NOT NULL AND eligible_at <= ?
-					AND event_type IN (` + agentDeliveryRetentionNonterminalTypesSQL + `, 'complete', 'error', 'cancelled', 'canceled')
-					AND ((terminal = 0 AND event_type IN (` + agentDeliveryRetentionNonterminalTypesSQL + `))
+					AND (event_type IN (` + agentDeliveryRetentionNonterminalTypesSQL + `, 'complete', 'error', 'cancelled', 'canceled')
+						OR observation_effect_complete = 1)
+					AND ((terminal = 0 AND (event_type IN (` + agentDeliveryRetentionNonterminalTypesSQL + `) OR observation_effect_complete = 1))
 						OR (/* settled event */ AND (first_terminal_sequence IS NULL OR sequence < first_terminal_sequence)))
 					AND generic_effect_complete = 1 AND has_pending_effect = 0
 					AND has_unknown_effect = 0
@@ -134,7 +142,8 @@ const agentDeliveryRetentionCandidateSQL = `
 					AND cursor_harness_generation = harness_generation
 					AND sequence <= projected_sequence
 					AND projected_at IS NOT NULL
-					AND event_type IN (` + agentDeliveryRetentionNonterminalTypesSQL + `, 'complete', 'error', 'cancelled', 'canceled')
+					AND (event_type IN (` + agentDeliveryRetentionNonterminalTypesSQL + `, 'complete', 'error', 'cancelled', 'canceled')
+						OR observation_effect_complete = 1)
 					AND /* settled event */
 					AND (first_terminal_sequence IS NULL OR sequence < first_terminal_sequence)
 					AND generic_effect_complete = 1 AND has_pending_effect = 0

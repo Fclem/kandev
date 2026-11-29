@@ -1269,12 +1269,25 @@ type BackgroundWorkRepository interface {
 	RecordBackgroundActionReceipt(ctx context.Context, receipt *models.BackgroundActionReceipt) error
 	GetBackgroundActionReceipt(ctx context.Context, sessionID, operationID string) (*models.BackgroundActionReceipt, error)
 	// ApplyInspectionObservation decides and writes one inspection-only
-	// observation inside the session's background-work transaction.
+	// observation inside the session's background-work transaction. With a
+	// ref it applies and completes that observation effect, or completes it
+	// as a no-op and returns a nil workload.
 	ApplyInspectionObservation(
 		ctx context.Context,
 		sessionID, workID string,
+		ref *models.BackgroundWorkObservationRef,
 		decide func(existing *models.BackgroundWorkload) (*models.BackgroundWorkload, *models.BackgroundRun, bool),
 	) (*models.BackgroundWorkload, bool, error)
+	// ListPendingBackgroundWorkObservations returns runnable observation
+	// effects with their retained payloads, in stream-sequence order.
+	ListPendingBackgroundWorkObservations(ctx context.Context, limit int) ([]models.PendingBackgroundWorkObservation, error)
+	// CompleteBackgroundWorkObservation completes an effect that cannot apply.
+	CompleteBackgroundWorkObservation(ctx context.Context, ref models.BackgroundWorkObservationRef) error
+	// FillBackgroundWorkOrigins fills settled origins on the session's rows.
+	FillBackgroundWorkOrigins(ctx context.Context, sessionID string) ([]*models.BackgroundWorkload, error)
+	// ListSessionsWithUnresolvedBackgroundWorkOrigins lists sessions with
+	// rows whose launch submission settled but whose origin is unset.
+	ListSessionsWithUnresolvedBackgroundWorkOrigins(ctx context.Context, limit int) ([]string, error)
 	// SessionHasOpenCancellableBackgroundWork ignores inspection-only rows.
 	SessionHasOpenCancellableBackgroundWork(ctx context.Context, sessionID string) (bool, error)
 }

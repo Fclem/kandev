@@ -17,9 +17,16 @@ import (
 // row and run in the session's background-work transaction, so the decision
 // and the write serialize with settlement and every other applicator.
 // decide returns false when the observation changes nothing.
+//
+// With a ref, the write applies that observation effect: only a pending
+// effect whose recorded session incarnation is still current runs, and the
+// effect completes in the same transaction. A completed effect, a missing
+// session, or another incarnation returns a nil workload and writes nothing
+// to the workload.
 func (r *Repository) ApplyInspectionObservation(
 	ctx context.Context,
 	sessionID, workID string,
+	ref *models.BackgroundWorkObservationRef,
 	decide func(existing *models.BackgroundWorkload) (*models.BackgroundWorkload, *models.BackgroundRun, bool),
 ) (*models.BackgroundWorkload, bool, error) {
 	tx, err := r.beginBackgroundWorkTx(ctx, sessionID)
@@ -27,31 +34,131 @@ func (r *Repository) ApplyInspectionObservation(
 		return nil, false, err
 	}
 	defer func() { _ = tx.Rollback() }()
-	existing, err := r.lockBackgroundWorkload(ctx, tx, sessionID, workID)
+	if ref != nil {
+		runnable, err := r.observationEffectRunnableTx(ctx, tx, *ref)
+		if err != nil {
+			return nil, false, err
+		}
+		if !runnable {
+			return nil, false, tx.Commit()
+		}
+	}
+	work, changed, err := r.decideInspectionRowTx(ctx, tx, sessionID, workID, decide)
 	if err != nil {
 		return nil, false, err
 	}
-	work, run, changed := decide(existing)
-	if !changed {
-		return existing, false, tx.Commit()
-	}
-	now := time.Now().UTC()
-	if work.CreatedAt.IsZero() {
-		work.CreatedAt = now
-	}
-	work.UpdatedAt = now
-	if err := writeBackgroundWorkloadTx(ctx, tx, work); err != nil {
-		return nil, false, err
-	}
-	if run != nil {
-		if err := writeBackgroundRunTx(ctx, tx, run, now); err != nil {
+	if ref != nil {
+		if err := completeObservationEffectTx(ctx, tx, *ref); err != nil {
 			return nil, false, err
 		}
 	}
 	if err := tx.Commit(); err != nil {
 		return nil, false, err
 	}
-	return work, true, nil
+	return work, changed, nil
+}
+
+// decideInspectionRowTx locks the stored row, applies decide, fills an unset
+// origin from the settled submission, and writes the result.
+func (r *Repository) decideInspectionRowTx(
+	ctx context.Context, tx *sqlx.Tx, sessionID, workID string,
+	decide func(existing *models.BackgroundWorkload) (*models.BackgroundWorkload, *models.BackgroundRun, bool),
+) (*models.BackgroundWorkload, bool, error) {
+	existing, err := r.lockBackgroundWorkload(ctx, tx, sessionID, workID)
+	if err != nil {
+		return nil, false, err
+	}
+	work, run, changed := decide(existing)
+	if !changed {
+		work = existing
+	}
+	if work == nil {
+		return nil, false, nil
+	}
+	filled, err := r.fillOriginFromSubmissionTx(ctx, tx, work, changed)
+	if err != nil {
+		return nil, false, err
+	}
+	if !changed && !filled {
+		return work, false, nil
+	}
+	return work, true, writeInspectionRowTx(ctx, tx, work, run)
+}
+
+func writeInspectionRowTx(ctx context.Context, tx *sqlx.Tx, work *models.BackgroundWorkload, run *models.BackgroundRun) error {
+	now := time.Now().UTC()
+	if work.CreatedAt.IsZero() {
+		work.CreatedAt = now
+	}
+	work.UpdatedAt = now
+	if err := writeBackgroundWorkloadTx(ctx, tx, work); err != nil {
+		return err
+	}
+	if run == nil {
+		return nil
+	}
+	return writeBackgroundRunTx(ctx, tx, run, now)
+}
+
+// observationEffectRunnableTx reports whether ref is a pending observation
+// effect whose recorded session incarnation is still the session's current
+// one. Any other effect it completes as a no-op.
+func (r *Repository) observationEffectRunnableTx(ctx context.Context, tx *sqlx.Tx, ref models.BackgroundWorkObservationRef) (bool, error) {
+	var state, sessionID, incarnation string
+	err := tx.QueryRowxContext(ctx, tx.Rebind(`
+		SELECT state, session_id, incarnation_id FROM agent_delivery_effects WHERE effect_key = ?`),
+		models.BackgroundWorkObservationEffectKey(ref.StreamID, ref.Sequence)).Scan(&state, &sessionID, &incarnation)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil || state != models.DeliveryEffectPending {
+		return false, err
+	}
+	current, found, err := r.sessionQueueIncarnationTx(ctx, tx, sessionID)
+	if err != nil {
+		return false, err
+	}
+	if found && current == incarnation {
+		return true, nil
+	}
+	return false, completeObservationEffectTx(ctx, tx, ref)
+}
+
+func completeObservationEffectTx(ctx context.Context, tx *sqlx.Tx, ref models.BackgroundWorkObservationRef) error {
+	_, err := tx.ExecContext(ctx, tx.Rebind(`
+		UPDATE agent_delivery_effects SET state = ?, completed_at = ?
+		WHERE effect_key = ? AND state = ?`),
+		models.DeliveryEffectCompleted, time.Now().UTC(),
+		models.BackgroundWorkObservationEffectKey(ref.StreamID, ref.Sequence), models.DeliveryEffectPending)
+	return err
+}
+
+// fillOriginFromSubmissionTx resolves an unset origin turn from the settled
+// launch submission inside the write's transaction. The public revision
+// advances unless the caller's decision already advanced it.
+func (r *Repository) fillOriginFromSubmissionTx(ctx context.Context, tx *sqlx.Tx, work *models.BackgroundWorkload, revised bool) (bool, error) {
+	if work.OriginTurnID != "" || work.OriginSubmissionID == "" {
+		return false, nil
+	}
+	turnID, err := settledSubmissionTurnTx(ctx, tx, work.OriginSubmissionID)
+	if err != nil || turnID == "" {
+		return false, err
+	}
+	work.OriginTurnID = turnID
+	if !revised {
+		work.Revision++
+	}
+	return true, nil
+}
+
+func settledSubmissionTurnTx(ctx context.Context, tx *sqlx.Tx, submissionID string) (string, error) {
+	var turnID sql.NullString
+	err := tx.QueryRowxContext(ctx, tx.Rebind(
+		`SELECT terminal_turn_id FROM agent_delivery_submissions WHERE id = ?`), submissionID).Scan(&turnID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	return turnID.String, err
 }
 
 func (r *Repository) lockBackgroundWorkload(ctx context.Context, tx *sqlx.Tx, sessionID, workID string) (*models.BackgroundWorkload, error) {

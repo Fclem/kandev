@@ -157,6 +157,15 @@ func (r *Repository) deleteAgentDeliveryPrefixReceipts(
 	if err := r.failAgentDeliveryRetention("after_generic_effect"); err != nil {
 		return err
 	}
+	// A retired background-work row takes its completed observation effect
+	// with it; a pending one never reaches here.
+	if _, err := tx.ExecContext(ctx, r.db.Rebind(`
+		DELETE FROM agent_delivery_effects
+		WHERE stream_id = ? AND sequence BETWEEN ? AND ?
+		  AND effect_type = 'background_work.observation'
+		  AND state = 'completed' AND completed_at IS NOT NULL`), streamID, first, last); err != nil {
+		return fmt.Errorf("delete completed background work observation effects: %w", err)
+	}
 	// Only the exact raw keys validated as a contiguous expired prefix can
 	// bypass persistent compaction. Other receipts retain compact-hash guards.
 	query, args := agentDeliveryPrefixReceiptDelete(group, streamID, first, last)

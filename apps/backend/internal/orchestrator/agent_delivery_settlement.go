@@ -107,6 +107,7 @@ func (s *Service) settleAgentDeliveryEffect(
 	if _, err := settlements.CompleteAgentDeliveryTerminalSettlement(ctx, effect.EffectKey, time.Now().UTC()); err != nil {
 		return fmt.Errorf("complete delivery terminal outbox %q: %w", effect.EffectKey, err)
 	}
+	s.fillBackgroundWorkOrigins(ctx, effect.SessionID)
 	return nil
 }
 

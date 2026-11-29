@@ -88,6 +88,9 @@ func retentionEventPayloadSupported(eventType string, terminal bool) bool {
 		streams.EventTypeContextWindow, streams.EventTypeContextCompactionObservation, streams.EventTypeForegroundIdle,
 		streams.EventTypeMCPAttachment, streams.EventTypeMCPStartupWarning, streams.EventTypeTurnStarted:
 		return true
+	case streams.EventTypeBackgroundWorkUpdated:
+		// Candidate SQL admits only rows whose observation effect completed.
+		return true
 	default:
 		return false
 	}

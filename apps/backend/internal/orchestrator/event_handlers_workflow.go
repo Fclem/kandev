@@ -7359,6 +7359,9 @@ func (s *Service) resetAgentContextWithError(
 	ctx context.Context, taskID string, session *models.TaskSession, stepName string,
 	failureHandlers ...workflowResetFailureHandler,
 ) (string, error) {
+	// Observation effects authorized before the reset apply after it ends,
+	// whether it succeeded or failed.
+	defer s.armBackgroundWorkSweeper()
 	sessionID := session.ID
 	settleFailure := func(executionID string, err error) (string, error) {
 		if len(failureHandlers) > 0 && failureHandlers[0] != nil {

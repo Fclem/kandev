@@ -542,6 +542,8 @@ func buildAgentStreamEventData(event agentctl.AgentEvent) *AgentStreamEventData 
 		ContextCompaction:                event.ContextCompaction,
 		BackgroundWork:                   event.BackgroundWork,
 		BackgroundWorkOutput:             event.BackgroundWorkOutput,
+		BackgroundWorkEffectStreamID:     inspectionEffectStreamID(event),
+		BackgroundWorkEffectSequence:     inspectionEffectSequence(event),
 	}
 }
 

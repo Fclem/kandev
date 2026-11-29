@@ -14,6 +14,7 @@ import {
 } from "@/components/model-config-selector";
 import { modelConfigOptions } from "@/components/settings/profile-model-config";
 import { ModelConfigResolutionStatus } from "@/components/settings/model-config-resolution-status";
+import { ProfileCatalogPublicationAlert } from "@/components/settings/profile-catalog-publication-alert";
 import {
   useProfileModelCapabilities,
   type ProfileDiscoveryStatus,
@@ -353,6 +354,7 @@ export function AgentSetupFields({
           profileSettingsHref={`/settings/agents/${agent.name}/profiles/${setting.profileId}`}
           hasModels={models.length > 0}
         />
+        {discovery.publicationFailed && <ProfileCatalogPublicationAlert />}
       </div>
 
       <PassthroughField

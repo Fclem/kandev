@@ -12,6 +12,7 @@ vi.mock("@/hooks/domains/auth/use-is-admin", () => ({ useIsAdmin }));
 
 const TEST_AGENT_NAME = "test-agent";
 const MODEL_SELECTOR_LABEL = "Profile start model settings";
+const REFRESH_MODELS_TEST_ID = "onboarding-agent-refresh-models";
 
 function renderFields(props: AgentSetupFieldsProps) {
   return render(
@@ -148,7 +149,7 @@ describe("AgentSetupFields", () => {
     });
 
     expect(screen.getByTestId("onboarding-agent-model-field")).toBeTruthy();
-    expect(screen.getByTestId("onboarding-agent-refresh-models")).toBeTruthy();
+    expect(screen.getByTestId(REFRESH_MODELS_TEST_ID)).toBeTruthy();
     expect(screen.getByTestId("onboarding-agent-passthrough-field")).toBeTruthy();
 
     expect(screen.queryByText(/Auto-approve/i)).toBeNull();
@@ -221,12 +222,37 @@ describe("AgentSetupFields", () => {
 
     await waitFor(() => expect(probeAgentProfileMock).toHaveBeenCalledTimes(1));
 
-    const refreshButton = screen.getByTestId("onboarding-agent-refresh-models");
+    const refreshButton = screen.getByTestId(REFRESH_MODELS_TEST_ID);
     fireEvent.click(refreshButton);
 
     await waitFor(() => expect(refreshAgentProfileCatalogMock).toHaveBeenCalledWith("profile-1"));
     expect(probeAgentProfileMock).toHaveBeenCalledTimes(1);
   });
+});
+
+it("shows a separate publication failure and keeps refreshed choices usable", async () => {
+  probeAgentProfileMock.mockResolvedValue(capabilityResponse([{ id: "gpt-4", name: "GPT-4" }]));
+  refreshAgentProfileCatalogMock.mockResolvedValue({
+    ...capabilityResponse([
+      { id: "gpt-4", name: "GPT-4" },
+      { id: "gpt-5", name: "GPT-5" },
+    ]),
+    publication: { status: "failed" },
+  });
+  const onChange = vi.fn();
+  renderFields({ agent: mockAgent, setting: mockSetting, onChange });
+  await waitFor(() => expect(probeAgentProfileMock).toHaveBeenCalledTimes(1));
+
+  fireEvent.click(screen.getByTestId(REFRESH_MODELS_TEST_ID));
+
+  const alert = await screen.findByTestId("profile-catalog-publication-error");
+  expect(alert.getAttribute("role")).toBe("alert");
+  expect(alert.textContent).toContain("updates to existing sessions could not be completed");
+  const selector = screen.getByRole("button", { name: MODEL_SELECTOR_LABEL });
+  expect(selector.hasAttribute("disabled")).toBe(false);
+  fireEvent.click(selector);
+  fireEvent.click(await screen.findByRole("option", { name: "GPT-5" }));
+  expect(onChange).toHaveBeenCalledWith({ model: "gpt-5" });
 });
 
 it.each([
@@ -256,7 +282,7 @@ it.each([
     renderFields({ agent: mockAgent, setting, onChange: vi.fn() });
 
     await waitFor(() => expect(probeAgentProfileMock).toHaveBeenCalledTimes(1));
-    fireEvent.click(screen.getByTestId("onboarding-agent-refresh-models"));
+    fireEvent.click(screen.getByTestId(REFRESH_MODELS_TEST_ID));
 
     await waitFor(() => expect(refreshAgentProfileCatalogMock).toHaveBeenCalledWith("profile-1"));
     expect(probeAgentProfileMock).toHaveBeenCalledTimes(1);

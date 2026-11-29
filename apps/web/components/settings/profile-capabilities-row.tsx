@@ -16,6 +16,7 @@ import { ModelPicker, ModePicker } from "@/components/settings/profile-model-fie
 import { ProfileThinkingPicker } from "./profile-thinking-picker";
 import { ModelDiscoveryNote } from "@/components/settings/model-discovery-note";
 import { AntigravityRuntimeLabel } from "@/components/settings/antigravity-runtime-label";
+import { ProfileCatalogPublicationAlert } from "@/components/settings/profile-catalog-publication-alert";
 import type { ProfileDiscoveryStatus } from "@/hooks/domains/settings/use-profile-model-capabilities";
 import type {
   CommandEntry,
@@ -383,7 +384,6 @@ export function ProfileCapabilitiesSection({
   resolveConfigurationOptions,
   onConfigurationApply,
 }: ProfileCapabilitiesSectionProps) {
-  const { t } = useTranslation();
   const {
     capabilities,
     configOptions,
@@ -426,15 +426,7 @@ export function ProfileCapabilitiesSection({
         resolveConfigurationOptions={resolveConfigurationOptions}
         onConfigurationApply={onConfigurationApply}
       />
-      {result.publicationFailed && (
-        <p
-          role="alert"
-          data-testid="profile-catalog-publication-error"
-          className="text-xs text-amber-600 dark:text-amber-400"
-        >
-          {t("agents:profileCatalogPublicationFailed")}
-        </p>
-      )}
+      {result.publicationFailed && <ProfileCatalogPublicationAlert />}
     </>
   );
 }

@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { expect } from "@playwright/test";
-import type { Page, TestInfo } from "@playwright/test";
+import type { Page, Request, TestInfo } from "@playwright/test";
 import type { AgentProfile, TaskSession } from "../../lib/types/http";
 import type { SessionCatalogRecord } from "../../lib/types/session-catalog";
 import type { BackendContext } from "../fixtures/backend";
@@ -9,7 +9,7 @@ import type { SeedData } from "../fixtures/test-base";
 import type { ApiClient } from "./api-client";
 import type { WsWatcher } from "./causal-waits";
 import type { GatewayTrafficFrame } from "./ws-traffic";
-import { watchWs } from "./causal-waits";
+import { dwell, watchWs } from "./causal-waits";
 import { attachGatewayTrafficCapture } from "./ws-traffic";
 import { readMockACPTrace } from "./transient-turn-runtime-continuity";
 import { SessionPage } from "../pages/session-page";
@@ -272,6 +272,73 @@ export async function clickSavedCatalogRefresh(settings: Page, profileId: string
   expect(refreshed.request().postData()).toBeNull();
   expect(refreshed.status()).toBe(200);
   expect((await refreshed.json()).publication).toEqual({ status: "published" });
+}
+
+// An unsaved launch-input edit refreshes only its own draft probe. It never
+// reaches the saved-profile publication endpoint or any open session, and
+// Reset restores the saved baseline for the following saved refresh.
+export async function verifyDirtyCatalogRefreshUnpublished(
+  page: Page,
+  settings: Page,
+  api: ApiClient,
+  fixture: SessionCatalogScenario,
+): Promise<void> {
+  const before = (await api.getTaskSession(fixture.sessionId)).session;
+  const publications: string[] = [];
+  const observePublication = (request: Request) => {
+    if (request.method() === "POST" && request.url().endsWith("/model-catalog/refresh")) {
+      publications.push(request.url());
+    }
+  };
+  settings.context().on("request", observePublication);
+  try {
+    const traceRow = settings.getByTestId("env-var-row-1").locator("input");
+    await expect(traceRow.nth(0)).toHaveValue("E2E_MOCK_AGENT_ACP_TRACE_FILE");
+    const draftTrace = `${fixture.tracePath}.draft`;
+    await traceRow.nth(1).fill(draftTrace);
+    const status = settings.getByTestId("profile-capability-status");
+    await expect(status).toHaveAttribute("data-status", "stale");
+    const probe = settings.waitForResponse(
+      (response) =>
+        response.request().method() === "POST" &&
+        response.url().endsWith(`/api/v1/agent-models/${fixture.agentName}/probe`) &&
+        response.request().postDataJSON()?.refresh === true,
+    );
+    await settings.getByTestId("profile-refresh-capabilities").click();
+    const probed = await probe;
+    expect(probed.status()).toBe(200);
+    const body = probed.request().postDataJSON();
+    expect(body.profile_id).toBe(fixture.profile.id);
+    expect(body.launch_settings.env_vars).toContainEqual({
+      key: "E2E_MOCK_AGENT_ACP_TRACE_FILE",
+      value: draftTrace,
+    });
+    await expect(status).toHaveAttribute("data-status", "ready", { timeout: 20000 });
+    await dwell(
+      page,
+      2000,
+      "negative-assertion",
+      "a draft probe publishes no session event; prove no notice or catalog change arrives",
+    );
+    expect(publications).toEqual([]);
+    await expect(page.getByTestId("session-catalog-refresh-notice")).toHaveCount(0);
+    const after = (await api.getTaskSession(fixture.sessionId)).session;
+    expect(catalogRecord(after)).toEqual(catalogRecord(before));
+    expect(after.agent_execution_id).toBe(before.agent_execution_id);
+    expect(after.metadata?.runtime_config).toEqual(before.metadata?.runtime_config);
+    await settings
+      .getByTestId("settings-floating-save")
+      .getByRole("button", { name: "Reset", exact: true })
+      .click();
+    await expect(traceRow.nth(1)).toHaveValue(fixture.tracePath);
+    await expect(status).toHaveAttribute("data-status", "ready", { timeout: 20000 });
+    const saved = await api.getAgentProfile(fixture.profile.id);
+    expect(saved.envVars?.find((item) => item.key === "E2E_MOCK_AGENT_ACP_TRACE_FILE")?.value).toBe(
+      fixture.tracePath,
+    );
+  } finally {
+    settings.context().off("request", observePublication);
+  }
 }
 
 export function catalogMutationFrames(frames: GatewayTrafficFrame[]): GatewayTrafficFrame[] {

@@ -12,6 +12,7 @@ import {
   clickSavedCatalogRefresh,
   createSessionCatalogScenario,
   openCatalogProfilePage,
+  verifyDirtyCatalogRefreshUnpublished,
   writeSessionCatalogFile,
 } from "../../helpers/session-catalog-refresh";
 import { assertRestartRetained, captureRestartBaseline } from "./session-tab-restart-helpers";
@@ -30,7 +31,7 @@ import {
   verifyCatalogQuickChat,
 } from "../../helpers/session-catalog-additional-surfaces";
 
-// @covers AC-AGENTS-SESSION-CATALOG-001.1, AC-AGENTS-SESSION-CATALOG-001.3, AC-AGENTS-SESSION-CATALOG-001.4, AC-AGENTS-SESSION-CATALOG-001.5, AC-AGENTS-SESSION-CATALOG-002.1, AC-AGENTS-SESSION-CATALOG-002.2, AC-AGENTS-SESSION-CATALOG-002.3, AC-AGENTS-SESSION-CATALOG-002.4, AC-AGENTS-SESSION-CATALOG-003.1
+// @covers AC-AGENTS-SESSION-CATALOG-001.1, AC-AGENTS-SESSION-CATALOG-001.3, AC-AGENTS-SESSION-CATALOG-002.1, AC-AGENTS-SESSION-CATALOG-002.2, AC-AGENTS-SESSION-CATALOG-002.3, AC-AGENTS-SESSION-CATALOG-002.4, AC-AGENTS-SESSION-CATALOG-003.1
 test("publishes saved catalog drift to the open composer and requires consent before executor rediscovery", async ({
   testPage,
   apiClient,
@@ -56,6 +57,7 @@ test("publishes saved catalog drift to the open composer and requires consent be
     settings = await openCatalogProfilePage(testPage, fixture);
     const notice = testPage.getByTestId("session-catalog-refresh-notice");
     await expect(notice).toHaveCount(0);
+    await verifyDirtyCatalogRefreshUnpublished(testPage, settings, apiClient, fixture);
     const wireStart = fixture.traffic.frames.length;
     await clickSavedCatalogRefresh(settings, fixture.profile.id);
     await expect(notice).toBeVisible();
@@ -306,7 +308,7 @@ test("keeps refresh bound to the preview session and its unsent draft", async ({
   await verifyCatalogPreview(testPage, apiClient, seedData, backend, testInfo);
 });
 
-// @covers AC-AGENTS-SESSION-CATALOG-002.3, AC-AGENTS-SESSION-CATALOG-002.4
+// @covers AC-AGENTS-SESSION-CATALOG-001.1, AC-AGENTS-SESSION-CATALOG-001.4, AC-AGENTS-SESSION-CATALOG-002.3, AC-AGENTS-SESSION-CATALOG-002.4
 test("surfaces uncertain interrupted-turn recovery without replaying the prompt", async ({
   testPage,
   apiClient,

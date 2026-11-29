@@ -304,7 +304,7 @@ for (const variant of ["empty", "mode-only", "unsupported", "unchanged"] as cons
   });
 }
 
-// @covers AC-AGENTS-SESSION-CATALOG-002.3, AC-AGENTS-SESSION-CATALOG-002.4, AC-AGENTS-SESSION-CATALOG-003.1
+// @covers AC-AGENTS-SESSION-CATALOG-001.1, AC-AGENTS-SESSION-CATALOG-001.4, AC-AGENTS-SESSION-CATALOG-002.3, AC-AGENTS-SESSION-CATALOG-002.4, AC-AGENTS-SESSION-CATALOG-003.1
 test("mobile: surfaces uncertain interrupted-turn recovery without replaying the prompt", async ({
   testPage,
   apiClient,

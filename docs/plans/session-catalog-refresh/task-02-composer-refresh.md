@@ -2041,3 +2041,35 @@ Additional byte-preserved logs:
 Current six-document coverage preflight returned `covered` for 178 actual paths
 (94 triggering), with zero errors; requested documentation whitespace also passed.
 Cache/output links remain excluded from any eventual explicit staging list.
+
+### Review round 42 remediation (2026-11-29)
+
+Starting HEAD `a411df9e2c`. The main desktop single-session test no longer
+claims 001.4 (other-profile/sibling scoping) or 001.5 (remote notice-only); it
+never exercises either. Both desktop and phone interrupted-turn tests, which
+publish to a running session, a waiting same-profile sibling and an unchanged
+other-profile session, now claim 001.1 and 001.4. The Docker test keeps the
+001.5 notice-only claim.
+
+The main desktop test now runs the planned dirty-profile flow in its open
+settings tab before the saved refresh, through
+`verifyDirtyCatalogRefreshUnpublished`. With the new-choices catalog already
+on disk, it edits an unsaved launch environment value, clicks the actual
+Refresh models control, and asserts the draft `POST
+/api/v1/agent-models/mock-agent/probe` (`refresh: true`, profile ID and the
+edited value). A context-wide request observer armed before the click records
+zero `model-catalog/refresh` POSTs across a named negative-assertion window.
+The session's catalog record (including revision), execution, runtime config
+and notice absence stay unchanged. Reset then restores the saved value and the
+existing saved publication path continues unchanged. No product code changed.
+
+Managed host runs, each with cache-backed TMPDIR and `--output`, `--retries=0`:
+
+- `pnpm e2e:run --host --project chromium tests/session/session-catalog-refresh.spec.ts`
+  with a fresh backend, web and plugin build: 13 passed (4.5m).
+- `pnpm e2e:run --host --no-build --project mobile-chrome
+  tests/session/mobile-session-catalog-refresh.spec.ts` on the same build:
+  11 passed (3.6m).
+
+The desktop blob report the runner wrote into the checkout was moved to
+cache storage; the phone run used the line reporter.

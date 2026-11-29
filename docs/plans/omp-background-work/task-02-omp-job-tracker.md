@@ -1039,13 +1039,15 @@ sequential
 
 ## Results
 
-Partially done on 2026-11-29. The pieces below are implemented and tested.
-The OMP tracker is not wired into the ACP adapter yet, so no OMP workload
-appears in a running product; every wiring, transport, durable hand-off,
-settlement, teardown, gateway, and web item listed under "Not done" stays
-open. Recorded fixtures do not exist (work order 01 is blocked), so the
-adapter tests use synthetic frames built from the OMP 19.0.0 shapes in
-`protocol-evidence.md`, labelled synthetic in the test files.
+In progress (2026-11-29, second session). The tracker is now wired into the
+ACP adapter and its observations reach the agentctl journal (or the legacy
+stream), so OMP rows are stored through today's orchestrator path. The
+durable hand-off, settlement, teardown, gateway, and web items listed under
+"Not done" stay open, so the design's admission fences, death fence,
+freshness, and incarnation guarantees do not hold yet. Recorded fixtures do
+not exist (work order 01 is blocked), so the adapter tests use synthetic
+frames built from the OMP 19.0.0 shapes in `protocol-evidence.md`,
+labelled synthetic in the test files.
 
 Done:
 
@@ -1090,22 +1092,41 @@ Done:
   is stored; the public `revision` advances on every change; workload and
   run commit together. `sessionHasCancellableWork` ignores `inspection_only`
   rows (`SessionHasOpenCancellableBackgroundWork`).
+- Adapter wiring (`acp/omp_background_adapter.go`): the tracker runs for
+  `omp-acp` with `features.agentBackgroundWork`; `enqueueACPUpdate` stamps
+  `live` or `load-replay` and the attach epoch under the mode lock; the
+  single raw tap runs on the update worker before replay suppression and
+  normalization and keeps job-only frames off the card; prompt open and
+  close run at FIFO barriers, an unobserved response closes the launch
+  window and refuses a same-handle restore; `session/load` stamps replay
+  until its own response watermark and stays `load-replay` on error; the
+  native binding barrier retires the previous scope; both WS restore
+  handlers take `ClaimNativeRestore` before `mcpBackendClient.Reset()`.
+  Lifecycle passes a per-`AgentExecution` counter epoch with each prompt,
+  and agentctl resolves launch references from the submission history.
+  Tests: `TestOMPAdapter*` (live job and card routing, load replay, restore
+  claim and gate hold, disabled flag, native replacement) and
+  `TestRefusedRestoreClaimLeavesMCPRequestIntact` (load and resume).
+- Inspection transport (`process/inspection.go`): a manager-lifetime
+  writer offers tracker slots, including reaped predecessors', one per
+  `AppendBatch` through the shared append arbiter; the foreground writer,
+  the direct path, and the durable cancel transaction take the arbiter as
+  foreground work; inspection events have no submission owner; occupancy is
+  capped (4 MiB without a logical limit, half the smallest limit otherwise)
+  and released by the delivery ACK handler; the size fallback drops output
+  with `OutputTruncated`, then cuts the title with a visible marker; legacy
+  delivery forwards unsequenced. A verified process exit reaps the
+  tracker. Tests: `TestInspectionWriterAppendsSlotsWithoutSubmissionOwner`,
+  `TestAppendArbiterForegroundWaitsForOneInspectionAppend`,
+  `TestFitInspectionEventDropsOutputThenCutsTitle`.
 
 Not done:
 
-- Adapter wiring: ingress stamping of `live`/`load-replay` in the ACP client
-  callback FIFO, the tracker tap before tool-state normalization, applying
-  card routing in `handleACPUpdate`, prompt open and close at the FIFO
-  barrier, same-handle restore gating (`promptGate`, rejection after an
-  unobserved prompt response, the WS-handler claim before
-  `mcpBackendClient.Reset()`), the load-to-live flip on the response
-  watermark, incarnation and native-session scope wiring, the prompt-end
-  sweep and OpenCode settle exclusions, the launch-reference resolver from
-  `deliveryPromptByGeneration`, and the lifecycle counter epoch per
-  `AgentExecution` passed with each prompt.
-- Inspection transport: the separate queue, the manager-lifetime append
-  arbiter, capacity, size ceiling and headroom rules, the capacity
-  generation counter, the off-writer disk recheck, and the size fallback.
+- Inspection transport remainder: the logical-cap gap and terminal
+  shortfall formula, the physical headroom margin with the off-lock disk
+  recheck, a capacity generation counter for refusals other than occupancy,
+  the replay-page term of the size ceiling, and the teardown ingress cutoff
+  reducer before the freeze.
 - Durable hand-off: the inspection projector at admission and in
   received-prefix recovery, the `background_work.observation` effect,
   commit-before-callback ordering, the typed retryable projection error,
@@ -1163,3 +1184,22 @@ instance started for this run on the cache drive, `127.0.0.1:55499`):
 - `make -C apps/backend lint` was not run; `golangci-lint run --new-from-rev`
   on every changed package reports 0 issues.
 - `git diff --check`: pass.
+
+Second session, 2026-11-29 (adapter wiring and inspection transport):
+
+- `go test -race ./internal/agentctl/server/adapter/transport/acp -run TestOMP`:
+  pass. Mutating the job-only suppression and the ingress mode stamp made
+  the card-routing and load-replay adapter tests fail; both were restored.
+- `go test -race ./internal/agentctl/server/api -run TestRefusedRestoreClaim`:
+  pass. Ignoring the claim error made both subtests fail; restored.
+- `go test -race ./internal/agentctl/server/process -run 'TestInspection|TestAppendArbiter|TestFitInspection|TestCancelledDelivery|TestDelivery'`:
+  pass. Removing the inspection exemption from submission attribution made
+  the writer test fail; restored.
+- `go test ./internal/agent/runtime/lifecycle -run TestExecutionCounterEpoch`,
+  `./internal/agent/runtime/agentctl`, and `./internal/agentctl/journal`: pass.
+- The full `./internal/agentctl/server/api` package had two failures,
+  `TestProcessLifecycle_StartListGetCapturesOutput` and
+  `TestHandleGetProcess_OmitsOutputByDefault` (the shell process was retired
+  before its output was read). They exercise the process runner, which this
+  work does not touch; whether they fail on the base commit was not checked.
+- `golangci-lint run --new-from-rev` on the changed packages: 0 issues.

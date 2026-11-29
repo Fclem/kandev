@@ -1,6 +1,8 @@
-import { expect } from "@playwright/test";
+import { expect, type Locator, type Page } from "@playwright/test";
 import { test } from "../../fixtures/test-base";
 import {
+  CATALOG_NEW_MODEL_DESCRIPTION,
+  CATALOG_PLAN_DESCRIPTION,
   assertCatalogNativeRetained,
   catalogMutationFrames,
   catalogRecord,
@@ -24,6 +26,26 @@ import {
   verifyCatalogInterruptedTurn,
   verifyCatalogQuickChat,
 } from "../../helpers/session-catalog-additional-surfaces";
+
+// A touch row's description wraps instead of clipping its trailing refresh
+// marker, and the row keeps a 44px target inside the phone viewport.
+async function expectUnclippedTouchRow(page: Page, row: Locator): Promise<void> {
+  const descriptionId = (await row.getAttribute("aria-describedby"))?.split(" ")[0];
+  expect(descriptionId).toBeTruthy();
+  const description = page.locator(`[id="${descriptionId}"]`);
+  await expect(description).toBeVisible();
+  const { scrollWidth, clientWidth } = await description.evaluate((element) => ({
+    scrollWidth: element.scrollWidth,
+    clientWidth: element.clientWidth,
+  }));
+  expect(scrollWidth).toBeLessThanOrEqual(clientWidth);
+  const rowBox = (await row.boundingBox())!;
+  const descriptionBox = (await description.boundingBox())!;
+  expect(rowBox.height).toBeGreaterThanOrEqual(44);
+  expect(rowBox.x).toBeGreaterThanOrEqual(0);
+  expect(rowBox.x + rowBox.width).toBeLessThanOrEqual(page.viewportSize()!.width);
+  expect(descriptionBox.y + descriptionBox.height).toBeLessThanOrEqual(rowBox.y + rowBox.height);
+}
 
 // @covers AC-AGENTS-SESSION-CATALOG-002.1, AC-AGENTS-SESSION-CATALOG-002.2, AC-AGENTS-SESSION-CATALOG-002.3, AC-AGENTS-SESSION-CATALOG-002.4, AC-AGENTS-SESSION-CATALOG-003.1, AC-AGENTS-SESSION-CATALOG-003.2, AC-AGENTS-SESSION-CATALOG-003.3
 test("mobile: keeps catalog consent in one picker sheet and retains the conversation and draft", async ({
@@ -62,9 +84,13 @@ test("mobile: keeps catalog consent in one picker sheet and retains the conversa
 
     const model = testPage.getByRole("button", { name: "Session model settings", exact: true });
     await model.tap();
-    await expect(
-      testPage.getByRole("option", { name: "Catalog new model", exact: true }),
-    ).toBeVisible();
+    const hostCandidate = testPage.getByRole("option", { name: "Catalog new model", exact: true });
+    await expect(hostCandidate).toBeVisible();
+    await expect(hostCandidate).toHaveAccessibleDescription(
+      `${CATALOG_NEW_MODEL_DESCRIPTION} (requires session refresh)`,
+    );
+    await expectUnclippedTouchRow(testPage, hostCandidate);
+    await assertNoDocumentHorizontalOverflow(testPage, "phone catalog candidates");
     await testInfo.attach("phone-session-catalog-candidates", {
       body: await testPage.screenshot({
         path: testInfo.outputPath("phone-session-catalog-candidates.png"),
@@ -96,7 +122,11 @@ test("mobile: keeps catalog consent in one picker sheet and retains the conversa
     await closeModelConfigSheetIfOpen(testPage);
 
     await testPage.getByTestId("session-mode-selector").tap();
-    await testPage.getByRole("button", { name: "Catalog plan", exact: true }).tap();
+    const hostPlan = testPage.getByRole("button", { name: "Catalog plan", exact: true });
+    await expect(hostPlan).toHaveAccessibleDescription(
+      `${CATALOG_PLAN_DESCRIPTION} (requires session refresh)`,
+    );
+    await hostPlan.tap();
     await expect(confirmation).toBeVisible();
     await expect(testPage.getByRole("dialog")).toHaveCount(1);
     await testPage.getByRole("dialog").getByRole("button", { name: "Cancel", exact: true }).tap();
@@ -170,6 +200,7 @@ test("mobile: keeps catalog consent in one picker sheet and retains the conversa
     await model.tap();
     const candidate = testPage.getByRole("option", { name: "Catalog new model", exact: true });
     await expect(candidate).not.toHaveAttribute("aria-disabled", "true");
+    await expect(candidate).toHaveAccessibleDescription(CATALOG_NEW_MODEL_DESCRIPTION);
     await candidate.tap();
     await expect
       .poll(
@@ -179,7 +210,9 @@ test("mobile: keeps catalog consent in one picker sheet and retains the conversa
       .toMatchObject({ model: "catalog-new" });
     await closeModelConfigSheetIfOpen(testPage);
     await testPage.getByTestId("session-mode-selector").tap();
-    await testPage.getByRole("button", { name: "Catalog plan", exact: true }).tap();
+    const plan = testPage.getByRole("button", { name: "Catalog plan", exact: true });
+    await expect(plan).toHaveAccessibleDescription(CATALOG_PLAN_DESCRIPTION);
+    await plan.tap();
     await expect
       .poll(
         async () =>

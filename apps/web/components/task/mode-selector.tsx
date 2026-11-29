@@ -6,6 +6,7 @@ import {
   type ComponentPropsWithoutRef,
   useCallback,
   useEffect,
+  useId,
   useRef,
   useState,
 } from "react";
@@ -86,11 +87,13 @@ function MobileModeOption({
   selected: boolean;
   onSelect: () => void;
 }) {
+  const descriptionId = useId();
   return (
     <button
       type="button"
       data-testid={`session-mode-option-${mode.id}`}
       aria-label={mode.name}
+      aria-describedby={mode.description ? descriptionId : undefined}
       aria-pressed={selected}
       disabled={mode.disabled}
       className={cn(
@@ -102,7 +105,9 @@ function MobileModeOption({
       <span className="min-w-0 flex-1">
         <span className="block">{mode.name}</span>
         {mode.description && (
-          <span className="block text-xs text-muted-foreground">{mode.description}</span>
+          <span id={descriptionId} className="block text-xs text-muted-foreground">
+            {mode.description}
+          </span>
         )}
       </span>
       {selected && <IconCheck className="absolute right-3 h-4 w-4" aria-hidden />}
@@ -366,6 +371,40 @@ function resolveModeDisplayNames(
   return { displayName, requestedName };
 }
 
+function DesktopModeItem({
+  mode,
+  selected,
+  onSelect,
+}: {
+  mode: ModeOption;
+  selected: boolean;
+  onSelect: () => void;
+}) {
+  const descriptionId = useId();
+  return (
+    <DropdownMenuItem
+      disabled={mode.disabled}
+      onClick={onSelect}
+      aria-label={mode.name}
+      aria-describedby={mode.description ? descriptionId : undefined}
+      className={cn(
+        "relative min-h-11 cursor-pointer border border-transparent pr-7 sm:min-h-8",
+        selected && "border-primary/50 bg-card font-medium hover:bg-card",
+      )}
+    >
+      <div className="min-w-0 flex-1">
+        <div>{mode.name}</div>
+        {mode.description && (
+          <div id={descriptionId} className="text-xs text-muted-foreground">
+            {mode.description}
+          </div>
+        )}
+      </div>
+      {selected && <IconCheck className="absolute right-2 h-4 w-4" />}
+    </DropdownMenuItem>
+  );
+}
+
 function DesktopModeSelector({
   modeState,
   displayName,
@@ -412,26 +451,12 @@ function DesktopModeSelector({
           {t(modeState.thinking ? THINKING_LEVEL_LABEL : "task:availableModes")}
         </DropdownMenuLabel>
         {modeState.availableModes.map((mode) => (
-          <DropdownMenuItem
+          <DesktopModeItem
             key={mode.id}
-            disabled={mode.disabled}
-            onClick={() => onModeChange(mode.id)}
-            className={cn(
-              "relative min-h-11 cursor-pointer border border-transparent pr-7 sm:min-h-8",
-              mode.id === modeState.currentModeId &&
-                "border-primary/50 bg-card font-medium hover:bg-card",
-            )}
-          >
-            <div className="min-w-0 flex-1">
-              <div>{mode.name}</div>
-              {mode.description && (
-                <div className="text-xs text-muted-foreground">{mode.description}</div>
-              )}
-            </div>
-            {mode.id === modeState.currentModeId && (
-              <IconCheck className="absolute right-2 h-4 w-4" />
-            )}
-          </DropdownMenuItem>
+            mode={mode}
+            selected={mode.id === modeState.currentModeId}
+            onSelect={() => onModeChange(mode.id)}
+          />
         ))}
       </DropdownMenuContent>
     </DropdownMenu>

@@ -2,6 +2,8 @@ import { expect } from "@playwright/test";
 import type { Page } from "@playwright/test";
 import { test } from "../../fixtures/test-base";
 import {
+  CATALOG_NEW_MODEL_DESCRIPTION,
+  CATALOG_PLAN_DESCRIPTION,
   assertCatalogNativeRetained,
   assertCatalogProbeHelpersOnly,
   catalogMutationFrames,
@@ -97,7 +99,11 @@ test("publishes saved catalog drift to the open composer and requires consent be
       }),
       contentType: "image/png",
     });
-    await testPage.getByRole("option", { name: "Catalog new model", exact: true }).click();
+    const hostCandidate = testPage.getByRole("option", { name: "Catalog new model", exact: true });
+    await expect(hostCandidate).toHaveAccessibleDescription(
+      `${CATALOG_NEW_MODEL_DESCRIPTION} (requires session refresh)`,
+    );
+    await hostCandidate.click();
     const confirmation = testPage.getByTestId("session-catalog-refresh-confirmation");
     await expect(confirmation).toBeVisible();
     expect(fixture.httpMutations).toEqual([]);
@@ -106,7 +112,11 @@ test("publishes saved catalog drift to the open composer and requires consent be
     await expect(model).toBeFocused();
     await testPage.keyboard.press("Escape");
     await testPage.getByTestId("session-mode-selector").click();
-    await testPage.getByRole("menuitem", { name: /Catalog plan/ }).click();
+    const hostPlan = testPage.getByRole("menuitem", { name: "Catalog plan", exact: true });
+    await expect(hostPlan).toHaveAccessibleDescription(
+      `${CATALOG_PLAN_DESCRIPTION} (requires session refresh)`,
+    );
+    await hostPlan.click();
     await expect(confirmation).toBeVisible();
     expect(fixture.httpMutations).toEqual([]);
     expect(catalogMutationFrames(fixture.traffic.frames.slice(wireStart))).toEqual([]);

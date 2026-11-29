@@ -21,7 +21,7 @@ export type CatalogVariant =
   | "empty"
   | "mode-only"
   | "unsupported";
-type WireChoice = { value: string; name: string };
+type WireChoice = { value: string; name: string; description?: string };
 type WireOption = {
   id: string;
   name: string;
@@ -30,6 +30,12 @@ type WireOption = {
   currentValue: string;
   options: WireChoice[] | { group: string; name: string; options: WireChoice[] }[];
 };
+
+// Long enough to overflow one phone line, so the trailing refresh marker of a
+// host-only row is clipped unless the description wraps.
+export const CATALOG_NEW_MODEL_DESCRIPTION =
+  "Fresh catalog model advertised after the saved profile changed its inputs";
+export const CATALOG_PLAN_DESCRIPTION = "Plans the change before editing.";
 
 function catalogModelChoices(variant: CatalogVariant): WireOption["options"] {
   if (variant === "empty") return [];
@@ -42,6 +48,7 @@ function catalogModelChoices(variant: CatalogVariant): WireOption["options"] {
           {
             value: variant === "newer-choices" ? "catalog-newer" : "catalog-new",
             name: variant === "newer-choices" ? "Catalog newer model" : "Catalog new model",
+            description: CATALOG_NEW_MODEL_DESCRIPTION,
           },
           { value: "mock-fast", name: "Mock Fast" },
         ],
@@ -58,7 +65,7 @@ function catalogModeChoices(variant: CatalogVariant) {
   if (variant === "new-choices" || variant === "newer-choices")
     return [
       { id: "default", name: "Default" },
-      { id: "catalog-plan", name: "Catalog plan" },
+      { id: "catalog-plan", name: "Catalog plan", description: CATALOG_PLAN_DESCRIPTION },
     ];
   return [
     { id: "default", name: "Default" },
@@ -111,7 +118,11 @@ export function writeSessionCatalogFile(file: string, variant: CatalogVariant): 
     category: "mode",
     type: "select",
     currentValue: "default",
-    options: modes.map((mode) => ({ value: mode.id, name: mode.name })),
+    options: modes.map((mode) => ({
+      value: mode.id,
+      name: mode.name,
+      ...("description" in mode ? { description: mode.description } : {}),
+    })),
   });
   configOptions.push({
     id: "effort",

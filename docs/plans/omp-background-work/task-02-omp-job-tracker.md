@@ -16,6 +16,7 @@ acceptance_criteria:
   - AC-AGENTS-BACKGROUND-WORK-012.5
   - AC-AGENTS-BACKGROUND-WORK-012.6
   - AC-AGENTS-BACKGROUND-WORK-012.7
+  - AC-AGENTS-BACKGROUND-WORK-012.8
 system_design:
   - ../../specs/agents/system-design/background-work-omp.md
   - ../../specs/agents/system-design/background-work-omp-projection.md
@@ -108,10 +109,15 @@ liveness as the design specifies.
     producer cutoff), append held slots and final projections (exempt from
     the inspection budget, not from journal capacity; a capacity refusal
     waits for ACKs within the deadline), and wait for the backend's ACK of
-    that flush target. Only a stop that carries the terminal flag drains; a
-    subprocess-only restart stops and reaps without an instance-wide
-    cutoff. A force stop with a healthy peer issues a terminal drain-only
-    request before closing. On a backend-initiated stop, lifecycle marks the
+    that flush target. The drain is terminal only when the executor will
+    dispose of the agentctl instance: lifecycle derives the terminal flag
+    from that decision, so a retained instance (context-reset restart, plain
+    Docker Stop kept for Resume) gets subprocess-only reap and projection
+    with no cutoff. A force stop with a healthy peer that will be disposed
+    of performs the terminal stop itself, reaping and then draining under
+    the same deadline and lock phases, and records the drain on the
+    instance so the later `DeleteInstance` opens no second window. On a
+    backend-initiated stop, lifecycle marks the
     client `draining` under `agentctlLifecycleMu`, releases the exclusive
     lock, and issues the stop RPC while ACK and status calls keep taking the
     read lock; the stop response carries the flush target, and lifecycle
@@ -121,11 +127,19 @@ liveness as the design specifies.
     cancels ordinary owned work but not the delivery routes or stream
     websocket; the native subprocess is stopped and reaped, the drain runs,
     and the websocket and journal are closed explicitly before HTTP quiesce.
-  - Logical inspection budget, when a logical limit is set, is checked
-    against the effective nonterminal ceilings after the reserve: after the
-    append, stream and journal still fit the largest foreground batch the
-    ordered writer may form, encoded, and the logical admission guard
-    (`journal/pressure.go`) still admits a foreground submission.
+  - One effective size ceiling, computed at zero occupancy, governs both
+    trimming and admission: `MaxEventBytes` for the payload, the logical
+    admission room (effective nonterminal ceilings after the reserve, minus
+    the largest encoded foreground batch, with the `journal/pressure.go`
+    guard still admitting a foreground submission) for the record, and the
+    replay limit for a single-item response. A finite configuration too
+    small for the immutable fields disables inspection appends with a
+    startup log.
+  - Grace re-arms on live `running` evidence that arrives while no prompt is
+    locally open.
+  - Reap covers every scope of the process incarnation: nonterminal
+    bindings of scopes retired by an earlier handle reset are kept until
+    reap and then retired as `ended`.
 - Admission disposition: one inspection projector, called from live ingress
   (`prepareDurableAgentDeliveryEvent`) and from received-prefix recovery
   (`received_delivery_projection.go`), decides inside the delivery-write
@@ -282,9 +296,12 @@ stamping, and any new card-mutation path.
    `bash-complete`, `bash-failed`, `job-cancelled`, `eval-auto-background`,
    `task-batch`, and `cancel-then-prompt` each yield exactly one `running`
    and one real terminal observation per job, with the mapped state,
-   snapshot output, and strictly increasing revisions. `cancel-wait` yields
-   `running`, then a grace-driven `unknown`, and no terminal, because its job
-   ends with no prompt open. `task-mixed` follows its recorded order. With
+   snapshot output, and strictly increasing revisions. `cancel-wait` is
+   replayed in a named variant, `cancel-wait-grace`, that advances the
+   tracker clock past `ompJobPromptGrace` between the cancelled prompt and
+   the next one. It yields `running`, then a grace-driven `unknown`, and no
+   terminal, because its job ends with no prompt open; a timing-faithful
+   replay may end with no `unknown`. `task-mixed` follows its recorded order. With
    the drainer blocked while `running` and terminal coalesce, one final row
    persists with the original launch association. After the card is
    terminal, no frame for its job is forwarded as a tool update. A real
@@ -350,7 +367,10 @@ stamping, and any new card-mutation path.
      prompt-close boundary does not stop B from becoming `unknown` on
      schedule. A task child aborted before its permit, with no terminal frame
      or wake while the prompt is open, goes `unknown` through grace; no
-     terminal or wake is synthesized.
+     terminal or wake is synthesized. A prompt abandoned after its cancel
+     join timeout, then grace expiry, then a first `running` frame from that
+     prompt with no response or further traffic: the row returns to
+     `unknown` after grace, never staying `running`.
    - The task terminal status text, and inline-child text in a mixed batch,
      are never stored as task output.
    - A delayed pre-expiry HTTP snapshot does not bring back the running chip.
@@ -470,6 +490,17 @@ stamping, and any new card-mutation path.
    - Reset A to B with A's retirement held, then B to C: the retirement
      released during the second reset's drains, and separately after it,
      ends A's rows. An unflagged A frame and a flagged `running` are rejected.
+   - In-process reset A to B leaves A's rows `unknown`; a verified reap then
+     ends both A's and B's rows, and a successor scope C started afterwards is
+     untouched.
+   - Plain Docker Stop, then Resume on the same helper: no instance-wide
+     cutoff happens, the predecessor's rows are retired by its reap, and the
+     successor OMP's observations flow.
+   - Force deletion with the OMP subprocess alive and a healthy peer: the
+     observation generated by verified reap is acknowledged before the client
+     closes, and `DeleteInstance` opens no second drain window.
+   - An empty finite journal and a record that fits the nominal half-limit
+     but not the effective ceiling: it is trimmed to fit and delivered.
    - Inspection budget, once with the production journal configuration (no
      logical limit) and once with a finite limit held at its boundary, with
      the backend detached, pending inspection updates, and a reset that

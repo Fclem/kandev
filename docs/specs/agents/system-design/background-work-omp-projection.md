@@ -54,17 +54,17 @@ additive `InspectionOnly` flag and never take part in foreground ownership.
   with foreground events (`delivery_batch.go`), so a refused inspection
   append cannot roll back or delay a foreground member. It admits the event
   only while two checks pass:
-  - **Logical:** the stream's and the journal's unacknowledged bytes, plus
-    the event, stay within the inspection budget. The budget is half of each
-    logical limit when one is set, otherwise a fixed 4 MiB; the production
-    journal sets no logical limit (`process/manager.go`). When a logical
-    limit is set, the check uses the effective ceilings, not the raw
-    limits: the nonterminal ceiling after the reserve (`journal.go`) for
-    the stream and the journal. After the append, both must still have room
-    for the largest foreground batch the ordered writer may form
+  - **Logical:** after the append, the stream and the journal must still
+    leave the foreground reserve free. When a logical limit is set, the
+    check uses the effective nonterminal ceilings after the reserve
+    (`journal.go`), not the raw limits. The foreground reserve is the
+    largest foreground batch the ordered writer may form
     (`delivery_batch.go`), encoded, and the logical admission guard
     (`journal/pressure.go`), which counts inspection bytes, must still admit
-    a foreground submission.
+    a foreground submission. Inspection bytes are further capped at half of
+    each logical limit. With no logical limit, as in the production journal
+    (`process/manager.go`), the cap is a fixed 4 MiB and only the physical
+    check below protects foreground writes.
   - **Physical:** after the event's estimated bytes are reserved
     (`journal/disk_capacity.go`), the journal still has the headroom that
     the existing foreground guard requires for a maximum-sized foreground
@@ -84,18 +84,24 @@ additive `InspectionOnly` flag and never take part in foreground ownership.
   so while any slot is held for the physical check, the writer also
   re-checks disk capacity every 5 s without needing an ACK or new traffic.
 - **Size:** output is capped at 64 KiB, UTF-8 safe. The title carries the
-  full command, as the shared details view requires. Before appending, the
-  writer measures the event with the journal's own encoders and requires
-  all three: the inner payload is within `MaxEventBytes`
-  (`types/deliverylimits`, 2 MiB); the outer `journal.Event` record, whose
-  payload is base64-encoded, with its assigned sequence, fits the
-  inspection budget at zero occupancy; and a single-item replay response
-  carrying that record, envelope and per-record overhead included, fits
-  the replay page limit (`journal.go`). An event that fails any check is
-  re-encoded without output, with `OutputTruncated` set. If it still fails,
-  the title is cut UTF-8-safely until it passes and ends with a visible
-  truncation marker, which the details view shows. A terminal state is
-  never stuck behind its own size.
+  full command, as the shared details view requires. One effective size
+  ceiling, computed at zero occupancy, governs both trimming and admission,
+  so an event that passes sizing can always be appended once older records
+  are acknowledged. It is the smallest of:
+  - `MaxEventBytes` (`types/deliverylimits`, 2 MiB) for the inner payload;
+  - the logical admission room above, for the outer `journal.Event` record,
+    whose payload is base64-encoded, with its assigned sequence;
+  - the replay page limit for a single-item replay response carrying that
+    record, envelope and per-record overhead included (`journal.go`).
+
+  The writer measures with the journal's own encoders. An event over the
+  ceiling is re-encoded without output, with `OutputTruncated` set. If it
+  still fails, the title is cut UTF-8-safely until it fits and ends with a
+  visible truncation marker, which the details view shows (AC-012.8). A
+  finite configuration whose ceiling cannot hold even the immutable fields
+  with a marker-only title is unsupported. agentctl logs it at startup and
+  disables inspection appends for that journal, so no observation waits
+  forever.
 
 ### Durable hand-off
 
@@ -225,6 +231,11 @@ tracker design).
   prompt's notification barrier.
   - A prompt that opens in the same scope cancels the timer.
   - A scope change or adapter close cancels it.
+  - Live `running` evidence that arrives while no prompt is locally open
+    re-arms the timer. That covers a first `running` frame or a revival
+    from a prompt Kandev abandoned after its cancel join timeout
+    (`adapter_prompt_cancel.go`), whose response the SDK drops. Such
+    evidence cannot leave a row `running` with nothing left to age it.
   - If the timer fires, every running binding emits `unknown` and stays
     bound, so a later terminal frame in a later prompt of the same scope
     settles the row (AC-012.5).
@@ -270,7 +281,11 @@ tracker design).
     manager freezes the old tracker: it accepts no more frames and keeps its
     evidence, including observations still held in pending slots.
   - Only verified exit (reap) produces the final projections, before any
-    replacement adapter starts. Every predecessor binding gets one, at a new
+    replacement adapter starts. Reap ownership covers the whole process
+    incarnation, not only its current scope: the tracker keeps the
+    nonterminal (`unknown`) bindings of scopes retired by an earlier handle
+    reset in the same process until that process is reaped. Every binding
+    of every scope of the incarnation gets a final projection, at a new
     revision and flagged `ScopeRetirement`. A nonterminal binding becomes
     `ended` with an unknown outcome. A terminal binding is re-emitted with
     its real outcome, finish time, output, and exit code.
@@ -297,15 +312,24 @@ tracker design).
     from journal capacity or the disk reservation. A capacity refusal waits
     for ACKs to free space, on the capacity generation counter, within the
     same deadline.
-  - **Drain intent:** only terminal teardown drains. A subprocess-only
-    restart also calls `client.Stop` (`manager_interaction.go`), so the stop
-    request carries an explicit terminal flag; without it, agentctl stops
-    and reaps the subprocess as today, with no instance-wide cutoff.
+  - **Drain intent:** the drain is terminal only when the executor will
+    dispose of the agentctl instance. Lifecycle derives the terminal flag
+    from the executor's disposal decision, not from the caller or from
+    whether it closes its client. A retained instance keeps
+    subprocess-only reap and projection, with no instance-wide cutoff. Its
+    stream outlives the stop, so its final projections are delivered when
+    the backend next reads it. Two examples: a context-reset restart, and a
+    plain Docker Stop, which keeps the container and agentctl for Resume
+    (`executor_docker.go`).
   - **Force stop:** a force stop skips `client.Stop` but still closes the
     client (session deletion passes `force=true`, `task_operations.go`).
-    When the peer is healthy, a force stop issues a terminal drain-only
-    request under the same deadline and lock phases below, then closes. An
-    unhealthy peer falls under the loss limit.
+    When the peer is healthy and the instance will be disposed of, a force
+    stop issues the terminal stop itself: reap the subprocess, then drain,
+    all under the same deadline and lock phases below. It closes the client
+    only after that. The drain state is recorded on the instance, so the
+    executor's later `DeleteInstance` (`executor_standalone.go`) finds the
+    drain complete and opens no second window. An unhealthy peer falls
+    under the loss limit.
   - **Backend-initiated stop:** `StopAgentWithReason` calls
     `stopExecutionAgentctl`, which today holds `agentctlLifecycleMu`
     exclusively across `client.Stop` and the close

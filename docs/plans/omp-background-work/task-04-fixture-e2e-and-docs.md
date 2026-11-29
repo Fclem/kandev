@@ -13,6 +13,7 @@ acceptance_criteria:
   - AC-AGENTS-BACKGROUND-WORK-012.1
   - AC-AGENTS-BACKGROUND-WORK-012.3
   - AC-AGENTS-BACKGROUND-WORK-012.4
+  - AC-AGENTS-BACKGROUND-WORK-012.8
   - AC-AGENTS-BACKGROUND-WORK-013.1
   - AC-AGENTS-BACKGROUND-WORK-013.2
   - AC-AGENTS-BACKGROUND-WORK-013.3
@@ -74,6 +75,10 @@ fixture results.
     background wait; otherwise they queue
   - the limits: no job controls and no live output
   - the card limitation for mixed task batches
+  - delivery limits: a command too long to deliver is shown shortened with a
+    marker (AC-012.8); updates lost to an abrupt agentctl death, a
+    disconnected teardown, or legacy (journal-less) delivery are not
+    recovered
 - Real-binary smoke through Kandev with both gates enabled and the evidence
   settings. Run A (visibility and settlement) runs now. Steering during a wait
   runs once a supporting OMP release exists; until then, record it as pending
@@ -88,7 +93,10 @@ New UI components, new translations, and the steering UX.
 
 1. Desktop and phone specs pass. They prove immediate delivery while the job
    is still running, not eventual delivery. A bash job whose command is
-   longer than 1 KiB shows the full command in the details view on both.
+   longer than 1 KiB shows the full command, wrapped, in the details view on
+   both. A mock observation whose command exceeds the size ceiling shows the
+   shortened command with its truncation marker and the truncated-output
+   notice on both.
 2. Public docs describe the behavior and its limits accurately.
 3. A labelled real-`omp` smoke result is recorded with its exact version.
 

@@ -101,7 +101,9 @@ upstream-dependent `steering-during-wait` fixture.
    job's `async-result` appended to context with no prompt open. The reply
    contains the value read out of band from the marker file, which the model
    is never given. The extension shows that the prompt's first model request
-   already held the result, not a later wake.
+   already held the result, not a later wake. The capture's yield barrier is
+   the extension's pause-tagged `agent_end` record, asserted separately from
+   the `promptRequired` decline.
 
 ## Verification
 

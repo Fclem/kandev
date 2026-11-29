@@ -91,9 +91,14 @@ Markers:
     already contains the result, so it did not arrive through a later wake.
 
 Yield barrier, OMP 19.0.0: before any `cancel` that is meant to end only a
-background wait, the script calls `_session/steering` and requires
-`promptRequired`. If the reply is `injected`, the agent was still generating,
-and the capture is discarded and retried.
+background wait, the capture-only extension records the pause-tagged
+`agent_end` that OMP 19.0.0 already emits to extensions at the async-work
+wait (`session/agent-session.ts`), which is distinct from the ordinary final
+`agent_end`. The script waits for that record (`await_file`). Separately, it
+calls `_session/steering` and asserts the legacy `promptRequired` decline;
+that reply alone is not a positive pause signal. If the reply is
+`injected`, the agent was still generating, and the capture is discarded
+and retried.
 
 Yield barrier, supporting releases: `_session/steering` returns `injected` both
 during a live run and during an async-work pause, so it cannot serve as a

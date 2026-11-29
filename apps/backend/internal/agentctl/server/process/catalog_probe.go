@@ -35,11 +35,18 @@ func SessionCatalogSource(agentAdapter adapter.AgentAdapter) uint64 {
 
 // DiscoverCatalogCandidates reads a fresh catalog in the sealed context of the
 // requested live owner. It never touches the live adapter, conversation or
-// process; ownership is checked before and after the bounded helper runs.
+// process; ownership is checked before and after the bounded helper runs. The
+// helper is instance-owned work: closed admission refuses it, and teardown
+// cancels and drains it.
 func (m *Manager) DiscoverCatalogCandidates(ctx context.Context, instanceID string, request sessioncatalog.TaskProbeRequest) (sessioncatalog.TaskProbeReply, error) {
 	if err := request.Validate(); err != nil {
 		return sessioncatalog.TaskProbeReply{}, err
 	}
+	ownedCtx, release, err := m.BeginOwnedOperation(ctx)
+	if err != nil {
+		return sessioncatalog.TaskProbeReply{}, sessioncatalog.ErrTaskProbeUnavailable
+	}
+	defer release()
 	target, err := m.captureCatalogProbeTarget(request, nil)
 	if err != nil {
 		return sessioncatalog.TaskProbeReply{}, err
@@ -51,8 +58,11 @@ func (m *Manager) DiscoverCatalogCandidates(ctx context.Context, instanceID stri
 	capability, qualified := m.qualifyCatalogLaunch(target.launch)
 	result := unsupportedCatalogDiscovery()
 	if qualified {
-		if result, err = m.runCatalogHelper(ctx, target.launch, capability); err != nil {
-			return sessioncatalog.TaskProbeReply{}, err
+		if result, err = m.runCatalogHelper(ownedCtx, target.launch, capability); err != nil {
+			if ctx.Err() != nil {
+				return sessioncatalog.TaskProbeReply{}, err
+			}
+			return sessioncatalog.TaskProbeReply{}, sessioncatalog.ErrTaskProbeUnavailable
 		}
 	}
 	if _, err := m.captureCatalogProbeTarget(request, target); err != nil {

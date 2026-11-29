@@ -419,3 +419,54 @@ func TestSessionCatalogTaskDiscoveryAdmitsOneHelperPerInstance(t *testing.T) {
 		t.Fatalf("first helper: %v", err)
 	}
 }
+
+// @covers AC-AGENTS-SESSION-CATALOG-001.8
+func TestSessionCatalogTaskDiscoveryTeardownDrainsHelper(t *testing.T) {
+	fixture := startCatalogProbeFixture(t, fakeCodexScript{Pages: map[string]json.RawMessage{"": catalogPage("", "live")}})
+	writeFakeCodexScript(t, fixture.dir, fakeCodexScript{Hang: true, Grandchild: true, Pages: map[string]json.RawMessage{"": catalogPage("", "fresh")}})
+	done := make(chan error, 1)
+	go func() {
+		_, err := fixture.discover(context.Background())
+		done <- err
+	}()
+	marker := waitForCatalogFile(t, filepath.Join(fixture.dir, "grandchild-*.txt"))
+	waitForCatalogFile(t, filepath.Join(fixture.dir, "hanging-*.txt"))
+	helperPID, _ := strconv.Atoi(strings.TrimSuffix(strings.TrimPrefix(filepath.Base(marker), "grandchild-"), ".txt"))
+	raw, err := os.ReadFile(marker)
+	if err != nil {
+		t.Fatalf("read grandchild: %v", err)
+	}
+	grandchild, _ := strconv.Atoi(string(raw))
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	_ = fixture.mgr.StopForTeardown(ctx)
+	select {
+	case err := <-done:
+		if !errors.Is(err, sessioncatalog.ErrTaskProbeUnavailable) {
+			t.Fatalf("error = %v, want unavailable after teardown", err)
+		}
+	default:
+		t.Fatal("teardown returned before draining the catalog helper")
+	}
+	if !processExited(helperPID) || !processExited(grandchild) {
+		t.Fatal("teardown must kill and reap the whole helper group")
+	}
+}
+
+// @covers AC-AGENTS-SESSION-CATALOG-001.8
+func TestSessionCatalogTaskDiscoveryAfterCloseAdmission(t *testing.T) {
+	fixture := startCatalogProbeFixture(t, fakeCodexScript{Pages: map[string]json.RawMessage{"": catalogPage("", "live")}})
+	fixture.mgr.CloseAdmission()
+	if _, err := fixture.discover(context.Background()); !errors.Is(err, sessioncatalog.ErrTaskProbeUnavailable) {
+		t.Fatalf("error = %v, want unavailable after admission closed", err)
+	}
+	frames, err := fakeCodexFrames(fixture.dir)
+	if err != nil {
+		t.Fatalf("read frames: %v", err)
+	}
+	for pid := range frames {
+		if pid != strconv.Itoa(fixture.livePID) {
+			t.Fatalf("closed admission spawned helper %s", pid)
+		}
+	}
+}

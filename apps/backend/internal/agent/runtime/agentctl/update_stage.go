@@ -1,9 +1,12 @@
 package client
 
 import (
+	"errors"
+	"net/http"
 	"sync/atomic"
 	"time"
 
+	"github.com/gorilla/websocket"
 	"github.com/kandev/kandev/internal/agentctl/types/streams"
 	ws "github.com/kandev/kandev/pkg/websocket"
 )
@@ -19,10 +22,32 @@ type UpdateStreamStageSnapshot struct {
 	HeartbeatAgeMillis   int64
 	Connected            bool
 	AgentctlStage        streams.UpdateStreamStageHeartbeat
+	// AttachEpoch and ProducerID come from the attach handshake; zero and
+	// empty for an agentctl that predates them.
+	AttachEpoch uint64
+	ProducerID  string
+}
+
+func readInspectionAttach(conn *websocket.Conn, resp *http.Response) (attach streams.InspectionAttach, err error) {
+	if resp == nil || resp.Header.Get(streams.InspectionAttachHeader) != "1" {
+		return attach, nil
+	}
+	if err := conn.SetReadDeadline(time.Now().Add(10 * time.Second)); err != nil {
+		return attach, err
+	}
+	if err := conn.ReadJSON(&attach); err != nil {
+		return attach, err
+	}
+	if attach.ProducerID == "" || attach.Epoch == 0 {
+		return attach, errors.New("incomplete inspection attach handshake")
+	}
+	return attach, conn.SetReadDeadline(time.Time{})
 }
 
 type updateStreamStage struct {
 	ownerID      uint64
+	attachEpoch  uint64
+	producerID   string
 	readCount    atomic.Uint64
 	handledCount atomic.Uint64
 	readAt       atomic.Int64
@@ -49,7 +74,8 @@ func (s *updateStreamStage) snapshot() UpdateStreamStageSnapshot {
 	read := s.readCount.Load()
 	handled := s.handledCount.Load()
 	snapshot := UpdateStreamStageSnapshot{
-		OwnerID:   s.ownerID,
+		OwnerID:     s.ownerID,
+		AttachEpoch: s.attachEpoch, ProducerID: s.producerID,
 		ReadCount: read, HandledCount: handled, Pending: read - min(read, handled),
 		LastReadAgeMillis:    stageAgeMillis(s.readAt.Load()),
 		LastHandledAgeMillis: stageAgeMillis(s.handledAt.Load()),

@@ -39,12 +39,15 @@ func (sm *StreamManager) receiveResumedBootstrapCheckpoint(
 	if len(page) != 1 || replayStream.FirstRetained != 1 || replayStream.Acknowledged != 0 {
 		return repoerrors.ErrAgentDeliveryCheckpointMissing
 	}
-	receipt, err := resumedBootstrapReceipt(execution, status.StreamID, page[0])
+	receipt, inspection, err := resumedBootstrapReceipt(execution, status.StreamID, page[0])
 	if err != nil {
 		return err
 	}
 	_, err = delivery.ReceiveAgentDeliveryEvent(ctx, receipt, int64(stream.HighWater))
-	return err
+	if err != nil || !inspection {
+		return err
+	}
+	return sm.projectHistoricalDeliveryEvent(ctx, execution, delivery, receipt, status.ProcessManagerID)
 }
 
 func resumedBootstrapCheckpointEligible(execution *AgentExecution, stream *journal.Stream) bool {
@@ -69,34 +72,34 @@ func validateResumedBootstrapGeneration(ctx context.Context, execution *AgentExe
 	return nil
 }
 
-func resumedBootstrapReceipt(execution *AgentExecution, streamID string, first journal.Event) (*models.AgentDeliveryEvent, error) {
+func resumedBootstrapReceipt(execution *AgentExecution, streamID string, first journal.Event) (*models.AgentDeliveryEvent, bool, error) {
 	if first.Sequence != 1 || first.SessionID != execution.SessionID || first.StreamID != streamID ||
 		first.IncarnationID != execution.DeliveryIncarnationID || first.HarnessGeneration != 1 || first.SubmissionID != "" || first.Terminal {
-		return nil, ErrDurableAdoptionIdentityMismatch
+		return nil, false, ErrDurableAdoptionIdentityMismatch
 	}
 	var event agentctl.AgentEvent
 	if err := json.Unmarshal(first.Payload, &event); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if event.Type == "" {
 		event.Type = first.Type
 	}
 	if event.Type != first.Type || event.Type == "" {
-		return nil, ErrDurableAdoptionIdentityMismatch
+		return nil, false, ErrDurableAdoptionIdentityMismatch
 	}
 	if _, isTurnContent := turnContentEventTypes[event.Type]; isTurnContent {
-		return nil, ErrDurableAdoptionIdentityMismatch
+		return nil, false, ErrDurableAdoptionIdentityMismatch
 	}
 	event.DeliveryStreamID, event.DeliveryIncarnationID = first.StreamID, first.IncarnationID
 	event.DeliveryHarnessGeneration, event.DeliverySequence = first.HarnessGeneration, first.Sequence
 	event.DeliverySubmissionID = ""
 	receipt := durableAgentEvent(execution, event)
 	if receipt.Terminal {
-		return nil, ErrDurableAdoptionIdentityMismatch
+		return nil, false, ErrDurableAdoptionIdentityMismatch
 	}
 	// Preflight precedes capability negotiation, so bind the verified owner
 	// explicitly instead of relying on the not-yet-published delivery mode.
 	receipt.TaskID, receipt.ExecutionID = execution.TaskID, execution.ID
 	receipt.OwnerGeneration, receipt.ExpectedStreamID = 1, streamID
-	return receipt, nil
+	return receipt, isInspectionDeliveryEvent(event), nil
 }

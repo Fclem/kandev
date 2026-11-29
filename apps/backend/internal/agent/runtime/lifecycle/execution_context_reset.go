@@ -94,7 +94,7 @@ func (e *AgentExecution) drainContextResetEvents(newSessionID string) []agentctl
 	}
 	accepted := make([]agentctl.AgentEvent, 0, len(buffered))
 	for _, event := range buffered {
-		if event.SessionID == "" || event.SessionID == newSessionID {
+		if contextResetEventForSession(event, newSessionID) {
 			accepted = append(accepted, event)
 		}
 	}
@@ -117,11 +117,18 @@ func (e *AgentExecution) finishContextReset(newSessionID string) []agentctl.Agen
 
 	accepted := make([]agentctl.AgentEvent, 0, len(buffered))
 	for _, event := range buffered {
-		if event.SessionID == "" || event.SessionID == newSessionID {
+		if contextResetEventForSession(event, newSessionID) {
 			accepted = append(accepted, event)
 		}
 	}
 	return accepted
+}
+
+func contextResetEventForSession(event agentctl.AgentEvent, sessionID string) bool {
+	if work := event.BackgroundWork; work != nil && work.InspectionOnly {
+		return isContextResetRetiredWorkProjection(event)
+	}
+	return event.SessionID == "" || event.SessionID == sessionID
 }
 
 func (e *AgentExecution) failContextReset(fence bool, reason string) {
@@ -198,11 +205,19 @@ func (e *AgentExecution) bufferOrDropContextResetEvent(event agentctl.AgentEvent
 	return true
 }
 
+// isContextResetRetiredWorkProjection reports a retirement projection the
+// reset buffer keeps: a monitor or subagent retired as unknown, or an OMP
+// ScopeRetirement whose state is in the shared positive allowlist.
 func isContextResetRetiredWorkProjection(event agentctl.AgentEvent) bool {
 	work := event.BackgroundWork
-	return event.Type == streams.EventTypeBackgroundWorkUpdated && event.SessionID != "" &&
-		work != nil && (work.Kind == streams.WorkloadKindMonitor || work.Kind == streams.WorkloadKindSubagent) && work.State == streams.RunStateUnknown &&
-		work.WorkID != "" && work.RunID != "" && work.SourceCallID != ""
+	if event.Type != streams.EventTypeBackgroundWorkUpdated || event.SessionID == "" || work == nil || work.WorkID == "" {
+		return false
+	}
+	if work.InspectionOnly {
+		return work.ScopeRetirement && streams.ScopeRetirementStateAllowed(work.State)
+	}
+	return (work.Kind == streams.WorkloadKindMonitor || work.Kind == streams.WorkloadKindSubagent) &&
+		work.State == streams.RunStateUnknown && work.RunID != "" && work.SourceCallID != ""
 }
 
 func isContextResetSetupEvent(event agentctl.AgentEvent) bool {

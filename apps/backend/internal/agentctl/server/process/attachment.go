@@ -52,25 +52,24 @@ func (t *attachTracker) snapshotLocked() AttachmentSnapshot {
 }
 
 // AttachStream records that a backend event-stream connection is now live
-// for this instance. It is not writer-ready until MarkWriterReady.
-func (m *Manager) AttachStream(streamID string) {
+// for this instance, advancing the inspection epoch before replay. A detach
+// never changes the epoch. The stream is not writer-ready until MarkWriterReady.
+func (m *Manager) AttachStream(streamID string) uint64 {
 	t := &m.attach
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if t.streams == nil {
 		t.streams = make(map[string]bool)
 	}
-	_, existed := t.streams[streamID]
-	t.streams[streamID] = false
-	if !existed {
-		// A new attachment takes stream ownership: frames that arrive from
-		// now on belong to the next inspection attach epoch.
-		m.inspection.attachEpoch.Add(1)
+	if _, exists := t.streams[streamID]; exists {
+		return m.inspection.attachEpoch.Load()
 	}
-	if !existed && len(t.streams) == 1 {
+	t.streams[streamID] = false
+	if len(t.streams) == 1 {
 		m.armStabilityLocked()
 	}
 	t.changeLocked()
+	return m.inspection.attachEpoch.Add(1)
 }
 
 // MarkWriterReady records that the stream's writer is serving Kandev calls

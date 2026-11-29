@@ -1767,7 +1767,7 @@ func (m *Manager) handleAgentEventState(execution *AgentExecution, event agentct
 			}
 		}
 	case streams.EventTypeBackgroundWorkUpdated:
-		if event.BackgroundWork != nil && event.BackgroundWork.OriginTurnID == "" {
+		if event.BackgroundWork != nil && !event.BackgroundWork.InspectionOnly && event.BackgroundWork.OriginTurnID == "" {
 			event.BackgroundWork.OriginTurnID = execution.promptTurnIDForGeneration(event.PromptGeneration)
 		}
 	case "tool_call":

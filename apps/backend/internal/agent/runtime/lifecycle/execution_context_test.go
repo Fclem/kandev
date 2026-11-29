@@ -117,6 +117,29 @@ func TestContextResetAcceptsRetiredWatchProjectionForCommittedSession(t *testing
 	execution.finishContextReset("new-session")
 }
 
+func TestContextResetDrainsOnlyAllowlistedOMPRetirementsAcrossHandles(t *testing.T) {
+	execution := &AgentExecution{}
+	require.NoError(t, execution.beginContextReset())
+	for _, drain := range []func(string) []agentctl.AgentEvent{execution.drainContextResetEvents, execution.finishContextReset} {
+		retired := agentctl.AgentEvent{
+			Type: streams.EventTypeBackgroundWorkUpdated, SessionID: "intermediate-native",
+			BackgroundWork: &streams.WorkloadRunObservation{
+				WorkID: "omp:original-job", InspectionOnly: true, ScopeRetirement: true,
+				State: streams.RunStateCompleted,
+			},
+		}
+		for _, state := range []streams.RunState{streams.RunStateRunning, streams.RunStateWaiting, ""} {
+			invalid := retired
+			work := *retired.BackgroundWork
+			work.State = state
+			invalid.BackgroundWork = &work
+			require.True(t, execution.bufferOrDropContextResetEvent(invalid))
+		}
+		require.True(t, execution.bufferOrDropContextResetEvent(retired))
+		require.Equal(t, []agentctl.AgentEvent{retired}, drain("current-native"))
+	}
+}
+
 func TestContextResetRetainsWatchRetirementsBeyondSetupBufferLimit(t *testing.T) {
 	execution := &AgentExecution{}
 	require.NoError(t, execution.beginContextReset())

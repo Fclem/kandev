@@ -112,6 +112,7 @@ func (r *Repository) runMigrations(ctx context.Context) error {
 		{"agent_delivery_effects.submission_id", `ALTER TABLE agent_delivery_effects ADD COLUMN submission_id TEXT NOT NULL DEFAULT ''`},
 		{"agent_delivery_effects.turn_id", `ALTER TABLE agent_delivery_effects ADD COLUMN turn_id TEXT NOT NULL DEFAULT ''`},
 		{"agent_delivery_effects.outcome", `ALTER TABLE agent_delivery_effects ADD COLUMN outcome TEXT NOT NULL DEFAULT ''`},
+		{"agent_delivery_effects.producer_id", `ALTER TABLE agent_delivery_effects ADD COLUMN producer_id TEXT NOT NULL DEFAULT ''`},
 		{"task_session_background_work.capabilities", `ALTER TABLE task_session_background_work ADD COLUMN capabilities TEXT NOT NULL DEFAULT ''`},
 		{"task_session_background_work.adapter_revision", `ALTER TABLE task_session_background_work ADD COLUMN adapter_revision BIGINT NOT NULL DEFAULT 0`},
 		{"task_session_background_work.origin_submission_id", `ALTER TABLE task_session_background_work ADD COLUMN origin_submission_id TEXT NOT NULL DEFAULT ''`},
@@ -121,6 +122,12 @@ func (r *Repository) runMigrations(ctx context.Context) error {
 		if err := r.migrate.Apply(migration.name, migration.query); err != nil {
 			return fmt.Errorf("apply migration %q: %w", migration.name, err)
 		}
+	}
+	if err := r.migrate.Apply("agent_delivery_effects.pending_producer_index", `
+		CREATE INDEX IF NOT EXISTS idx_agent_delivery_effects_pending_producer
+		ON agent_delivery_effects(session_id, producer_id, stream_id, sequence)
+		WHERE effect_type = 'background_work.observation' AND state = 'pending' AND producer_id <> ''`); err != nil {
+		return err
 	}
 	if err := r.migrateSessionRecoveryBlockIncidentUniqueness(ctx); err != nil {
 		return fmt.Errorf("migrate session recovery block incident uniqueness: %w", err)

@@ -27,7 +27,9 @@ type preparedAgentEvent struct {
 	// staleOwnerOrApplied is the ownership check's own verdict, before a
 	// route suppresses callbacks: the event's stream owner is stale, or the
 	// event was already applied.
-	staleOwnerOrApplied bool
+	staleOwnerOrApplied  bool
+	liveInspectionAttach bool
+	inspectionPeerID     string
 }
 
 type agentDeliveryEventPeer interface {

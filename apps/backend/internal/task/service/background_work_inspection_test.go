@@ -34,6 +34,11 @@ func newInspectionFixture(t *testing.T) *inspectionFixture {
 	require.NoError(t, repo.CreateWorkspace(ctx, &models.Workspace{ID: wsID, Name: "WS"}))
 	require.NoError(t, repo.CreateTask(ctx, &models.Task{ID: f.taskID, WorkspaceID: wsID, Title: "Task"}))
 	require.NoError(t, repo.CreateTaskSession(ctx, &models.TaskSession{ID: f.sessionID, TaskID: f.taskID}))
+	// Observations are stamped with this attach's epoch, so they are fresh.
+	_, err := repo.CommitBackgroundWorkAttachBoundary(ctx, models.BackgroundWorkAttachBoundary{
+		SessionID: f.sessionID, ProducerID: "producer-a", Epoch: 1, Generation: 1,
+	})
+	require.NoError(t, err)
 	return f
 }
 
@@ -42,7 +47,7 @@ func (f *inspectionFixture) observe(t *testing.T, state streams.RunState, revisi
 	obs := streams.WorkloadRunObservation{
 		WorkID: f.workID, RunID: f.workID, Kind: streams.WorkloadKindShell, Title: "sleep 3",
 		State: state, SourceCallID: "call-a", Revision: revision, InspectionOnly: true,
-		RequiresCurrentNativeSession: true, NativeSessionID: "native-1", ProducerID: "producer-a",
+		RequiresCurrentNativeSession: true, NativeSessionID: "native-1", ProducerID: "producer-a", AttachEpoch: 1,
 		LaunchSubmissionID: "submission-1",
 	}
 	if state.IsTerminal() {
@@ -83,8 +88,10 @@ func TestInspectionOnlyObservationAppliesOnlyNewerAdapterRevisions(t *testing.T)
 func TestInspectionOnlyTerminalPrecedence(t *testing.T) {
 	f := newInspectionFixture(t)
 	f.observe(t, streams.RunStateRunning, 1)
-	// Store-side settlement ends the row.
-	_, err := f.svc.backgroundWork.SettleBackgroundWorkloads(context.Background(), f.sessionID, time.Now().UTC())
+	// The producer's verified death fences it and settles its rows.
+	ctx := context.Background()
+	require.NoError(t, f.svc.backgroundWork.InstallBackgroundWorkOwnerFence(ctx, f.sessionID, "producer-a"))
+	_, _, err := f.svc.backgroundWork.SettleBackgroundWorkProducerPage(ctx, f.sessionID, "producer-a", time.Now().UTC())
 	require.NoError(t, err)
 	require.Equal(t, string(streams.RunStateEnded), f.row(t).State)
 

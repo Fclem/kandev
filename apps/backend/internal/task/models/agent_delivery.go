@@ -157,9 +157,9 @@ type AgentDeliveryEvent struct {
 	ProjectedAt        *time.Time `json:"projected_at,omitempty"`
 }
 
-// AgentDeliveryCursor stores the two independent backend watermarks. A
-// received event is safe to acknowledge after its inbox transaction commits;
-// projection may lag and must never move the received cursor backward.
+// AgentDeliveryCursor stores the two independent backend watermarks.
+// Cumulative acknowledgments release only the projected prefix; received
+// events may still require an effect or callback after restart.
 type AgentDeliveryCursor struct {
 	SessionID                      string    `json:"session_id"`
 	IncarnationID                  string    `json:"incarnation_id"`
@@ -204,6 +204,7 @@ type AgentDeliveryEffect struct {
 	SubmissionID      string     `json:"submission_id,omitempty"`
 	TurnID            string     `json:"turn_id,omitempty"`
 	Outcome           string     `json:"outcome,omitempty"`
+	ProducerID        string     `json:"producer_id,omitempty"`
 	CreatedAt         time.Time  `json:"created_at"`
 	CompletedAt       *time.Time `json:"completed_at,omitempty"`
 	// Workflow policy fields are an in-process compare-and-swap guard. They are

@@ -153,8 +153,10 @@ func (r *Repository) initBackgroundWorkSchema() error {
 	if dialect.IsPostgres(r.db.DriverName()) {
 		schema = postgresBackgroundWorkSchema
 	}
-	_, err := r.db.Exec(schema)
-	return err
+	if _, err := r.db.Exec(schema); err != nil {
+		return err
+	}
+	return r.initBackgroundWorkProducerSchema()
 }
 
 // backgroundWorkloadColumns lists every workload column in model order.

@@ -15,8 +15,9 @@ import (
 
 // ApplyInspectionObservation reads the stored workload and writes the decided
 // row and run in the session's background-work transaction, so the decision
-// and the write serialize with settlement and every other applicator.
-// decide returns false when the observation changes nothing.
+// and the write serialize with settlement, the death fence, boundary changes,
+// and every other applicator. decide returns false when the observation
+// changes nothing; it gets the producer's freshness and fence judgement.
 //
 // With a ref, the write applies that observation effect: only a pending
 // effect whose recorded session incarnation is still current runs, and the
@@ -27,23 +28,46 @@ func (r *Repository) ApplyInspectionObservation(
 	ctx context.Context,
 	sessionID, workID string,
 	ref *models.BackgroundWorkObservationRef,
-	decide func(existing *models.BackgroundWorkload) (*models.BackgroundWorkload, *models.BackgroundRun, bool),
+	facts models.InspectionWriteFacts,
+	decide func(*models.BackgroundWorkload, models.InspectionWriteContext) (*models.BackgroundWorkload, *models.BackgroundRun, bool),
 ) (*models.BackgroundWorkload, bool, error) {
 	tx, err := r.beginBackgroundWorkTx(ctx, sessionID)
 	if err != nil {
 		return nil, false, err
 	}
 	defer func() { _ = tx.Rollback() }()
+	work, changed, err := r.applyInspectionObservationTx(ctx, tx, sessionID, workID, ref, facts, decide)
+	if err != nil {
+		return nil, false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, false, err
+	}
+	return work, changed, nil
+}
+
+func (r *Repository) applyInspectionObservationTx(
+	ctx context.Context, tx *sqlx.Tx, sessionID, workID string,
+	ref *models.BackgroundWorkObservationRef, facts models.InspectionWriteFacts,
+	decide func(*models.BackgroundWorkload, models.InspectionWriteContext) (*models.BackgroundWorkload, *models.BackgroundRun, bool),
+) (*models.BackgroundWorkload, bool, error) {
 	if ref != nil {
-		runnable, err := r.observationEffectRunnableTx(ctx, tx, *ref)
+		arrival, runnable, err := r.observationEffectRunnableTx(ctx, tx, *ref, sessionID, facts.ProducerID)
 		if err != nil {
 			return nil, false, err
 		}
 		if !runnable {
-			return nil, false, tx.Commit()
+			return nil, false, nil
 		}
+		facts.Historical = facts.Historical || arrival == models.BackgroundWorkObservationArrivalHistorical
 	}
-	work, changed, err := r.decideInspectionRowTx(ctx, tx, sessionID, workID, decide)
+	writeCtx, err := r.inspectionWriteContextTx(ctx, tx, sessionID, facts)
+	if err != nil {
+		return nil, false, err
+	}
+	work, changed, err := r.decideInspectionRowTx(ctx, tx, sessionID, workID, func(existing *models.BackgroundWorkload) (*models.BackgroundWorkload, *models.BackgroundRun, bool) {
+		return decide(existing, writeCtx)
+	})
 	if err != nil {
 		return nil, false, err
 	}
@@ -51,9 +75,6 @@ func (r *Repository) ApplyInspectionObservation(
 		if err := completeObservationEffectTx(ctx, tx, *ref); err != nil {
 			return nil, false, err
 		}
-	}
-	if err := tx.Commit(); err != nil {
-		return nil, false, err
 	}
 	return work, changed, nil
 }
@@ -102,26 +123,31 @@ func writeInspectionRowTx(ctx context.Context, tx *sqlx.Tx, work *models.Backgro
 
 // observationEffectRunnableTx reports whether ref is a pending observation
 // effect whose recorded session incarnation is still the session's current
-// one. Any other effect it completes as a no-op.
-func (r *Repository) observationEffectRunnableTx(ctx context.Context, tx *sqlx.Tx, ref models.BackgroundWorkObservationRef) (bool, error) {
-	var state, sessionID, incarnation string
-	err := tx.QueryRowxContext(ctx, tx.Rebind(`
-		SELECT state, session_id, incarnation_id FROM agent_delivery_effects WHERE effect_key = ?`),
-		models.BackgroundWorkObservationEffectKey(ref.StreamID, ref.Sequence)).Scan(&state, &sessionID, &incarnation)
+// one, with its recorded arrival. Any other effect it completes as a no-op.
+func (r *Repository) observationEffectRunnableTx(
+	ctx context.Context, tx *sqlx.Tx, ref models.BackgroundWorkObservationRef, expectedSession, expectedProducer string,
+) (arrival string, runnable bool, err error) {
+	var state, sessionID, incarnation, producerID string
+	err = tx.QueryRowxContext(ctx, tx.Rebind(`
+		SELECT state, session_id, incarnation_id, outcome, producer_id FROM agent_delivery_effects WHERE effect_key = ?`),
+		models.BackgroundWorkObservationEffectKey(ref.StreamID, ref.Sequence)).Scan(&state, &sessionID, &incarnation, &arrival, &producerID)
 	if errors.Is(err, sql.ErrNoRows) {
-		return false, nil
+		return "", false, nil
 	}
 	if err != nil || state != models.DeliveryEffectPending {
-		return false, err
+		return "", false, err
+	}
+	if sessionID != expectedSession || producerID != expectedProducer {
+		return "", false, errors.New("inspection observation effect owner mismatch")
 	}
 	current, found, err := r.sessionQueueIncarnationTx(ctx, tx, sessionID)
 	if err != nil {
-		return false, err
+		return "", false, err
 	}
 	if found && current == incarnation {
-		return true, nil
+		return arrival, true, nil
 	}
-	return false, completeObservationEffectTx(ctx, tx, ref)
+	return "", false, completeObservationEffectTx(ctx, tx, ref)
 }
 
 func completeObservationEffectTx(ctx context.Context, tx *sqlx.Tx, ref models.BackgroundWorkObservationRef) error {

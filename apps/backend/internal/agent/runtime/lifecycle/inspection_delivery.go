@@ -68,6 +68,9 @@ func (sm *StreamManager) processInspectionDeliveryEvent(
 	admission := models.InspectionAdmission{
 		LiveNativeSessionID: execution.ACPSessionID,
 		StaleOwner:          prepared.staleOwnerOrApplied,
+		LiveAttach:          prepared.liveInspectionAttach && execution.ACPSessionID != "",
+		ProducerID:          prepared.inspectionPeerID,
+		InstanceID:          execution.ID,
 	}
 	pending, err := projectInspectionDeliveryEvent(ctx, delivery, prepared, admission)
 	if err != nil {
@@ -124,6 +127,43 @@ func (m *Manager) replayRecoveredDeliveryAtStartup(ctx context.Context, executio
 		return nil
 	}
 	return err
+}
+
+// legacyInspectionAuthorizer runs the inspection projector's admission rules
+// for an unsequenced observation.
+type legacyInspectionAuthorizer interface {
+	AuthorizeInspectionObservation(
+		ctx context.Context, sessionID string, obs streams.WorkloadRunObservation, admission models.InspectionAdmission,
+	) (bool, error)
+}
+
+// processLegacyInspectionEvent evaluates the inspection disposition at the
+// legacy callback, where no journal, effect, sweeper, or stream fence exists:
+// only an authorized observation reaches the callback, which applies it
+// directly. A refused or rejected observation is not recovered.
+func (sm *StreamManager) processLegacyInspectionEvent(
+	ctx context.Context, execution *AgentExecution, delivery AgentDeliveryRepository,
+	prepared preparedAgentEvent, startupGeneration uint64,
+) error {
+	authorizer, ok := delivery.(legacyInspectionAuthorizer)
+	if !ok || prepared.skipCallback {
+		return nil
+	}
+	obs := *prepared.event.BackgroundWork
+	authorized, err := authorizer.AuthorizeInspectionObservation(ctx, execution.SessionID, obs,
+		models.InspectionAdmission{LiveNativeSessionID: execution.ACPSessionID})
+	if err != nil {
+		sm.logger.Warn("legacy inspection observation dropped",
+			zap.String("execution_id", execution.ID), zap.Error(err))
+		return nil
+	}
+	if authorized {
+		// Legacy rows use ordinary process-end settlement.
+		obs.ProducerID = ""
+		prepared.event.BackgroundWork = &obs
+		sm.notifyAgentEvent(execution, prepared.event, startupGeneration)
+	}
+	return nil
 }
 
 func inspectionRetryDelay(attempt int32) time.Duration {

@@ -282,6 +282,9 @@ func (sm *StreamManager) processRecoveredDeliveryEvent(
 	if err != nil {
 		return fmt.Errorf("durable replay event ownership check: %w", err)
 	}
+	if descriptor := execution.DeliveryDescriptor; descriptor != nil {
+		prepared.inspectionPeerID = descriptor.ProcessManagerID
+	}
 	if suppressLifecycleCallbacks {
 		prepared.skipCallback = true
 		prepared.skipAcknowledgement = true

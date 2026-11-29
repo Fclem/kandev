@@ -2,14 +2,19 @@ package sqlite
 
 import (
 	"context"
+	"strings"
 
+	"github.com/jmoiron/sqlx"
+
+	"github.com/kandev/kandev/internal/agentctl/types/streams"
 	"github.com/kandev/kandev/internal/task/models"
 )
 
 // ListPendingBackgroundWorkObservations returns runnable observation effects
-// with their retained inbox payloads, in stream-sequence order.
+// after the given stream and sequence, with their retained inbox payloads,
+// in stream-sequence order, so a pass moves past effects it leaves pending.
 func (r *Repository) ListPendingBackgroundWorkObservations(
-	ctx context.Context, limit int,
+	ctx context.Context, after models.BackgroundWorkObservationRef, limit int,
 ) ([]models.PendingBackgroundWorkObservation, error) {
 	if limit <= 0 {
 		limit = 100
@@ -20,8 +25,9 @@ func (r *Repository) ListPendingBackgroundWorkObservations(
 		JOIN agent_delivery_inbox i ON i.stream_id = e.stream_id AND i.sequence = e.sequence
 		LEFT JOIN task_sessions ts ON ts.id = e.session_id
 		WHERE e.effect_type = 'background_work.observation' AND e.state = 'pending'
+		  AND (e.stream_id > ? OR (e.stream_id = ? AND e.sequence > ?))
 		ORDER BY e.stream_id, e.sequence
-		LIMIT ?`), limit)
+		LIMIT ?`), after.StreamID, after.StreamID, after.Sequence, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -35,6 +41,83 @@ func (r *Repository) ListPendingBackgroundWorkObservations(
 		pending = append(pending, item)
 	}
 	return pending, rows.Err()
+}
+
+// SettleBackgroundWorkProducerEffects commits one bounded page of a fenced
+// producer's pending effects under the same transaction as the row writes.
+func (r *Repository) SettleBackgroundWorkProducerEffects(
+	ctx context.Context, sessionID, producerID string, decide models.SettledInspectionReducer,
+) ([]*models.BackgroundWorkload, bool, error) {
+	tx, err := r.beginBackgroundWorkTx(ctx, sessionID)
+	if err != nil {
+		return nil, false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	producer, err := r.getBackgroundWorkProducerTx(ctx, tx, sessionID, producerID)
+	if err != nil || producer == nil || producer.SettledAt == nil {
+		return nil, false, err
+	}
+	pending, err := pendingProducerEffectsTx(ctx, tx, sessionID, producerID)
+	if err != nil {
+		return nil, false, err
+	}
+	var changed []*models.BackgroundWorkload
+	for _, item := range pending {
+		work, err := r.applySettledProducerEffectTx(ctx, tx, item, producerID, decide)
+		if err != nil {
+			return nil, false, err
+		}
+		if work != nil {
+			changed = append(changed, work)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, false, err
+	}
+	return changed, len(pending) == producerSettlementPageSize, nil
+}
+
+func pendingProducerEffectsTx(ctx context.Context, tx *sqlx.Tx, sessionID, producerID string) ([]models.PendingBackgroundWorkObservation, error) {
+	rows, err := tx.QueryxContext(ctx, tx.Rebind(`
+		SELECT e.stream_id, e.sequence, e.session_id, ts.task_id, i.payload
+		FROM agent_delivery_effects e
+		JOIN agent_delivery_inbox i ON i.stream_id = e.stream_id AND i.sequence = e.sequence
+		JOIN task_sessions ts ON ts.id = e.session_id
+		WHERE e.effect_type = 'background_work.observation' AND e.state = 'pending'
+		  AND e.session_id = ? AND e.producer_id = ? AND e.producer_id <> ''
+		ORDER BY e.stream_id, e.sequence LIMIT ?`), sessionID, producerID, producerSettlementPageSize)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var pending []models.PendingBackgroundWorkObservation
+	for rows.Next() {
+		var item models.PendingBackgroundWorkObservation
+		if err := rows.Scan(&item.Ref.StreamID, &item.Ref.Sequence, &item.SessionID, &item.TaskID, &item.Payload); err != nil {
+			return nil, err
+		}
+		pending = append(pending, item)
+	}
+	return pending, rows.Err()
+}
+
+func (r *Repository) applySettledProducerEffectTx(
+	ctx context.Context, tx *sqlx.Tx, item models.PendingBackgroundWorkObservation,
+	producerID string, decide models.SettledInspectionReducer,
+) (*models.BackgroundWorkload, error) {
+	obs := inspectionObservationPayload(&models.AgentDeliveryEvent{Payload: item.Payload, EventType: streams.EventTypeBackgroundWorkUpdated})
+	if obs == nil || obs.ProducerID != producerID {
+		return nil, completeObservationEffectTx(ctx, tx, item.Ref)
+	}
+	facts := models.InspectionWriteFacts{ProducerID: producerID, AttachEpoch: obs.AttachEpoch, Nonterminal: !obs.State.IsTerminal()}
+	work, changed, err := r.applyInspectionObservationTx(ctx, tx, item.SessionID, strings.TrimSpace(obs.WorkID), &item.Ref, facts,
+		func(existing *models.BackgroundWorkload, judgement models.InspectionWriteContext) (*models.BackgroundWorkload, *models.BackgroundRun, bool) {
+			return decide(existing, *obs, item.TaskID, item.SessionID, judgement)
+		})
+	if !changed {
+		return nil, err
+	}
+	return work, err
 }
 
 // CompleteBackgroundWorkObservation completes an observation effect that

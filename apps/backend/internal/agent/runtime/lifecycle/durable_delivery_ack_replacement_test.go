@@ -68,6 +68,9 @@ func TestDurableAckReplacementUsesCurrentConnectionWithoutNewOutput(t *testing.T
 	execution := &AgentExecution{ID: "execution", SessionID: "session", DeliveryMode: DurableDeliveryV1,
 		DeliveryStreamID: "stream", DeliveryIncarnationID: "owner", DeliveryHarnessGeneration: 1, agentctl: first}
 	sm := NewStreamManager(newTestLogger(), StreamCallbacks{}, nil, nil)
+	sm.setAgentDeliveryRepository(&recordingAgentDeliveryRepository{cursor: &models.AgentDeliveryCursor{
+		StreamID: "stream", ReceivedSequence: 2074, ProjectedSequence: 2074,
+	}})
 	defer sm.Wait()
 	sm.scheduleDurableDeliveryAck(execution, first, agentctl.AgentEvent{DeliveryStreamID: "stream", DeliverySequence: 2074})
 	select {
@@ -139,6 +142,9 @@ func TestDeliveryAckRejectsForeignOwner(t *testing.T) {
 			})
 			execution := &AgentExecution{SessionID: "session", DeliveryIncarnationID: "owner", DeliveryHarnessGeneration: 1, agentctl: client}
 			sm := NewStreamManager(newTestLogger(), StreamCallbacks{}, nil, nil)
+			sm.setAgentDeliveryRepository(&recordingAgentDeliveryRepository{cursor: &models.AgentDeliveryCursor{
+				StreamID: "stream", ReceivedSequence: 3, ProjectedSequence: 3,
+			}})
 			defer sm.Wait()
 			err := sm.deliveryAckSender(execution, "stream")(context.Background(), 3)
 			if foreign {

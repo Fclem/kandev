@@ -150,17 +150,18 @@ func testApplyObservationEffectOnce(t *testing.T, repo *Repository) {
 	event := observationDeliveryEvent(t, 1, runningObservation("native-1"))
 	projectObservation(t, repo, event, models.InspectionAdmission{LiveNativeSessionID: "native-1"})
 	ref := &models.BackgroundWorkObservationRef{StreamID: event.StreamID, Sequence: event.Sequence}
-	decide := func(existing *models.BackgroundWorkload) (*models.BackgroundWorkload, *models.BackgroundRun, bool) {
+	decide := func(*models.BackgroundWorkload, models.InspectionWriteContext) (*models.BackgroundWorkload, *models.BackgroundRun, bool) {
 		return &models.BackgroundWorkload{
 			ID: "omp:job", SessionID: observationSessionID, Kind: "shell", Title: "sleep 3", State: "running",
 			Revision: 1, AdapterRevision: 1, InspectionOnly: true,
 		}, nil, true
 	}
-	work, changed, err := repo.ApplyInspectionObservation(ctx, observationSessionID, "omp:job", ref, decide)
+	facts := models.InspectionWriteFacts{ProducerID: observationProducerID}
+	work, changed, err := repo.ApplyInspectionObservation(ctx, observationSessionID, "omp:job", ref, facts, decide)
 	if err != nil || work == nil || !changed {
 		t.Fatalf("first apply = %+v, %v, %v; want the row written", work, changed, err)
 	}
-	if work, _, err := repo.ApplyInspectionObservation(ctx, observationSessionID, "omp:job", ref, decide); err != nil || work != nil {
+	if work, _, err := repo.ApplyInspectionObservation(ctx, observationSessionID, "omp:job", ref, facts, decide); err != nil || work != nil {
 		t.Fatalf("second apply = %+v, %v; want a no-op on the completed effect", work, err)
 	}
 
@@ -168,14 +169,14 @@ func testApplyObservationEffectOnce(t *testing.T, repo *Repository) {
 	projectObservation(t, repo, reincarnated, models.InspectionAdmission{LiveNativeSessionID: "native-1"})
 	seedAgentDeliveryTestSession(t, repo, observationSessionID, "incarnation-b")
 	ref = &models.BackgroundWorkObservationRef{StreamID: reincarnated.StreamID, Sequence: reincarnated.Sequence}
-	if work, _, err := repo.ApplyInspectionObservation(ctx, observationSessionID, "omp:job", ref, decide); err != nil || work != nil {
+	if work, _, err := repo.ApplyInspectionObservation(ctx, observationSessionID, "omp:job", ref, facts, decide); err != nil || work != nil {
 		t.Fatalf("apply after reincarnation = %+v, %v; want a no-op", work, err)
 	}
 	effect, err := repo.GetAgentDeliveryEffect(ctx, models.BackgroundWorkObservationEffectKey(ref.StreamID, ref.Sequence))
 	if err != nil || effect.State != models.DeliveryEffectCompleted {
 		t.Fatalf("effect after reincarnation = %+v, %v; want completed as a no-op", effect, err)
 	}
-	if pending, err := repo.ListPendingBackgroundWorkObservations(ctx, 10); err != nil || len(pending) != 0 {
+	if pending, err := repo.ListPendingBackgroundWorkObservations(ctx, models.BackgroundWorkObservationRef{}, 10); err != nil || len(pending) != 0 {
 		t.Fatalf("pending = %+v, %v; want none", pending, err)
 	}
 }
@@ -189,8 +190,8 @@ func TestFillBackgroundWorkOriginsFromSettledSubmission(t *testing.T) {
 		ID: "omp:job", SessionID: observationSessionID, Kind: "shell", Title: "sleep 3", State: "running",
 		Revision: 3, AdapterRevision: 1, InspectionOnly: true, OriginSubmissionID: "submission-1",
 	}
-	if _, _, err := repo.ApplyInspectionObservation(ctx, observationSessionID, work.ID, nil,
-		func(*models.BackgroundWorkload) (*models.BackgroundWorkload, *models.BackgroundRun, bool) {
+	if _, _, err := repo.ApplyInspectionObservation(ctx, observationSessionID, work.ID, nil, models.InspectionWriteFacts{},
+		func(*models.BackgroundWorkload, models.InspectionWriteContext) (*models.BackgroundWorkload, *models.BackgroundRun, bool) {
 			return work, nil, true
 		},
 	); err != nil {
@@ -255,8 +256,8 @@ func TestRetentionRetiresCompletedObservationEffects(t *testing.T) {
 		t.Fatalf("retired sequence = %d with a pending observation effect, want 0", retired)
 	}
 	ref := &models.BackgroundWorkObservationRef{StreamID: observationStreamID, Sequence: 1}
-	if _, _, err := repo.ApplyInspectionObservation(ctx, observationSessionID, "omp:job", ref,
-		func(*models.BackgroundWorkload) (*models.BackgroundWorkload, *models.BackgroundRun, bool) {
+	if _, _, err := repo.ApplyInspectionObservation(ctx, observationSessionID, "omp:job", ref, models.InspectionWriteFacts{ProducerID: observationProducerID},
+		func(*models.BackgroundWorkload, models.InspectionWriteContext) (*models.BackgroundWorkload, *models.BackgroundRun, bool) {
 			return nil, nil, false
 		},
 	); err != nil {

@@ -56,8 +56,8 @@ func TestPostgresBackgroundWorkInspectionColumnsAndApply(t *testing.T) {
 		State: "running", Revision: 1, AdapterRevision: 1, InspectionOnly: true,
 		OwnerProducerID: "producer-a", OriginSubmissionID: "submission-1",
 	}
-	stored, changed, err := repo.ApplyInspectionObservation(ctx, sessionID, row.ID, nil,
-		func(existing *models.BackgroundWorkload) (*models.BackgroundWorkload, *models.BackgroundRun, bool) {
+	stored, changed, err := repo.ApplyInspectionObservation(ctx, sessionID, row.ID, nil, models.InspectionWriteFacts{},
+		func(existing *models.BackgroundWorkload, _ models.InspectionWriteContext) (*models.BackgroundWorkload, *models.BackgroundRun, bool) {
 			if existing != nil {
 				t.Fatalf("existing = %+v, want none", existing)
 			}

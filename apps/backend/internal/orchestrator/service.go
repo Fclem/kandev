@@ -858,6 +858,7 @@ type Service struct {
 	feederPulls                 FeederPullReconciler
 	backgroundWorkObserver      BackgroundWorkObserver
 	backgroundWorkSweeper       backgroundWorkSweeper
+	producerGates               producerGates
 	backgroundWorkSettleMu      sync.Mutex
 	backgroundWorkSettleCtx     context.Context
 	backgroundWorkSettleCancel  context.CancelFunc
@@ -3485,6 +3486,10 @@ func (s *Service) Start(ctx context.Context) (startErr error) {
 
 	s.logger.Info("starting orchestrator service")
 	if err := s.PrepareStartup(ctx); err != nil {
+		s.setNotRunning()
+		return err
+	}
+	if err := s.startBackgroundWorkProducerSettlement(recoveryLifecycleCtx); err != nil {
 		s.setNotRunning()
 		return err
 	}

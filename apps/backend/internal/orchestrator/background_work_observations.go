@@ -10,6 +10,7 @@ import (
 
 	"github.com/kandev/kandev/internal/agentctl/types/streams"
 	"github.com/kandev/kandev/internal/task/models"
+	taskservice "github.com/kandev/kandev/internal/task/service"
 )
 
 const (
@@ -26,7 +27,9 @@ type BackgroundWorkEffectApplier interface {
 		ctx context.Context, obs streams.WorkloadRunObservation, taskID, sessionID string,
 		ref models.BackgroundWorkObservationRef,
 	) (streams.WorkloadRunObservation, bool, error)
-	ListPendingBackgroundWorkObservations(ctx context.Context, limit int) ([]models.PendingBackgroundWorkObservation, error)
+	ListPendingBackgroundWorkObservations(
+		ctx context.Context, after models.BackgroundWorkObservationRef, limit int,
+	) ([]models.PendingBackgroundWorkObservation, error)
 	CompleteBackgroundWorkObservation(ctx context.Context, ref models.BackgroundWorkObservationRef) error
 	FillBackgroundWorkOrigins(ctx context.Context, sessionID string) ([]streams.WorkloadRunObservation, error)
 	ListSessionsWithUnresolvedBackgroundWorkOrigins(ctx context.Context, limit int) ([]string, error)
@@ -126,6 +129,15 @@ func (s *Service) armBackgroundWorkSweeper() {
 	s.backgroundWorkSweeper.trigger()
 }
 
+// PublishBackgroundWorkRows publishes rows a producer transition changed
+// outside any applicator. The store calls it after commit.
+func (s *Service) PublishBackgroundWorkRows(sessionID string, rows []*models.BackgroundWorkload) {
+	ctx := context.Background()
+	for _, committed := range taskservice.CommittedWorkloadObservations(rows) {
+		s.publishBackgroundWorkObservation(ctx, sessionID, withCommittedCapabilities(streams.WorkloadRunObservation{}, committed))
+	}
+}
+
 func (s *Service) failBackgroundWorkSweep() {
 	s.backgroundWorkSweeper.fail()
 }
@@ -143,7 +155,8 @@ func (s *Service) applyBackgroundWorkObservationEffect(
 	ref models.BackgroundWorkObservationRef,
 ) error {
 	applier, ok := s.backgroundWorkEffectApplier()
-	if !ok {
+	if !ok || s.producerGates.gated(sessionID, obs.ProducerID) {
+		// A gated producer's effect stays pending until its gate lifts.
 		return nil
 	}
 	committed, applied, err := applier.ApplyBackgroundWorkObservation(ctx, obs, taskID, sessionID, ref)
@@ -162,8 +175,9 @@ func (s *Service) sweepBackgroundWorkObservations(ctx context.Context) error {
 	if !ok {
 		return nil
 	}
+	var after models.BackgroundWorkObservationRef
 	for {
-		pending, err := applier.ListPendingBackgroundWorkObservations(ctx, backgroundWorkSweepPageSize)
+		pending, err := applier.ListPendingBackgroundWorkObservations(ctx, after, backgroundWorkSweepPageSize)
 		if err != nil {
 			return err
 		}
@@ -171,6 +185,7 @@ func (s *Service) sweepBackgroundWorkObservations(ctx context.Context) error {
 			if err := s.sweepBackgroundWorkObservation(ctx, applier, item); err != nil {
 				return err
 			}
+			after = item.Ref
 		}
 		if len(pending) < backgroundWorkSweepPageSize {
 			break

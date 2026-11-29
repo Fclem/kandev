@@ -81,6 +81,27 @@ func (c *recordingJournalReleaseClient) AcknowledgeDelivery(context.Context, str
 	return c.record("ack")
 }
 
+func TestJournalReleaseDoesNotAcknowledgeReceivedOnlyPrefix(t *testing.T) {
+	sm := NewStreamManager(newTestLogger(), StreamCallbacks{}, nil, nil)
+	sm.setAgentDeliveryRepository(&recordingAgentDeliveryRepository{cursor: &models.AgentDeliveryCursor{
+		StreamID: "stream-1", ReceivedSequence: 4, ProjectedSequence: 3,
+	}})
+	client := &recordingJournalReleaseClient{}
+	releaser := sm.deliveryJournalReleaser()
+	if err := releaser.acknowledge(t.Context(), client, "stream-1", 4); err == nil {
+		t.Fatal("acknowledgment accepted for received-only sequence")
+	}
+	if len(client.calls) != 0 {
+		t.Fatalf("journal released before projection: %v", client.calls)
+	}
+	if err := releaser.acknowledge(t.Context(), client, "stream-1", 3); err != nil {
+		t.Fatal(err)
+	}
+	if len(client.calls) != 1 {
+		t.Fatalf("projected prefix release calls = %v, want one", client.calls)
+	}
+}
+
 func (c *recordingJournalReleaseClient) RetireDeliverySubmission(context.Context, string) error {
 	return c.record("retire")
 }
@@ -205,6 +226,8 @@ func (r *combinedBatchRepository) ReceiveAndProjectCanonicalAgentDeliveryEvents(
 		return nil, r.combinedErr
 	}
 	r.projected = append(r.projected, events...)
+	last := events[len(events)-1]
+	r.cursor = &models.AgentDeliveryCursor{StreamID: last.StreamID, ReceivedSequence: last.Sequence, ProjectedSequence: last.Sequence}
 	results := make([]models.CanonicalAgentDeliveryProjectionResult, len(events))
 	for index := range events {
 		results[index] = models.CanonicalAgentDeliveryProjectionResult{
@@ -256,6 +279,7 @@ func (r *barrierRecordingDeliveryRepository) AwaitAgentDeliveryDurability(contex
 func TestDeliveryAckSenderAwaitsDurability(t *testing.T) {
 	order := make([]string, 0, 2)
 	repository := &barrierRecordingDeliveryRepository{order: &order}
+	repository.cursor = &models.AgentDeliveryCursor{StreamID: "stream-1", ReceivedSequence: 2, ProjectedSequence: 2}
 	ack := &recordingAgentDeliveryAcknowledger{onAcknowledge: func() {
 		order = append(order, "ack")
 	}}
@@ -297,6 +321,7 @@ func TestStreamProcessorBatchUsesOneWriterCommit(t *testing.T) {
 	execution, client, acked := deliveryProjectionFixture(t, events[1], ack)
 
 	sm := NewStreamManager(newTestLogger(), StreamCallbacks{}, nil, nil)
+	sm.setAgentDeliveryRepository(repository)
 	defer sm.Wait()
 	processor := newStreamEventProcessor(sm, context.Background(), execution, client, repository, 0, nil)
 	for _, event := range events {

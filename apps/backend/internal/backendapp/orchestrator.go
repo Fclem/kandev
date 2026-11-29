@@ -286,6 +286,7 @@ func provideOrchestrator(
 	// Every commit that leaves a pending observation effect arms the sweeper,
 	// whether or not a lifecycle callback follows.
 	taskRepo.SetBackgroundWorkObservationArm(orchestratorSvc.ArmBackgroundWorkObservations)
+	taskRepo.SetBackgroundWorkRowsChanged(orchestratorSvc.PublishBackgroundWorkRows)
 	taskSvc.SetBackgroundWorkActionDispatcher(lifecycleMgr)
 
 	// Let the task service read the orchestrator's task-level

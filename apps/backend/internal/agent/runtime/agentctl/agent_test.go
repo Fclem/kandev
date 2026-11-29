@@ -1575,7 +1575,7 @@ func TestStreamUpdatesFromWithOwnerReportsAcceptedConnectionBeforeEvents(t *test
 		}, nil, nil, 0, func(acceptedOwner uint64) {
 			ownerID = acceptedOwner
 			observedAtConnect.Store(eventsHandled.Load())
-		})
+		}, nil)
 		if err != nil {
 			t.Fatalf("StreamUpdatesFromWithOwner: %v", err)
 		}

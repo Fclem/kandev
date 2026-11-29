@@ -530,6 +530,7 @@ func (c *Client) completeUpdatesStreamDial(
 	attempt.conn = nil
 	attempt.retired = true
 	c.updatesDial = nil
+	previousConn := c.agentStreamConn
 	c.agentStreamConn = conn
 	attempt.ownerID = updateStreamStageOwnerSequence.Add(1)
 	streamCancel := attempt.streamCancel
@@ -547,6 +548,9 @@ func (c *Client) completeUpdatesStreamDial(
 		dialCancel()
 		streamCancel()
 		return nil, err
+	}
+	if previousConn != nil {
+		_ = previousConn.Close()
 	}
 	dialCancel()
 	return func() {

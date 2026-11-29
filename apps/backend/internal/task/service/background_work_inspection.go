@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"time"
 
 	"github.com/kandev/kandev/internal/agentctl/types/streams"
 	"github.com/kandev/kandev/internal/task/models"
@@ -49,13 +50,12 @@ func (s *Service) applyInspectionObservation(
 	ref *models.BackgroundWorkObservationRef,
 ) (streams.WorkloadRunObservation, bool, error) {
 	workID := strings.TrimSpace(obs.WorkID)
-	work, _, err := s.backgroundWork.ApplyInspectionObservation(ctx, sessionID, workID, ref,
-		func(existing *models.BackgroundWorkload) (*models.BackgroundWorkload, *models.BackgroundRun, bool) {
-			next, changed := reduceInspectionObservation(existing, obs, taskID, sessionID, workID)
-			if !changed {
-				return nil, nil, false
-			}
-			return next, inspectionRun(next, obs), true
+	facts := models.InspectionWriteFacts{
+		ProducerID: obs.ProducerID, AttachEpoch: obs.AttachEpoch, Nonterminal: !obs.State.IsTerminal(),
+	}
+	work, _, err := s.backgroundWork.ApplyInspectionObservation(ctx, sessionID, workID, ref, facts,
+		func(existing *models.BackgroundWorkload, writeCtx models.InspectionWriteContext) (*models.BackgroundWorkload, *models.BackgroundRun, bool) {
+			return reduceJudgedInspectionObservation(existing, obs, taskID, sessionID, writeCtx)
 		})
 	if err != nil || work == nil {
 		return streams.WorkloadRunObservation{}, false, err
@@ -63,9 +63,96 @@ func (s *Service) applyInspectionObservation(
 	return committedWorkloadObservation(work), true, nil
 }
 
+func reduceJudgedInspectionObservation(
+	existing *models.BackgroundWorkload, obs streams.WorkloadRunObservation, taskID, sessionID string, writeCtx models.InspectionWriteContext,
+) (*models.BackgroundWorkload, *models.BackgroundRun, bool) {
+	judged := judgeInspectionObservation(obs, writeCtx)
+	if existing != nil && writeCtx.Stale && !obs.State.IsTerminal() {
+		judged.Title = ""
+	}
+	next, changed := reduceInspectionObservation(existing, judged, taskID, sessionID, strings.TrimSpace(obs.WorkID))
+	if !changed {
+		return nil, nil, false
+	}
+	return next, inspectionRun(next, judged), true
+}
+
+// judgeInspectionObservation applies the producer's death fence and
+// freshness boundary to a nonterminal observation. A fenced producer's
+// nonterminal observation is stored as ended with an unknown outcome, as
+// settlement would store it; a stale one may only leave the row unknown. A
+// real outcome settles whatever its epoch.
+func judgeInspectionObservation(obs streams.WorkloadRunObservation, writeCtx models.InspectionWriteContext) streams.WorkloadRunObservation {
+	if obs.State.IsTerminal() {
+		return obs
+	}
+	switch {
+	case writeCtx.Fenced:
+		obs.State = streams.RunStateEnded
+		obs.ExitCode = nil
+		obs.Output, obs.OutputTruncated, obs.OutputOffset = "", false, 0
+		if obs.FinishedAt == nil {
+			obs.FinishedAt = new(time.Now().UTC())
+		}
+	case writeCtx.Stale:
+		obs.State = streams.RunStateUnknown
+	}
+	return obs
+}
+
+// MarkBackgroundWorkProducersPendingOnStartup makes every producer's
+// freshness boundary pending after a backend restart and returns the rows it
+// aged to unknown.
+func (s *Service) MarkBackgroundWorkProducersPendingOnStartup(ctx context.Context) ([]streams.WorkloadRunObservation, error) {
+	aged, err := s.backgroundWork.MarkBackgroundWorkProducersPendingOnStartup(ctx)
+	return CommittedWorkloadObservations(aged), err
+}
+
+// InstallBackgroundWorkOwnerFence writes a verified-dead producer's fence.
+func (s *Service) InstallBackgroundWorkOwnerFence(ctx context.Context, sessionID, producerID string) error {
+	return s.backgroundWork.InstallBackgroundWorkOwnerFence(ctx, sessionID, producerID)
+}
+
+// SettleBackgroundWorkProducerPage settles one page of a fenced producer's
+// open rows and returns the committed projections.
+func (s *Service) SettleBackgroundWorkProducerPage(
+	ctx context.Context, sessionID, producerID string,
+) ([]streams.WorkloadRunObservation, bool, error) {
+	settled, more, err := s.backgroundWork.SettleBackgroundWorkProducerPage(ctx, sessionID, producerID, time.Now().UTC())
+	return CommittedWorkloadObservations(settled), more, err
+}
+
+// SettleBackgroundWorkProducerEffects applies one page for a fenced producer.
+func (s *Service) SettleBackgroundWorkProducerEffects(ctx context.Context, sessionID, producerID string) ([]streams.WorkloadRunObservation, bool, error) {
+	settled, more, err := s.backgroundWork.SettleBackgroundWorkProducerEffects(ctx, sessionID, producerID, reduceJudgedInspectionObservation)
+	return CommittedWorkloadObservations(settled), more, err
+}
+
+// ListBackgroundWorkProducerCandidates lists producers to classify.
+func (s *Service) ListBackgroundWorkProducerCandidates(ctx context.Context) ([]models.BackgroundWorkProducerRef, error) {
+	return s.backgroundWork.ListBackgroundWorkProducerCandidates(ctx)
+}
+
+// GetBackgroundWorkProducer returns a producer's owner evidence, or nil.
+func (s *Service) GetBackgroundWorkProducer(ctx context.Context, sessionID, producerID string) (*models.BackgroundWorkProducer, error) {
+	return s.backgroundWork.GetBackgroundWorkProducer(ctx, sessionID, producerID)
+}
+
+// CommittedWorkloadObservations converts committed rows to the projections
+// the orchestrator publishes.
+func CommittedWorkloadObservations(works []*models.BackgroundWorkload) []streams.WorkloadRunObservation {
+	committed := make([]streams.WorkloadRunObservation, 0, len(works))
+	for _, work := range works {
+		committed = append(committed, committedWorkloadObservation(work))
+	}
+	return committed
+}
+
 // ListPendingBackgroundWorkObservations returns runnable observation effects.
-func (s *Service) ListPendingBackgroundWorkObservations(ctx context.Context, limit int) ([]models.PendingBackgroundWorkObservation, error) {
-	return s.backgroundWork.ListPendingBackgroundWorkObservations(ctx, limit)
+func (s *Service) ListPendingBackgroundWorkObservations(
+	ctx context.Context, after models.BackgroundWorkObservationRef, limit int,
+) ([]models.PendingBackgroundWorkObservation, error) {
+	return s.backgroundWork.ListPendingBackgroundWorkObservations(ctx, after, limit)
 }
 
 // CompleteBackgroundWorkObservation completes an effect that cannot apply.

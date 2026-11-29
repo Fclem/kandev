@@ -177,6 +177,7 @@ func TestDurableAgentEventAcknowledgesOnlyAfterInboxProjection(t *testing.T) {
 		onAcknowledge: func() { order = append(order, "ack") },
 	}
 	sm := NewStreamManager(newTestLogger(), StreamCallbacks{}, nil, nil)
+	sm.setAgentDeliveryRepository(repository)
 	event := agentctl.AgentEvent{Type: "complete", DeliveryStreamID: "stream-1", DeliverySequence: 3}
 
 	execution, client, acked := deliveryProjectionFixture(t, event, acknowledger)
@@ -522,6 +523,7 @@ func TestDurableAgentEventAdmissionProjectsOpaquePayload(t *testing.T) {
 func TestDurableAgentEventProjectionUsesAdmissionSnapshot(t *testing.T) {
 	repository := &immutableDeliveryRepository{}
 	sm := NewStreamManager(newTestLogger(), StreamCallbacks{}, nil, nil)
+	sm.setAgentDeliveryRepository(repository)
 	execution := &AgentExecution{SessionID: "session-1", promptTurnID: "turn-1"}
 	event := agentctl.AgentEvent{
 		Type:                 "error",

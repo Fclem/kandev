@@ -327,6 +327,19 @@ var _ interface {
 	RuntimeStorageObservation(string) (runtimeapi.RuntimeStorageObservation, bool)
 } = (*lifecycleAdapter)(nil)
 
+// The orchestrator's producer-qualified death decisions assert the agent
+// manager to this shape; pin it so drift is a build error.
+var _ interface {
+	ProbeBackgroundWorkProducer(ctx context.Context, instanceID, producerID string) (alive, dead bool, err error)
+} = (*lifecycleAdapter)(nil)
+
+// ProbeBackgroundWorkProducer probes one exact background-work producer.
+func (a *lifecycleAdapter) ProbeBackgroundWorkProducer(
+	ctx context.Context, instanceID, producerID string,
+) (alive, dead bool, err error) {
+	return a.mgr.ProbeBackgroundWorkProducer(ctx, instanceID, producerID)
+}
+
 // newLifecycleAdapter creates a new lifecycle adapter
 func newLifecycleAdapter(mgr *lifecycle.Manager, reg *registry.Registry, log *logger.Logger) *lifecycleAdapter {
 	return &lifecycleAdapter{

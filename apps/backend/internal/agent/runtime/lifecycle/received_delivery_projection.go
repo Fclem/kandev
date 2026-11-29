@@ -12,6 +12,12 @@ import (
 // Replay actual inbox payloads through canonical projection and idempotent
 // callbacks. An HTTP preflight cannot acknowledge or invent terminal callbacks.
 func (sm *StreamManager) projectReceivedDeliveryEvent(ctx context.Context, execution *AgentExecution, delivery AgentDeliveryRepository, retained *models.AgentDeliveryEvent) error {
+	return sm.projectHistoricalDeliveryEvent(ctx, execution, delivery, retained, "")
+}
+
+func (sm *StreamManager) projectHistoricalDeliveryEvent(
+	ctx context.Context, execution *AgentExecution, delivery AgentDeliveryRepository, retained *models.AgentDeliveryEvent, producerID string,
+) error {
 	var event agentctl.AgentEvent
 	if err := json.Unmarshal(retained.Payload, &event); err != nil {
 		return fmt.Errorf("decode received delivery event: %w", err)
@@ -40,5 +46,6 @@ func (sm *StreamManager) projectReceivedDeliveryEvent(ctx context.Context, execu
 	return sm.processPreparedAgentEvent(ctx, execution, nil, delivery, preparedAgentEvent{
 		event: event, durableEvent: retained, deliveryEffect: effect,
 		skipAcknowledgement: true, skipCallback: retained.Terminal || applied,
+		inspectionPeerID: producerID,
 	}, execution.startupAttemptSnapshot())
 }

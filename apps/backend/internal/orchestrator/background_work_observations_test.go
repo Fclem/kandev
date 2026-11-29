@@ -47,12 +47,16 @@ func (a *effectApplier) ApplyBackgroundWorkObservation(
 	return obs, true, nil
 }
 
-func (a *effectApplier) ListPendingBackgroundWorkObservations(context.Context, int) ([]models.PendingBackgroundWorkObservation, error) {
+func (a *effectApplier) ListPendingBackgroundWorkObservations(
+	_ context.Context, after models.BackgroundWorkObservationRef, _ int,
+) ([]models.PendingBackgroundWorkObservation, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	var pending []models.PendingBackgroundWorkObservation
 	for _, item := range a.pending {
-		if !a.completed[item.Ref] {
+		beyond := item.Ref.StreamID > after.StreamID ||
+			(item.Ref.StreamID == after.StreamID && item.Ref.Sequence > after.Sequence)
+		if beyond && !a.completed[item.Ref] {
 			pending = append(pending, item)
 		}
 	}

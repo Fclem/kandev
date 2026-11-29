@@ -145,12 +145,14 @@ func remoteRecoveryOwnerLockIDs(snapshot *RemoteRecoverySnapshot) models.RemoteR
 
 func (m *Manager) completeRemoteRecoveryAbsence(entry *remoteRecoveryRetry, ctx context.Context) {
 	m.remoteRecoveryMu.Lock()
-	defer m.remoteRecoveryMu.Unlock()
 	if !m.completeRemoteRecoveryDispositionLocked(entry, ctx) {
+		m.remoteRecoveryMu.Unlock()
 		return
 	}
 	delete(m.remoteRecoveryPending, entry.record.SessionID)
 	m.recoveryGuard.Release(entry.record.SessionID)
+	m.remoteRecoveryMu.Unlock()
+	m.notifyBackgroundWorkProducerInstanceResolved(entry.record.SessionID, entry.record.AgentExecutionID, true)
 }
 
 func (m *Manager) completeStoppedRemoteRecovery(entry *remoteRecoveryRetry, ctx context.Context) bool {

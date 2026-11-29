@@ -42,6 +42,20 @@ const (
 // TerminalRunStates lists every final RunState.
 var TerminalRunStates = []RunState{RunStateCompleted, RunStateFailed, RunStateInterrupted, RunStateEnded}
 
+// ScopeRetirementStateAllowed is the positive allowlist of states a
+// ScopeRetirement projection may carry: a retirement can only end a row.
+// Admission, legacy ingress, and both context-reset drains share it; every
+// other flagged state, including running, waiting, and an empty or
+// unrecognized value, is rejected.
+func ScopeRetirementStateAllowed(state RunState) bool {
+	switch state {
+	case RunStateUnknown, RunStateEnded, RunStateCompleted, RunStateFailed, RunStateInterrupted:
+		return true
+	default:
+		return false
+	}
+}
+
 // IsTerminal reports whether the RunState is final.
 func (s RunState) IsTerminal() bool {
 	for _, terminal := range TerminalRunStates {

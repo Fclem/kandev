@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"go.uber.org/zap"
@@ -66,6 +67,7 @@ type StreamManager struct {
 	deliverySubmissionSettler      func(context.Context, *AgentExecution, DeliveryReconciliationIdentity, *journal.Submission) (bool, error)
 	deliveryMu                     sync.RWMutex
 	delivery                       AgentDeliveryRepository
+	inspectionReconnectGeneration  atomic.Uint64
 	ackMu                          sync.Mutex
 	ackWorkers                     map[string]*durableDeliveryAckWorker
 	ackStopped                     bool
@@ -425,7 +427,11 @@ func (sm *StreamManager) connectUpdatesStream(execution *AgentExecution, ready c
 	if streamID == "" {
 		streamID = execution.SessionID
 	}
-	after, cursorErr := sm.initialDeliveryReplayCursor(ctx, execution, delivery, client, streamID)
+	inspectionGeneration, cursorErr := sm.beginInspectionReconnect(ctx, execution, delivery)
+	var after uint64
+	if cursorErr == nil {
+		after, cursorErr = sm.initialDeliveryReplayCursor(ctx, execution, delivery, client, streamID)
+	}
 	if errors.Is(cursorErr, ErrInspectionProjectionRetryable) {
 		// A refused inspection projection in the received prefix is retried
 		// by this owner; it is not a stream connection failure.
@@ -466,6 +472,9 @@ func (sm *StreamManager) connectUpdatesStream(execution *AgentExecution, ready c
 		attachment.close()
 		monitorCancel()
 		processErr := processor.close()
+		if producerID := processor.inspectionAttach.ProducerID; producerID != "" {
+			_ = sm.transitionInspectionTransportLoss(ctx, execution, delivery, producerID, inspectionGeneration)
+		}
 		if processErr != nil {
 			sm.logger.Error("durable agent event processing failed",
 				zap.String("instance_id", execution.ID), zap.Error(processErr))
@@ -474,6 +483,9 @@ func (sm *StreamManager) connectUpdatesStream(execution *AgentExecution, ready c
 			} else {
 				disconnectErr = errors.Join(disconnectErr, processErr)
 			}
+		}
+		if errors.Is(disconnectErr, errInspectionAttachSuperseded) {
+			return
 		}
 		if disconnectErr != nil {
 			if errors.Is(disconnectErr, ErrInspectionProjectionRetryable) {
@@ -512,6 +524,12 @@ func (sm *StreamManager) connectUpdatesStream(execution *AgentExecution, ready c
 		if ok && stage.OwnerID == ownerID {
 			execution.installStreamProgress(processor.progress)
 		}
+	}, func(attachCtx context.Context, stage agentctl.UpdateStreamStageSnapshot) error {
+		committed, err := sm.commitInspectionAttachBoundary(attachCtx, execution, delivery, stage, inspectionGeneration)
+		if committed {
+			processor.inspectionAttach = streams.InspectionAttach{Epoch: stage.AttachEpoch, ProducerID: stage.ProducerID}
+		}
+		return err
 	})
 	execution.recordDeliveryStreamFailure(startupGeneration, err)
 	if err != nil {

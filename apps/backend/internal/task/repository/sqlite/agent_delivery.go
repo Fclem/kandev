@@ -81,7 +81,8 @@ func (r *Repository) initAgentDeliverySchema() error {
 			harness_generation BIGINT NOT NULL DEFAULT 0,
 			submission_id TEXT NOT NULL DEFAULT '',
 			turn_id TEXT NOT NULL DEFAULT '',
-			outcome TEXT NOT NULL DEFAULT ''
+			outcome TEXT NOT NULL DEFAULT '',
+			producer_id TEXT NOT NULL DEFAULT ''
 		);
 	`, blob, blob))
 	if err != nil {
@@ -811,11 +812,11 @@ func (r *Repository) GetAgentDeliveryEffect(ctx context.Context, effectKey strin
 	var completedAt sql.NullTime
 	err := r.ro.QueryRowxContext(ctx, r.ro.Rebind(`
 		SELECT effect_key, stream_id, sequence, effect_type, state, created_at, completed_at,
-		       session_id, incarnation_id, harness_generation, submission_id, turn_id, outcome
+		       session_id, incarnation_id, harness_generation, submission_id, turn_id, outcome, producer_id
 		FROM agent_delivery_effects WHERE effect_key = ?`), effectKey).Scan(
 		&effect.EffectKey, &effect.StreamID, &effect.Sequence, &effect.EffectType,
 		&effect.State, &effect.CreatedAt, &completedAt, &effect.SessionID, &effect.IncarnationID,
-		&effect.HarnessGeneration, &effect.SubmissionID, &effect.TurnID, &effect.Outcome)
+		&effect.HarnessGeneration, &effect.SubmissionID, &effect.TurnID, &effect.Outcome, &effect.ProducerID)
 	if err == sql.ErrNoRows {
 		return nil, repoerrors.ErrAgentDeliveryEffectNotFound
 	}
@@ -887,12 +888,12 @@ func insertDeliveryEffectTx(ctx context.Context, tx deliveryEffectTx, rebind fun
 	result, err := tx.ExecContext(ctx, rebind(`
 		INSERT INTO agent_delivery_effects
 		(effect_key, stream_id, sequence, effect_type, state, created_at, completed_at,
-		 session_id, incarnation_id, harness_generation, submission_id, turn_id, outcome)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		 session_id, incarnation_id, harness_generation, submission_id, turn_id, outcome, producer_id)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT (effect_key) DO NOTHING`), effect.EffectKey, effect.StreamID,
 		effect.Sequence, effect.EffectType, effect.State, effect.CreatedAt, effect.CompletedAt,
 		effect.SessionID, effect.IncarnationID, effect.HarnessGeneration, effect.SubmissionID,
-		effect.TurnID, effect.Outcome)
+		effect.TurnID, effect.Outcome, effect.ProducerID)
 	if err != nil {
 		return false, err
 	}
@@ -910,11 +911,11 @@ func reconcileExistingDeliveryEffect(ctx context.Context, tx deliveryEffectTx, r
 	var existing models.AgentDeliveryEffect
 	if err := tx.QueryRowContext(ctx, rebind(`
 		SELECT stream_id, sequence, effect_type, state, session_id, incarnation_id,
-		       harness_generation, submission_id, turn_id, outcome
+		       harness_generation, submission_id, turn_id, outcome, producer_id
 		FROM agent_delivery_effects WHERE effect_key = ?`), effect.EffectKey).Scan(
 		&existing.StreamID, &existing.Sequence, &existing.EffectType, &existing.State,
 		&existing.SessionID, &existing.IncarnationID, &existing.HarnessGeneration,
-		&existing.SubmissionID, &existing.TurnID, &existing.Outcome); err != nil {
+		&existing.SubmissionID, &existing.TurnID, &existing.Outcome, &existing.ProducerID); err != nil {
 		return false, err
 	}
 	if existing.StreamID == "" && existing.Sequence == 0 && effect.StreamID != "" && effect.Sequence > 0 &&
@@ -939,7 +940,7 @@ func sameAgentDeliveryEffect(existing, incoming *models.AgentDeliveryEffect) boo
 		existing.EffectType == incoming.EffectType && existing.SessionID == incoming.SessionID &&
 		existing.IncarnationID == incoming.IncarnationID &&
 		existing.HarnessGeneration == incoming.HarnessGeneration && existing.SubmissionID == incoming.SubmissionID &&
-		existing.TurnID == incoming.TurnID && existing.Outcome == incoming.Outcome
+		existing.TurnID == incoming.TurnID && existing.Outcome == incoming.Outcome && existing.ProducerID == incoming.ProducerID
 }
 
 func sameAgentDeliveryEvent(stored, incoming *models.AgentDeliveryEvent) (bool, error) {

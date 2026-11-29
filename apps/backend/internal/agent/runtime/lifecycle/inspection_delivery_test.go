@@ -68,6 +68,11 @@ func TestInspectionDeliveryProjectsBeforeCallback(t *testing.T) {
 		t.Run(fmt.Sprint("pending=", pending), func(t *testing.T) {
 			order := &orderRecorder{}
 			repository := &inspectionDeliveryRepository{pending: pending, onProject: func() { order.add("project") }}
+			repository.cursor = &models.AgentDeliveryCursor{StreamID: "stream-1", ReceivedSequence: 3}
+			repository.onProject = func() {
+				order.add("project")
+				repository.cursor.ProjectedSequence = 3
+			}
 			var data *AgentStreamEventData
 			sm := NewStreamManager(newTestLogger(), StreamCallbacks{
 				OnAgentEvent: func(_ *AgentExecution, event agentctl.AgentEvent) {
@@ -75,6 +80,7 @@ func TestInspectionDeliveryProjectsBeforeCallback(t *testing.T) {
 					data = buildAgentStreamEventData(event)
 				},
 			}, nil, nil)
+			sm.setAgentDeliveryRepository(repository)
 			event := inspectionAgentEvent()
 			acknowledger := &recordingAgentDeliveryAcknowledger{onAcknowledge: func() { order.add("ack") }}
 			execution, client, acked := deliveryProjectionFixture(t, event, acknowledger)

@@ -20,6 +20,7 @@ var errDeliveryDurabilityBarrier = errors.New("delivery durability barrier faile
 // any other production file in this package.
 type deliveryJournalReleaser struct {
 	durability func(context.Context) error
+	projected  func(context.Context, string) (uint64, error)
 }
 
 type deliveryAcknowledgerClient interface {
@@ -42,7 +43,12 @@ func (sm *StreamManager) deliveryJournalReleaser() deliveryJournalReleaser {
 	if sm == nil {
 		return deliveryJournalReleaser{}
 	}
-	return deliveryJournalReleaser{durability: sm.awaitDeliveryDurability}
+	return deliveryJournalReleaser{
+		durability: sm.awaitDeliveryDurability,
+		projected: func(ctx context.Context, streamID string) (uint64, error) {
+			return sm.deliveryReplayCursor(ctx, sm.deliveryRepository(), streamID)
+		},
+	}
 }
 
 func (m *Manager) deliveryJournalReleaser() deliveryJournalReleaser {
@@ -98,6 +104,15 @@ func (r deliveryJournalReleaser) acknowledge(
 	}
 	if client == nil {
 		return errors.New("agent delivery acknowledger is unavailable")
+	}
+	if r.projected != nil {
+		cursor, err := r.projected(ctx, streamID)
+		if err != nil {
+			return err
+		}
+		if sequence > cursor {
+			return fmt.Errorf("delivery acknowledgment %d exceeds SQL projected cursor %d", sequence, cursor)
+		}
 	}
 	if err := r.await(ctx); err != nil {
 		return err

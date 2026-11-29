@@ -8,6 +8,7 @@ import (
 
 	agentctl "github.com/kandev/kandev/internal/agent/runtime/agentctl"
 	"github.com/kandev/kandev/internal/agentctl/journal"
+	"github.com/kandev/kandev/internal/agentctl/types/streams"
 	"github.com/kandev/kandev/internal/task/models"
 	tasksqlite "github.com/kandev/kandev/internal/task/repository/sqlite"
 	"github.com/stretchr/testify/require"
@@ -101,4 +102,50 @@ func TestDeliveryPreflightRelaunchKeepsDurableRefusals(t *testing.T) {
 		require.Error(t, err, "an existing SQL native generation cannot bypass a missing checkpoint (resumed=%v)", resumed)
 		f.requireNoCursor(t, "refused preflight must not create a SQL receipt")
 	}
+}
+
+func TestResumedBootstrapHTTPReceiptProjectsHistoricalObservation(t *testing.T) {
+	f := newBootstrapPreflightFixture(t)
+	ctx := t.Context()
+	f.execution.ID, f.execution.TaskID, f.execution.ACPSessionID = "exec", "task", "native-1"
+	producer := "producer-a"
+	f.descriptor.ProcessManagerID = producer
+	require.NoError(t, f.repo.CreateHarnessSessionGeneration(ctx, &models.HarnessSessionGeneration{
+		SessionID: f.execution.SessionID, IncarnationID: f.execution.DeliveryIncarnationID,
+		Generation: 1, NativeSessionID: f.execution.ACPSessionID, CreationReason: "native_started",
+	}))
+	require.NoError(t, f.repo.UpsertExecutorRunning(ctx, &models.ExecutorRunning{
+		SessionID: f.execution.SessionID, TaskID: f.execution.TaskID, AgentExecutionID: f.execution.ID,
+		ResumeToken: f.execution.ACPSessionID, Status: models.ExecutorRunningStatusRunning,
+	}))
+	event := inspectionAgentEvent()
+	event.BackgroundWork.ProducerID, event.BackgroundWork.AttachEpoch = producer, 9
+	payload, err := json.Marshal(event)
+	require.NoError(t, err)
+	first := journal.Event{
+		SessionID: f.execution.SessionID, IncarnationID: f.execution.DeliveryIncarnationID,
+		StreamID: f.execution.DeliveryStreamID, Sequence: 1, HarnessGeneration: 1,
+		Type: streams.EventTypeBackgroundWorkUpdated, Payload: payload,
+	}
+	client := ackTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v1/agent/delivery/stream" {
+			t.Errorf("unexpected request %s", r.URL.Path)
+			http.NotFound(w, r)
+			return
+		}
+		if err := json.NewEncoder(w).Encode(map[string]any{"events": []journal.Event{first}, "stream": f.descriptor.Stream}); err != nil {
+			t.Error(err)
+		}
+	})
+	require.NoError(t, f.sm.receiveResumedBootstrapCheckpoint(ctx, f.execution, f.repo, client, f.descriptor))
+	effect, err := f.repo.GetAgentDeliveryEffect(ctx, models.BackgroundWorkObservationEffectKey(first.StreamID, 1))
+	require.NoError(t, err)
+	require.Equal(t, models.BackgroundWorkObservationArrivalHistorical, effect.Outcome)
+	require.Equal(t, models.DeliveryEffectPending, effect.State)
+	require.Equal(t, producer, effect.ProducerID)
+	owner, err := f.repo.GetBackgroundWorkProducer(ctx, f.execution.SessionID, producer)
+	require.NoError(t, err)
+	require.NotNil(t, owner)
+	require.Equal(t, f.execution.ID, owner.InstanceID)
+	require.Zero(t, owner.LastEpoch, "HTTP receipt does not establish K")
 }

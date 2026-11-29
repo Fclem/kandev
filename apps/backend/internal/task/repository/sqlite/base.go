@@ -42,6 +42,9 @@ type Repository struct {
 	// backgroundWorkObservationArm runs after a commit that leaves a pending
 	// background-work observation effect.
 	backgroundWorkObservationArm atomic.Pointer[func()]
+	// backgroundWorkRowsChanged publishes rows a producer transition changed
+	// outside any applicator, after commit.
+	backgroundWorkRowsChanged atomic.Pointer[backgroundWorkRowsPublisher]
 	// clockNow is a test-only clock seam. Set it before any concurrent
 	// repository call; it carries no synchronization.
 	clockNow func() time.Time

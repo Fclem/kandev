@@ -18,12 +18,9 @@ func (r *Repository) beginBackgroundWorkTx(ctx context.Context, sessionID string
 	if err != nil {
 		return nil, err
 	}
-	if dialect.IsPostgres(r.db.DriverName()) {
-		_, err = tx.ExecContext(ctx, tx.Rebind(`SELECT pg_advisory_xact_lock(hashtextextended(?, 0))`), "background-work:"+sessionID)
-		if err != nil {
-			_ = tx.Rollback()
-			return nil, err
-		}
+	if err := r.lockBackgroundWorkOnTx(ctx, tx, sessionID); err != nil {
+		_ = tx.Rollback()
+		return nil, err
 	}
 	return tx, nil
 }
@@ -36,8 +33,9 @@ func (r *Repository) SettleBackgroundWorkloads(ctx context.Context, sessionID st
 		return nil, err
 	}
 	defer func() { _ = tx.Rollback() }()
+	// Rows with OMP provenance settle per producer, never session-wide.
 	query, args, err := sqlx.In(`SELECT w.* FROM task_session_background_work w
-  WHERE w.session_id = ? AND (w.state NOT IN (?) OR EXISTS (
+  WHERE w.session_id = ? AND w.owner_producer_id = '' AND (w.state NOT IN (?) OR EXISTS (
    SELECT 1 FROM task_session_background_runs r WHERE r.session_id=w.session_id
     AND r.workload_id=w.id AND r.state NOT IN (?))) ORDER BY w.id`,
 		sessionID, streams.TerminalRunStates, streams.TerminalRunStates)
@@ -66,7 +64,10 @@ func (r *Repository) SettleBackgroundWorkloads(ctx context.Context, sessionID st
 		}
 	}
 	query, args, err = sqlx.In(`UPDATE task_session_background_runs SET state=?, finished_at=?, updated_at=?
-  WHERE session_id=? AND state NOT IN (?)`, streams.RunStateEnded, finishedAt, finishedAt, sessionID, streams.TerminalRunStates)
+  WHERE session_id=? AND state NOT IN (?) AND NOT EXISTS (
+    SELECT 1 FROM task_session_background_work w WHERE w.session_id = task_session_background_runs.session_id
+      AND w.id = task_session_background_runs.workload_id AND w.owner_producer_id <> '')`,
+		streams.RunStateEnded, finishedAt, finishedAt, sessionID, streams.TerminalRunStates)
 	if err != nil {
 		return nil, err
 	}

@@ -143,6 +143,9 @@ type AgentExecution struct {
 	// inspectionRetries counts consecutive refused inspection projections
 	// for the same-owner retry backoff.
 	inspectionRetries atomic.Int32
+	// inspectionProducer is the producer the latest attach handshake
+	// reported, for the next reconnect's transport-loss transition.
+	inspectionProducer atomic.Pointer[inspectionAttachmentOwner]
 	// DeliveryMode records the recovery protocol selected for this execution.
 	// It is set before an adopted execution is published so admission and stream
 	// replay cannot observe an undiscovered peer as legacy.

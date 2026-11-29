@@ -729,11 +729,13 @@ func (c *Client) StreamUpdates(ctx context.Context, handler func(AgentEvent), mc
 // StreamUpdatesFrom opens the updates stream after a committed delivery
 // sequence. A zero cursor preserves the original first-connect behavior.
 func (c *Client) StreamUpdatesFrom(ctx context.Context, handler func(AgentEvent), mcpHandler MCPHandler, onDisconnect func(err error), after uint64) error {
-	return c.StreamUpdatesFromWithOwner(ctx, handler, mcpHandler, onDisconnect, after, nil)
+	return c.StreamUpdatesFromWithOwner(ctx, handler, mcpHandler, onDisconnect, after, nil, nil)
 }
 
 // StreamUpdatesFromWithOwner opens an update stream and reports its accepted
 // connection owner before the stream starts dispatching agent events.
+// beforeDispatch must succeed before buffered events reach the handler. Its
+// context ends with this attachment, including while it waits.
 func (c *Client) StreamUpdatesFromWithOwner(
 	ctx context.Context,
 	handler func(AgentEvent),
@@ -741,6 +743,7 @@ func (c *Client) StreamUpdatesFromWithOwner(
 	onDisconnect func(err error),
 	after uint64,
 	onConnected func(ownerID uint64),
+	beforeDispatch func(context.Context, UpdateStreamStageSnapshot) error,
 ) error {
 	attempt, streamCtx, err := c.beginUpdatesStreamDial(ctx)
 	if err != nil {
@@ -748,17 +751,22 @@ func (c *Client) StreamUpdatesFromWithOwner(
 	}
 	const wsRoute = "/api/v1/agent/stream"
 	// Retained sidecars may predate stage metadata; they ignore this query.
-	route := wsRoute + "?stage=1"
+	route := wsRoute + "?stage=1&inspection_attach=1"
 	if after > 0 {
 		route += "&after=" + strconv.FormatUint(after, 10)
 	}
 
-	conn, _, err := c.dialWebSocketWithConn(attempt.ctx, route, c.wsAuthHeaders(), func(conn net.Conn) error {
+	conn, resp, err := c.dialWebSocketWithConn(attempt.ctx, route, c.wsAuthHeaders(), func(conn net.Conn) error {
 		return c.registerUpdatesStreamDialConn(attempt, conn)
 	})
 	if err != nil {
 		c.retireUpdatesStreamDial(attempt)
 		return fmt.Errorf("failed to connect to updates stream: %w", err)
+	}
+	attach, err := readInspectionAttach(conn, resp)
+	if err != nil {
+		c.retireUpdatesStreamDial(attempt)
+		return fmt.Errorf("read inspection attach handshake: %w", err)
 	}
 
 	cancel, err := c.completeUpdatesStreamDial(attempt, conn)
@@ -768,6 +776,7 @@ func (c *Client) StreamUpdatesFromWithOwner(
 
 	c.logger.Info("connected to updates stream", zap.String("path", wsRoute))
 	stage := newUpdateStreamStage(attempt.ownerID)
+	stage.attachEpoch, stage.producerID = attach.Epoch, attach.ProducerID
 	stage.connected.Store(true)
 	c.mu.Lock()
 	if c.agentStreamConn == conn {
@@ -787,7 +796,7 @@ func (c *Client) StreamUpdatesFromWithOwner(
 
 	go func() {
 		defer cancel()
-		c.readUpdatesStream(streamCtx, conn, handler, mcpHandler, onDisconnect, writeMessage, stage)
+		c.readUpdatesStream(streamCtx, conn, handler, mcpHandler, onDisconnect, writeMessage, stage, beforeDispatch)
 	}()
 
 	return nil
@@ -832,12 +841,12 @@ func (c *Client) readUpdatesStream(
 	onDisconnect func(err error),
 	writeMessage func([]byte) error,
 	stage *updateStreamStage,
+	beforeDispatch func(context.Context, UpdateStreamStageSnapshot) error,
 ) {
 	// Ordered, single-worker dispatch preserves per-stream event ordering while
 	// decoupling handler execution from response-frame delivery.
 	events := newAgentEventQueue()
-	workerDone := make(chan struct{})
-	go c.dispatchAgentEvents(handler, events, workerDone, stage)
+	finishDispatch := c.startUpdateDispatch(ctx, conn, handler, stage, events, beforeDispatch)
 
 	var lastErr error
 	var nativeQuestions nativeQuestionDispatch
@@ -859,8 +868,9 @@ func (c *Client) readUpdatesStream(
 		// Stop the worker and wait for the in-flight handler to unwind before
 		// signaling disconnect, so the drain barrier semantics callers rely on
 		// (promptDoneCh signaling, status updates) still hold.
-		events.close()
-		<-workerDone
+		if err := finishDispatch(); err != nil && !errors.Is(err, context.Canceled) {
+			lastErr = err
+		}
 
 		c.mu.Lock()
 		// A startup retry can install a replacement connection before the
@@ -959,6 +969,33 @@ func (c *Client) readUpdatesStream(
 			lastErr = errAgentEventQueueFull
 			return
 		}
+	}
+}
+
+func (c *Client) startUpdateDispatch(
+	ctx context.Context, conn *websocket.Conn, handler func(AgentEvent),
+	stage *updateStreamStage, events *agentEventQueue,
+	beforeDispatch func(context.Context, UpdateStreamStageSnapshot) error,
+) func() error {
+	ctx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	var boundaryErr error
+	go func() {
+		if beforeDispatch != nil {
+			boundaryErr = beforeDispatch(ctx, stage.snapshot())
+			if boundaryErr != nil || ctx.Err() != nil {
+				_ = conn.Close()
+				close(done)
+				return
+			}
+		}
+		c.dispatchAgentEvents(handler, events, done, stage)
+	}()
+	return func() error {
+		cancel()
+		events.close()
+		<-done
+		return boundaryErr
 	}
 }
 

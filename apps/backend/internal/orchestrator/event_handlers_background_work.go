@@ -43,8 +43,9 @@ func (s *Service) handleBackgroundWorkUpdatedEvent(ctx context.Context, payload 
 		}
 		return
 	}
-	published := s.recordBackgroundWorkObservation(ctx, obs, payload.TaskID, sessionID)
-	s.publishBackgroundWorkObservation(ctx, sessionID, published)
+	if published := s.recordBackgroundWorkObservation(ctx, obs, payload.TaskID, sessionID); published.WorkID != "" {
+		s.publishBackgroundWorkObservation(ctx, sessionID, published)
+	}
 }
 
 func (s *Service) publishBackgroundWorkObservation(ctx context.Context, sessionID string, published streams.WorkloadRunObservation) {
@@ -73,6 +74,9 @@ func (s *Service) recordBackgroundWorkObservation(
 				zap.String("session_id", sessionID),
 				zap.String("work_id", obs.WorkID),
 				zap.Error(err))
+			if obs.InspectionOnly {
+				return streams.WorkloadRunObservation{}
+			}
 			return obs
 		}
 		return withCommittedCapabilities(obs, committed)
@@ -453,6 +457,14 @@ func (s *Service) settleBackgroundWorkWithoutWaiting(ctx context.Context, sessio
 }
 
 func (s *Service) startBackgroundWorkSettleWorker(sessionID, stoppedExecutionID string) {
+	s.launchBackgroundWorkSettleWorker(func(workerCtx context.Context) {
+		ctx, cancel := context.WithTimeout(workerCtx, sendNowClaimRecoveryTimeout)
+		defer cancel()
+		s.settleBackgroundWorkAfterTeardown(ctx, sessionID, stoppedExecutionID)
+	})
+}
+
+func (s *Service) launchBackgroundWorkSettleWorker(run func(context.Context)) {
 	s.backgroundWorkSettleMu.Lock()
 	if s.backgroundWorkSettleStopped {
 		s.backgroundWorkSettleMu.Unlock()
@@ -471,9 +483,7 @@ func (s *Service) startBackgroundWorkSettleWorker(sessionID, stoppedExecutionID 
 
 	go func() {
 		defer workers.Done()
-		ctx, cancel := context.WithTimeout(workerCtx, sendNowClaimRecoveryTimeout)
-		defer cancel()
-		s.settleBackgroundWorkAfterTeardown(ctx, sessionID, stoppedExecutionID)
+		run(workerCtx)
 	}()
 }
 
@@ -533,6 +543,9 @@ func (s *Service) settleBackgroundWorkLocked(ctx context.Context, sessionID stri
 	if settler == nil || sessionID == "" {
 		return
 	}
+	// Producer-qualified decisions never wait on this lock or on the
+	// session-level probe: each producer is probed on its own.
+	s.startBackgroundWorkProducerDecisions(sessionID)
 	if !s.backgroundWorkProcessGone(ctx, sessionID, stoppedExecutionID) {
 		return
 	}

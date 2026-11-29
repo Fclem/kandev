@@ -18,22 +18,6 @@ import (
 // built SELECT.
 const forShareClause = " FOR SHARE"
 
-// scopeRetirementStates is the positive allowlist of states a ScopeRetirement
-// projection may carry. Every other flagged state is rejected.
-var scopeRetirementStates = map[streams.RunState]bool{
-	streams.RunStateUnknown:     true,
-	streams.RunStateEnded:       true,
-	streams.RunStateCompleted:   true,
-	streams.RunStateFailed:      true,
-	streams.RunStateInterrupted: true,
-}
-
-// ScopeRetirementStateAllowed reports whether a ScopeRetirement projection
-// may carry state. Admission, legacy ingress, and the reset drains share it.
-func ScopeRetirementStateAllowed(state streams.RunState) bool {
-	return scopeRetirementStates[state]
-}
-
 // SetBackgroundWorkObservationArm installs the callback run after any commit
 // that leaves a pending observation effect, so the sweeper always has an
 // applicator whether or not a lifecycle callback follows.
@@ -86,6 +70,8 @@ func (r *Repository) inspectionObservationEffectTx(
 		SessionID:         stored.SessionID,
 		IncarnationID:     incarnation,
 		HarnessGeneration: stored.HarnessGeneration,
+		Outcome:           inspectionArrival(admission),
+		ProducerID:        obs.ProducerID,
 		CreatedAt:         now,
 		CompletedAt:       &now,
 	}
@@ -97,27 +83,31 @@ func (r *Repository) inspectionObservationEffectTx(
 		return nil, err
 	}
 	if authorized {
+		if err := r.recordInspectionProducerTx(ctx, tx, stored, obs.ProducerID, admission, now); err != nil {
+			return nil, err
+		}
 		effect.State = models.DeliveryEffectPending
 		effect.CompletedAt = nil
 	}
 	return effect, nil
 }
 
+// inspectionObservationAuthorizedTx decides admission. A death fence does not
+// reject: every applicator reads the fence in its own transaction and stores
+// a fenced producer's nonterminal observation as ended, keeping a real
+// outcome.
 func (r *Repository) inspectionObservationAuthorizedTx(
 	ctx context.Context, tx *sqlx.Tx, sessionID string, obs *streams.WorkloadRunObservation, admission models.InspectionAdmission,
 ) (bool, error) {
-	settled, err := r.inspectionOwnerSettledTx(ctx, tx, sessionID, obs.ProducerID)
-	if err != nil || settled {
-		return false, err
-	}
 	if obs.ScopeRetirement {
-		return ScopeRetirementStateAllowed(obs.State), nil
+		return streams.ScopeRetirementStateAllowed(obs.State), nil
 	}
 	if !obs.RequiresCurrentNativeSession {
 		return true, nil
 	}
 	current := admission.LiveNativeSessionID
 	if current == "" {
+		var err error
 		current, err = r.persistedNativeSessionTx(ctx, tx, sessionID)
 		if err != nil {
 			return false, err
@@ -126,12 +116,36 @@ func (r *Repository) inspectionObservationAuthorizedTx(
 	return current != "" && current == obs.NativeSessionID, nil
 }
 
-// inspectionOwnerSettledTx is the death-fence hook: it reports whether the
-// producer's ownership of the session has been settled, in which case its
-// observations no longer apply. Settlement records no fence yet, so no
-// producer is settled.
-func (r *Repository) inspectionOwnerSettledTx(_ context.Context, _ *sqlx.Tx, _, _ string) (bool, error) {
-	return false, nil
+// AuthorizeInspectionObservation runs the inspection projector's admission
+// rules for an unsequenced observation in legacy delivery, which has no
+// inbox event or effect. An authorized observation is then applied directly
+// through the conditional store write.
+func (r *Repository) AuthorizeInspectionObservation(
+	ctx context.Context, sessionID string, obs streams.WorkloadRunObservation, admission models.InspectionAdmission,
+) (bool, error) {
+	if admission.StaleOwner {
+		return false, nil
+	}
+	tx, err := r.db.BeginTxx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, found, err := r.sessionQueueIncarnationTx(ctx, tx, sessionID); err != nil || !found {
+		return false, err
+	}
+	authorized, err := r.inspectionObservationAuthorizedTx(ctx, tx, sessionID, &obs, admission)
+	if err != nil {
+		return false, err
+	}
+	return authorized, tx.Commit()
+}
+
+func inspectionArrival(admission models.InspectionAdmission) string {
+	if admission.LiveAttach {
+		return models.BackgroundWorkObservationArrivalLive
+	}
+	return models.BackgroundWorkObservationArrivalHistorical
 }
 
 // inspectionObservationPayload decodes an inspection-only background-work

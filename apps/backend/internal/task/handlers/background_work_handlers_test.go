@@ -268,10 +268,11 @@ func (r *bgWorkMockRepo) ApplyInspectionObservation(
 	ctx context.Context,
 	sessionID, workID string,
 	_ *models.BackgroundWorkObservationRef,
-	decide func(*models.BackgroundWorkload) (*models.BackgroundWorkload, *models.BackgroundRun, bool),
+	_ models.InspectionWriteFacts,
+	decide func(*models.BackgroundWorkload, models.InspectionWriteContext) (*models.BackgroundWorkload, *models.BackgroundRun, bool),
 ) (*models.BackgroundWorkload, bool, error) {
 	existing, _ := r.GetBackgroundWorkload(ctx, sessionID, workID)
-	work, _, changed := decide(existing)
+	work, _, changed := decide(existing, models.InspectionWriteContext{})
 	if !changed {
 		return existing, false, nil
 	}
@@ -279,7 +280,33 @@ func (r *bgWorkMockRepo) ApplyInspectionObservation(
 	return work, true, nil
 }
 
-func (r *bgWorkMockRepo) ListPendingBackgroundWorkObservations(context.Context, int) ([]models.PendingBackgroundWorkObservation, error) {
+func (r *bgWorkMockRepo) MarkBackgroundWorkProducersPendingOnStartup(context.Context) ([]*models.BackgroundWorkload, error) {
+	return nil, nil
+}
+
+func (r *bgWorkMockRepo) InstallBackgroundWorkOwnerFence(context.Context, string, string) error {
+	return nil
+}
+
+func (r *bgWorkMockRepo) SettleBackgroundWorkProducerPage(context.Context, string, string, time.Time) ([]*models.BackgroundWorkload, bool, error) {
+	return nil, false, nil
+}
+
+func (r *bgWorkMockRepo) SettleBackgroundWorkProducerEffects(context.Context, string, string, models.SettledInspectionReducer) ([]*models.BackgroundWorkload, bool, error) {
+	return nil, false, nil
+}
+
+func (r *bgWorkMockRepo) ListBackgroundWorkProducerCandidates(context.Context) ([]models.BackgroundWorkProducerRef, error) {
+	return nil, nil
+}
+
+func (r *bgWorkMockRepo) GetBackgroundWorkProducer(context.Context, string, string) (*models.BackgroundWorkProducer, error) {
+	return nil, nil
+}
+
+func (r *bgWorkMockRepo) ListPendingBackgroundWorkObservations(
+	context.Context, models.BackgroundWorkObservationRef, int,
+) ([]models.PendingBackgroundWorkObservation, error) {
 	return nil, nil
 }
 

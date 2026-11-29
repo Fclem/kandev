@@ -21,6 +21,9 @@ func (s *Service) PrepareStartup(ctx context.Context) error {
 	if s.startupPrepared {
 		return nil
 	}
+	if err := s.prepareBackgroundWorkProducerSettlement(ctx); err != nil {
+		return err
+	}
 	if err := s.reconcileStartupState(ctx); err != nil {
 		return err
 	}

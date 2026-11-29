@@ -1269,18 +1269,36 @@ type BackgroundWorkRepository interface {
 	RecordBackgroundActionReceipt(ctx context.Context, receipt *models.BackgroundActionReceipt) error
 	GetBackgroundActionReceipt(ctx context.Context, sessionID, operationID string) (*models.BackgroundActionReceipt, error)
 	// ApplyInspectionObservation decides and writes one inspection-only
-	// observation inside the session's background-work transaction. With a
-	// ref it applies and completes that observation effect, or completes it
-	// as a no-op and returns a nil workload.
+	// observation inside the session's background-work transaction, judged
+	// against its producer's freshness boundary and death fence. With a ref
+	// it applies and completes that observation effect, or completes it as a
+	// no-op and returns a nil workload.
 	ApplyInspectionObservation(
 		ctx context.Context,
 		sessionID, workID string,
 		ref *models.BackgroundWorkObservationRef,
-		decide func(existing *models.BackgroundWorkload) (*models.BackgroundWorkload, *models.BackgroundRun, bool),
+		facts models.InspectionWriteFacts,
+		decide func(*models.BackgroundWorkload, models.InspectionWriteContext) (*models.BackgroundWorkload, *models.BackgroundRun, bool),
 	) (*models.BackgroundWorkload, bool, error)
+	// MarkBackgroundWorkProducersPendingOnStartup sets every unfenced
+	// producer's freshness boundary pending and ages its running rows.
+	MarkBackgroundWorkProducersPendingOnStartup(ctx context.Context) ([]*models.BackgroundWorkload, error)
+	// InstallBackgroundWorkOwnerFence writes a verified-dead producer's
+	// irreversible death fence.
+	InstallBackgroundWorkOwnerFence(ctx context.Context, sessionID, producerID string) error
+	// SettleBackgroundWorkProducerPage settles one page of a fenced
+	// producer's open rows.
+	SettleBackgroundWorkProducerPage(ctx context.Context, sessionID, producerID string, finishedAt time.Time) ([]*models.BackgroundWorkload, bool, error)
+	SettleBackgroundWorkProducerEffects(ctx context.Context, sessionID, producerID string, decide models.SettledInspectionReducer) ([]*models.BackgroundWorkload, bool, error)
+	// ListBackgroundWorkProducerCandidates lists producers to classify.
+	ListBackgroundWorkProducerCandidates(ctx context.Context) ([]models.BackgroundWorkProducerRef, error)
+	// GetBackgroundWorkProducer returns a producer's owner evidence, or nil.
+	GetBackgroundWorkProducer(ctx context.Context, sessionID, producerID string) (*models.BackgroundWorkProducer, error)
 	// ListPendingBackgroundWorkObservations returns runnable observation
 	// effects with their retained payloads, in stream-sequence order.
-	ListPendingBackgroundWorkObservations(ctx context.Context, limit int) ([]models.PendingBackgroundWorkObservation, error)
+	ListPendingBackgroundWorkObservations(
+		ctx context.Context, after models.BackgroundWorkObservationRef, limit int,
+	) ([]models.PendingBackgroundWorkObservation, error)
 	// CompleteBackgroundWorkObservation completes an effect that cannot apply.
 	CompleteBackgroundWorkObservation(ctx context.Context, ref models.BackgroundWorkObservationRef) error
 	// FillBackgroundWorkOrigins fills settled origins on the session's rows.

@@ -93,6 +93,8 @@ type Manager struct {
 	historyManager *SessionHistoryManager // Stores session history for context injection (fork_session pattern)
 	runtimeOwner   *agentctl.RuntimeOwner // Owns the local standalone agentctl binding
 
+	backgroundWorkProducerInstanceResolved func(sessionID, instanceID string, absent bool)
+
 	runtimeAvailabilityMu           sync.Mutex
 	runtimeAvailabilitySubscription bus.Subscription
 

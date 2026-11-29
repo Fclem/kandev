@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"strings"
 	"sync"
 	"time"
@@ -208,7 +209,11 @@ type CancelResponse struct {
 // - agentctl -> backend: agent events, MCP requests
 // - backend -> agentctl: MCP responses, agent operation requests
 func (s *Server) handleAgentStreamWS(c *gin.Context) {
-	conn, err := s.upgrader.Upgrade(c.Writer, c.Request, nil)
+	var handshake http.Header
+	if s.procMgr != nil && s.cfg.DurableJournalPath != "" && c.Query("inspection_attach") == "1" {
+		handshake = http.Header{streams.InspectionAttachHeader: {"1"}}
+	}
+	conn, err := s.upgrader.Upgrade(c.Writer, c.Request, handshake)
 	if err != nil {
 		s.logger.Error("WebSocket upgrade failed", zap.Error(err))
 		return
@@ -238,7 +243,7 @@ func (s *Server) handleAgentStreamWS(c *gin.Context) {
 	// (AC-EXECUTORS-SURVIVAL-001.5/.6): the permission-request notification
 	// site reads it to decide whether to auto-cancel on a five-second
 	// timeout (attached) or park (detached) when its channel is full.
-	s.procMgr.AttachStream(streamID)
+	epoch := s.procMgr.AttachStream(streamID)
 	defer s.procMgr.DetachStream(streamID)
 
 	ctx, cancel := context.WithCancel(ownedCtx)
@@ -266,6 +271,12 @@ func (s *Server) handleAgentStreamWS(c *gin.Context) {
 			case <-ctx.Done():
 			}
 		}()
+	}
+	if handshake != nil {
+		if err := conn.WriteJSON(streams.InspectionAttach{Epoch: epoch, ProducerID: s.procMgr.ProcessManagerID()}); err != nil {
+			_ = conn.Close()
+			return
+		}
 	}
 
 	// Use a mutex for writing to the WebSocket

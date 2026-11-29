@@ -34,6 +34,7 @@ type streamEventProcessor struct {
 	startupGeneration uint64
 	attempt           *deliveryStartupAttempt
 	progress          *streamProjectionProgress
+	inspectionAttach  streams.InspectionAttach
 	events            chan streamEventAdmission
 	done              chan struct{}
 
@@ -156,11 +157,23 @@ func (p *streamEventProcessor) run() {
 }
 
 func (p *streamEventProcessor) handleEvent(batch *streamEventBatch, event agentctl.AgentEvent) error {
+	attach := p.inspectionAttach
+	obs := event.BackgroundWork
+	// An overlapping predecessor cannot project an observation stamped
+	// for its successor before that successor's boundary commits.
+	if attach.Epoch != 0 && obs != nil && obs.ProducerID == attach.ProducerID && obs.AttachEpoch > attach.Epoch {
+		return errInspectionAttachSuperseded
+	}
 	prepared, err := p.manager.prepareAgentEventWithReceipt(
 		p.ctx, p.execution, p.client, p.delivery, event, p.batchableEvent(event), p.attempt,
 	)
 	if err != nil {
 		return err
+	}
+	if obs != nil && !event.Recovered {
+		prepared.inspectionPeerID = attach.ProducerID
+		prepared.liveInspectionAttach = attach.Epoch != 0 && obs.AttachEpoch == attach.Epoch &&
+			obs.ProducerID == attach.ProducerID
 	}
 	if prepared.duplicate {
 		p.manager.scheduleDurableDeliveryAck(p.execution, p.client, prepared.event)
@@ -283,7 +296,10 @@ func (sm *StreamManager) processPreparedAgentEvent(
 		}
 		return nil
 	}
-	if prepared.durableEvent != nil && isInspectionDeliveryEvent(prepared.event) {
+	if isInspectionDeliveryEvent(prepared.event) {
+		if prepared.durableEvent == nil {
+			return sm.processLegacyInspectionEvent(ctx, execution, delivery, prepared, startupGeneration)
+		}
 		return sm.processInspectionDeliveryEvent(ctx, execution, client, delivery, prepared, startupGeneration)
 	}
 	if prepared.durableEvent != nil && prepared.durableEvent.Terminal {

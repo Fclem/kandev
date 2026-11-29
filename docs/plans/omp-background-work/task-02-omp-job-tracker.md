@@ -527,10 +527,12 @@ stamping, and any new card-mutation path.
      first row stays `running`, and a delayed predecessor observation changes
      nothing. With agentctl retained and the replacement failing before any
      new adapter writer opens, the final projections are still delivered.
-   - Ingress cutoff: the ACP worker is paused after a `completed` is
-     enqueued, then a connected Stop starts, and separately a verified child
-     reap. The enqueued terminal is drained into the tracker before the
-     freeze and stored with its real outcome, not `ended`.
+   - Ingress cutoff: with `updatesCh` full, a journal append blocked, and a
+     `completed` queued behind a text frame, a connected Stop starts, and
+     separately a spontaneous child reap. The queued terminal is reduced by
+     the teardown reducer, and the item blocked in `sendUpdate` was
+     reduced before its send. Both are stored with their real outcome, not
+     `ended`, within the teardown deadline.
    - Teardown drain with a held terminal retirement, the peer connected,
      and the stream writer paused between wake and replay: once through
      `StopAgentWithReason` on a real negotiated stream, and once through
@@ -559,14 +561,19 @@ stamping, and any new card-mutation path.
      reachable: the attempt becomes `retained` with `journal_io_stalled`,
      and `draining` clears. With a bbolt remap held, several real Resumes,
      through the requested-ID Docker path, the predecessor-candidate path,
-     and the broker path, each return typed retryable `retained storage
-     busy` at candidate selection, with no status or delivery probe, no
-     journal read on the server, no child start, and no disposal. The same
-     holds with a backend restart across the 60 s boundary, which keeps the
-     persisted deadline. Once the I/O returns, with no second Stop, on a
-     finite journal whose backlog needs an ACK before the next held slot
-     fits: Resume attaches with the slots parked, replay and its ACK free
-     space, and the held slots are appended and delivered.
+     the broker path, and autonomous Remote Docker recovery after a backend
+     restart with the retained attempt already resolved, each return typed
+     retryable `retained storage busy` at candidate selection, including on
+     a refreshed inventory entry. None makes a status or delivery probe,
+     reads the journal on the server, starts a child, or disposes of
+     anything, and recovery retries the same candidate. The same holds with
+     a backend restart across the 60 s boundary, which keeps the persisted
+     deadline. Once the I/O returns, with no second Stop, on a finite
+     journal whose backlog needs an ACK before the next held slot fits: a
+     same-producer Resume attaches with the slots parked, replay and its
+     ACK free space, and the held slots are appended and delivered. The
+     broker and predecessor paths instead replace the producer, and its
+     parked slots end under the replacement-deletion loss limit.
    - `DeleteSession` with a stalled append: deletion returns retryable
      incomplete and releases its token, the caller's request exits, the
      waiter finishes exact disposal, and a fresh deletion deletes with that
@@ -753,6 +760,10 @@ stamping, and any new card-mutation path.
      successor completion is already queued; the completion waits for at
      most that one append. With the disk sampler blocked and no inspection
      append in flight, a foreground append does not wait on the sampler.
+     Through the real durable cancel endpoint, with one inspection append
+     blocked and more inspection offers ready, the cancel's transition and
+     terminal commit as one foreground transaction after at most that one
+     append, ahead of the ready offers.
    - An empty finite journal and a record that fits the nominal half-limit
      but not the effective ceiling: it is trimmed to fit and delivered.
    - Inspection budget, once with the production journal configuration (no

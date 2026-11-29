@@ -98,14 +98,23 @@ tracker design).
     manager freezes the old tracker: it accepts no more frames and keeps its
     evidence, including observations still held in pending slots.
   - **Ingress cutoff:** ACP notifications are queued by
-    `enqueueACPUpdate`, and a separate worker reduces them through
-    `handleACPUpdate`. Today that worker can exit on lifetime cancellation
-    with an accepted prefix unprocessed (`adapter_updates.go`,
-    `adapter.go`). The cutoff is therefore at ingress: the adapter stops
-    accepting notifications, and the worker drains the accepted inspection
-    prefix into the tracker before the freeze, within the teardown
-    deadline. A `completed` that was already enqueued is not lost to a
-    reap that writes `ended`.
+    `enqueueACPUpdate`, and one FIFO worker handles them through
+    `handleACPUpdate`. That worker can block in `sendUpdate` behind a full
+    `updatesCh` and an uncancellable journal append, and it exits on
+    lifetime cancellation with an accepted prefix unprocessed
+    (`adapter_updates.go`, `adapter.go`, `process/manager.go`). So the
+    worker cannot be relied on to drain:
+    - For each item, the worker reduces inspection evidence into the
+      tracker before its foreground send, so an item blocked in
+      `sendUpdate` is already reduced.
+    - At teardown the adapter first closes intake. A teardown reducer then
+      takes the remaining accepted items from the queue under its lock, so
+      the worker finds it empty. It reduces only their inspection evidence
+      into the tracker, without any foreground send, before the freeze and
+      within the teardown deadline. Their foreground parts follow today's
+      teardown behavior.
+    - A `completed` that was already accepted is therefore not lost to a
+      reap that writes `ended`.
   - Only verified exit (reap) produces the final projections, before any
     replacement adapter starts. Reap ownership covers the whole process
     incarnation, not only its current scope: the tracker keeps the

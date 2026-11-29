@@ -57,10 +57,16 @@ additive `InspectionOnly` flag and never take part in foreground ownership.
   per binding, newest revision wins.
   - **One arbiter:** a single manager-lifetime append arbiter owns every
     journal append for the agentctl instance. That covers the
-    subprocess-scoped foreground writer and the manager-lifetime writer for
-    inspection and reap projections (`process/manager.go`). Both producers
-    submit to it, so the priority rule and the one-in-flight inspection
-    limit hold across them, including after a successor subprocess starts.
+    subprocess-scoped foreground writer, the manager-lifetime writer for
+    inspection and reap projections (`process/manager.go`), and the
+    durable cancel terminal. An explicit cancel
+    (`api/durable_delivery.go`, `Manager.CancelDeliverySubmission`)
+    commits the submission transition and appends its terminal in one
+    transaction through `appendEventTx` (`journal_cancel.go`). It enters
+    the arbiter as foreground work, including its pre-append reads, without
+    splitting that transaction. All producers submit to the arbiter, so
+    the priority rule and the one-in-flight inspection limit hold across
+    them, including after a successor subprocess starts.
   - The arbiter takes bounded, low-priority inspection offers from the
     slots only when no foreground append is waiting. An offer is a copy.
     The slot stays owned by the tracker, and is marked emitted only when

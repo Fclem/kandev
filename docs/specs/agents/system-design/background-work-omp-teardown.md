@@ -135,19 +135,29 @@ Requirements: [OMP background work](../requirements/omp-background-work.md).
         `journal/pressure.go`), and Resume's preflight calls
         `GetDeliveryStatus` (`delivery_stream_preflight.go`).
       - **Gate at selection:** so while `journal_io_stalled` is set,
-        lifecycle refuses a retained Resume as soon as it selects the
-        requested or predecessor candidate from authenticated inventory.
-        That is before any status probe, broker preflight, replacement,
-        launch registration, or child start (`executor_docker.go`,
-        `executor_docker_reconnect_owner.go`). Resume returns a typed
-        retryable `retained storage busy` outcome through the launch and
-        rollback path, with no bbolt read and no disposal.
+        lifecycle refuses a retained Resume or adoption as soon as it
+        selects a candidate from authenticated inventory. That covers the
+        requested-ID and predecessor paths (`executor_docker.go`,
+        `executor_docker_reconnect_owner.go`) and autonomous Remote Docker
+        recovery, whose `authenticateRemoteDockerInstance` calls
+        `GetStatus`, including after a credential refresh
+        (`executor_remote_docker_recovery.go`). The check runs on the
+        selected and on any refreshed inventory entry, before any status
+        probe, broker preflight, replacement, launch registration, or child
+        start. Resume returns a typed retryable `retained storage busy`
+        outcome through the launch and rollback path, with no bbolt read
+        and no disposal. Recovery keeps the exact candidate and retries it
+        later, rather than reporting it absent.
       - **Pending flush is not a gate:** agentctl clears
         `journal_io_stalled` when the I/O returns. Held slots may still be
         parked, because a finite journal can refuse them until an ACK
-        frees retained records (`journal/journal.go`). Resume then attaches
-        normally with the slots parked; replay and its ACKs advance the
-        capacity generation, and the arbiter appends the slots.
+        frees retained records (`journal/journal.go`). A Resume that
+        attaches the same producer does so normally with the slots parked;
+        replay and its ACKs advance the capacity generation, and the
+        arbiter appends the slots. A path that replaces the producer
+        instead, the broker branch or a stopped predecessor, deletes it with
+        `no-drain`, and its parked slots fall under the replacement-deletion
+        loss limit below.
       - The deadline is persisted as an absolute time with the attempt, so
         a waiter restarted after a backend restart keeps it.
     - A terminal disposal where the executor can dispose of the container:

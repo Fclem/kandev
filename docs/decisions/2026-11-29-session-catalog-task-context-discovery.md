@@ -2,7 +2,7 @@
 
 **Status:** accepted
 **Date:** 2026-11-29
-**Area:** backend
+**Area:** backend, protocol, frontend
 
 ## Context
 
@@ -68,8 +68,9 @@ cannot observe new configuration.
 - Initial positive coverage is limited to the exact native Codex versions in
   the capability table. Bumping the managed pin requires requalifying the new
   version with native evidence.
-- Most ACP providers and every remote executor show a notice that tells the
-  user to refresh the session, rather than candidate choices.
+- Every ACP provider, custom or wrapped runtime, and every remote executor shows
+  a notice that tells the user to refresh the session, rather than candidate
+  choices.
 - The agentctl discovery action must stay backend-only: authenticated control
   credentials, an exact `X-Instance-ID` and refusal in every browser proxy.
 - The sealed launch context is private agentctl memory. It never reaches the
@@ -114,7 +115,9 @@ cannot observe new configuration.
   utility moves credentials out of their trust boundary. Creating or loading a
   conversation to obtain a catalog changes session state.
 
-No requirement changes. The
+No requirement changes to the
+[session catalog refresh requirements](../specs/agents/requirements/session-catalog-refresh.md).
+The
 [session catalog refresh design](../specs/agents/system-design/session-catalog-refresh.md)
 and the
 [task-context discovery design](../specs/agents/system-design/session-catalog-task-discovery.md)

@@ -83,10 +83,10 @@ success. Do not queue probes after the request ends or add automatic retries.
 
 ## Internal API and ownership
 
-Add proposed backend-only HTTP action
-`POST /api/v1/agent/catalog-candidates/discover` on the authenticated agentctl
-instance server, with a typed native client method. This is distinct from the
-existing startup terminal-discovery getter; neither becomes the other.
+The backend-only HTTP action `POST /api/v1/agent/catalog-candidates/discover`
+runs on the authenticated agentctl instance server and has a typed native client
+method. It is distinct from the existing startup terminal-discovery getter;
+neither becomes the other.
 
 The backend derives the target from its authorized execution/runtime lease, never
 from caller-supplied task IDs or URLs. Require current instance control-credential
@@ -217,25 +217,9 @@ settles the replacement notice under the parent design.
   `probe`; failures use `task_discovery_unsupported` or `task_discovery_failed`.
   The browser schema demotes legacy candidates to notices when it reads them.
 
-## Verification and review gates
+## Verification
 
-Task 01 owns API/proxy authorization, epoch and sealed-context capture, fresh
-helper cleanup/pagination/capability, provenance cutover and backend publication.
-Task 02 owns legacy-candidate rejection, per-surface UI projection and real
-endpoint-to-native-helper browser proof.
-
-Required behavioral RED/GREEN includes same-native-ID replacement, same-process
-reload, zero/unknown generations, auth/header/proxy rejection, source/profile/
-secret/runtime races, cancellation with partial commits and helper termination,
-malformed/empty/mode-only/paginated results, two tasks with distinct configuration,
-and absence of conversation/configuration mutations. A positive production-native
-experiment must show old live catalog A, changed task catalog B, fresh helper B,
-unchanged live advertisement A, then consented normal resume observing B with
-original native conversation and draft retained. A retained-client model/list or
-mock-only test cannot substitute for that experiment. Inspect actual protocol
-frames to prove the helper never starts/resumes a thread or sends a prompt.
-
-Keep PostgreSQL/CAS/race, complete desktop/phone collections, actual Docker
-notice-only proof and the requested root format/typecheck/test/lint gates.
-Historical generic-candidate browser passes are not provenance qualification.
-Recorded evidence and any remaining external gate live in the work orders.
+Behavioral, native-experiment, browser and gate evidence, with any remaining
+external gate, lives in the
+[implementation plan](../../../plans/session-catalog-refresh/plan.md) and its
+work orders.

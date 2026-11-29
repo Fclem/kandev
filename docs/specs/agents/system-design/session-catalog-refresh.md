@@ -132,11 +132,17 @@ The bounded record contains:
   model/mode choices, excluding probe defaults, timestamps, and context secrets.
 - Execution/attempt/source identity captured at publication, for replacement
   settlement; use the existing settings identity conventions.
-- Disposition `host_candidates` or `rediscovery_required`.
+- Disposition `host_candidates`, `rediscovery_required`, or `cleared` (a
+  settled tombstone).
 - For compatible host sessions only: models/modes and bounded catalog data from
-  that target's fresh task probe, with versioned `task_probe_v1` provenance.
-- Notice reason `new_candidates`, `executor_scoped`, or `context_unverified`.
-  Remote records contain no host model names or choices.
+  that target's fresh task probe, with `source: task_probe_v1` provenance and a
+  per-surface `probe` support summary. Settled records instead carry the
+  provider's owner-correlated `result`.
+- Reason `new_candidates`, `executor_scoped`, `context_unverified`,
+  `task_discovery_unsupported`, `task_discovery_failed`, or, after settlement,
+  `discovery_complete`, `unsupported`, or `failed`. Remote records contain no
+  host model names or choices. See
+  [complete result and publication](session-catalog-task-discovery.md#complete-result-and-publication).
 
 Use a single metadata-key write and the existing per-session settings lock with
 expected-owner checks. If execution ownership can move outside that lock, add a
@@ -251,8 +257,8 @@ that arrived after that replacement began must not clear a newer notice. Capture
 replacement-start ordering at the existing launch/settings identity boundary;
 do not infer it from wall-clock timestamps or changed model names.
 
-Task 01 must add a typed, owner-correlated terminal discovery result through the
-agentctl session response/stream and lifecycle projection. Its outcomes are
+The agentctl session response/stream and the lifecycle projection carry a typed,
+owner-correlated terminal discovery result. Its outcomes are
 `complete`, `unsupported`, and `failed`; complete carries normalized model and mode
 surface observations, including explicitly empty supported surfaces. Preserve
 surface presence/support separately from list length. A mode-only response is
@@ -266,7 +272,6 @@ ACP LoadSession must report terminal empty/unsupported surfaces rather than
 depending on the provider-restored-only empty model event. Native supported
 transports must supply the same normalized outcome; unimplemented/legacy result
 producers use the bounded no-report outcome below, never inferred success.
-Task 01 owns these source, wire, runtime, and settlement changes and their tests.
 Reuse accepted source/attempt identity guards and exclude stale finalizers.
 
 For `complete`, replace stale candidate projection from that owner, clear the
@@ -294,8 +299,7 @@ At Resume acknowledgment, read the current revisioned result before starting
 checking: a result delivered before the ACK must not be overwritten by a new
 spinner/deadline. Carry the accepted launch owner in the existing launch response
 or its correlated session projection so the hook never guesses attempt identity
-from the currently selected session. Task 01 owns that additive owner contract;
-Task 02 tests result-before-ACK and ACK-before-result orderings.
+from the currently selected session.
 
 ## Desktop and phone composition
 

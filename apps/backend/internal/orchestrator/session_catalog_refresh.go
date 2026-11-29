@@ -14,6 +14,8 @@ import (
 	"github.com/kandev/kandev/internal/common/modelcatalog"
 	"github.com/kandev/kandev/internal/common/sessioncatalog"
 	"github.com/kandev/kandev/internal/task/models"
+	"github.com/kandev/kandev/internal/task/repository/repoerrors"
+	taskservice "github.com/kandev/kandev/internal/task/service"
 )
 
 const (
@@ -105,6 +107,9 @@ func (r *catalogRefresh) publishPage(ctx context.Context, sessions []*models.Tas
 			return
 		}
 		if err := r.service.authorizeTask(ctx, session.TaskID); err != nil {
+			if !catalogAccessDenied(err) && ctx.Err() == nil {
+				r.recordFailure(session, catalogPublishReasonAuthorization, err)
+			}
 			continue
 		}
 		select {
@@ -117,23 +122,38 @@ func (r *catalogRefresh) publishPage(ctx context.Context, sessions []*models.Tas
 			defer wg.Done()
 			defer func() { <-slots }()
 			if reason, err := r.publishSession(ctx, session); err != nil {
-				r.failed.Store(true)
-				r.service.logger.Warn("session catalog publication failed",
-					zap.String("profile_id", r.profileID), zap.String("task_id", session.TaskID),
-					zap.String("session_id", session.ID), zap.String("execution_id", session.AgentExecutionID),
-					zap.String("reason", reason), zap.String("cause", sessioncatalog.FailureCause(err)))
+				r.recordFailure(session, reason, err)
 			}
 		}(session)
 	}
 }
 
+// recordFailure leaves the publication incomplete and logs only a stable
+// category and a sanitized cause.
+func (r *catalogRefresh) recordFailure(session *models.TaskSession, reason string, err error) {
+	r.failed.Store(true)
+	r.service.logger.Warn("session catalog publication failed",
+		zap.String("profile_id", r.profileID), zap.String("task_id", session.TaskID),
+		zap.String("session_id", session.ID), zap.String("execution_id", session.AgentExecutionID),
+		zap.String("reason", reason), zap.String("cause", sessioncatalog.FailureCause(err)))
+}
+
+// catalogAccessDenied reports a task access denial: the caller cannot reach
+// the task or lacks the scope. Such sessions are filtered without disclosure.
+// Any other authorization error, such as a lookup failure, is not a denial and
+// leaves the publication incomplete.
+func catalogAccessDenied(err error) bool {
+	return errors.Is(err, repoerrors.ErrTaskNotFound) || taskservice.IsForbidden(err)
+}
+
 // Stable per-session publication failure categories. Logs record a category
 // and a sanitized cause, never error text, launch input or catalog content.
 const (
-	catalogPublishReasonEvidence = "execution_evidence_failed"
-	catalogPublishReasonBusy     = "helper_busy"
-	catalogPublishReasonDeadline = "fanout_deadline"
-	catalogPublishReasonCommit   = "commit_failed"
+	catalogPublishReasonAuthorization = "authorization_failed"
+	catalogPublishReasonEvidence      = "execution_evidence_failed"
+	catalogPublishReasonBusy          = "helper_busy"
+	catalogPublishReasonDeadline      = "fanout_deadline"
+	catalogPublishReasonCommit        = "commit_failed"
 )
 
 func (r *catalogRefresh) publishSession(ctx context.Context, observed *models.TaskSession) (string, error) {
@@ -199,7 +219,13 @@ func (r *catalogRefresh) commitSession(ctx context.Context, observed *models.Tas
 	if err != nil {
 		return err
 	}
-	if s.authorizeTask(ctx, session.TaskID) != nil || session.AgentExecutionID != evidence.Owner.ExecutionID {
+	if err := s.authorizeTask(ctx, session.TaskID); err != nil {
+		if catalogAccessDenied(err) || ctx.Err() != nil {
+			return nil
+		}
+		return err
+	}
+	if session.AgentExecutionID != evidence.Owner.ExecutionID {
 		return nil
 	}
 	prior := session.Metadata[sessioncatalog.MetadataKey]
@@ -209,6 +235,9 @@ func (r *catalogRefresh) commitSession(ctx context.Context, observed *models.Tas
 	var stored *sessioncatalog.Observation
 	err = r.commit(ctx, func() error {
 		if err := s.authorizeTask(ctx, session.TaskID); err != nil {
+			if catalogAccessDenied(err) {
+				return nil
+			}
 			return err
 		}
 		var writeErr error

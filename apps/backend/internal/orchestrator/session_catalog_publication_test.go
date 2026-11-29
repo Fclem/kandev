@@ -14,7 +14,9 @@ import (
 	"github.com/kandev/kandev/internal/events"
 	"github.com/kandev/kandev/internal/events/bus"
 	"github.com/kandev/kandev/internal/task/models"
+	"github.com/kandev/kandev/internal/task/repository/repoerrors"
 	sqliterepo "github.com/kandev/kandev/internal/task/repository/sqlite"
+	taskservice "github.com/kandev/kandev/internal/task/service"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
@@ -117,7 +119,7 @@ func catalogFanoutFixture(t *testing.T, count int) (*Service, *sqliterepo.Reposi
 			return err
 		}
 		if task.WorkspaceID != ctx.Value(catalogWorkspaceContextKey{}) {
-			return errors.New("forbidden")
+			return repoerrors.ErrTaskNotFound
 		}
 		return nil
 	}
@@ -233,25 +235,136 @@ func TestSessionCatalogRefreshBoundedAuthorizedPartialPublication(t *testing.T) 
 	}
 }
 
+// seedCatalogSiblingTask adds a second task in the caller's workspace with one
+// eligible session, so one target's outcome can be compared with another's.
+func seedCatalogSiblingTask(t *testing.T, repo *sqliterepo.Repository, manager *catalogFanoutManager) {
+	t.Helper()
+	seedTaskAndSessionInWorkspace(t, repo, "ws1", "wf1", "catalog-other-task", "other-000", "")
+	seedCatalogFanoutExecution(t, repo, manager, "other-000")
+}
+
+func requireCatalogRecord(t *testing.T, repo *sqliterepo.Repository, sessionID string, committed bool) {
+	t.Helper()
+	current, err := repo.GetTaskSession(context.Background(), sessionID)
+	require.NoError(t, err)
+	if !committed {
+		require.Nil(t, current.Metadata[sessioncatalog.MetadataKey], sessionID)
+		return
+	}
+	record, ok := loadCatalogObservation(current.Metadata[sessioncatalog.MetadataKey])
+	require.True(t, ok, sessionID)
+	require.Equal(t, []sessioncatalog.Choice{{ID: "model-of-" + sessionID, Name: "Model of " + sessionID}}, record.Models, sessionID)
+}
+
+func observeCatalogFailures(t *testing.T, service *Service) *observer.ObservedLogs {
+	t.Helper()
+	logCore, logs := observer.New(zap.WarnLevel)
+	var err error
+	service.logger, err = logger.NewFromZap(zap.New(logCore))
+	require.NoError(t, err)
+	return logs
+}
+
+func requireNoCatalogErrorText(t *testing.T, logs *observer.ObservedLogs, text string) {
+	t.Helper()
+	for _, entry := range logs.All() {
+		encoded, err := json.Marshal(entry.ContextMap())
+		require.NoError(t, err)
+		require.NotContains(t, entry.Message+string(encoded), text, "logs carry a stable reason and sanitized cause only")
+	}
+}
+
+// A storage failure while authorizing one accessible task is not a denial:
+// the other target still commits, but the publication is not reported
+// complete.
 // @covers AC-AGENTS-SESSION-CATALOG-001.4
-func TestSessionCatalogRefreshReauthorizesObservedTaskBeforeCommit(t *testing.T) {
+// @covers AC-AGENTS-SESSION-CATALOG-001.7
+func TestSessionCatalogRefreshAuthorizationLookupFailureFailsPublication(t *testing.T) {
 	service, repo, manager := catalogFanoutFixture(t, 1)
+	seedCatalogSiblingTask(t, repo, manager)
 	ctx := context.WithValue(context.Background(), catalogWorkspaceContextKey{}, "ws1")
-	authorized := true
-	service.taskAccessCheck = func(context.Context, string) error {
-		if !authorized {
-			return errors.New("permission revoked")
+	service.taskAccessCheck = func(_ context.Context, taskID string) error {
+		if taskID == "catalog-other-task" {
+			return errors.New("storage unavailable")
 		}
 		return nil
 	}
-	manager.probe = func(_ context.Context, sessionID string) (sessioncatalog.TaskProbeReply, error) {
-		authorized = false
-		return taskOwnedReply(sessionID), nil
+	logs := observeCatalogFailures(t, service)
+
+	err := service.PublishProfileCatalog(ctx, "catalog-profile", "codex-app-server", catalogFanoutGuard)
+
+	require.ErrorIs(t, err, errCatalogPublication)
+	require.NotContains(t, err.Error(), "storage unavailable")
+	requireCatalogRecord(t, repo, "own-000", true)
+	requireCatalogRecord(t, repo, "other-000", false)
+	require.Zero(t, manager.probeCount("other-000"), "an unauthorized task must not reach a task-side request")
+	failures := logs.FilterMessage("session catalog publication failed").All()
+	require.Len(t, failures, 1)
+	fields := failures[0].ContextMap()
+	require.Equal(t, "authorization_failed", fields["reason"])
+	require.Equal(t, sessioncatalog.FailureCauseError, fields["cause"])
+	require.Equal(t, "other-000", fields["session_id"])
+	requireNoCatalogErrorText(t, logs, "storage unavailable")
+}
+
+// Authorization observed before the task probe cannot authorize the later
+// write. Each recheck filters a denial silently, but a lookup failure leaves
+// the publication incomplete while the sibling task still commits.
+// @covers AC-AGENTS-SESSION-CATALOG-001.4
+// @covers AC-AGENTS-SESSION-CATALOG-001.7
+func TestSessionCatalogRefreshReauthorizesObservedTaskBeforeCommit(t *testing.T) {
+	storageErr := errors.New("storage unavailable")
+	for _, tc := range []struct {
+		name      string
+		failCall  int
+		accessErr error
+		failed    bool
+	}{
+		{name: "revoked read before commit", failCall: 2, accessErr: repoerrors.ErrTaskNotFound},
+		{name: "revoked scope inside commit fence", failCall: 3, accessErr: taskservice.ErrForbidden},
+		{name: "lookup failure before commit", failCall: 2, accessErr: storageErr, failed: true},
+		{name: "lookup failure inside commit fence", failCall: 3, accessErr: storageErr, failed: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			service, repo, manager := catalogFanoutFixture(t, 1)
+			seedCatalogSiblingTask(t, repo, manager)
+			ctx := context.WithValue(context.Background(), catalogWorkspaceContextKey{}, "ws1")
+			var callsMu sync.Mutex
+			calls := 0
+			service.taskAccessCheck = func(_ context.Context, taskID string) error {
+				if taskID != "catalog-other-task" {
+					return nil
+				}
+				callsMu.Lock()
+				defer callsMu.Unlock()
+				calls++
+				if calls >= tc.failCall {
+					return tc.accessErr
+				}
+				return nil
+			}
+			logs := observeCatalogFailures(t, service)
+
+			err := service.PublishProfileCatalog(ctx, "catalog-profile", "codex-app-server", catalogFanoutGuard)
+
+			requireCatalogRecord(t, repo, "own-000", true)
+			requireCatalogRecord(t, repo, "other-000", false)
+			require.Equal(t, 1, manager.probeCount("other-000"))
+			failures := logs.FilterMessage("session catalog publication failed").All()
+			if !tc.failed {
+				require.NoError(t, err)
+				require.Empty(t, failures, "a denied session is filtered without disclosure")
+				return
+			}
+			require.ErrorIs(t, err, errCatalogPublication)
+			require.Len(t, failures, 1)
+			fields := failures[0].ContextMap()
+			require.Equal(t, "commit_failed", fields["reason"])
+			require.Equal(t, sessioncatalog.FailureCauseError, fields["cause"])
+			require.Equal(t, "other-000", fields["session_id"])
+			requireNoCatalogErrorText(t, logs, "storage unavailable")
+		})
 	}
-	require.NoError(t, service.PublishProfileCatalog(ctx, "catalog-profile", "codex-app-server", catalogFanoutGuard))
-	current, err := repo.GetTaskSession(ctx, "own-000")
-	require.NoError(t, err)
-	require.Nil(t, current.Metadata[sessioncatalog.MetadataKey], "authorization observed before the task probe cannot authorize the later write")
 }
 
 // @covers AC-AGENTS-SESSION-CATALOG-001.6

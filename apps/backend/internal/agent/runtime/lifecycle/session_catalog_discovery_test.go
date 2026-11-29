@@ -94,7 +94,7 @@ func TestSessionCatalogDiscoveryResult(t *testing.T) {
 
 type replacedCatalogStartupStore struct{}
 
-func (*replacedCatalogStartupStore) SetSessionMetadataKey(context.Context, string, string, interface{}) error {
+func (*replacedCatalogStartupStore) SetSessionModelStateKeepingProviderCatalog(context.Context, string, any) error {
 	return nil
 }
 func (*replacedCatalogStartupStore) BeginSessionCatalogDiscovery(context.Context, string, string, sessioncatalog.Owner, string) (*sessioncatalog.Launch, error) {

@@ -1111,3 +1111,59 @@ Review round 30 raised one suggestion; it is fixed.
   no skips. The SQLite `Session|Catalog` repository tests passed, `Office` and
   `EnsureSessionForAgent` tests passed with `-race` in
   `./internal/orchestrator/executor`, and `sqlguard ./internal` was clean.
+
+### Review round 40 fixes (2026-11-29)
+
+- **Adoption by a new execution restarted the provider revision.** When
+  `restoreRecoveredSessionSettingsSource` adopted an execution whose ID differs
+  from the stored settings source, it reset the whole `SessionModelsSnapshot`
+  and wrote it with `SetSessionMetadataKey`, dropping `catalog_discovery`. The
+  next owner's `nextSessionProviderCatalog` then started again at revision 1,
+  which connected clients reject against their cached higher revision. The
+  reservation now writes through
+  `Repository.SetSessionModelStateKeepingProviderCatalog`, which locks the
+  session row, reads the stored provider record in the same transaction, and
+  keeps it with its old owner and profile provenance. A record carried by the
+  caller's state is ignored, so provider availability persistence stays the
+  record's only author. The other-execution reset still clears current
+  model/mode, lists, settled options, attempt and policy. Same-execution
+  recovery keeps its prior behavior; its record now also comes from the row
+  rather than the earlier read.
+- **Overlap evidence.** A provider revision write
+  (`PersistSessionCatalogAvailability`) requires both the `executors_running`
+  row and the stored settings source to name its owner. During local recovery
+  and during a pending remote attempt the session's recovery guard refuses new
+  launches, explicit Stop waits on an in-progress remote attempt, and the
+  recovered execution's stream connects only after its reservation. No
+  production interleaving was found that commits a provider revision between
+  the recovery read and write. The write is still made atomic in the
+  repository, the same boundary round 39 used for removal, so the invariant
+  does not depend on that cross-component sequencing.
+- **Other reset paths.** Orchestrator settings writes carry the previous
+  record on owner change under the per-session settings lock that provider
+  writes also take; `reserveCatalogSettingsSource` and the round 39 removal
+  keep the stored record in their transactions. Only the recovery reservation
+  dropped it.
+- **RED/GREEN.**
+  `TestManagerStartReplacesOldExecutionProjectionWithoutChangingSavedSettings`
+  seeds a provider record at revision 4 owned by the old execution and old
+  profile, plus stale models and settled options. RED: after adoption the
+  record was nil. GREEN: the record is unchanged, stale selectable state is
+  cleared, and after the new owner holds the executor row,
+  `PersistSessionCatalogAvailability` on the real SQLite repository publishes
+  revision 5 for the new execution and profile.
+  `exerciseSettingACPModelStateKeepsProviderCatalog` covers a stored record
+  over a carried copy, a stored record, no stored record with a carried copy,
+  absent state and a missing session on SQLite and PostgreSQL.
+  `TestSettingACPModelStateKeepsConcurrentProviderCatalogPostgres` holds an
+  uncommitted provider write at revision 8, waits on `pg_locks` until the
+  reset blocks on the session row, commits, and asserts revision 8 and the
+  unrelated key are kept.
+- **Checks.** Against the cache-backed disposable PostgreSQL 18.6 server,
+  `TestSettingACPModelState`, `TestRemovingACPModelState`,
+  `TestUpdateTaskSessionIfCurrentStateRemovingMetadataKeys` and
+  `TestSessionCatalog` passed in `./internal/task/repository/sqlite` with no
+  skips. Recovery, settings-source, remote and catalog tests passed with
+  `-race` in `./internal/agent/runtime/lifecycle`. `go build ./...`, `go vet`
+  of the lifecycle package, `sqlguard ./internal`, `golangci-lint` on both
+  packages from the resolved lint base, and the docs validators were clean.

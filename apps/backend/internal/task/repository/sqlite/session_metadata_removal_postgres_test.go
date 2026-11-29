@@ -64,3 +64,52 @@ func TestRemovingACPModelStateKeepsConcurrentProviderCatalogPostgres(t *testing.
 	require.Equal(t, map[string]any{sessioncatalog.ProviderMetadataField: map[string]any{"revision": float64(8), "profile_id": "old-profile"}},
 		stored.Metadata[models.SessionMetaKeyACPModelState])
 }
+
+// @covers AC-AGENTS-SESSION-CATALOG-001.6
+func TestSettingACPModelStateKeepsProviderCatalogPostgres(t *testing.T) {
+	database := testutil.OpenIsolatedPostgres(t, testutil.PostgresDSNFromEnv(t))
+	repo, err := NewWithDB(database, database, nil)
+	require.NoError(t, err)
+	exerciseSettingACPModelStateKeepsProviderCatalog(t, repo)
+}
+
+// A provider write committed while the reset waits on the session row is the
+// record the reset keeps, never the caller's earlier copy.
+// @covers AC-AGENTS-SESSION-CATALOG-001.6
+func TestSettingACPModelStateKeepsConcurrentProviderCatalogPostgres(t *testing.T) {
+	ctx := context.Background()
+	seeder, writer, holderDB := newTaskPostgresRepoPair(t)
+	require.NoError(t, seeder.CreateTask(ctx, &models.Task{ID: "reset-race-task", Title: "Reset race"}))
+	require.NoError(t, seeder.CreateTaskSession(ctx, &models.TaskSession{
+		ID: "reset-race-session", TaskID: "reset-race-task", State: models.TaskSessionStateIdle,
+		Metadata: map[string]any{models.SessionMetaKeyACPModelState: map[string]any{
+			"current_model_id": "old-model", sessioncatalog.ProviderMetadataField: map[string]any{"revision": 7, "profile_id": "old-profile"},
+		}},
+	}))
+	writerPID := pgBackendPID(t, writer.db)
+	holder, err := holderDB.BeginTxx(ctx, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = holder.Rollback() })
+	_, err = holder.ExecContext(ctx, `UPDATE task_sessions SET metadata = jsonb_set(jsonb_set(metadata::jsonb,
+		'{acp_model_state,catalog_discovery,revision}', '8'), '{concurrent}', '"kept"')::text WHERE id = $1`, "reset-race-session")
+	require.NoError(t, err)
+
+	done := make(chan error, 1)
+	go func() {
+		done <- writer.SetSessionModelStateKeepingProviderCatalog(ctx, "reset-race-session", map[string]any{
+			"settings_source_execution_id":       "new-execution",
+			sessioncatalog.ProviderMetadataField: map[string]any{"revision": 7, "profile_id": "old-profile"},
+		})
+	}()
+	waitForWaitingLocks(t, holder, writerPID, 1, "settings reset behind the provider write")
+	require.NoError(t, holder.Commit())
+
+	require.NoError(t, <-done)
+	stored, err := seeder.GetTaskSession(ctx, "reset-race-session")
+	require.NoError(t, err)
+	require.Equal(t, "kept", stored.Metadata["concurrent"])
+	require.Equal(t, map[string]any{
+		"settings_source_execution_id":       "new-execution",
+		sessioncatalog.ProviderMetadataField: map[string]any{"revision": float64(8), "profile_id": "old-profile"},
+	}, stored.Metadata[models.SessionMetaKeyACPModelState])
+}

@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math"
 	"slices"
 	"time"
@@ -125,6 +126,50 @@ func (r *Repository) removeSessionMetadataKeysKeepingProviderCatalog(ctx context
 	}
 	_, err = tx.ExecContext(ctx, r.db.Rebind(metadataKeyUpdateQuery("task_sessions", r.db.DriverName())), metadataKeyUpdateArgs(r.db.DriverName(), models.SessionMetaKeyACPModelState, string(payload), updatedAt, sessionID)...)
 	return err
+}
+
+// SetSessionModelStateKeepingProviderCatalog replaces acp_model_state with
+// state while keeping the stored provider catalog record, read under the
+// session row lock in the same transaction. Provider availability persistence
+// is the record's only author: a record carried by state is ignored, so a
+// concurrently committed revision is never replaced by an older copy.
+func (r *Repository) SetSessionModelStateKeepingProviderCatalog(ctx context.Context, sessionID string, state any) error {
+	encoded, err := json.Marshal(state)
+	if err != nil {
+		return fmt.Errorf("failed to serialize metadata value: %w", err)
+	}
+	var snapshot map[string]json.RawMessage
+	if err := json.Unmarshal(encoded, &snapshot); err != nil || snapshot == nil {
+		return errors.New("acp model state must be a JSON object")
+	}
+	tx, err := r.db.BeginTxx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	found, err := lockTaskSessionRow(ctx, tx, sessionID)
+	if err != nil {
+		return err
+	}
+	if !found {
+		return fmt.Errorf("agent session not found: %s", sessionID)
+	}
+	record, err := r.storedSessionProviderCatalog(ctx, tx, sessionID)
+	if err != nil {
+		return err
+	}
+	delete(snapshot, sessioncatalog.ProviderMetadataField)
+	if record != nil {
+		snapshot[sessioncatalog.ProviderMetadataField] = record
+	}
+	payload, err := json.Marshal(snapshot)
+	if err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, r.db.Rebind(metadataKeyUpdateQuery("task_sessions", r.db.DriverName())), metadataKeyUpdateArgs(r.db.DriverName(), models.SessionMetaKeyACPModelState, string(payload), r.nowUTC(), sessionID)...); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // storedSessionProviderCatalog returns the stored provider record, or nil when

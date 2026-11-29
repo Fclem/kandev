@@ -110,6 +110,9 @@ func (s *Service) withWorkflowAutoStartInputAdmission(
 
 // validateWorkflowAutoStartResumeAdmission runs under the resume-registration guard.
 func (s *Service) validateWorkflowAutoStartResumeAdmission(ctx context.Context, taskID, sessionID string) error {
+	if s.isSessionDeletionInProgress(sessionID) {
+		return ErrSessionDeletionInProgress
+	}
 	admission, _ := ctx.Value(workflowAutoStartAdmissionKey{}).(*workflowAutoStartAdmission)
 	if admission == nil {
 		return nil

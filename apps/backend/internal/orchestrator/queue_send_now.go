@@ -361,6 +361,9 @@ func selectSendNowEntries(status *messagequeue.QueueStatus, scope, entryID strin
 }
 
 func (s *Service) claimAndDispatchSendNow(ctx context.Context, identity *messagequeue.QueueSessionIdentity, sessionID, scope string, entries []messagequeue.QueuedMessage) (bool, error) {
+	if s.isSessionDeletionInProgress(sessionID) {
+		return false, ErrSessionDeletionInProgress
+	}
 	var claim *messagequeue.SendNowClaim
 	var err error
 	if identity != nil {
@@ -531,7 +534,7 @@ func (s *Service) executeSendNowClaimWithContext(
 		}
 		s.publishQueueStatusEventForIdentity(ctx, claim.Identity)
 	}
-	if s.isSessionResetInProgress(sessionID) {
+	if s.isSessionResetInProgress(sessionID) || s.isSessionDeletionInProgress(sessionID) {
 		restore()
 		return
 	}

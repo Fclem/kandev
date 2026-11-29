@@ -7389,6 +7389,10 @@ func (s *Service) resetAgentContextWithError(
 	releaseLifecycleLock := s.acquireSessionLifecycleLock(sessionID)
 	defer releaseLifecycleLock()
 	resetGuard := s.lockCancelInFlightGuard(sessionID)
+	if s.isSessionDeletionInProgress(sessionID) {
+		resetGuard.release()
+		return "", ErrSessionDeletionInProgress
+	}
 	keepResetBlocked := s.isSessionResetInProgress(sessionID)
 	s.setSessionResetInProgress(sessionID, true)
 	defer func() {

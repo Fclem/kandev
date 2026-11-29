@@ -1942,6 +1942,11 @@ func (s *Service) executeQueuedMessageWithReservation(
 		return
 	}
 
+	if s.isSessionDeletionInProgress(queuedMsg.SessionID) {
+		allowFollowupDrain = false
+		s.requeueMessageForReservation(promptCtx, reservation, queuedMsg, "session-deletion")
+		return
+	}
 	if s.isSessionResetInProgress(queuedMsg.SessionID) {
 		s.logger.Warn("queued message execution deferred due to context reset in progress",
 			zap.String("session_id", callerSessionID),
@@ -3330,7 +3335,7 @@ func (s *Service) claimExecutionTeardownWithTokenAndTurnPolicy(
 	intent executionTeardownIntent,
 	preserveActiveTurn bool,
 ) (executionTeardownClaim, bool) {
-	if sessionID == "" || executionID == "" {
+	if sessionID == "" || executionID == "" || s.isSessionDeletionInProgress(sessionID) {
 		return executionTeardownClaim{}, false
 	}
 	key := terminalExecutionKey(sessionID, executionID)

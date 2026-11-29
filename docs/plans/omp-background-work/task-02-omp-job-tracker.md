@@ -1283,13 +1283,18 @@ Done:
     it, and passes the captured row to the transactional delete. It no
     longer looks up whichever session happens to own the textual ID at
     deletion time.
+  - The orchestrator reserves the session and captured execution during
+    deletion and releases the cancel-in-flight mutex while stop drains
+    delivery. It reacquires the mutex before applying terminal state or
+    deleting the row. A bare runtime `NotFound` leaves the session and
+    its activity intact; a failed stop releases the reservation for retry.
 
 Not done:
 
-- Teardown: the incarnation-qualified `DeleteSession` token and lock
-  split; reload and resolution of unresolved attempts before backend
-  startup adoption and Resume; the sealed terminal and exact hard-limit
-  fallback matrix; and restart settlement of persisted idle suspension.
+- Teardown: binding deletion reservations and receipts to the exact
+  lifecycle/retained-helper owner, including direct runtime admission;
+  resolving unresolved attempts before startup adoption and Resume;
+  sealed terminal and hard-limit fallback; and persisted idle restart.
 - Teardown validation: deterministic blocked-bbolt hard-limit and
   forced-retry cases, token-bound retained-owner deletion, and the real
   transport acceptance matrix. Focused checks below cover only the
@@ -1513,3 +1518,17 @@ Sixth session (deletion identity and retained storage):
   journal. Completing the append clears the storage gate. This test is
   not a bbolt remap or end-to-end forced-deletion test.
 - Changed-package lint for orchestrator and agentctl process: 0 issues.
+
+Seventh session (orchestrator deletion reservation):
+
+- `TestDeleteSessionLetsStreamFinishWhileStopOwnsDeletion` failed on the
+  prior code because the stream callback could not acquire the
+  cancel-in-flight mutex while the stop waited. The focused orchestrator
+  tests now pass: the callback returns before stop completes, the row
+  remains visible until drain completion, and competing orchestrator
+  deletion, execution stop, session stop, and task stop are refused.
+- A bare runtime `NotFound` is no longer success for a captured execution.
+  The focused tests verify that the row and activity survive refusal and
+  that retry after a failed stop can complete deletion.
+- Changed-package orchestrator lint reported 0 issues. The race build hit
+  its outer command deadline without producing a test verdict.

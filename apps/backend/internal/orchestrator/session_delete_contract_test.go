@@ -7,6 +7,8 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/kandev/kandev/internal/agent/runtime/lifecycle"
+	"github.com/kandev/kandev/internal/agentctl/types/streams"
 	"github.com/kandev/kandev/internal/events"
 	"github.com/kandev/kandev/internal/events/bus"
 	"github.com/kandev/kandev/internal/orchestrator/executor"
@@ -157,5 +159,69 @@ func TestDeleteSessionPreservesReplacementOfAuthorizedIncarnation(t *testing.T) 
 				require.Empty(t, manager.stopAgentWithReasonArgs)
 			}
 		})
+	}
+}
+
+func TestDeleteSessionLetsStreamFinishWhileStopOwnsDeletion(t *testing.T) {
+	const taskID, sessionID, executionID = "task-drain-delete", "session-drain-delete", "execution-drain-delete"
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	repo := setupTestRepo(t)
+	seedTaskAndSession(t, repo, taskID, sessionID, models.TaskSessionStateWaitingForInput)
+	stopEntered, streamFinished, acknowledge := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	manager := &mockAgentManager{
+		getExecutionIDForSessionFunc: func(context.Context, string) (string, error) { return executionID, nil },
+		stopAgentWithReasonFunc: func(ctx context.Context, _ string, _ string, _ bool) error {
+			select {
+			case <-stopEntered:
+				return context.Canceled
+			default:
+				close(stopEntered)
+			}
+			select {
+			case <-acknowledge:
+				return nil
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		},
+	}
+	svc := createTestServiceWithAgent(repo, newMockStepGetter(), newMockTaskRepo(), manager)
+	svc.executor = withTestCapabilities(executor.NewExecutor(manager, repo, testLogger(), executor.ExecutorConfig{}))
+
+	deleted := make(chan error, 1)
+	go func() { deleted <- svc.DeleteSession(ctx, sessionID) }()
+	waitForDeletionStep(t, ctx, stopEntered, "runtime stop")
+	go func() {
+		svc.handleAgentStreamEvent(ctx, &lifecycle.AgentStreamEventPayload{
+			TaskID: taskID, SessionID: sessionID, ExecutionID: executionID,
+			Data: &lifecycle.AgentStreamEventData{Type: streams.EventTypeBackgroundWorkUpdated},
+		})
+		close(streamFinished)
+	}()
+	waitForDeletionStep(t, ctx, streamFinished, "stream drain while runtime stop is pending")
+	_, err := repo.GetTaskSession(ctx, sessionID)
+	require.NoError(t, err, "session must still exist before the drain ACK")
+	require.ErrorIs(t, svc.DeleteSession(ctx, sessionID), ErrSessionDeletionInProgress)
+	require.ErrorIs(t, svc.StopExecution(ctx, executionID, "competing stop", true), ErrSessionDeletionInProgress)
+	require.ErrorIs(t, svc.StopSessionSynchronously(ctx, sessionID, "competing stop", true), ErrSessionDeletionInProgress)
+	require.ErrorIs(t, svc.CancelTaskExecution(ctx, taskID, "competing task stop", true), ErrSessionDeletionInProgress)
+	close(acknowledge)
+	select {
+	case err := <-deleted:
+		require.NoError(t, err)
+	case <-ctx.Done():
+		t.Fatal("deletion did not finish after the stream drained")
+	}
+	_, err = repo.GetTaskSession(ctx, sessionID)
+	require.ErrorIs(t, err, models.ErrTaskSessionNotFound)
+}
+
+func waitForDeletionStep(t *testing.T, ctx context.Context, done <-chan struct{}, step string) {
+	t.Helper()
+	select {
+	case <-done:
+	case <-ctx.Done():
+		t.Fatalf("waiting for %s: %v", step, ctx.Err())
 	}
 }

@@ -101,6 +101,7 @@ const resumeReasonTaskArchived = "task_archived"
 var ErrAgentPromptInProgress = errors.New("agent is currently processing a prompt")
 var ErrAgentNotReadyForPrompt = errors.New("agent not ready for prompt")
 var ErrSessionResetInProgress = errors.New("session reset in progress")
+var ErrSessionDeletionInProgress = errors.New("session deletion in progress")
 var ErrInitialTaskBriefDispatchPending = errors.New("initial task brief dispatch is pending")
 
 // ErrSessionRuntimeUnavailable is returned by promptTask when
@@ -5906,6 +5907,9 @@ func isCoordinatorStoppableSessionState(state models.TaskSessionState) bool {
 // It is used by office tree controls where pause/cancel state transitions are
 // handled by the office service itself.
 func (s *Service) CancelTaskExecution(ctx context.Context, taskID string, reason string, force bool) error {
+	if s.hasConflictingSessionDeletion(taskID, "") {
+		return ErrSessionDeletionInProgress
+	}
 	s.logger.Info("cancelling task execution",
 		zap.String("task_id", taskID),
 		zap.String("reason", reason),
@@ -5943,6 +5947,9 @@ func (s *Service) CancelTaskExecution(ctx context.Context, taskID string, reason
 // fails. Archive and delete cascades use this boundary so cleanup cannot race
 // a late asynchronous stop callback.
 func (s *Service) CancelTaskExecutionSynchronously(ctx context.Context, taskID, reason string, force bool) error {
+	if s.hasConflictingSessionDeletion(taskID, "") {
+		return ErrSessionDeletionInProgress
+	}
 	sessions, err := s.repo.ListTaskSessions(ctx, taskID)
 	if err != nil {
 		return err
@@ -5963,6 +5970,9 @@ func (s *Service) CancelTaskExecutionSynchronously(ctx context.Context, taskID, 
 func (s *Service) StopSession(ctx context.Context, sessionID string, reason string, force bool) error {
 	if err := s.authorizeSession(ctx, sessionID); err != nil {
 		return err
+	}
+	if s.isSessionDeletionInProgress(sessionID) {
+		return ErrSessionDeletionInProgress
 	}
 
 	// A direct session stop is a true retry-ending transition. Retire the
@@ -5994,6 +6004,9 @@ func (s *Service) StopSession(ctx context.Context, sessionID string, reason stri
 // rows have been removed, and it waits for the executor process to exit before
 // returning to the destructive worktree cleanup path.
 func (s *Service) StopSessionSynchronously(ctx context.Context, sessionID string, reason string, force bool) error {
+	if s.isSessionDeletionInProgress(sessionID) {
+		return ErrSessionDeletionInProgress
+	}
 	if s.lspLeases != nil {
 		s.lspLeases.StopLSPLeasesForSession(sessionID)
 	}
@@ -6061,10 +6074,11 @@ func (s *Service) DeleteSession(ctx context.Context, sessionID string) error {
 	if err := s.authorizeSession(ctx, sessionID); err != nil {
 		return err
 	}
-	lock, release := s.acquireCancelInFlightGuard(sessionID)
-	defer release()
-	lock.Lock()
-	defer lock.Unlock()
+	guard := s.lockCancelInFlightGuard(sessionID)
+	defer guard.release()
+	if s.isSessionDeletionInProgress(sessionID) {
+		return ErrSessionDeletionInProgress
+	}
 	if s.isSessionResetInProgress(sessionID) {
 		return ErrSessionResetInProgress
 	}
@@ -6080,17 +6094,21 @@ func (s *Service) DeleteSession(ctx context.Context, sessionID string) error {
 		return fmt.Errorf("cannot delete session in %s state — stop it first", session.State)
 	}
 
-	taskID := session.TaskID
-	wasPrimary := session.IsPrimary
+	executionID, err := s.sessionExecutionForDeletion(ctx, session)
+	if err != nil {
+		return err
+	}
+	claim := &sessionDeletionClaim{session: session, executionID: executionID}
+	s.sessionDeletionClaims.Store(sessionID, claim)
+	defer s.sessionDeletionClaims.CompareAndDelete(sessionID, claim)
+	if err := s.stopClaimedSessionForDeletion(ctx, guard, claim); err != nil {
+		return err
+	}
+	return s.removeQuiescedSession(ctx, session)
+}
 
-	// A settled DB state can still own a workspace execution or detached
-	// background work. Quiesce that runtime boundary before removing the row.
-	if err := s.quiesceSessionExecutionBeforeDeletion(ctx, taskID, sessionID); err != nil {
-		return err
-	}
-	if _, err := s.sessionForDeletion(ctx, session); err != nil {
-		return err
-	}
+func (s *Service) removeQuiescedSession(ctx context.Context, session *models.TaskSession) error {
+	taskID, sessionID, wasPrimary := session.TaskID, session.ID, session.IsPrimary
 	// Deletion ends the session incarnation even when no execution remains.
 	// Retire the retry loop before removing the row so a buffered provider
 	// failure cannot recreate notice state for a deleted session ID.
@@ -6359,39 +6377,76 @@ func (s *Service) cancelDeletedSessionQueue(ctx context.Context, taskID, session
 	}
 }
 
-// quiesceSessionExecutionBeforeDeletion stops the in-memory lifecycle
-// execution, if one exists, before a session row is removed. A runtime that
-// explicitly reports the exact execution as absent is already quiesced; other
-// stop failures preserve the row because detaching a possibly-live execution
-// would let trailing frames recreate activity after deletion.
-func (s *Service) quiesceSessionExecutionBeforeDeletion(
-	ctx context.Context,
-	taskID, sessionID string,
+type sessionDeletionClaim struct {
+	session     *models.TaskSession
+	executionID string
+}
+
+func (s *Service) isSessionDeletionInProgress(sessionID string) bool {
+	_, claimed := s.sessionDeletionClaims.Load(sessionID)
+	return claimed
+}
+
+func (s *Service) hasConflictingSessionDeletion(taskID, executionID string) bool {
+	claimed := false
+	s.sessionDeletionClaims.Range(func(_, value any) bool {
+		claim := value.(*sessionDeletionClaim)
+		claimed = (taskID != "" && claim.session.TaskID == taskID) ||
+			(executionID != "" && claim.executionID == executionID)
+		return !claimed
+	})
+	return claimed
+}
+
+func (s *Service) sessionExecutionForDeletion(ctx context.Context, session *models.TaskSession) (string, error) {
+	if s.agentManager != nil {
+		executionID, err := s.agentManager.GetExecutionIDForSession(ctx, session.ID)
+		if err == nil && executionID != "" {
+			return executionID, nil
+		}
+		if err != nil && !errors.Is(err, agentruntime.ErrNoExecutionForSession) {
+			return "", fmt.Errorf("find runtime for session deletion: %w", err)
+		}
+	}
+	row, err := s.repo.GetExecutorRunningBySessionID(ctx, session.ID)
+	if errors.Is(err, models.ErrExecutorRunningNotFound) {
+		return "", nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("read runtime inventory for session deletion: %w", err)
+	}
+	if row == nil {
+		return "", nil
+	}
+	if row.TaskID != session.TaskID || row.SessionID != session.ID || row.AgentExecutionID == "" {
+		return "", errors.New("runtime inventory does not identify an exact session deletion owner")
+	}
+	return row.AgentExecutionID, nil
+}
+
+func (s *Service) stopClaimedSessionForDeletion(
+	ctx context.Context, guard *lockedCancelInFlightGuard, claim *sessionDeletionClaim,
 ) error {
+	session := claim.session
 	if s.lspLeases != nil {
-		s.lspLeases.StopLSPLeasesForSession(sessionID)
+		s.lspLeases.StopLSPLeasesForSession(session.ID)
 	}
-	if s.agentManager == nil {
+	if claim.executionID == "" {
 		return nil
 	}
-	executionID, executionErr := s.agentManager.GetExecutionIDForSession(ctx, sessionID)
-	if executionErr != nil || executionID == "" {
-		return nil
+	// The delivery callback takes the same guard before it can release an ACK.
+	guard.unlock()
+	if err := s.executor.StopExecution(ctx, claim.executionID, lifecycle.StopReasonSessionDeleted, true); err != nil {
+		return fmt.Errorf("failed to stop session execution before deletion: %w", err)
 	}
-	stopErr := s.executor.StopExecution(ctx, executionID, "session deleted", true)
-	if stopErr != nil && !errors.Is(stopErr, agentruntime.ErrNotFound) {
-		return fmt.Errorf("failed to stop session execution before deletion: %w", stopErr)
+	if err := guard.relockWithContext(ctx); err != nil {
+		return err
 	}
-	if stopErr != nil {
-		s.logger.Debug("session execution already absent during deletion",
-			zap.String("session_id", sessionID),
-			zap.String("agent_execution_id", executionID),
-			zap.Error(stopErr))
+	if _, err := s.sessionForDeletion(ctx, session); err != nil {
+		return err
 	}
-	s.markExecutionFailed(sessionID, executionID)
-	s.retireExecutionActivityAndPublish(
-		context.WithoutCancel(ctx), taskID, sessionID, executionID,
-	)
+	s.markExecutionFailed(session.ID, claim.executionID)
+	s.retireExecutionActivityAndPublish(context.WithoutCancel(ctx), session.TaskID, session.ID, claim.executionID)
 	return nil
 }
 
@@ -6484,6 +6539,9 @@ func (s *Service) RenameSession(ctx context.Context, sessionID, name string) err
 
 // StopExecution stops agent execution for a specific execution ID.
 func (s *Service) StopExecution(ctx context.Context, executionID string, reason string, force bool) error {
+	if s.hasConflictingSessionDeletion("", executionID) {
+		return ErrSessionDeletionInProgress
+	}
 	s.logger.Info("stopping execution",
 		zap.String("execution_id", executionID),
 		zap.String("reason", reason),
@@ -8297,6 +8355,9 @@ func (s *Service) validatePromptTaskStart(sessionID string) error {
 	if sessionID == "" {
 		return fmt.Errorf("session_id is required")
 	}
+	if s.isSessionDeletionInProgress(sessionID) {
+		return ErrSessionDeletionInProgress
+	}
 	if s.isSessionResetInProgress(sessionID) {
 		return ErrSessionResetInProgress
 	}
@@ -9597,6 +9658,9 @@ func (s *Service) claimSessionRunningForPrompt(
 	}
 	if s.isSessionResetInProgress(sessionID) {
 		return nil, "", "", false, nil, nil, ErrSessionResetInProgress
+	}
+	if s.isSessionDeletionInProgress(sessionID) {
+		return nil, "", "", false, nil, nil, ErrSessionDeletionInProgress
 	}
 	if err := s.validateResumeAttempt(startupAttempt); err != nil {
 		return nil, "", "", false, nil, nil, err

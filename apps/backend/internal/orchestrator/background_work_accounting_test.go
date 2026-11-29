@@ -1400,9 +1400,13 @@ func TestDeleteSession_StopFailurePreservesSessionAndActivity(t *testing.T) {
 	if svc.isExecutionCompleted(sessionID, executionID) {
 		t.Fatal("stop failure terminal-marked a still-live execution")
 	}
+	manager.stopAgentWithReasonErr = nil
+	if err := svc.DeleteSession(t.Context(), sessionID); err != nil {
+		t.Fatalf("failed stop stranded the deletion claim: %v", err)
+	}
 }
 
-func TestDeleteSession_AlreadyMissingRuntimeStillDeletesSession(t *testing.T) {
+func TestDeleteSession_RefusesBareRuntimeNotFound(t *testing.T) {
 	const (
 		taskID      = "task-delete-runtime-gone"
 		sessionID   = "session-delete-runtime-gone"
@@ -1420,17 +1424,14 @@ func TestDeleteSession_AlreadyMissingRuntimeStillDeletesSession(t *testing.T) {
 	svc.executor = withTestCapabilities(executor.NewExecutor(manager, repo, testLogger(), executor.ExecutorConfig{}))
 	svc.registerBackgroundWork(sessionID, "background-stale", executionID, "work-stale")
 
-	if err := svc.DeleteSession(t.Context(), sessionID); err != nil {
-		t.Fatalf("DeleteSession with already-missing runtime: %v", err)
+	if err := svc.DeleteSession(t.Context(), sessionID); !errors.Is(err, lifecycle.ErrExecutionNotFound) {
+		t.Fatalf("DeleteSession with unverified runtime absence: %v", err)
 	}
-	if _, err := repo.GetTaskSession(t.Context(), sessionID); err == nil {
-		t.Fatal("session remained after its runtime was already gone")
+	if _, err := repo.GetTaskSession(t.Context(), sessionID); err != nil {
+		t.Fatalf("session removed without proof of runtime disposal: %v", err)
 	}
-	if _, ok := turnActivityRecord(t, svc, sessionID); ok {
-		t.Fatal("already-missing runtime left stale activity after session deletion")
-	}
-	if !svc.isExecutionCompleted(sessionID, executionID) {
-		t.Fatal("already-missing runtime was not terminal-marked before deletion")
+	if !svc.hasBackgroundTask(sessionID, "background-stale") || svc.isExecutionCompleted(sessionID, executionID) {
+		t.Fatal("bare runtime NotFound retired activity owned by an unverified producer")
 	}
 }
 

@@ -1459,6 +1459,8 @@ type Service struct {
 	// execution. Claims expire with the same bounded grace period used for
 	// completed-execution stream markers.
 	executionTeardownClaims sync.Map
+	// sessionDeletionClaims outlive the cancel-in-flight lock during drain.
+	sessionDeletionClaims sync.Map
 	// cancelledResumeTeardowns fences a new startup attempt until the exact
 	// cancelled startup cleanup that claimed its execution has returned.
 	cancelledResumeTeardowns sync.Map

@@ -107,11 +107,19 @@ liveness as the design specifies.
     producer cutoff), append held slots and final projections (exempt from
     the inspection budget, not from journal capacity; a capacity refusal
     waits for ACKs within the deadline), and wait for the backend's ACK of
-    that flush target. On a backend-initiated stop, the agentctl stop
-    response carries the flush target and lifecycle closes its client only
-    after its stream acknowledges it or the deadline passes. On direct
-    instance deletion, `CloseAdmission` no longer ends the stream's manager
-    lifetime, so the stream stays open for the drain.
+    that flush target. On a backend-initiated stop, lifecycle marks the
+    client `draining` under `agentctlLifecycleMu`, releases the exclusive
+    lock, and issues the stop RPC while ACK and status calls keep taking the
+    read lock; the stop response carries the flush target, and lifecycle
+    re-takes the exclusive lock to close the client only after its stream
+    acknowledges the target or the deadline passes. On direct instance
+    deletion, `CloseAdmission` refuses new work, fences admitted starts, and
+    cancels ordinary owned work but not the delivery routes or stream
+    websocket; the native subprocess is stopped and reaped, the drain runs,
+    and the websocket and journal are closed explicitly before HTTP quiesce.
+  - Logical inspection budget, when a logical limit is set, also leaves room
+    for the largest permitted encoded foreground record (`MaxEventBytes`
+    payload, base64-encoded, plus record overhead).
 - Admission disposition: one inspection projector, called from live ingress
   (`prepareDurableAgentDeliveryEvent`) and from received-prefix recovery
   (`received_delivery_projection.go`), decides inside the delivery-write
@@ -201,9 +209,13 @@ liveness as the design specifies.
   inside its own `beginBackgroundWorkTx`, which serializes with the fence
   write through the SQLite single writer or the PostgreSQL session advisory
   lock; admission reads it under the delivery-write lock. While it stands,
-  nonterminal observations are stored as `ended`. A failed settlement
-  transaction retries with backoff capped at 30 s, re-checking ownership and
-  liveness each time; a live probe removes the fence under the same locks.
+  nonterminal observations are stored as `ended`. Until the fence commits,
+  an in-memory gate for the exact stream owner makes every applicator leave
+  that owner's pending effects untouched, and the fence write retries with
+  backoff capped at 30 s; at backend start the sweeper stays gated for
+  streams not yet fenced or revalidated. A failed settlement transaction
+  retries the same way, re-checking ownership and liveness each time; a
+  live probe lifts the gate and removes the fence under the same locks.
   Failed-but-live or unprobed executions are not settled.
 - Serialize validation, state, and revision under one tracker mutex: frames,
   prompt open and close, token-checked grace expiry, and scope changes.
@@ -409,11 +421,14 @@ stamping, and any new card-mutation path.
    - Teardown drain with a held terminal retirement, the peer connected,
      and the stream writer paused between wake and replay: once through
      `StopAgentWithReason` on a real negotiated stream, and once through
-     direct instance deletion. The terminal reaches the row before any
-     connection closes. A capacity refusal during the drain is retried as
-     ACKs free space within the deadline, and an observation produced after
-     the cutoff is not part of the flush. With the backend disconnected,
-     teardown proceeds after the 5 s deadline.
+     direct instance deletion with the OMP subprocess still alive on entry.
+     The terminal and the reap's final projections reach the rows before
+     any connection closes. On the backend path, an ACK that must free
+     capacity before the stop RPC returns runs, and so does the final
+     target ACK. A capacity refusal during the drain is retried as ACKs free
+     space within the deadline, and an observation produced after the cutoff
+     is not part of the flush. With the backend disconnected, teardown
+     proceeds after the 5 s deadline.
    - Task ID collision: with a live bash `bg_1`, a task named `bg_1` whose
      adopted speculative child already reported progress yields
      `running/bg_1`, then `running/bg_1-2`, then a terminal for `bg_1-2`.
@@ -426,11 +441,14 @@ stamping, and any new card-mutation path.
      without a restart or further traffic.
    - Startup settlement refused once, then a healthy sweep with no provider
      traffic: the pending-only `running@1` is never stored as `running`; the
-     retried settlement stores `ended`. A sweep paused after reading the
-     death fence and before committing, with the fence written in between,
-     commits in a legal order for both successful and refused settlement.
-     A live callback delayed past the fence write, once before settlement
-     and once after a refused settlement, stores `ended`, never `running`.
+     retried settlement stores `ended`. Lock order: a fence write that
+     starts while a sweep holds its transaction blocks until the sweep
+     commits, then commits, and settlement ends the row; a sweep that starts
+     after the fence commits stores `ended`. A refused fence write leaves
+     the owner gated, so a healthy sweep before the retried fence commits
+     changes nothing for it. A live callback delayed past the fence write,
+     once before settlement and once after a refused settlement, stores
+     `ended`, never `running`.
    - Legacy delivery (no durable journal): an authorized observation applies
      through the legacy callback, an old-handle one is rejected, and a
      refused write is not retried. A verified reap with no successor
@@ -454,7 +472,9 @@ stamping, and any new card-mutation path.
      marker. The checks use the real `MaxEventBytes`, the outer base64
      record, and a reduced replay limit with an actual append and a
      first-item replay after reconnect. When an inspection event cannot fit
-     but a foreground terminal can, the terminal journals alone. With the
+     but a foreground terminal can, the terminal journals alone. With a
+     finite logical limit, a foreground write that fits alone still fits
+     after the inspection budget is in use. With the
      production no-logical-limit configuration and disk headroom just above
      the foreground guard, an inspection append that would cross it is held,
      the next foreground admission is still accepted, and the held event is

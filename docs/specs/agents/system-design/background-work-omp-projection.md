@@ -57,7 +57,12 @@ additive `InspectionOnly` flag and never take part in foreground ownership.
   - **Logical:** the stream's and the journal's unacknowledged bytes, plus
     the event, stay within the inspection budget. The budget is half of each
     logical limit when one is set, otherwise a fixed 4 MiB; the production
-    journal sets no logical limit (`process/manager.go`).
+    journal sets no logical limit (`process/manager.go`). When a logical
+    limit is set, the remaining capacity after the append must also still
+    fit the largest permitted foreground record: a `MaxEventBytes` payload,
+    base64-encoded, plus record overhead (`journal.go` checks the encoded
+    record). A foreground write that fits alone therefore never waits on
+    `ErrStreamFull` because of inspection occupancy.
   - **Physical:** after the event's estimated bytes are reserved
     (`journal/disk_capacity.go`), the journal still has the headroom that
     the existing foreground guard requires for a maximum-sized foreground
@@ -291,18 +296,36 @@ tracker design).
     for ACKs to free space, on the capacity generation counter, within the
     same deadline.
   - **Backend-initiated stop:** `StopAgentWithReason` calls
-    `stopExecutionAgentctl`, which today closes the client, and with it the
-    updates websocket, as it returns (`manager_interaction.go`,
-    `agentctl/client.go`). The agentctl stop response now returns after
-    verified reap and the drain's append step, carrying the flush target.
-    Lifecycle keeps the client and its stream open until its stream
-    processor has acknowledged the flush target or the deadline passes. Only
-    then does it close the client and call `StopInstance`.
-  - **Direct instance deletion:** `CloseAdmission` (`instance/manager.go`)
-    stops new prompts and sessions but no longer ends the manager lifetime
-    that owns the stream websocket (`process/manager.go`, `api/agent.go`).
-    The stream stays open for the drain; HTTP quiesce and `StopForTeardown`
-    close transport and journal after it.
+    `stopExecutionAgentctl`, which today holds `agentctlLifecycleMu`
+    exclusively across `client.Stop` and the close
+    (`manager_interaction.go`). The ACK worker takes the same mutex for
+    reading (`AcquireAgentCtlClient` in `types.go`,
+    `durable_delivery_ack.go`), so waiting inside that critical section could
+    never ACK. The stop is therefore split into two phases:
+    - Under the exclusive lock, lifecycle marks the client `draining`, which
+      refuses replacement and new prompt admission, and releases the lock.
+    - Without the exclusive lock, it issues the stop RPC. Status and ACK
+      calls keep taking the read lock, so an ACK that frees capacity can run
+      before the RPC returns. The agentctl stop response returns after
+      verified reap and the drain's append step, carrying the flush target.
+      Lifecycle then waits until its stream processor has acknowledged that
+      target or the deadline passes.
+    - It re-takes the exclusive lock to close the client, clears `draining`,
+      and calls `StopInstance`.
+  - **Direct instance deletion:** today `CloseAdmission`
+    (`instance/manager.go`) cancels owned work and the hijacked stream
+    websocket through one manager lifetime (`process/manager.go`,
+    `api/agent.go`), and the native stop and reap happen later, inside
+    `StopForTeardown`. Deletion is reordered:
+    - `CloseAdmission` refuses new work, fences already-admitted starts, and
+      cancels ordinary owned work. It no longer cancels the delivery HTTP
+      routes or the stream websocket.
+    - The native subprocess is stopped and reaped next, so its final
+      projections exist before the cutoff.
+    - The drain flushes and waits for the ACK.
+    - The stream websocket and the journal are then closed explicitly, so
+      `WaitForAdmission` does not wait on them, and HTTP quiesce and the rest
+      of `StopForTeardown` follow.
   - **Loss limit:** what is not acknowledged at the deadline, or while the
     backend is disconnected, and unjournaled evidence lost to an abrupt
     agentctl death, is not recovered. Shared settlement then marks existing
@@ -325,15 +348,25 @@ tracker design).
     `beginBackgroundWorkTx`: the live callback, the sweeper, and a sweep
     already in flight. That transaction serializes with the fence write
     through the SQLite single writer or the PostgreSQL session advisory
-    lock, so a read and its commit cannot straddle the fence. Admission
-    reads it under the delivery-write lock.
+    lock, so the fence commits either before an applicator's read or after
+    its commit. Admission reads it under the delivery-write lock.
   - While the fence stands, a nonterminal observation is stored as `ended`
     with an unknown outcome, and a real outcome is kept, as settlement
     would store it. Nothing can write `running` for a fenced stream.
-  - A settlement transaction that fails is retried with exponential backoff
-    capped at 30 s, and each retry re-checks ownership and liveness first.
-    A live probe cancels the retry and removes the fence under the same
-    locks. The fence is durable, so it survives a backend restart.
+  - **Fail closed until installed:** the fence write itself can be refused,
+    because `beginBackgroundWorkTx` starts an immediate SQLite writer or
+    takes a PostgreSQL advisory lock before anything exists. From the
+    verified-death decision until the fence commits, an in-memory gate for
+    the exact stream owner makes every applicator leave that owner's
+    pending effects untouched. A write already past the gate commits before
+    the fence, and settlement then ends its row. The fence write retries
+    with exponential backoff capped at 30 s, re-checking ownership and
+    liveness each time. At backend start the sweeper stays gated for every
+    stream that startup settlement has not yet fenced or revalidated as
+    live.
+  - A settlement transaction that fails is retried the same way. A live
+    probe cancels either retry, lifts the gate, and removes the fence under
+    the same locks. The fence is durable, so it survives a backend restart.
   - Startup orphan settlement (`settleOrphanedBackgroundWorkOnStartup`) also
     discovers sessions that have only pending observation effects, not just
     sessions with open rows (`ListSessionIDsWithOpenBackgroundWork`). It

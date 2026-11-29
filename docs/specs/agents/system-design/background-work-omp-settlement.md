@@ -58,17 +58,23 @@ tracker design).
     during the reset window, or dropped by the native-session fence after
     commit, can be lost, and this pass repairs that. A re-emitted terminal is
     idempotent for an already-terminal row.
-  - These projections are sent from `newSession` before `ResetSession`
-    returns, and lifecycle writes `ACPSessionID` only after it returns, so
-    they land in the in-flight reset buffer. Each one sets an additive
-    `ScopeRetirement` flag.
+  - These projections are placed in tracker-owned slots inside `newSession`,
+    before `ResetSession` returns. Slot creation is the invariant, not
+    delivery: the writer may defer the slots behind foreground work or
+    capacity. An early delivery lands in the in-flight reset buffer. A late
+    one, after `finishContextReset` has cleared `contextResetInFlight`
+    (`execution_context_reset.go`), applies through ordinary ingress under
+    the retirement rule below. The durable effect covers a buffer that a
+    failed reset clears. Each one sets an additive `ScopeRetirement` flag.
   - Retirement authority belongs to the retired scope, not to the receiver's
     current handle. A retirement can only end a row, so admission authorizes
-    a flagged terminal, `unknown`, or `ended` projection from the
-    execution's own stream whatever its current native session is. The reset
+    a flagged projection from the execution's own stream, whatever its
+    current native session is, when its state is in the shared allowlist
+    (`unknown`, `ended`, `completed`, `failed`, `interrupted`). The reset
     buffer (`isContextResetRetiredWorkProjection`), both drains of any later
-    reset, and normal ingress follow the same rule. A flagged `running`
-    projection is rejected everywhere. A retirement delayed past a second
+    reset, legacy ingress, and normal ingress use the same allowlist. Any
+    other flagged state, including `running`, `waiting`, and an empty or
+    unrecognized value, is rejected everywhere. A retirement delayed past a second
     reset (A to B, then B to C) therefore still ends A's rows. Unflagged
     old-session frames are still rejected, as `execution_context_test.go`
     asserts.

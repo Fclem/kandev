@@ -69,12 +69,19 @@ Isolation and safety for every capture:
 Markers:
 
 - Each job prints a runtime-only marker, `head -c 12 /dev/urandom | od -An -tx1 | tr -d ' \n'`.
-  It also writes the same value to a capture-local file that the model is
-  never told about. No prompt or history contains it.
-- The script reads that file out of band (`await_file` then `read_file`). A
-  later prompt asks for the job's output without passing the file or its
-  value. Only a reply that exactly contains the file's value proves that the
-  result reached the agent.
+  The model can read files in its workspace (`always-ask` auto-approves
+  read-tier tools, `omp://approval-mode.md`), so a marker file there would
+  not be out of band. The harness obtains the expected value without one:
+  - Where a terminal ACP frame carries the job's output (`bash-complete`),
+    the script takes the marker from that frame on the harness side.
+  - Where no frame does (`cancel-wait`, whose job ends with no prompt open),
+    the job writes the value to a capture-local directory outside the
+    agent's workspace. The capture-only guard extension blocks any tool call
+    whose input references that directory, and the dry run verifies the
+    block.
+- A later prompt asks for the job's output without passing the value. Only
+  a reply that exactly contains it shows that the result reached the agent.
+  The context-hook records below are the independent proof of delivery.
 - The file's appearance does not prove that OMP folded the job's result into
   context. OMP's delivery state counts both queued and in-flight deliveries
   (`async/job-manager.ts`), and the delivery sink still formats the result and
@@ -144,7 +151,7 @@ The mock browser fixture is separate from this proof.
 | eval-auto-background | `eval.autoBackground.enabled: true` | launch a long eval cell → await_frame `type == "eval"` with state running → await_frame completed |
 | task-batch | defaults | async task with two children → await pre-return running frame → await tool result → await completion |
 | task-mixed | custom agent with `blocking: true` in the isolated agent directory | batch with one blocking and one async child → record whether async terminal precedes the tool result |
-| cancel-wait | defaults; capture-only extension | launch `while [ ! -f gate ]; do sleep 0.1; done; <marker to stdout and file>` → await agent text → yield barrier → cancel → await_result cancelled → write_file gate → await_file context record (`async-result` for this job appended, no prompt open) → read_file marker → prompt "What did the background job print?" → assert_reply_contains the file value, and the extension shows the first model request already held the result |
+| cancel-wait | defaults; capture-only extension | launch `while [ ! -f gate ]; do sleep 0.1; done; <marker to stdout and to the capture-local directory outside the workspace>` → await agent text → yield barrier → cancel → await_result cancelled → write_file gate → await_file context record (`async-result` for this job appended, no prompt open) → read_file marker → prompt "What did the background job print?" → assert_reply_contains the marker value, and the extension shows the first model request already held the result |
 | cancel-then-prompt | defaults | launch `sleep 20; <marker>` → await agent text → yield barrier → cancel → prompt "Reply STEERED" (no wait) → await STEERED text → await_frame async completed for the original call → await both results |
 | steering-during-wait | first OMP release with can1357/oh-my-pi#20967; fixture-only pause extension (work order 03) | launch the gated job → await_file pause record → ext `_session/steering` "Reply STEERED; when the job finishes, repeat its output" expecting `injected` → await STEERED text on the same prompt → create the gate → await_frame async completed → await wake text containing the marker → await_result `end_turn`, with no cancel sent. The extension record shows paused-run admission and one model-context delivery. Concurrent-gate variant: smoke only. |
 

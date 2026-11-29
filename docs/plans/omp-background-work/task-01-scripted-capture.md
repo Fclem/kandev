@@ -93,14 +93,16 @@ upstream-dependent `steering-during-wait` fixture.
    (for example, a write outside the scratch directory) has no host effect;
    the intended `eval`, `task`, and kill `write` inputs run; and a mismatched
    `eval`, `task`, or `write`, such as a write to a different path, is blocked
-   by the guard extension.
+   by the guard extension. A tool call that references the capture-local
+   marker directory is blocked as well.
 2. Every fixture that can be produced is committed with its steps file, and its
    marker appears where the evidence table says it must.
 3. In the `cancel-wait` fixture, the job's completion is gated until `cancel`
    returns. The next prompt is sent only after the extension records the
    job's `async-result` appended to context with no prompt open. The reply
-   contains the value read out of band from the marker file, which the model
-   is never given. The extension shows that the prompt's first model request
+   contains the value read out of band from the capture-local marker
+   directory outside the workspace, which the guard blocks the model from
+   reading. The extension shows that the prompt's first model request
    already held the result, not a later wake. The capture's yield barrier is
    the extension's pause-tagged `agent_end` record, asserted separately from
    the `promptRequired` decline.

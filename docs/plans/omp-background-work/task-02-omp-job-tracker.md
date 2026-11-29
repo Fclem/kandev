@@ -166,9 +166,11 @@ liveness as the design specifies.
   (`prepareDurableAgentDeliveryEvent`) and from received-prefix recovery
   (`received_delivery_projection.go`), decides inside the delivery-write
   transaction whether an `InspectionOnly` event may apply, and reads the
-  stream-settled fence there. A non-running `ScopeRetirement` projection
-  from the execution's own stream is authorized whatever the current native
-  session is. A flagged `running`, a stale stream owner, and an unflagged
+  stream-settled fence there. A `ScopeRetirement` projection from the
+  execution's own stream is authorized whatever the current native session
+  is, only when its state is in the shared allowlist (`unknown`, `ended`,
+  `completed`, `failed`, `interrupted`); `running`, `waiting`, and empty or
+  unrecognized states are rejected. A stale stream owner and an unflagged
   event whose native session is not current are rejected. In legacy delivery
   (no durable journal) the same projector runs at the legacy callback and
   applies authorized events directly, with no effect or sweeper.
@@ -537,8 +539,14 @@ stamping, and any new card-mutation path.
      limit: inspection at its cap and foreground just below its guard; a
      maximum nonterminal foreground batch still appends without waiting for
      an ACK, as it does without inspection. A second nonterminal batch
-     already queued after the guard, with the ACK withheld, may wait (the
-     stated limit); terminal completion still appends.
+     already queued after the guard, with the ACK withheld, may be refused.
+     Through the real forwarder and ordered writer, with a terminal behind
+     that refused batch, including in a mixed batch, the terminal commits
+     with no ACK: the delivery-failure drain discards the cancelled
+     submission's nonterminal tail and the terminal appends alone.
+   - Retirement allowlist: flagged `waiting`, empty, and unrecognized states
+     from a superseded handle are rejected no-ops at admission, legacy
+     ingress, and both reset drains, as `running` is.
    - Physical pressure boundary, production no-logical-limit configuration,
      including reused bbolt pages and an ACK without compaction: the same
      admitted prompt runs its first foreground writes near the physical

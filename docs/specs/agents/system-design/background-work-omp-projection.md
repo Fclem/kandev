@@ -85,11 +85,16 @@ additive `InspectionOnly` flag and never take part in foreground ownership.
     and the journal. A foreground batch that starts just below its guard
     therefore still fits with inspection at its cap, so the first write
     across the guard makes the same progress it would without inspection.
-    Terminal completion and the stop tail always fit, because inspection
-    never enters the journal's terminal reserve. Limit: a second nonterminal
-    batch already queued after the guard is crossed can wait for an ACK
-    with inspection present where it would fit without it. Kandev is
-    cancelling that prompt by then. Inspection bytes are
+    Terminal completion always fits, because inspection never enters the
+    journal's terminal reserve. Limit: a second nonterminal batch already
+    queued after the guard is crossed can be refused for capacity with
+    inspection present where it would fit without it. The ordered writer
+    must not let that refusal strand the terminal behind it. Once the guard
+    cancels the prompt, the existing typed delivery-failure drain
+    (`delivery_failure.go`, `delivery_pressure.go`) discards the cancelled
+    submission's uncommitted nonterminal tail. A mixed batch is split, so
+    its terminal appends alone and commits through the reserve without
+    waiting for an ACK. Inspection bytes are
     further capped at half of each logical limit. With no logical limit, as
     in the production journal (`process/manager.go`), the cap is a fixed
     4 MiB.
@@ -150,10 +155,14 @@ reset buffer:
   ingress (`prepareDurableAgentDeliveryEvent`) and received-prefix recovery
   (`delivery_stream_preflight.go`, `received_delivery_projection.go`) both
   call it, so no path projects an inspection event without a disposition.
-  - A `ScopeRetirement` projection in a non-running state is authorized. A
-    flagged `running` projection, an event from a stale stream owner, and an
-    unflagged event whose native session is not the execution's current one
-    are rejected.
+  - A `ScopeRetirement` projection is authorized only when its state is in
+    one positive allowlist: `unknown`, `ended`, `completed`, `failed`, or
+    `interrupted`. Admission, legacy ingress, and both reset drains share it.
+    Any other flagged state is rejected, including `running`, `waiting`
+    (`types/streams/background_work_contract.go`), and an empty or
+    unrecognized value. Also rejected are an event from a stale stream owner
+    and an unflagged event whose native session is not the execution's
+    current one.
   - An authorized event gets a `pending` effect of the new type
     `background_work.observation`, keyed by stream and sequence. A rejected
     event gets the same effect already `completed`, as a no-op. The

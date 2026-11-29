@@ -38,13 +38,14 @@ liveness as the design specifies.
   notification at ingress as `live` or `load-replay`, with mode transitions in
   the same FIFO and applied before replay suppression or any tool-state
   mutation. `load-replay` frames cannot create, mutate, or rebind anything.
-  For `omp-acp`, a same-handle restore starts only after the previous
+  While the tracker runs, a same-handle restore starts only after the previous
   prompt's `session/prompt` response was observed, and it holds `promptGate`
   from before the restore RPC until after the mode flip. If that response was
   never observed, for example after an unacknowledged cancel, the restore is
   rejected until the transport is replaced. A load returns to `live` only on
   its own response watermark or on transport replacement. A local timeout or
   error leaves the handle in `load-replay` for the life of the transport.
+  With `features.agentBackgroundWork` off, restores keep today's behavior.
 - Bindings and observations, keyed by the launch triple (type, launching tool
   call ID, `jobId`):
   - Create a binding only when an unseen triple first arrives as `running`
@@ -107,7 +108,10 @@ liveness as the design specifies.
     producer cutoff), append held slots and final projections (exempt from
     the inspection budget, not from journal capacity; a capacity refusal
     waits for ACKs within the deadline), and wait for the backend's ACK of
-    that flush target. On a backend-initiated stop, lifecycle marks the
+    that flush target. Only a stop that carries the terminal flag drains; a
+    subprocess-only restart stops and reaps without an instance-wide
+    cutoff. A force stop with a healthy peer issues a terminal drain-only
+    request before closing. On a backend-initiated stop, lifecycle marks the
     client `draining` under `agentctlLifecycleMu`, releases the exclusive
     lock, and issues the stop RPC while ACK and status calls keep taking the
     read lock; the stop response carries the flush target, and lifecycle
@@ -117,9 +121,11 @@ liveness as the design specifies.
     cancels ordinary owned work but not the delivery routes or stream
     websocket; the native subprocess is stopped and reaped, the drain runs,
     and the websocket and journal are closed explicitly before HTTP quiesce.
-  - Logical inspection budget, when a logical limit is set, also leaves room
-    for the largest permitted encoded foreground record (`MaxEventBytes`
-    payload, base64-encoded, plus record overhead).
+  - Logical inspection budget, when a logical limit is set, is checked
+    against the effective nonterminal ceilings after the reserve: after the
+    append, stream and journal still fit the largest foreground batch the
+    ordered writer may form, encoded, and the logical admission guard
+    (`journal/pressure.go`) still admits a foreground submission.
 - Admission disposition: one inspection projector, called from live ingress
   (`prepareDurableAgentDeliveryEvent`) and from received-prefix recovery
   (`received_delivery_projection.go`), decides inside the delivery-write
@@ -198,8 +204,9 @@ liveness as the design specifies.
   `beginBackgroundWorkTx`, a leaf lock never held across lifecycle or
   event-bus calls; publication follows commit. No projection takes the
   orchestrator's session lifecycle lock. After its negative runtime probe,
-  settlement applies the session's pending observation effects in the same
-  transaction, storing nonterminal ones as `ended` and keeping real
+  settlement applies the session's pending observation effects in bounded
+  pages of at most 200, each committed before the next, storing nonterminal
+  ones as `ended` and keeping real
   outcomes. Startup orphan settlement also discovers sessions with only
   pending observation effects, before the sweeper's start pass.
 - Death fence: a verified-death decision first writes a durable completed
@@ -213,7 +220,10 @@ liveness as the design specifies.
   an in-memory gate for the exact stream owner makes every applicator leave
   that owner's pending effects untouched, and the fence write retries with
   backoff capped at 30 s; at backend start the sweeper stays gated for
-  streams not yet fenced or revalidated. A failed settlement transaction
+  streams not yet fenced or revalidated. Owners skipped at startup for
+  pending remote recovery or an inconclusive probe are re-probed with the
+  same backoff and revalidated on recovery resolution; positive liveness
+  lifts the gate, verified loss installs the fence. A failed settlement transaction
   retries the same way, re-checking ownership and liveness each time; a
   live probe lifts the gate and removes the fence under the same locks.
   Failed-but-live or unprobed executions are not settled.
@@ -482,6 +492,21 @@ stamping, and any new card-mutation path.
      or new traffic.
    - An event whose output the size fallback omitted reads back from the
      row with `OutputTruncated` set, on desktop and phone details.
+   - Terminal intent and force: a force stop that starts connected to a
+     healthy peer drains a held terminal before the client closes. A
+     subprocess-only restart triggers no instance-wide cutoff, and the
+     successor's observations still flow.
+   - Logical budget with a finite limit: a nonterminal near-limit foreground
+     append, a mixed-size foreground batch, and a foreground admission
+     through `journal/pressure.go` all succeed with inspection occupancy at
+     its budget.
+   - Recovery after an inconclusive startup probe: a pending-only
+     observation is applied once remote recovery resolves the owner as
+     live, with no new OMP frame; verified loss instead fences and ends it.
+   - Settlement backlog larger than one page, interrupted between pages:
+     the retry resumes from the committed pages and finishes.
+   - With `features.agentBackgroundWork` off, a same-handle restore after an
+     unacknowledged cancel behaves as today.
    - Migration and serialization on both SQLite and PostgreSQL: an old-schema
      database upgrades idempotently, and concurrent settlement and observation
      writes serialize.

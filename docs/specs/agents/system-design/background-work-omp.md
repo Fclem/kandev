@@ -116,8 +116,9 @@ mutation, and the tracker and card routing use only the stamp.
   on a same-handle load. It sends live and replay updates with the same
   `session/update` method and handle, so frames cannot be told apart by
   content. Live job frames are excluded instead. OMP sends job evidence only
-  while a prompt is open (facts 3 and 5). For `omp-acp`, Kandev therefore
-  starts a same-handle restore (`session/resume` or `session/load`) only when
+  while a prompt is open (facts 3 and 5). When the tracker runs (`omp-acp`
+  with `features.agentBackgroundWork` on), Kandev therefore starts a
+  same-handle restore (`session/resume` or `session/load`) only when
   the previous prompt on that handle has a peer terminal boundary: its
   `session/prompt` response was observed. The adapter holds `promptGate` from
   before the restore request until after the mode flip.
@@ -126,6 +127,7 @@ mutation, and the tracker and card routing use only the stamp.
     independently of its prompt queue. If the previous prompt's response was
     never observed, the same-handle restore is rejected until the transport
     is replaced, rather than overlapping a possibly open remote prompt.
+    With the flag off, restores keep today's behavior (`adapter_session.go`).
 - **Ending a load:** the mode returns to `live` only on proof that this
   load's replay ended, which is the load's own response observed through the
   SDK's notification watermark, or on transport replacement. The flip happens

@@ -58,11 +58,13 @@ additive `InspectionOnly` flag and never take part in foreground ownership.
     the event, stay within the inspection budget. The budget is half of each
     logical limit when one is set, otherwise a fixed 4 MiB; the production
     journal sets no logical limit (`process/manager.go`). When a logical
-    limit is set, the remaining capacity after the append must also still
-    fit the largest permitted foreground record: a `MaxEventBytes` payload,
-    base64-encoded, plus record overhead (`journal.go` checks the encoded
-    record). A foreground write that fits alone therefore never waits on
-    `ErrStreamFull` because of inspection occupancy.
+    limit is set, the check uses the effective ceilings, not the raw
+    limits: the nonterminal ceiling after the reserve (`journal.go`) for
+    the stream and the journal. After the append, both must still have room
+    for the largest foreground batch the ordered writer may form
+    (`delivery_batch.go`), encoded, and the logical admission guard
+    (`journal/pressure.go`), which counts inspection bytes, must still admit
+    a foreground submission.
   - **Physical:** after the event's estimated bytes are reserved
     (`journal/disk_capacity.go`), the journal still has the headroom that
     the existing foreground guard requires for a maximum-sized foreground
@@ -295,6 +297,15 @@ tracker design).
     from journal capacity or the disk reservation. A capacity refusal waits
     for ACKs to free space, on the capacity generation counter, within the
     same deadline.
+  - **Drain intent:** only terminal teardown drains. A subprocess-only
+    restart also calls `client.Stop` (`manager_interaction.go`), so the stop
+    request carries an explicit terminal flag; without it, agentctl stops
+    and reaps the subprocess as today, with no instance-wide cutoff.
+  - **Force stop:** a force stop skips `client.Stop` but still closes the
+    client (session deletion passes `force=true`, `task_operations.go`).
+    When the peer is healthy, a force stop issues a terminal drain-only
+    request under the same deadline and lock phases below, then closes. An
+    unhealthy peer falls under the loss limit.
   - **Backend-initiated stop:** `StopAgentWithReason` calls
     `stopExecutionAgentctl`, which today holds `agentctlLifecycleMu`
     exclusively across `client.Stop` and the close
@@ -336,10 +347,13 @@ tracker design).
   - Settlement runs only after its negative runtime probe
     (`backgroundWorkProcessGone`). A failed execution whose process is live
     or unprobed is not settled, and its rows keep their states.
-  - In the same `beginBackgroundWorkTx`, settlement applies every pending
-    `background_work.observation` effect of the session and completes it. A
-    nonterminal observation is stored as `ended` with an unknown outcome,
-    and a real outcome is kept.
+  - Settlement applies every pending `background_work.observation` effect
+    of the session and completes it, in bounded pages of at most 200
+    effects, each its own `beginBackgroundWorkTx` committed before the next.
+    The death fence below already blocks `running`, so a pass interrupted
+    between pages resumes on retry without losing progress. A nonterminal
+    observation is stored as `ended` with an unknown outcome, and a real
+    outcome is kept.
   - **Death fence:** a verified-death decision first writes a durable
     `background_work.stream_settled` effect for each delivery stream of the
     execution, at sequence 0, before settlement runs. The fence write holds
@@ -363,7 +377,11 @@ tracker design).
     with exponential backoff capped at 30 s, re-checking ownership and
     liveness each time. At backend start the sweeper stays gated for every
     stream that startup settlement has not yet fenced or revalidated as
-    live.
+    live. Startup skips owners with pending remote recovery or an
+    inconclusive probe (`event_handlers_background_work.go`). Their probes
+    retry with the same backoff, and recovery resolution
+    (`remote_recovery.go`) revalidates the exact owner. Positive liveness
+    lifts the gate; verified loss installs the fence.
   - A settlement transaction that fails is retried the same way. A live
     probe cancels either retry, lifts the gate, and removes the fence under
     the same locks. The fence is durable, so it survives a backend restart.

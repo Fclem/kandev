@@ -1039,15 +1039,11 @@ sequential
 
 ## Results
 
-In progress (2026-11-29, second session). The tracker is now wired into the
-ACP adapter and its observations reach the agentctl journal (or the legacy
-stream), so OMP rows are stored through today's orchestrator path. The
-durable hand-off, settlement, teardown, gateway, and web items listed under
-"Not done" stay open, so the design's admission fences, death fence,
-freshness, and incarnation guarantees do not hold yet. Recorded fixtures do
-not exist (work order 01 is blocked), so the adapter tests use synthetic
-frames built from the OMP 19.0.0 shapes in `protocol-evidence.md`,
-labelled synthetic in the test files.
+In progress (2026-11-29). The adapter tracker, inspection lane, durable
+observation effects, and producer settlement are implemented. Teardown and
+incarnation-scoped gateway/web publication remain open. Recorded OMP fixtures
+do not exist (work order 01 is blocked), so the adapter tests use synthetic
+frames based on the OMP 19.0.0 shapes in `protocol-evidence.md`.
 
 Done:
 
@@ -1222,25 +1218,55 @@ Done:
     - `TestBackgroundWorkEffectLivePathAppliesNamedEffectOnce`,
       `TestBackgroundWorkSweepAppliesPendingEffectsAndOrigins`, and
       `TestBackgroundWorkSweeperRepassesAndRetries`.
+- Liveness and settlement:
+  - SQL owner evidence records the authenticated agentctl instance,
+    the producer's installed `fresh_epoch`, and last-known epoch K.
+    Transport loss makes the boundary pending and ages running rows to
+    unknown. Reconnect does this before preflight projection.
+  - Agentctl advances the producer epoch when it registers an attachment.
+    Opt-in peers receive an attach handshake frame before replay. The
+    backend's bounded dispatch queue holds events until the boundary
+    commits; a refused write retries in that same attachment's context.
+    Disconnect or overflow cancels a held write. Older boundaries cannot
+    move the producer's epoch backward, and an overlapping old attachment
+    cannot write a receipt for an observation stamped for its successor.
+  - Cumulative ACK release checks the SQL projected cursor before crossing
+    the durability barrier. Retention reconciliation already proves its
+    cursor against both the SQL checkpoint and the peer descriptor.
+  - Inspection effects default to historical, including authenticated HTTP
+    recovery, resumed-bootstrap receipt, and received-prefix projection.
+    Only a frame matching its committed live WebSocket producer and epoch
+    can establish fresh liveness. Historical nonterminal evidence is
+    unknown; real outcomes still settle subject to revision precedence.
+  - An irreversible producer death fence serializes with admission and
+    application and writes a sequence-zero `background_work.owner_settled`
+    effect on each recorded stream. Pending effects and open rows are
+    selected by producer, in pages of at most 200. A fenced nonterminal
+    observation becomes ended, not running; a successor is unaffected.
+  - Startup ages previously running OMP rows before recovery, discovers
+    owners with pending effects or open rows, and gates effect application
+    before the first sweep. A positive probe can lift only its own
+    unresolved decision; missing inventory or child-stop alone is not
+    helper-death evidence. Remote recovery resolution wakes classification
+    and passes verified exact instance absence separately.
+  - Both reset drains share the positive retirement allowlist with
+    admission, even across a second reset. Legacy observations are applied
+    only after authorization and publish only committed rows. Legacy has
+    no replay or producer fence, and uses session-wide process-end
+    settlement.
 
 Not done:
 
-- Liveness and settlement: producer owner evidence with `fresh_epoch`, the
-  attach barrier and freshness rules (every inspection observation is
-  treated as fresh today), producer-qualified death decisions, the
-  `background_work.owner_settled` fence with the acquire-on-existing
-  transaction helper, the in-memory gate, paged producer-scoped settlement,
-  startup discovery of pending-only sessions, context-reset allowlist in
-  `execution_context_reset.go`, and the legacy-delivery projector.
 - Teardown: the drain, `closing`, attempts, seal and guarded routes,
   guarded dispose with receipts and capability, tombstones, the deletion
-  token, idle reaper and idle suspension changes, force stop, the
-  manager-lifetime reap writer, and the ingress cutoff reducer.
+  token, idle reaper and idle suspension changes, force stop, and the
+  manager-lifetime reap writer that consumes the inspection cutoff.
 - Gateway fan-out by incarnation, the revocation fence and send admission,
   qualified eviction, ordered focus membership, incarnation-bound list and
   detail reads, and the web store, handler, hook, and membership refresh.
-- The storeconformance upgrade fixture was not regenerated; the schema
-  change is additive.
+
+- The stable-tag fixture DDL remains an immutable representation of
+  `v0.93.0`; the manifest accounts for the new required tables.
 
 Design note, not a contradiction: other adapters also set a positive
 `Revision`, so "an observation with a positive adapter revision" is applied
@@ -1318,3 +1344,49 @@ Third session (inspection transport completion and durable hand-off):
 - `golangci-lint run --new-from-rev` on journal, process, adapter/...,
   lifecycle, orchestrator, task/..., and backendapp: 0 issues after splitting
   `projectAgentDeliveryEvent` and `ApplyInspectionObservation`.
+
+Fourth session (producer settlement):
+
+- Requested PostgreSQL broad check on the settlement draft
+  (`KANDEV_TEST_POSTGRES_DSN` set):
+
+  ```bash
+  cd apps/backend
+  filter='AgentDelivery|DeliveryRetention|BackgroundWork|Postgres|TestInspection|TestHistorical|TestOwnerFence|TestSessionSettlementSkips|TestApplyObservationEffect|TestFillBackgroundWork|TestRetentionRetiresCompleted'
+  go test -trimpath ./internal/task/repository/sqlite -run "$filter" -count=1 -timeout 30m
+  ```
+
+  It reported PostgreSQL failures in
+  `TestDeliveryRetentionStorageReloadCanceledPreparation` and
+  `TestDeliveryRetentionConcurrencySharedSessionMutationFences` (`owner`
+  and `retirement`), then hit the suite timeout in
+  `TestPostgresWorkspaceSourceParentGuard`. This run is not green.
+- Focused SQLite and PostgreSQL settlement, observation effect, and retention
+  tests passed with `KANDEV_TEST_POSTGRES_DSN` set. The same run passed
+  focused task-service, orchestrator, and lifecycle tests, including
+  `TestResumedBootstrapHTTPReceiptProjectsHistoricalObservation` and
+  `TestProducerFenceSettlesPendingOwnerAcrossStreams`.
+- The race run passed task service, orchestrator, lifecycle, agentctl
+  client, process, and API. The storage run reproduced
+  `TestSessionSettlementSkipsProducerRows` before the fix: the generic
+  workload update spared the producer's row but ended its run. The
+  subsequent focused run passed after the generic run update was scoped.
+- Final focused `go test -trimpath -race` on `internal/task/repository/sqlite`
+  (SQLite and PostgreSQL), `internal/orchestrator`, and
+  `internal/agent/runtime/lifecycle`: pass. Coverage includes the attach
+  refusal and disconnect, projected ACK cap, HTTP bootstrap, owner-specific
+  pages and runs, held positive probe, and both reset drains.
+- `TestInspectionAttachCannotReceiveSuccessorEpoch` reproduced a predecessor
+  writing a successor's receipt. The focused lifecycle race run passed after
+  moving that fence ahead of inbox admission.
+- `go run -trimpath ./cmd/sqlguard ./internal`: pass.
+  `go test -trimpath -race ./internal/persistence/storeconformance`: pass on
+  SQLite and on PostgreSQL. PostgreSQL passed on a separate invocation with
+  `-timeout 12m` after the first combined launch hit its outer deadline.
+- `node --test scripts/validate-public-docs.test.mjs` (63 tests) and
+  `node scripts/validate-public-docs.mjs` (56 pages): pass.
+- `golangci-lint run --new-from-rev` on all changed Go packages with
+  `--timeout=30m --concurrency=2`: 0 issues. The standard commit hook
+  uses a hardcoded 5-minute deadline. Attempts to commit the settlement
+  code so far hit that deadline or the shared linter lock; no hook was
+  bypassed.

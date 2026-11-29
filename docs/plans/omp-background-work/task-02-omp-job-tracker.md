@@ -310,10 +310,11 @@ liveness as the design specifies.
   Verified death of a producer UUID is final: nothing removes its fence or
   cancels its settlement, and a positive probe may only lift an unresolved
   startup gate for the same decision generation. Each attach commits its
-  boundary, and with it the durable last-known epoch, before the stream
-  acknowledges any event. While the boundary is pending, nonterminal
-  effects at or below that epoch apply at once as stale, and only those
-  above it wait for the attach's boundary commit.
+  boundary, and with it the durable last-known epoch, before any event of
+  that attach is received into SQL; a refused write is retried under the
+  same attachment. Every cumulative ACK route acknowledges only the SQL
+  projected cursor. While the boundary is pending, every nonterminal
+  effect in SQL is at or below that epoch and applies at once as stale.
   Failed-but-live or unprobed executions are not settled.
 - Serialize validation, state, and revision under one tracker mutex: frames,
   prompt open and close, token-checked grace expiry, and scope changes.
@@ -645,24 +646,27 @@ stamping, and any new card-mutation path.
      settlement transaction is refused. Releasing the held positive
      response neither removes the fence nor cancels settlement, and a
      pending-only observation creates no open row for A.
-   - Attach barrier: the boundary write for a new attach is held, then
-     refused, while the sole `running` refresh in the new epoch arrives.
-     The stream acknowledges nothing from that attach, the refresh stays
-     pending, not stale, and the attach is retried. When the boundary
-     commits, the row revives with no further frame. A superseded attach's
-     late boundary commit changes nothing. With the boundary refused and
-     the backend then crashing, with the helper retained and no reattach,
-     no effect above the durable last-known epoch was acknowledged, and
-     none pins the retention prefix. With a live retained helper and no
-     reattach after a backend restart, an ACKed first launch whose
-     workload write was refused, stamped at or below the last known epoch,
-     is inserted as `unknown` by the sweeper and does not pin the retention
-     prefix.
+   - Attach barrier, two schedules. First, the boundary write for attach E
+     is held, then refused, while the sole `running` refresh in E arrives.
+     Nothing from E is received into SQL or acknowledged; the write is
+     retried under the same attachment, and when it commits, the refresh
+     is received fresh and the row revives with no further frame. Second,
+     the attachment is lost during the refusal and a new attach installs
+     E+1: `running@E` is stale, and only a fresh frame in E+1 revives the
+     row. A superseded attach's late boundary commit changes nothing. With
+     the boundary refused and the backend then crashing, with the helper
+     retained and no reattach: the SQL projected cursor, the outbound HTTP
+     ACK, including the pre-dial and recovered-replay ACKs, and retention
+     all stop at the last committed epoch, and no prefix is pinned. With a
+     live retained helper and no reattach after a backend restart, an
+     ACKed first launch whose workload write was refused is inserted as
+     `unknown` by the sweeper and does not pin the retention prefix.
    - Admission failure: only the inspection effect's insertion fails once,
-     once with an active submission and once between turns with none.
-     There is no early ACK; lifecycle reconnects the current owner and
-     replays with no user action, exactly one inspection effect exists, and
-     the foreground completion behind it is delivered.
+     once with an active submission, once between turns with none, and
+     once during received-prefix preflight with none. There is no early
+     ACK; lifecycle reconnects the current owner and replays with no user
+     action, exactly one inspection effect exists, and the foreground
+     completion behind it is delivered.
    - Legacy delivery (no durable journal): an authorized observation applies
      through the legacy callback, an old-handle one is rejected, and a
      refused write is not retried. A verified reap with no successor
@@ -930,8 +934,10 @@ stamping, and any new card-mutation path.
      blocked and A's observation already enqueued, A's access is revoked,
      the ID is reused, and B refreshes: no A frame goes over the wire, and B
      still receives later updates. With a barrier after a successful
-     recheck but before the send claim, an invalidation that wins the claim
-     sends no A bytes.
+     recheck but before send admission, an invalidation that wins sends no
+     A bytes. Real workspace member removal, with the writer paused after
+     its last allow result and before send admission, and with no ID reuse
+     or subscription refresh: the frame is dropped and no A bytes are sent.
    - Ordered membership: with A's focus held in the ordered path, B's focus
      from the same socket cannot overtake it. Separately, a stale
      generation-qualified A focus and A unfocus sent after B registers, and

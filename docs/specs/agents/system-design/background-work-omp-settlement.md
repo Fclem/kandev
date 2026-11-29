@@ -265,23 +265,30 @@ tracker design).
     for that producer sets it to the epoch the handshake returned.
   - **Attach barrier:** agentctl starts replay as soon as the stream is
     upgraded (`api/agent.go`), and the backend routes received events
-    independently of repository writes (`agentctl/agent.go`). Each attach
-    therefore commits its boundary, which also makes its epoch E the
-    durable last-known epoch K, before the stream acknowledges any event.
-    A refused write fails the attach, and it is retried; a superseded
-    attach's late commit is ignored. No effect from an epoch above the
-    durable K is ever acknowledged, so a backend restart can always
-    recognize it. While the boundary is pending:
-    - A nonterminal effect stamped at or below K is known to predate the
-      loss. It is stale and applies at once as below, with no attach
-      needed. A retained helper that is never reattached, as after a plain
-      Docker Stop with lazy recovery (`executor_docker.go`), therefore does
-      not strand acknowledged history or pin the retention prefix.
-    - A nonterminal effect stamped above K belongs to an attach whose
-      boundary has not committed, so it was never acknowledged. It stays
-      pending until that boundary commits, and the sweeper then judges it
-      against it. A fresh `running` in the new epoch is therefore never
-      consumed as stale.
+    independently of repository writes (`agentctl/agent.go`). So the
+    backend reads the handshake's epoch E and commits the boundary, which
+    also makes E the durable last-known epoch K, before it receives any
+    event of that attach into SQL. Until then the attach's events wait in
+    the connection buffer and in agentctl's journal, unacknowledged; a
+    buffer overflow takes today's queue-overflow reconnect.
+    - A refused boundary write is retried with backoff under the same,
+      still-current attachment, so E stays the attach's epoch. Only if the
+      attachment itself is lost does a new attach allocate E+1, and then
+      E's frames are below the new boundary and stale.
+    - A superseded attach's late commit is ignored.
+    - No SQL receipt, projection, or effect ever holds an event from an
+      epoch above the durable K. Every cumulative ACK route acknowledges
+      only the SQL projected cursor: the ACK `streams.go` queues before
+      dialing, the recovered-replay ACK (`durable_delivery_stream.go`), and
+      the live ACK. So no route acknowledges an uncommitted epoch, and
+      SQL retention (`agent_delivery_retention_candidates.go`) never pins
+      on one.
+    - While the boundary is pending, every nonterminal effect in SQL is
+      therefore at or below K, known to predate the loss, and stale. It
+      applies at once as below, with no attach needed. A retained helper
+      that is never reattached, as after a plain Docker Stop with lazy
+      recovery (`executor_docker.go`), does not strand acknowledged history
+      or pin the retention prefix.
   - **Backend transition before recovery:** lifecycle runs
     `initialDeliveryReplayCursor` before it dials or installs the new
     attachment (`streams.go`), and that preflight can project received
@@ -295,9 +302,9 @@ tracker design).
     they serialize with every applicator. A disconnect callback carries its
     attachment generation. Once a newer reconnect has begun, an older one
     is a no-op for the boundary and the rows.
-  - A nonterminal observation stamped below an installed boundary is
-    stale. This includes one the sweeper's start pass holds until the
-    attach. On an existing row it advances `adapter_revision` and leaves
+  - A nonterminal observation stamped below an installed boundary, or at or
+    below K while the boundary is pending, is stale. On an existing row it
+    advances `adapter_revision` and leaves
     the row `unknown`. With no row yet, it inserts the row as `unknown`,
     with its identity, origin, and adapter revision. A real outcome settles
     whatever its epoch, even while the boundary is pending. A nonterminal

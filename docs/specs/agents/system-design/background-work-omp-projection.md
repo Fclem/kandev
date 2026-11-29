@@ -240,9 +240,13 @@ reset buffer:
   replay and queue overflow schedule a reconnect; other errors reconnect
   only through submission reconciliation (`streams.go`). An inspection
   event between turns has no submission. So the refusal raises an explicit
-  retryable inspection-projection error, and lifecycle reconnects the
-  current owner and replays from the SQL projected cursor with backoff,
-  without requiring or failing a foreground submission. The effect is
+  retryable inspection-projection error. Both paths that run the projector
+  route it to the same current-owner retry: a running stream, and
+  received-prefix preflight, whose error today returns through
+  `delivery_stream_preflight.go` to `streams.go` before any processor or
+  disconnect handler exists. Lifecycle reconnects the current owner and
+  replays from the SQL projected cursor with backoff, without requiring or
+  failing a foreground submission. The effect is
   keyed by stream and sequence, so a replay inserts exactly one.
   Foreground events behind it are delivered after the replay.
 - **Arming:** committing a `pending` effect also arms the sweeper, whether
@@ -347,14 +351,22 @@ reset buffer:
     notifications (`client.go`). So an observation frame carries its
     incarnation and the recipient registration's generation through the
     outbound queue.
-  - **Send claim:** a recheck alone is not a fence, because `WriteMessage`
-    is a separate step and membership changes run independently
-    (`client.go`). The writer therefore takes a short per-socket send claim
-    that covers the recheck and the start of the write. Registration
-    invalidation, access revocation for that socket, and incarnation
-    changes take the same claim. Either the write is claimed first, while A
-    is still authorized, or the invalidation wins and the frame is dropped
-    with no bytes sent. A merely dequeued frame has no claim.
+  - **Send admission:** a recheck alone is not a fence, because
+    `WriteMessage` is a separate step, membership changes run
+    independently (`client.go`), and an ACL change commits first and only
+    notifies workspace subscribers afterwards (`service_members.go`,
+    `task_notifications.go`). So send admission is serialized with the
+    authoritative mutations themselves:
+    - Each workspace has a revocation fence. Member removal and any other
+      access revocation, and a session incarnation change such as
+      deletion, hold its write side across their commit.
+    - The socket writer holds the read side, plus a short per-socket send
+      claim, across its authorization check and the start of the write.
+      Registration invalidation for that socket takes the same claim.
+    - So a send either starts before the revocation commits, while access
+      is still valid, or is admitted after it and sees the revocation and
+      drops the frame with no bytes sent. A merely dequeued frame has no
+      admission.
   - **Qualified eviction:** `authorizedSessionRecipients` snapshots
     clients, authorizes outside `h.mu`, and later deletes subscription and
     focus by bare session ID (`hub.go`). A delayed denial for A could then

@@ -127,6 +127,8 @@ upstream-dependent `steering-during-wait` fixture.
      and ignores text from before its start step.
    - an exact-input permission request approved one-shot while a step waits,
      and an out-of-scope request that fails the capture
+   - the `task-mixed` steps fail when a scripted inline child returns
+     without writing its gate-entry record
 
    Container dry runs show three things: an out-of-scope child operation
    (for example, a write outside the scratch directory) has no host effect;

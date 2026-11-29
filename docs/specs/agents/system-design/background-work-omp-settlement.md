@@ -213,9 +213,14 @@ tracker design).
     an inconclusive probe are re-probed with the same backoff, and recovery
     resolution (`remote_recovery.go`) revalidates the exact producer.
     Positive liveness lifts the gate; verified loss installs the fence.
-  - A settlement transaction that fails is retried the same way. A live
-    probe cancels either retry, lifts the gate, and removes the fence under
-    the same locks. The fence is durable, so it survives a backend restart.
+  - **Death is final:** a settlement transaction that fails is retried the
+    same way. Verified death of a producer UUID is irreversible: nothing
+    removes its fence or cancels its settlement. Exact producer identity
+    tells A from B, but not an older observation of A from a newer one, so
+    a held positive probe released after A's disposal must not revive A.
+    A positive probe may only lift an unresolved startup gate, and only
+    for the same decision generation it was issued under. The fence is
+    durable, so it survives a backend restart.
   - Startup orphan settlement (`settleOrphanedBackgroundWorkOnStartup`) also
     discovers sessions that have only pending observation effects, not just
     sessions with open rows (`ListSessionIDsWithOpenBackgroundWork`). It
@@ -255,9 +260,17 @@ tracker design).
   - **Boundary per producer:** the boundary is an additive `fresh_epoch`
     field on the producer's persisted owner evidence, not on a row, so it
     also covers a job with no row yet. On backend start, and on transport
-    loss for that producer, the boundary becomes pending: every epoch is
-    stale. The next attach for that producer sets it to the epoch the
-    handshake returned.
+    loss for that producer, the boundary becomes pending. The next attach
+    for that producer sets it to the epoch the handshake returned.
+  - **Attach barrier:** agentctl starts replay as soon as the stream is
+    upgraded (`api/agent.go`), and the backend routes received events
+    independently of repository writes (`agentctl/agent.go`). The boundary
+    commit for an attach is therefore generation-qualified, and while the
+    boundary is pending a nonterminal effect is not applied at all: it
+    stays pending. Once the attach's boundary commits, the sweeper runs and
+    judges those effects against it. A refused boundary write leaves them
+    pending, and a superseded attach's late commit is ignored. A fresh
+    `running` in the new epoch is therefore never consumed as stale.
   - **Backend transition before recovery:** lifecycle runs
     `initialDeliveryReplayCursor` before it dials or installs the new
     attachment (`streams.go`), and that preflight can project received
@@ -271,13 +284,13 @@ tracker design).
     they serialize with every applicator. A disconnect callback carries its
     attachment generation. Once a newer reconnect has begun, an older one
     is a no-op for the boundary and the rows.
-  - A nonterminal observation stamped below the boundary, or seen while it
-    is pending, is stale. This includes one the sweeper's start pass
-    replays. On an existing row it advances `adapter_revision` and leaves
+  - A nonterminal observation stamped below an installed boundary is
+    stale. This includes one the sweeper's start pass holds until the
+    attach. On an existing row it advances `adapter_revision` and leaves
     the row `unknown`. With no row yet, it inserts the row as `unknown`,
     with its identity, origin, and adapter revision. A real outcome settles
-    whatever its epoch. A nonterminal observation at or above the boundary
-    applies normally.
+    whatever its epoch, even while the boundary is pending. A nonterminal
+    observation at or above the boundary applies normally.
   - The tracker emits a refresh observation, at a new adapter revision, for
     the first `running` frame of a binding in a new epoch, even when its
     local state is still `running`.

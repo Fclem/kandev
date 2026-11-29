@@ -305,8 +305,15 @@ only decides whether a frame is also forwarded as a tool update.
 Routing for frames whose triple is bound:
 
 - Before the card reaches a terminal status, frames for the current
-  invocation follow the ordinary tool path, as today. Pre-return task
-  progress is tool activity (AC-012.3).
+  invocation follow the ordinary tool path, as today, but only inside the
+  proven window of the prompt that launched the invocation. Pre-return task
+  progress is tool activity (AC-012.3). Kandev's cancel sweep keeps a
+  recognized Task card open (`adapter_prompt.go`), and ingress stamps a
+  frame with the prompt open when it arrives (`adapter_updates.go`). A
+  bound frame arriving after its launch prompt closed would otherwise
+  count as the next prompt's attempt evidence and cancel its watchdog
+  (`event_handlers_streaming.go`). After the launch prompt closes, bound
+  frames are inspection-only.
 - After the card is terminal, every frame for a bound or retired job is
   job-only, including the job's terminal frame. It updates only the tracker
   and is never forwarded as a tool update. This rule takes precedence over

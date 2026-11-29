@@ -335,8 +335,23 @@ reset buffer:
     evict B's refreshed membership on the same socket. Each denial removes
     only the exact subscription or focus registration it checked; a newer
     registration for the same ID survives.
-  - Every background-work notification and list response carries the
-    `queue_incarnation_id` it was committed or read under. The list read
+  - **Ordered membership:** subscribe and unsubscribe are sequenced on the
+    socket, but focus and unfocus run in separate goroutines and write by
+    bare session ID (`client.go`, `hub_session_mode.go`). A delayed A focus
+    or unfocus could overwrite or erase B's. Focus and unfocus therefore go
+    through the same ordered per-socket membership path as subscribe, and
+    every membership write, unfocus included, is qualified by the exact
+    registration generation it targets.
+  - **Scope:** the cutover covers background-work observation
+    notifications, the `background_work` events this package writes. The
+    incremental-output route (`session.background_work.output`, written by
+    `service/background_work.go` and published by
+    `event_handlers_background_work.go`) is unchanged: OMP sends no live
+    output, and that route's bare-ID behavior for other adapters predates
+    this package and stays out of scope.
+  - Every background-work observation notification and list response
+    carries the `queue_incarnation_id` it was committed or read under. The
+    list read
     today authorizes the textual ID and then reads workloads in a separate
     query (`service/background_work.go`, `sqlite/background_work.go`). It
     becomes one read transaction that captures the session's incarnation

@@ -32,7 +32,10 @@ protocol evidence, so later work orders replay reproducible frames.
   - `prompt`, optionally non-blocking and named
   - `ext`, with an expected outcome
   - `cancel`
-  - `await_frame`, using JSON path equality plus a timeout. A match may
+  - `await_frame`, using JSON path equality plus a timeout. It matches
+    against every frame recorded since a named start step, buffered ones
+    included, so a frame that arrived before the step began still matches.
+    A match may
     name captures, `capture: {name: {path: json_path, regex: pattern}}`,
     that store values from the matched frame, such as a job's marker or a
     prompt's launch call ID. The optional `regex` has exactly one group and

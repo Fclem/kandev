@@ -306,8 +306,12 @@ liveness as the design specifies.
   pending remote recovery or an inconclusive probe are re-probed with the
   same backoff and revalidated on recovery resolution; positive liveness
   lifts the gate, verified loss installs the fence. A failed settlement transaction
-  retries the same way, re-checking ownership and liveness each time; a
-  live probe lifts the gate and removes the fence under the same locks.
+  retries the same way, re-checking ownership and liveness each time.
+  Verified death of a producer UUID is final: nothing removes its fence or
+  cancels its settlement, and a positive probe may only lift an unresolved
+  startup gate for the same decision generation. While a producer's
+  freshness boundary is pending, nonterminal effects stay pending until
+  the attach's generation-qualified boundary commit.
   Failed-but-live or unprobed executions are not settled.
 - Serialize validation, state, and revision under one tracker mutex: frames,
   prompt open and close, token-checked grace expiry, and scope changes.
@@ -317,8 +321,10 @@ liveness as the design specifies.
     only and are never forwarded, including before the current invocation's
     first async frame.
   - For the current invocation, forward bound frames until the card is
-    terminal. After that, every frame for a bound or retired job, including
-    the terminal frame, is job-only and never forwarded.
+    terminal, and only while the prompt that launched the invocation is
+    open. After the card is terminal, or once that prompt closes, every
+    frame for a bound or retired job, including the terminal frame, is
+    job-only and never forwarded.
   - The tracker evaluates every frame independently of card status.
   - Unbound frames on an unambiguous invocation follow the ordinary tool
     path while the prompt that started the invocation is open, even after
@@ -440,6 +446,11 @@ stamping, and any new card-mutation path.
    - Cancel, then grace to `unknown`, then a later prompt with a fresh
      `running` frame returns the same row to `running`, and a terminal frame
      then settles it.
+   - Cancel during a bound pre-return task update, with no raw-ID reuse:
+     prompt A launches a mixed task that reports `running`, A is cancelled
+     before the invocation result, and the card stays open. A later job
+     frame arriving during prompt B is inspection-only: it is not forwarded
+     as a tool update and does not cancel B's clarification watchdog.
    - Truncation is flagged both from OMP's structured detail and from the
      local cap, each independently.
    - The same `jobId` after a restart creates a distinct row.
@@ -627,7 +638,16 @@ stamping, and any new card-mutation path.
      the owner gated, so a healthy sweep before the retried fence commits
      changes nothing for it. A live callback delayed past the fence write,
      once before settlement and once after a refused settlement, stores
-     `ended`, never `running`.
+     `ended`, never `running`. A positive inventory response for A is held,
+     A's exact disposal is verified, its fence commits, and its first
+     settlement transaction is refused. Releasing the held positive
+     response neither removes the fence nor cancels settlement, and a
+     pending-only observation creates no open row for A.
+   - Attach barrier: the boundary write for a new attach is held, then
+     refused, while the sole `running` refresh in the new epoch arrives. The
+     refresh stays pending, not stale. When the boundary commits, the row
+     revives with no further frame. A superseded attach's late boundary
+     commit changes nothing.
    - Legacy delivery (no durable journal): an authorized observation applies
      through the legacy callback, an old-handle one is rejected, and a
      refused write is not retried. A verified reap with no successor
@@ -892,6 +912,12 @@ stamping, and any new card-mutation path.
      access to A, B takes the ID, and the socket gains access to B, with
      B's refreshed registration deliberately not yet present. A's delayed
      event is then released and is not sent.
+   - Ordered membership: with a B focus-only recipient, A's focus is held
+     after authorization while B's focus is installed, then released; and
+     separately a delayed A unfocus is released after B's focus. B's focus
+     survives both, and B receives later updates during subscription churn.
+   - Live output for a non-OMP adapter through `session.background_work.output`
+     is unchanged by the cutover.
    - A workload-only observation through the real stream dispatcher, with an
      armed clarification watchdog, updates the row and leaves the fallback
      armed.

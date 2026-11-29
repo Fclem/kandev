@@ -106,8 +106,10 @@ a session, at admission and at each pre-write recheck. Any other authorization
 error leaves that session unpublished and fails the publication. This includes
 a task or workspace lookup failure, and a membership or unit-reach lookup
 failure. The access seam still maps that last case to task not found, but marks
-it with `ErrAccessLookupUnavailable`. Do not enter an unscoped internal
-context for fan-out.
+it with `ErrAccessLookupUnavailable`. The execution-evidence read is a recheck
+under the same rule. A session whose execution or row disappears before that
+read has left the eligible set and is excluded without failing the
+publication. Do not enter an unscoped internal context for fan-out.
 
 Candidate publication requires actual `local` or `worktree`, with `local_pc`
 only as a legacy alias, and a qualified task-probe capability with sealed current

@@ -157,7 +157,9 @@ func (m *Manager) CatalogRefreshExecution(ctx context.Context, sessionID, savedS
 	if !exists {
 		return evidence, ErrNoExecutionForSession
 	}
-	if err := m.executionStore.WithRLock(execution.ID, func(current *AgentExecution) {
+	// The session lookup and this read take the store lock separately; an
+	// execution removed in between leaves the session without one.
+	err := m.executionStore.WithRLock(execution.ID, func(current *AgentExecution) {
 		if current != execution {
 			return
 		}
@@ -168,7 +170,11 @@ func (m *Manager) CatalogRefreshExecution(ctx context.Context, sessionID, savedS
 		evidence.AgentID = current.AgentID
 		evidence.ExecutorType = current.ExecutorType
 		evidence.Initialized = current.isSessionInitialized() && (current.Status == v1.AgentStatusRunning || current.Status == v1.AgentStatusReady)
-	}); err != nil {
+	})
+	if errors.Is(err, ErrExecutionNotFound) {
+		return evidence, ErrNoExecutionForSession
+	}
+	if err != nil {
 		return evidence, err
 	}
 	evidence.Owner = catalogExecutionOwner(execution)

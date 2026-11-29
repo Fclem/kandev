@@ -322,25 +322,76 @@ func TestSessionCatalogRefreshAuthorizationLookupFailureFailsPublication(t *test
 	}
 }
 
-// A session torn down between listing and its evidence read has left the
-// eligible set. It is excluded like any other recheck loss, so the remaining
-// sessions still publish and the publication reports success.
+// A session that left the eligible set or the caller's reach between listing
+// and its evidence read is excluded like any other recheck loss: torn down,
+// removed, or a resolved access denial at the evidence read. The remaining
+// session still publishes and the publication reports success.
 // @covers AC-AGENTS-SESSION-CATALOG-001.4
 // @covers AC-AGENTS-SESSION-CATALOG-001.7
 func TestSessionCatalogRefreshExcludesSessionTornDownDuringFanout(t *testing.T) {
-	service, repo, manager := catalogFanoutFixture(t, 1)
-	seedCatalogSiblingTask(t, repo, manager)
-	manager.evidenceErr = map[string]error{"other-000": lifecycle.ErrNoExecutionForSession}
-	ctx := context.WithValue(context.Background(), catalogWorkspaceContextKey{}, "ws1")
-	logs := observeCatalogFailures(t, service)
+	for _, tc := range []struct {
+		name        string
+		evidenceErr error
+	}{
+		{name: "execution torn down", evidenceErr: lifecycle.ErrNoExecutionForSession},
+		{name: "session removed", evidenceErr: fmt.Errorf("%w: agent session not found: other-000", models.ErrTaskSessionNotFound)},
+		{name: "task access denied", evidenceErr: repoerrors.ErrTaskNotFound},
+		{name: "scope forbidden", evidenceErr: taskservice.ErrForbidden},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			service, repo, manager := catalogFanoutFixture(t, 1)
+			seedCatalogSiblingTask(t, repo, manager)
+			manager.evidenceErr = map[string]error{"other-000": tc.evidenceErr}
+			ctx := context.WithValue(context.Background(), catalogWorkspaceContextKey{}, "ws1")
+			logs := observeCatalogFailures(t, service)
 
-	err := service.PublishProfileCatalog(ctx, "catalog-profile", "codex-app-server", catalogFanoutGuard)
+			err := service.PublishProfileCatalog(ctx, "catalog-profile", "codex-app-server", catalogFanoutGuard)
 
-	require.NoError(t, err)
-	requireCatalogRecord(t, repo, "own-000", true)
-	requireCatalogRecord(t, repo, "other-000", false)
-	require.Zero(t, manager.probeCount("other-000"))
-	require.Empty(t, logs.FilterMessage("session catalog publication failed").All())
+			require.NoError(t, err)
+			requireCatalogRecord(t, repo, "own-000", true)
+			requireCatalogRecord(t, repo, "other-000", false)
+			require.Zero(t, manager.probeCount("other-000"))
+			require.Empty(t, logs.FilterMessage("session catalog publication failed").All())
+		})
+	}
+}
+
+// An evidence read that fails without a resolved absence or denial leaves the
+// session unpublished and the publication incomplete, including a not-found
+// answer that the access service marks as a lookup failure.
+// @covers AC-AGENTS-SESSION-CATALOG-001.4
+// @covers AC-AGENTS-SESSION-CATALOG-001.7
+func TestSessionCatalogRefreshEvidenceLookupFailureFailsPublication(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		evidenceErr error
+	}{
+		{name: "storage error", evidenceErr: errors.New("TOKEN=private-storage-detail")},
+		{name: "access lookup unavailable", evidenceErr: catalogAccessLookupErr()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			service, repo, manager := catalogFanoutFixture(t, 1)
+			seedCatalogSiblingTask(t, repo, manager)
+			manager.evidenceErr = map[string]error{"other-000": tc.evidenceErr}
+			ctx := context.WithValue(context.Background(), catalogWorkspaceContextKey{}, "ws1")
+			logs := observeCatalogFailures(t, service)
+
+			err := service.PublishProfileCatalog(ctx, "catalog-profile", "codex-app-server", catalogFanoutGuard)
+
+			require.ErrorIs(t, err, errCatalogPublication)
+			require.NotContains(t, err.Error(), tc.evidenceErr.Error())
+			requireCatalogRecord(t, repo, "own-000", true)
+			requireCatalogRecord(t, repo, "other-000", false)
+			require.Zero(t, manager.probeCount("other-000"))
+			failures := logs.FilterMessage("session catalog publication failed").All()
+			require.Len(t, failures, 1)
+			fields := failures[0].ContextMap()
+			require.Equal(t, "execution_evidence_failed", fields["reason"])
+			require.Equal(t, sessioncatalog.FailureCauseError, fields["cause"])
+			require.Equal(t, "other-000", fields["session_id"])
+			requireNoCatalogErrorText(t, logs, tc.evidenceErr.Error())
+		})
+	}
 }
 
 // catalogAccessLookupErr is the shape the task access service returns when a

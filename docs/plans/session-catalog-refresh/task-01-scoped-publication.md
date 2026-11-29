@@ -999,3 +999,38 @@ Review round 30 raised one suggestion; it is fixed.
   sibling session's evidence read return `ErrNoExecutionForSession`. RED: the
   publication returned an error. GREEN: nil, the own session published, the
   sibling has no record and no probe, and no failure is logged.
+
+### Review round 37 fixes (2026-11-29)
+
+- **Two evidence-time eligibility exits still failed the publication.**
+  `CatalogRefreshExecution` looked up the session's execution, released the
+  store lock and then read it under `WithRLock`. A removal in between returned
+  `ErrExecutionNotFound`, which round 36 did not treat as leaving the eligible
+  set. The lifecycle seam now maps that answer to `ErrNoExecutionForSession`,
+  as `CancelAgentForPrompt` already does; other execution callers, lock order
+  and owner checks are unchanged.
+- **The evidence read's own access check.** `CatalogRefreshExecution` checks
+  session access before its read. A real denial after admission (task not
+  found or forbidden) and a session row removed after listing
+  (`models.ErrTaskSessionNotFound`, returned only for `sql.ErrNoRows`) failed
+  the publication. `publishSession` now excludes them through
+  `catalogEvidenceExcluded`, which reuses `catalogAccessDenied`. A lookup
+  failure marked `ErrAccessLookupUnavailable` and any raw storage error still
+  fail the publication with a sanitized `execution_evidence_failed` log.
+- **RED/GREEN.** `TestSessionCatalogRefreshExcludesSessionTornDownDuringFanout`
+  is now table-driven: torn-down execution, removed session, task denial and
+  forbidden scope. RED: the last three returned an error. GREEN: nil, the own
+  session committed, the sibling has no record and no probe, and no failure is
+  logged. `TestSessionCatalogRefreshEvidenceLookupFailureFailsPublication`
+  covers a storage error and a marked lookup failure: `errCatalogPublication`,
+  the own session committed, the sibling unprobed and unwritten, one
+  `execution_evidence_failed` log with a sanitized cause and no error text. It
+  passed before the fix as a scope guard. Mutation proof: classifying the
+  evidence error by `ErrTaskNotFound` without the lookup marker failed its
+  `access_lookup_unavailable` case.
+- **Coverage limit.** The lifecycle mapping has no deterministic regression.
+  The session lookup and the read take the store lock independently, with no
+  observable pause point between them. Reaching the window needs a production
+  test hook or a timing loop, and both are excluded.
+- **Checks.** Focused `fts5` `Catalog` tests passed in `./internal/orchestrator`
+  and `./internal/agent/runtime/lifecycle`.

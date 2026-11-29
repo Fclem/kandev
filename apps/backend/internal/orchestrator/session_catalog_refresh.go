@@ -151,6 +151,17 @@ func catalogAccessDenied(err error) bool {
 	return errors.Is(err, repoerrors.ErrTaskNotFound) || taskservice.IsForbidden(err)
 }
 
+// catalogEvidenceExcluded reports a session that left the eligible set or the
+// caller's reach after admission: its execution was torn down, its row was
+// removed, or the evidence read's own access check resolved a denial. Any
+// other evidence error leaves the publication incomplete.
+func catalogEvidenceExcluded(err error) bool {
+	if errors.Is(err, agentruntime.ErrNoExecutionForSession) || errors.Is(err, models.ErrTaskSessionNotFound) {
+		return true
+	}
+	return catalogAccessDenied(err)
+}
+
 // Stable per-session publication failure categories. Logs record a category
 // and a sanitized cause, never error text, launch input or catalog content.
 const (
@@ -163,7 +174,7 @@ const (
 
 func (r *catalogRefresh) publishSession(ctx context.Context, observed *models.TaskSession) (string, error) {
 	evidence, err := r.runtime.CatalogRefreshExecution(ctx, observed.ID, r.savedSource)
-	if errors.Is(err, agentruntime.ErrNoExecutionForSession) {
+	if catalogEvidenceExcluded(err) {
 		return "", nil
 	}
 	if err != nil {

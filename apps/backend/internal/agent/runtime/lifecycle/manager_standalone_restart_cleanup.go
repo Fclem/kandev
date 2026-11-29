@@ -11,10 +11,38 @@ import (
 	"github.com/kandev/kandev/internal/agent/runtime/activity"
 	"github.com/kandev/kandev/internal/agentruntime"
 	"github.com/kandev/kandev/internal/task/models"
+	v1 "github.com/kandev/kandev/pkg/api/v1"
 )
 
 type persistedStandaloneCleanupStore interface {
 	ListExecutorsRunning(ctx context.Context) ([]*models.ExecutorRunning, error)
+}
+
+func (m *Manager) restoreStandaloneExecutionTeardown(instance *ExecutorInstance) error {
+	attempt, err := loadExecutionTeardown(&models.ExecutorRunning{Metadata: instance.Metadata})
+	if err != nil {
+		return err
+	}
+	if attempt == nil || instance.Client == nil || instance.InstanceID == "" || instance.TaskID == "" ||
+		attempt.Request.ProducerID != getMetadataString(instance.Metadata, metadataAgentctlProducerID) {
+		return ErrExecutionTeardownClosing
+	}
+	// This execution remains available to the teardown continuation only. It
+	// must not publish running, probe the journal, or initialize a new child.
+	execution := &AgentExecution{
+		ID: instance.InstanceID, TaskID: instance.TaskID, SessionID: instance.SessionID,
+		AgentProfileID: instance.AgentProfileID, RuntimeName: instance.RuntimeName, WorkspacePath: instance.WorkspacePath,
+		ExecutorType: getMetadataString(instance.Metadata, MetadataKeyExecutorType),
+		Status:       v1.AgentStatusRunning, metadata: instance.Metadata, agentctl: instance.Client,
+		standaloneInstanceID: instance.StandaloneInstanceID, standalonePort: instance.StandalonePort,
+	}
+	execution.restoreIdleActivity(instance.Metadata)
+	execution.teardownAttempt.Store(attempt)
+	if err := m.executionStore.Add(execution); err != nil {
+		return err
+	}
+	m.armExecutionTeardownWaiter(execution)
+	return nil
 }
 
 // liveStandaloneExecutionRow returns the authoritative standalone row for a

@@ -7,6 +7,7 @@ import (
 	"maps"
 	"net/http"
 	"os"
+	"slices"
 	"sync"
 	"time"
 
@@ -552,12 +553,9 @@ func (r *StandaloneExecutor) RecoverInstancesDetailed(ctx context.Context, recor
 		return nil, enumerationFailedOutcomes(ctx, records), nil
 	}
 
+	recordBySession := indexRecordsBySession(records)
 	correlation := CorrelateRecoveryInstances(records, instances)
-	for sessionID, candidate := range correlation.Winners {
-		if checkRetainedTeardownCandidate(candidate) != nil {
-			delete(correlation.Winners, sessionID)
-		}
-	}
+	guardStandaloneRecoveryCandidates(correlation, recordBySession, instances)
 
 	// winnersBySession is a stable snapshot of every session's recovered
 	// winner, independent of correlation.Winners (which this call mutates
@@ -576,8 +574,52 @@ func (r *StandaloneExecutor) RecoverInstancesDetailed(ctx context.Context, recor
 	r.collectRecoveryStops(ctx, results, correlation.Winners, pending, tracker)
 
 	outcomes := r.classifyNonWinningOutcomes(ctx, records, instances, correlation.Winners, winnersBySession)
-	recovered := r.buildRecoveredInstancesWithLease(controlCtx, correlation.Winners, indexRecordsBySession(records), lease)
+	recovered := r.buildRecoveredInstancesWithLease(controlCtx, correlation.Winners, recordBySession, lease)
 	return recovered, outcomes, nil
+}
+
+func guardStandaloneRecoveryCandidates(
+	correlation *RecoveryCorrelationResult, records map[string]*models.ExecutorRunning, instances []*agentctl.InstanceInfo,
+) {
+	for sessionID, candidate := range correlation.Winners {
+		if hasPersistedExecutionTeardown(records[sessionID]) || checkRetainedTeardownCandidate(candidate) != nil {
+			delete(correlation.Winners, sessionID)
+		}
+	}
+	// An unresolved attempt must not go through orphan/duplicate disposal.
+	// In particular an instance ID can have been reused by a different producer.
+	correlation.ToStop = slices.DeleteFunc(correlation.ToStop, func(candidate *agentctl.InstanceInfo) bool {
+		return hasPersistedExecutionTeardown(records[candidate.SessionID])
+	})
+	var exact map[string]*agentctl.InstanceInfo
+	for _, candidate := range instances {
+		if candidate == nil || !matchesPersistedStandaloneTeardown(records[candidate.SessionID], candidate) {
+			continue
+		}
+		if exact == nil {
+			exact = make(map[string]*agentctl.InstanceInfo)
+		}
+		if _, duplicate := exact[candidate.SessionID]; duplicate {
+			exact[candidate.SessionID] = nil
+		} else {
+			exact[candidate.SessionID] = candidate
+		}
+	}
+	for sessionID, candidate := range exact {
+		if candidate != nil {
+			correlation.Winners[sessionID] = candidate
+		}
+	}
+}
+
+func matchesPersistedStandaloneTeardown(row *models.ExecutorRunning, candidate *agentctl.InstanceInfo) bool {
+	if !hasPersistedExecutionTeardown(row) || row.Runtime != executor.NameStandalone ||
+		row.TaskID == "" || row.TaskID != candidate.TaskID || row.AgentExecutionID != candidate.ID ||
+		!candidate.GuardedDispose || candidate.Port <= 0 {
+		return false
+	}
+	attempt, err := loadExecutionTeardown(row)
+	return err == nil && attempt.Request.ProducerID == candidate.ProducerID
 }
 
 func enumerationFailedOutcomes(ctx context.Context, records []*models.ExecutorRunning) map[string]RecoveryCandidateOutcome {
@@ -616,6 +658,10 @@ func (r *StandaloneExecutor) classifyNonWinningOutcomes(
 			continue
 		}
 		if _, isWinner := winners[rec.SessionID]; isWinner {
+			continue
+		}
+		if hasPersistedExecutionTeardown(rec) {
+			outcomes[rec.SessionID] = RecoveryOutcomeUnknown
 			continue
 		}
 		outcomes[rec.SessionID] = r.classifyDroppedOrNonWinningCandidate(ctx, rec.SessionID, instancesBySession, initialWinners)
@@ -907,7 +953,12 @@ func (r *StandaloneExecutor) buildRecoveredInstancesWithLease(
 				agentctl.WithBuiltinMCPScopedRoutes(inst.ScopedMCPRoutes),
 				agentctl.WithACPProtocolVersion(inst.ACPProtocolVersion))
 		}
-		deliveryStatus, legacyEvidence, deliveryErr := r.discoverDeliveryStatus(ctx, client)
+		var deliveryStatus *agentctl.DeliveryStatus
+		var legacyEvidence bool
+		var deliveryErr error
+		if !hasPersistedExecutionTeardown(record) {
+			deliveryStatus, legacyEvidence, deliveryErr = r.discoverDeliveryStatus(ctx, client)
+		}
 
 		// AC-EXECUTORS-SURVIVAL-002.14: task identity and workspace path's
 		// declared source is the recovery-inventory record, never the

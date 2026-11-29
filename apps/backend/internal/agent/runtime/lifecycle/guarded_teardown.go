@@ -40,8 +40,12 @@ func (a *executionTeardownAttempt) disposalRequest() types.TeardownRequest {
 	}
 }
 
+func hasPersistedExecutionTeardown(row *models.ExecutorRunning) bool {
+	return row != nil && row.Metadata[executionTeardownMetadataKey] != nil
+}
+
 func loadExecutionTeardown(row *models.ExecutorRunning) (*executionTeardownAttempt, error) {
-	if row == nil || row.Metadata[executionTeardownMetadataKey] == nil {
+	if !hasPersistedExecutionTeardown(row) {
 		return nil, nil
 	}
 	body, err := json.Marshal(row.Metadata[executionTeardownMetadataKey])

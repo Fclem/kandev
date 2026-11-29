@@ -136,3 +136,102 @@ func TestDisposedUnknownOwnerDoesNotFallBackToLegacyDelete(t *testing.T) {
 		})
 	}
 }
+
+func TestStandaloneStartupFinishesPersistedGuardedTeardown(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	request := types.TeardownRequest{AttemptID: "admitted", ProducerID: "producer", Intent: types.TeardownTerminal}
+	result := types.TeardownResult{TeardownRequest: request, State: types.TeardownRetainedState, Reaped: true}
+	finish := make(chan struct{})
+	instances := make(chan []agentctl.InstanceInfo, 1)
+	probes := make(chan string, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/health":
+			_, _ = w.Write([]byte(`{"status":"ok"}`))
+		case "/api/v1/instances":
+			snapshot := <-instances
+			instances <- snapshot
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{"instances": snapshot})
+		case "/api/v1/agent/teardown":
+			state := result
+			select {
+			case <-finish:
+			default:
+				state.State, state.Reaped = types.TeardownClosing, false
+			}
+			_ = json.NewEncoder(w).Encode(types.TeardownInventory{
+				ProducerID: request.ProducerID, GuardedDispose: true, TeardownAttempts: []types.TeardownResult{state},
+			})
+		case "/api/v1/instances/execution/dispose":
+			var got types.TeardownRequest
+			want := types.TeardownRequest{AttemptID: request.AttemptID, ProducerID: request.ProducerID, Intent: types.TeardownDrain}
+			if err := json.NewDecoder(r.Body).Decode(&got); err != nil || got != want {
+				http.Error(w, "disposal did not name the persisted attempt", http.StatusConflict)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(types.TeardownResult{
+				TeardownRequest: got, InstanceID: "execution", State: types.TeardownDisposed, Reaped: true,
+			})
+		case "/api/v1/instances/execution/dispose/ack":
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			select {
+			case probes <- r.URL.Path:
+			default:
+			}
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(server.Close)
+	host, rawPort, err := net.SplitHostPort(server.Listener.Addr().String())
+	require.NoError(t, err)
+	port, err := strconv.Atoi(rawPort)
+	require.NoError(t, err)
+	instances <- []agentctl.InstanceInfo{{ID: "execution", Port: port, TaskID: "task", SessionID: "session",
+		TeardownInventory: types.TeardownInventory{GuardedDispose: true, ProducerID: request.ProducerID},
+	}}
+	log := newTestLogger()
+	runtime := NewStandaloneExecutor(agentctl.NewControlClient(host, port, log), host, port, log)
+	runtime.peerCapabilitiesSet = true
+	runtime.peerCapabilities = []string{durableDeliveryCapabilityName}
+	repo, _ := openRetentionLifecycleRepository(t, filepath.Join(t.TempDir(), "delivery.db"))
+	manager, eventBus := newRuntimeSelectionManager(t, runtime)
+	manager.SetExecutorRunningWriter(repo)
+	require.NoError(t, repo.CreateTask(ctx, &models.Task{ID: "task", Title: "Restore closing owner"}))
+	require.NoError(t, repo.CreateTaskSession(ctx, &models.TaskSession{ID: "session", TaskID: "task", State: models.TaskSessionStateWaitingForInput}))
+	require.NoError(t, repo.UpsertExecutorRunning(ctx, &models.ExecutorRunning{
+		SessionID: "session", TaskID: "task", AgentExecutionID: "execution", Runtime: executor.NameStandalone,
+		Status: models.ExecutorRunningStatusRunning, AgentctlPort: port,
+		Metadata: map[string]interface{}{executionTeardownMetadataKey: executionTeardownAttempt{
+			Request: request, Reason: StopReasonSessionDeleted, Force: true, HardDeadline: time.Now().Add(time.Minute),
+		}},
+	}))
+	disposed := make(chan string, 1)
+	manager.backgroundWorkProducerDisposed = func(_ context.Context, _, producer string) error {
+		disposed <- producer
+		return nil
+	}
+	require.NoError(t, manager.Start(ctx))
+	_, err = manager.GetOrEnsureExecution(ctx, "session")
+	require.ErrorIs(t, err, ErrExecutionTeardownClosing)
+	close(finish)
+	require.Eventually(t, func() bool {
+		row, err := repo.GetExecutorRunningBySessionID(ctx, "session")
+		if err != nil || row.Status != models.ExecutorRunningStatusStopped {
+			return false
+		}
+		stored, err := loadExecutionTeardown(row)
+		return err == nil && stored != nil && stored.Request == request && stored.Disposed
+	}, 5*time.Second, 20*time.Millisecond)
+	manager.closeStopCh()
+	manager.wg.Wait()
+	select {
+	case producer := <-disposed:
+		require.Equal(t, request.ProducerID, producer)
+	default:
+		t.Fatal("runtime retirement did not persist producer death")
+	}
+	require.Empty(t, probes, "teardown startup used an unrelated RPC")
+	require.Len(t, eventBus.PublishedEvents, 1, "startup should publish stop, not availability")
+}

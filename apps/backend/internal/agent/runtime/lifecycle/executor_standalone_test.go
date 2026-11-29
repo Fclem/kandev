@@ -17,6 +17,7 @@ import (
 	"github.com/kandev/kandev/internal/agent/executor"
 	agentctlclient "github.com/kandev/kandev/internal/agent/runtime/agentctl"
 	"github.com/kandev/kandev/internal/agentctl/server/process"
+	agentctltypes "github.com/kandev/kandev/internal/agentctl/types"
 	"github.com/kandev/kandev/internal/agentctl/types/streams"
 	"github.com/kandev/kandev/internal/task/models"
 )
@@ -128,6 +129,11 @@ func newStandaloneControlServer(t *testing.T, healthy bool) *standaloneControlSe
 				return
 			}
 			s.deleted = append(s.deleted, id)
+		case strings.HasPrefix(r.URL.Path, "/api/v1/instances/") && strings.HasSuffix(r.URL.Path, "/dispose") &&
+			r.Method == http.MethodPost:
+			id := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/api/v1/instances/"), "/dispose")
+			s.deleteAttempts[id]++
+			w.WriteHeader(http.StatusNotFound)
 		case r.URL.Path == "/api/v1/instances" && r.Method == http.MethodGet:
 			s.listInstancesAttempts++
 			if s.listInstancesErr {
@@ -467,6 +473,67 @@ func TestStandaloneExecutorRecoverInstancesReTracksWinnerAndStopsOrphan(t *testi
 	defer control.mu.Unlock()
 	if len(control.deleted) != 1 || control.deleted[0] != "orphan-instance" {
 		t.Fatalf("deleted = %v, want the orphan instance stopped", control.deleted)
+	}
+}
+
+func TestStandaloneRecoveryGatesPersistedTeardownBeforeDeliveryProbe(t *testing.T) {
+	t.Run("closing owner", func(t *testing.T) { testStandaloneRecoveryPendingTeardown(t, true) })
+	t.Run("reused instance id", func(t *testing.T) { testStandaloneRecoveryPendingTeardown(t, false) })
+}
+
+func testStandaloneRecoveryPendingTeardown(t *testing.T, exactOwner bool) {
+	const instanceID, sessionID, taskID, producerID = "closing-worker", "closing-session", "closing-task", "closing-producer"
+	request := agentctltypes.TeardownRequest{AttemptID: "admitted-stop", ProducerID: producerID, Intent: agentctltypes.TeardownTerminal}
+	control := newStandaloneControlServer(t, true)
+	control.listInstances = []*agentctlclient.InstanceInfo{{
+		ID: instanceID, Port: 5001, SessionID: sessionID, TaskID: taskID,
+		TeardownInventory: agentctltypes.TeardownInventory{
+			ProducerID: producerID, GuardedDispose: true,
+			TeardownAttempts: []agentctltypes.TeardownResult{{
+				TeardownRequest: request, State: agentctltypes.TeardownClosing,
+			}},
+		},
+	}}
+	if !exactOwner {
+		replacement := control.listInstances[0]
+		replacement.ProducerID = "replacement-producer"
+		replacement.TeardownAttempts = nil
+	}
+	runtime := control.executor(t)
+	runtime.peerCapabilitiesSet = true
+	runtime.peerCapabilities = []string{durableDeliveryCapabilityName}
+	row := &models.ExecutorRunning{
+		SessionID: sessionID, TaskID: taskID, AgentExecutionID: instanceID, Runtime: executor.NameStandalone,
+		Metadata: map[string]interface{}{executionTeardownMetadataKey: executionTeardownAttempt{
+			Request: request, Reason: StopReasonSessionDeleted, Force: true, HardDeadline: time.Now().Add(time.Minute),
+		}},
+	}
+	recovered, _, err := runtime.RecoverInstancesDetailed(t.Context(), []*models.ExecutorRunning{row})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !exactOwner {
+		if len(recovered) != 0 {
+			t.Fatalf("startup adopted a producer that did not own the teardown: %+v", recovered)
+		}
+		control.mu.Lock()
+		defer control.mu.Unlock()
+		if len(control.deleteAttempts) != 0 {
+			t.Fatalf("startup stopped a replacement without a teardown claim: %v", control.deleteAttempts)
+		}
+		return
+	}
+	if len(recovered) != 1 || recovered[0].InstanceID != instanceID || recovered[0].Client == nil {
+		t.Fatalf("startup lost the exact closing owner: %+v", recovered)
+	}
+	got := recovered[0]
+	if got.DeliveryStatus != nil || got.DeliveryRecoveryError != nil || got.DeliveryLegacyEvidence {
+		t.Fatalf("startup tried normal delivery discovery for a closing owner: %+v", got)
+	}
+	control.mu.Lock()
+	defer control.mu.Unlock()
+	if len(control.deleteAttempts) != 0 {
+		t.Fatalf("startup issued a separate stop for the admitted teardown: %v", control.deleteAttempts)
 	}
 }
 

@@ -440,6 +440,14 @@ func (m *Manager) ensureDurableExecutionSelectionCompatible(
 		}
 		return nil
 	}
+	attempt, err := loadExecutionTeardown(row)
+	if err != nil {
+		return errors.Join(ErrExecutionTeardownClosing, err)
+	}
+	if attempt != nil && !attempt.Disposed &&
+		(!attempt.Confirmed || row.IdleSuspensionState != models.ExecutorIdleSuspensionSuspended) {
+		return ErrExecutionTeardownClosing
+	}
 	if executorRunningRowIsHistorical(row.Status) {
 		return nil
 	}

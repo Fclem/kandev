@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/kandev/kandev/internal/agent/executor"
+	"github.com/kandev/kandev/internal/agentctl/types"
 	"github.com/kandev/kandev/internal/agentruntime"
 	"github.com/kandev/kandev/internal/task/models"
 	v1 "github.com/kandev/kandev/pkg/api/v1"
@@ -517,5 +518,27 @@ func TestColdLegacyStandaloneWorkspaceUsesObservedRuntime(t *testing.T) {
 	}
 	if got := backend.createCount.Load(); got != 1 {
 		t.Fatalf("runtime creations = %d, want 1", got)
+	}
+}
+
+func TestColdEnsureDoesNotReplaceUnresolvedTeardown(t *testing.T) {
+	docker := &failingCreateExecutor{MockExecutor: MockExecutor{name: executor.NameDocker}, createErr: errors.New("unexpected create")}
+	mgr, _ := newRuntimeSelectionManager(t, docker)
+	mgr.workspaceInfoProvider = dockerSelectionWorkspaceProvider()
+	mgr.SetExecutorProfileReader(dockerSelectionProfileReader())
+	mgr.SetExecutorRunningWriter(&captureExecutorRunningWriter{prior: &models.ExecutorRunning{
+		SessionID: "session-docker", TaskID: "task-1", AgentExecutionID: "exec-before-restart",
+		Runtime: executor.NameDocker, ContainerID: "container-1", Status: models.ExecutorRunningStatusStopped,
+		Metadata: map[string]interface{}{executionTeardownMetadataKey: executionTeardownAttempt{
+			Request: types.TeardownRequest{AttemptID: "still-closing", ProducerID: "original-producer", Intent: types.TeardownTerminal},
+			Reason:  StopReasonSessionDeleted, Force: true, HardDeadline: time.Now().Add(time.Minute),
+		}},
+	}})
+	ctx := t.Context()
+	if _, err := mgr.GetOrEnsureExecution(ctx, "session-docker"); !errors.Is(err, ErrExecutionTeardownClosing) {
+		t.Fatalf("workspace access during unresolved teardown = %v, want retryable refusal", err)
+	}
+	if docker.createCount != 0 || len(docker.stopInstanceCalls) != 0 {
+		t.Fatal("workspace access touched the runtime before resolving teardown")
 	}
 }

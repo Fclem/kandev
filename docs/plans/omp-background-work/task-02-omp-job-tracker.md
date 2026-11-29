@@ -1288,12 +1288,20 @@ Done:
     delivery. It reacquires the mutex before applying terminal state or
     deleting the row. A bare runtime `NotFound` leaves the session and
     its activity intact; a failed stop releases the reservation for retry.
+  - Standalone startup matches a persisted teardown against the
+    authenticated task, session, instance, and producer before adoption.
+    It restores that owner for teardown only and starts the existing
+    waiter, without a status/journal probe or a running notification.
+    A reused instance ID is neither adopted nor stopped by recovery.
+    Cached workspace access and cold allocation are refused while a
+    guarded teardown still owns the execution.
 
 Not done:
 
 - Teardown: binding deletion reservations and receipts to the exact
   lifecycle/retained-helper owner, including direct runtime admission;
-  resolving unresolved attempts before startup adoption and Resume;
+  resolving unresolved attempts before Docker/remote startup adoption and
+  Resume, and standalone receipt-only or unreachable-owner recovery;
   sealed terminal and hard-limit fallback; and persisted idle restart.
 - Teardown validation: deterministic blocked-bbolt hard-limit and
   forced-retry cases, token-bound retained-owner deletion, and the real
@@ -1532,3 +1540,17 @@ Seventh session (orchestrator deletion reservation):
   that retry after a failed stop can complete deletion.
 - Changed-package orchestrator lint reported 0 issues. The race build hit
   its outer command deadline without producing a test verdict.
+
+Eighth session (standalone restart):
+
+- On the prior code, an authenticated `closing` owner did not survive
+  standalone startup enumeration. Focused race tests now verify that
+  startup retains the exact closing producer, does not probe durable
+  delivery, and refuses to adopt or stop a replacement with the same ID.
+- The startup integration test uses HTTP inventory and guarded disposal
+  backed by a real SQLite runtime row. The waiter finishes the same
+  attempt, persists its disposal and producer death, and leaves the
+  resumable runtime row stopped. No availability event is published.
+- The focused race run also verifies that cached workspace access cannot
+  borrow a restored closing owner, and cold Docker workspace access
+  cannot replace an unresolved owner even with a stopped inventory row.

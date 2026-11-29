@@ -374,6 +374,9 @@ func (m *Manager) cachedWorkspaceExecution(ctx context.Context, sessionID, taskE
 	if current, present := m.executionStore.GetBySessionID(sessionID); !present || current != execution {
 		return nil, nil
 	}
+	if execution.teardownAttempt.Load() != nil {
+		return nil, ErrExecutionTeardownClosing
+	}
 	if taskEnvironmentID != "" {
 		if err := m.validateWorkspaceExecutionEnvironment(execution, taskEnvironmentID); err != nil {
 			return nil, err

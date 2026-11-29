@@ -3,7 +3,7 @@ import { usableConfigOptions } from "@/components/model-config-selector";
 import { useAppStore } from "@/components/state-provider";
 import { useAvailableAgents } from "@/hooks/domains/settings/use-available-agents";
 import { useSettingsData } from "@/hooks/domains/settings/use-settings-data";
-import { prioritizeSelectedOption } from "@/lib/utils/selector-options";
+import { presentModeChoices } from "./mode-selector-presentation";
 import type { Agent, AgentProfile, AvailableAgent } from "@/lib/types/http";
 import type { SessionCatalogOwner, SessionCatalogRefreshEntry } from "@/lib/types/session-catalog";
 import { projectSessionModeChoices } from "./mode-selector-catalog-refresh";
@@ -76,28 +76,10 @@ function buildModeState(
   liveModes: ModeOption[] | undefined,
   staticModes: ModeOption[],
 ): ModeSelectorState | undefined {
-  const availableModes = liveModes?.length ? liveModes : staticModes;
-  if (!currentModeId) {
-    return availableModes.length > 0 ? { currentModeId: "", availableModes } : undefined;
-  }
-  if (availableModes.length === 0) {
-    if (currentModeId === "default") return undefined;
-    return {
-      currentModeId,
-      availableModes: [{ id: currentModeId, name: formatModeName(currentModeId) }],
-    };
-  }
-  if (availableModes.length <= 1) return undefined;
-  if (availableModes.some((m) => m.id === currentModeId)) {
-    return {
-      currentModeId,
-      availableModes: prioritizeSelectedOption(availableModes, currentModeId, (mode) => mode.id),
-    };
-  }
-  return {
-    currentModeId,
-    availableModes: [{ id: currentModeId, name: formatModeName(currentModeId) }, ...availableModes],
-  };
+  return presentModeChoices(currentModeId, liveModes?.length ? liveModes : staticModes, (id) => ({
+    id,
+    name: formatModeName(id),
+  }));
 }
 
 export function useModeSelectorState(

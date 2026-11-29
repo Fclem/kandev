@@ -11,6 +11,7 @@ import type {
 } from "@/lib/types/session-catalog";
 import type { TaskSession } from "@/lib/types/http";
 import type { ModeOption, ModeSelectorState } from "./mode-selector-state";
+import { presentModeChoices, withCurrentModeFirst } from "./mode-selector-presentation";
 
 type Input = {
   state: ModeSelectorState | undefined;
@@ -23,7 +24,7 @@ type Input = {
 };
 
 export function projectSessionModeChoices(input: Input): ModeSelectorState | undefined {
-  const { state, currentModeId, currentModeName, session, entry, sourceOwner } = input;
+  const { state, currentModeId, currentModeName, liveModes, session, entry, sourceOwner } = input;
   const profileId = session?.execution_profile_id || session?.agent_profile_id;
   const host = hostModeCatalog(entry?.record, profileId, sourceOwner);
   const provider = projectedSessionProviderCatalog(entry?.provider, profileId, sourceOwner);
@@ -31,13 +32,33 @@ export function projectSessionModeChoices(input: Input): ModeSelectorState | und
   if (unchanged) return unchanged.value;
   const { availableModes: providerModes, providerIds } = providerModeChoices(input, provider);
   const choices = host ? mergeHostModes(host, providerModes, providerIds) : providerModes;
-  const availableModes = retainCurrentMode(choices, currentModeId, currentModeName);
+  const unavailable = (id: string): ModeOption => ({
+    id,
+    name: currentModeName,
+    disabled: true,
+    description: t("task:sessionCatalogChoiceUnavailable"),
+  });
+  // Host candidates are refresh targets and leaving an unavailable current
+  // mode is a real switch, so those lists are always offered. Otherwise the
+  // live picker's hide rules apply; a session that had modes keeps its current
+  // one visible, disabled, when the provider stops advertising modes.
+  const leavesUnavailableMode =
+    !!currentModeId && choices.length > 0 && !choices.some((mode) => mode.id === currentModeId);
+  const projected =
+    host || leavesUnavailableMode
+      ? offeredModeState(currentModeId, choices, unavailable)
+      : presentModeChoices(currentModeId, choices, unavailable, !!liveModes?.length);
+  return projected && { ...projected, requestedModeId: state?.requestedModeId };
+}
+
+function offeredModeState(
+  currentModeId: string | null,
+  choices: ModeOption[],
+  unavailable: (id: string) => ModeOption,
+): ModeSelectorState | undefined {
+  const availableModes = withCurrentModeFirst(choices, currentModeId, unavailable);
   if (availableModes.length === 0) return undefined;
-  return {
-    currentModeId: currentModeId ?? "",
-    availableModes,
-    requestedModeId: state?.requestedModeId,
-  };
+  return { currentModeId: currentModeId ?? "", availableModes };
 }
 
 // Returns the result when there is nothing to project. Without catalog evidence
@@ -53,26 +74,6 @@ function unprojectedModeState(
   if (!provider && !host) return { value: input.state };
   if (host || advertisesModes(provider) || input.currentModeId) return undefined;
   return { value: undefined };
-}
-
-// The current mode stays visible, disabled, when the catalog no longer offers it.
-function retainCurrentMode(
-  availableModes: ModeOption[],
-  currentModeId: string | null,
-  currentModeName: string,
-): ModeOption[] {
-  if (!currentModeId || availableModes.some((mode) => mode.id === currentModeId)) {
-    return availableModes;
-  }
-  return [
-    ...availableModes,
-    {
-      id: currentModeId,
-      name: currentModeName,
-      disabled: true,
-      description: t("task:sessionCatalogChoiceUnavailable"),
-    },
-  ];
 }
 
 function advertisesModes(provider: ProjectedSessionProviderCatalog | undefined): boolean {

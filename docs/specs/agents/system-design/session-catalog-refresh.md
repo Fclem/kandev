@@ -101,7 +101,11 @@ authorization immediately before writing.
 Authorize each session's owning task with the existing task/session access seam.
 Profile configuration authority does not grant access to every workspace using
 that global profile. Filter inaccessible sessions without disclosing their IDs
-or counts. Do not enter an unscoped internal context for fan-out.
+or counts. Only an access denial (task not found or forbidden) filters a
+session, at admission and at each pre-write recheck. Any other authorization
+error, such as a task or workspace lookup failure, leaves that session
+unpublished and fails the publication. Do not enter an unscoped internal
+context for fan-out.
 
 Candidate publication requires actual `local` or `worktree`, with `local_pc`
 only as a legacy alias, and a qualified task-probe capability with sealed current

@@ -834,3 +834,41 @@ the retained log; this is not a warning-free claim.
 The original default-timeout SQLite aggregate failure remains unwaived.
 AC001.1, revised-package implementation approval, real Docker, final aggregate
 qualification and verified commit remain open; no review-ready signal.
+
+### Review round 29 fixes (2026-11-29)
+
+Review round 29 raised one suggestion; it is fixed.
+
+- **Only an access denial filters a session.** `publishPage` and the
+  `commitSession` rechecks treated every `authorizeTask` error as a denial.
+  `AuthorizeTaskAccess` also returns raw task and workspace lookup errors, so
+  a transient storage failure on an accessible session skipped it silently
+  and the publication reported `published`, against AC001.7.
+  `catalogAccessDenied` in `orchestrator/session_catalog_refresh.go` now
+  accepts only `repoerrors.ErrTaskNotFound` and `taskservice.IsForbidden`, the
+  sentinels the task handlers map to 404 and 403. Any other error marks the
+  publication failed: at admission with the new stable reason
+  `authorization_failed`, and at either pre-write recheck (before and inside
+  the commit fence) as `commit_failed`. A denial inside the fence is now
+  filtered too, instead of failing the publication. Logs carry the reason and
+  `sessioncatalog.FailureCause` only. Cancellation is unchanged: the request
+  reports it.
+- **Design.** The Eligibility section of the session-catalog-refresh system
+  design states the rule.
+- **RED/GREEN.** In `session_catalog_publication_test.go`, the fixture's
+  foreign-workspace denial is now `repoerrors.ErrTaskNotFound`.
+  `TestSessionCatalogRefreshAuthorizationLookupFailureFailsPublication` fails
+  admission for one of two tasks with a storage error; RED returned nil.
+  `TestSessionCatalogRefreshReauthorizesObservedTaskBeforeCommit` is now a
+  table over the pre-commit and in-fence rechecks with a typed denial or a
+  storage error, beside a sibling task that commits. RED failed
+  `revoked_scope_inside_commit_fence` (publication error) and
+  `lookup_failure_before_commit` (nil); the other two cases already held.
+  GREEN asserts `errCatalogPublication` and one sanitized failure log for
+  lookup errors, success and no log for denials, the sibling record committed
+  and no record for the failed or denied session.
+- **Checks.** `go build ./...`; `lint-go-changed` on both files, 0 issues;
+  `go test -tags fts5 -count=1 ./internal/orchestrator -run
+  'SessionCatalog|Catalog'` (18 top-level tests) and the full orchestrator
+  package (331s) passed; `list-docs.py validate`, `lint-spec-files.py --all`
+  and `git diff --check`.

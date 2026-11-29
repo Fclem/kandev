@@ -1337,6 +1337,60 @@ Review round 26 raised one suggestion; it is fixed.
   `mobile-session-catalog-refresh.spec.ts` 11 passed; output under
   `~/.cache/tmp/e2e-5237-r26`. `list-docs.py validate` and `git diff --check`.
 
+### Review round 27 fixes (2026-11-29)
+
+Review round 27 raised two suggestions; both are fixed.
+
+- **Mode and composition rows announce their description.** The mobile mode
+  button and the composition row set an `aria-label` but never referenced
+  the description, so screen readers did not hear the
+  `(requires session refresh)` marker or the disabled
+  `Not selectable…` reason. Desktop mode items had no `aria-label`, so the
+  description was folded into the accessible name instead. Mobile and desktop
+  mode rows (`DesktopModeItem` is extracted so each item owns a `useId`) and
+  `CompositionRow` now name the row by its label and point
+  `aria-describedby` at the description element when one exists, as
+  `ModelRow` already did.
+- **Touch rows wrap the description.** Model and composition row
+  descriptions were always `truncate`, so on phones and coarse pointers, with
+  no hover `title`, a long description clipped the trailing marker. Both now
+  share `ROW_SECONDARY_TEXT_CLASS` with the detail line: truncated with a
+  `title` on desktop and wrapped below 768px or on coarse pointers. The
+  composition description gained the desktop `title`. The interpolated-key
+  marker decision is unchanged.
+- **Fixture.** `new-choices` and `newer-choices` now give the candidate model
+  a 73-character description and `catalog-plan` a sentence description, in
+  both the mode config option and `availableModes`.
+- **RED/GREEN.**
+  - `model-config-selector-catalog.test.tsx` renders a composition group with
+    the host-only marker, the bare phrase and a plain provider description;
+    RED resolved an empty accessible description for all three. GREEN
+    asserts each exact text and no `aria-describedby` without a description.
+  - Desktop `session-catalog-refresh.spec.ts` finds the host-only mode by its
+    exact name `Catalog plan` and asserts its marked accessible description,
+    plus the host-only model's. RED found no such menuitem: the name was
+    `Catalog plan Plans the change before editing. (requires session refresh)`.
+  - Mobile `mobile-session-catalog-refresh.spec.ts` asserts the host-only
+    model's marked description, that its description element is not clipped
+    (`scrollWidth <= clientWidth`) and stays inside a row of at least 44px
+    within the 320px viewport, no document horizontal overflow, the marked
+    host-only mode description, and the bare provider descriptions of both
+    rows after refresh. RED with neither fix: `scrollWidth` 586 against
+    `clientWidth` 210. RED with only the wrapping fix: the mode description
+    was `""`. GREEN after both.
+- **Checks.** Vitest on the mode-selector, `model-config-selector*` and
+  model-selector catalog suites (8 files, 105 tests); `tsrs --noEmit --fast`;
+  `oxlint --deny-warnings` (main and i18n) and `prettier --check` on the
+  changed files. Fresh managed host build: desktop
+  `session-catalog-refresh.spec.ts` with `session-configuration-feedback.spec.ts`
+  16 passed; mobile `mobile-session-catalog-refresh.spec.ts`,
+  `mobile-model-selector.spec.ts`, `mobile-session-mode-mismatch.spec.ts` and
+  `mobile-session-configuration-feedback.spec.ts` 18 passed. The phone
+  candidates screenshot shows the marker wrapped inside the row with no
+  horizontal overflow; the desktop one keeps the truncated line. Output under
+  `~/.cache/tmp/e2e-5237-r27`. `list-docs.py validate`,
+  `lint-spec-files.py --all` and `git diff --check`.
+
 ### Historical generic-candidate evidence
 
 In progress. Root formatting/typecheck, earlier scoped backend/PostgreSQL/race

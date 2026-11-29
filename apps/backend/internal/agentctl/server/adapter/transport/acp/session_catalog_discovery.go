@@ -23,25 +23,15 @@ func (a *Adapter) finishCatalogHandshake(success bool) {
 	a.catalogHandshakeReady = true
 }
 
-func catalogSurfacePresence(meta map[string]any, options []acpsdk.SessionConfigOption, models, modes bool) (bool, bool) {
-	for _, option := range options {
-		if option.Select == nil {
-			continue
-		}
-		normalized := streams.ConfigOption{ID: string(option.Select.Id)}
-		if option.Select.Category != nil {
-			normalized.Category = string(*option.Select.Category)
-		}
-		models = models || normalized.ID == configOptionIDModel || normalized.Category == configOptionIDModel
-		modes = modes || isModeConfigOption(normalized)
-	}
+// catalogSurfacePresence uses the same model and agent-aware mode predicates
+// as the live adapter, so a handshake proves exactly the surfaces it can switch.
+func (a *Adapter) catalogSurfacePresence(meta map[string]any, options []acpsdk.SessionConfigOption, models, modes bool) (bool, bool) {
+	normalized := convertACPConfigOptions(options)
 	if len(options) == 0 {
-		for _, option := range extractConfigOptions(meta) {
-			models = models || option.ID == configOptionIDModel || option.Category == configOptionIDModel
-			modes = modes || isModeConfigOption(option)
-		}
+		normalized = extractConfigOptions(meta)
 	}
-	return models, modes
+	_, modeOption := a.modeConfigOption(normalized)
+	return models || hasModelConfigOption(normalized), modes || modeOption
 }
 
 func (a *Adapter) recordCatalogHandshakeLocked(models, modes bool) {
@@ -57,13 +47,11 @@ func (a *Adapter) noteCatalogOptionsLocked(options []streams.ConfigOption) {
 	if !a.catalogHandshakeReady || a.catalogDiscovery == nil || a.catalogDiscovery.Outcome == sessioncatalog.OutcomeFailed {
 		return
 	}
-	for _, option := range options {
-		if option.ID == configOptionIDModel || option.Category == configOptionIDModel {
-			a.catalogDiscovery.Models.Present, a.catalogDiscovery.Models.Supported = true, true
-		}
-		if isModeConfigOption(option) {
-			a.catalogDiscovery.Modes.Present, a.catalogDiscovery.Modes.Supported = true, true
-		}
+	if hasModelConfigOption(options) {
+		a.catalogDiscovery.Models.Present, a.catalogDiscovery.Models.Supported = true, true
+	}
+	if _, ok := a.modeConfigOption(options); ok {
+		a.catalogDiscovery.Modes.Present, a.catalogDiscovery.Modes.Supported = true, true
 	}
 	if a.catalogDiscovery.Models.Supported || a.catalogDiscovery.Modes.Supported {
 		a.catalogDiscovery.Outcome = sessioncatalog.OutcomeComplete

@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	acpsdk "github.com/coder/acp-go-sdk"
+	"github.com/kandev/kandev/internal/agentctl/acpcompat"
 	"github.com/kandev/kandev/internal/common/sessioncatalog"
 	"github.com/stretchr/testify/require"
 )
@@ -81,4 +82,75 @@ func TestSessionCatalogDiscoveryResultAuthoritativeSurfaceUpdate(t *testing.T) {
 	require.False(t, result.Modes.Supported)
 	require.Greater(t, result.Generation, initial.Generation)
 	require.Equal(t, "saved-conversation", adapter.GetSessionID())
+}
+
+// @covers AC-AGENTS-SESSION-CATALOG-002.4
+func TestSessionCatalogDiscoveryConfigOptionModes(t *testing.T) {
+	const permissionModes = `{"configOptions":[{"type":"select","id":"approval","name":"Approval","category":"mode","currentValue":"ask",
+		"options":[{"value":"ask","name":"Ask"},{"value":"code","name":"Code"}]}]}`
+	const piThinking = `{"configOptions":[{"type":"select","id":"thought_level","name":"Thinking","category":"thought_level","currentValue":"low",
+		"options":[{"value":"low","name":"Low"},{"value":"high","name":"High"}]}]}`
+	const metaModes = `{"_meta":{"configOptions":[{"type":"select","id":"approval","name":"Approval","category":"mode","currentValue":"ask",
+		"options":[{"value":"ask","name":"Ask"},{"value":"code","name":"Code"}]}]}}`
+	agents := []struct{ name, agentID, response, firstMode string }{
+		{name: "config option mode", agentID: codexAgentID, response: permissionModes, firstMode: "ask"},
+		{name: "meta config option mode", agentID: codexAgentID, response: metaModes, firstMode: "ask"},
+		{name: "Pi thought level", agentID: acpcompat.PiAgentID, response: piThinking, firstMode: "low"},
+	}
+	handshakes := []struct {
+		name string
+		run  func(*testing.T, *Adapter, *sessionResumeAgent, string)
+	}{
+		{name: "new", run: func(t *testing.T, adapter *Adapter, fake *sessionResumeAgent, response string) {
+			fake.newResponse = &acpsdk.NewSessionResponse{}
+			require.NoError(t, json.Unmarshal([]byte(response), fake.newResponse))
+			_, err := adapter.NewSession(t.Context(), nil)
+			require.NoError(t, err)
+		}},
+		{name: "load", run: func(t *testing.T, adapter *Adapter, fake *sessionResumeAgent, response string) {
+			adapter.capabilities.SessionCapabilities.Resume = nil
+			require.NoError(t, json.Unmarshal([]byte(response), &fake.loadResponse))
+			require.NoError(t, adapter.LoadSession(t.Context(), "saved-conversation", nil))
+		}},
+		{name: "resume", run: func(t *testing.T, adapter *Adapter, fake *sessionResumeAgent, response string) {
+			fake.resumeResponse = &acpsdk.ResumeSessionResponse{}
+			require.NoError(t, json.Unmarshal([]byte(response), fake.resumeResponse))
+			require.NoError(t, adapter.ResumeSession(t.Context(), "saved-conversation", nil))
+		}},
+	}
+	for _, agent := range agents {
+		for _, handshake := range handshakes {
+			t.Run(agent.name+"/"+handshake.name, func(t *testing.T) {
+				adapter, fake := newSessionResumeAdapter(t, true, true)
+				adapter.agentID = agent.agentID
+				adapter.dialect = newACPDialect(agent.agentID)
+				handshake.run(t, adapter, fake, agent.response)
+				result := adapter.GetSessionCatalogDiscovery()
+				require.NotNil(t, result)
+				require.Equal(t, sessioncatalog.OutcomeComplete, result.Outcome)
+				require.True(t, result.Modes.Present)
+				require.True(t, result.Modes.Supported)
+				require.NotEmpty(t, result.Modes.Choices)
+				require.Equal(t, agent.firstMode, result.Modes.Choices[0].ID)
+				require.False(t, result.Models.Supported)
+			})
+		}
+	}
+}
+
+// @covers AC-AGENTS-SESSION-CATALOG-002.4
+func TestSessionCatalogDiscoveryPiThinkingUpdate(t *testing.T) {
+	adapter, fake := newSessionResumeAdapter(t, true, true)
+	adapter.agentID = acpcompat.PiAgentID
+	adapter.dialect = newACPDialect(acpcompat.PiAgentID)
+	fake.resumeResponse = &acpsdk.ResumeSessionResponse{}
+	require.NoError(t, adapter.LoadSession(t.Context(), "saved-conversation", nil))
+	require.Equal(t, sessioncatalog.OutcomeUnsupported, adapter.GetSessionCatalogDiscovery().Outcome)
+	var options []acpsdk.SessionConfigOption
+	require.NoError(t, json.Unmarshal([]byte(`[{"type":"select","id":"thought_level","name":"Thinking","category":"thought_level","currentValue":"low","options":[{"value":"low","name":"Low"}]}]`), &options))
+	adapter.handleACPUpdate(acpsdk.SessionNotification{SessionId: "saved-conversation", Update: acpsdk.SessionUpdate{ConfigOptionUpdate: &acpsdk.SessionConfigOptionUpdate{SessionUpdate: "config_option_update", ConfigOptions: options}}}, 0)
+	result := adapter.GetSessionCatalogDiscovery()
+	require.Equal(t, sessioncatalog.OutcomeComplete, result.Outcome, "Pi advertises its mode surface as thought_level")
+	require.True(t, result.Modes.Supported)
+	require.Equal(t, []sessioncatalog.Choice{{ID: "low", Name: "Low"}}, result.Modes.Choices)
 }

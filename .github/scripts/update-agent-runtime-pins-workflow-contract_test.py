@@ -2,8 +2,10 @@
 """Contract tests for the managed runtime pin update workflow."""
 
 from pathlib import Path
+import json
 import os
 import re
+import shlex
 import subprocess
 import tempfile
 import unittest
@@ -14,6 +16,14 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 WORKFLOW = REPO_ROOT / ".github" / "workflows" / "update-agent-runtime-pins.yml"
 LINT_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "lint-action-pinning.yml"
 SCRIPT = REPO_ROOT / "scripts" / "update-agent-runtime-pins.mjs"
+RECORD_SCRIPT = REPO_ROOT / ".github" / "scripts" / "record-agent-runtime-pin-refresh.mjs"
+QUALIFICATION_TESTS = (
+    REPO_ROOT
+    / "apps/backend/internal/agentctl/server/process/catalog_probe_capability_test.go"
+)
+GATE_STEP = "Test managed runtime catalogue and commands"
+PR_STEP = "Create or refresh the single grouped PR"
+UPDATER_TEST_COMMAND = "node --test scripts/update-agent-runtime-pins.test.mjs"
 REQUIRED_CHECK_WORKFLOWS = (
     "backend-tests.yml",
     "frontend-tests.yml",
@@ -206,6 +216,56 @@ class ManagedRuntimePinWorkflowContractTest(unittest.TestCase):
         self.assertIn(
             "node --test .github/scripts/record-agent-runtime-pin-refresh.test.mjs",
             lint_workflow,
+        )
+
+    def _gate_go_test_commands(self) -> list[str]:
+        block = workflow_step_run_block(self.workflow, GATE_STEP)
+        return [line for line in block.splitlines() if line.startswith("go test ")]
+
+    def test_validation_lists_match_the_gate_commands(self) -> None:
+        commands = self._gate_go_test_commands()
+        self.assertEqual(len(commands), 2)
+        pr_block = workflow_step_run_block(self.workflow, PR_STEP)
+        pr_validation = pr_block.partition("## Validation\n")[2].partition("\n## ")[0]
+        self.assertEqual(
+            re.findall(r"^- `(.+)`$", pr_validation, re.MULTILINE),
+            [UPDATER_TEST_COMMAND, *commands],
+        )
+        script = RECORD_SCRIPT.read_text(encoding="utf-8")
+        record_list = script.partition("const VALIDATION_COMMANDS = Object.freeze([\n")[2]
+        record_list = record_list.partition("\n]);")[0]
+        self.assertEqual(
+            [
+                json.loads(literal)
+                for literal in re.findall(r'^\s*("(?:[^"\\]|\\.)*"),?$', record_list, re.MULTILINE)
+            ],
+            [UPDATER_TEST_COMMAND, *(f"(cd apps/backend && {command})" for command in commands)],
+        )
+
+    def test_qualification_gate_selects_existing_go_tests(self) -> None:
+        commands = [
+            shlex.split(command)
+            for command in self._gate_go_test_commands()
+            if "./internal/agentctl/server/process" in command
+        ]
+        self.assertEqual(len(commands), 1)
+        command = commands[0]
+        self.assertEqual(
+            [value for value in command if value.startswith("./")],
+            ["./internal/agentctl/server/process"],
+        )
+        selection = command[command.index("-run") + 1]
+        source = QUALIFICATION_TESTS.read_text(encoding="utf-8")
+        tests = re.findall(r"^func (Test\w+)\(t \*testing\.T\)", source, re.MULTILINE)
+        for name in (
+            "TestSessionCatalogTaskDiscoveryQualifiesReviewedDefaultCodex",
+            "TestSessionCatalogTaskDiscoveryCapabilityTable",
+        ):
+            with self.subTest(test=name):
+                self.assertIn(name, tests)
+                self.assertIsNotNone(re.fullmatch(selection, name))
+        self.assertIsNone(
+            re.search(selection, "TestSessionCatalogTaskDiscoveryFreshHelperUsesSealedLaunch")
         )
 
     def _run_workflow_step(

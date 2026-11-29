@@ -8,7 +8,10 @@ import {
 import { t } from "@/lib/i18n";
 import { agentProfileId, sessionId, taskId } from "@/lib/types/http";
 import type { TaskSession } from "@/lib/types/http";
-import { sessionProviderCatalogSchema } from "@/lib/types/session-catalog";
+import {
+  sessionCatalogRecordSchema,
+  sessionProviderCatalogSchema,
+} from "@/lib/types/session-catalog";
 import type { SessionCatalogChoice } from "@/lib/types/session-catalog";
 import { projectSessionModelChoices } from "./model-selector-catalog-refresh";
 import { annotateFallbackOptions, buildModelOptions } from "./model-selector";
@@ -140,5 +143,55 @@ describe("current provider model presentation", () => {
       ["m2", false, undefined],
       ["m1", true, t("task:sessionCatalogChoiceUnavailable")],
     ]);
+  });
+});
+
+describe("host-only model refresh marker", () => {
+  it("keeps a sentence description intact beside the refresh requirement", () => {
+    const record = sessionCatalogRecordSchema.parse({
+      version: 1,
+      revision: 1,
+      owner,
+      profile_id: "profile",
+      digest: "host",
+      disposition: "host_candidates",
+      reason: "new_candidates",
+      source: "task_probe_v1",
+      probe: {
+        outcome: "complete",
+        models: { present: true, supported: true, choices: null },
+        modes: { present: true, supported: true, choices: null },
+      },
+      models: [
+        { id: "new-model", name: "New model", description: "Fast frontier model." },
+        { id: "bare-model", name: "Bare model" },
+        { id: "live", name: "Live", description: "Advertised model." },
+      ],
+      modes: [],
+    });
+    const live = [{ id: "live", name: "Live", description: "Advertised model." }];
+    const projected = projectSessionModelChoices({
+      session,
+      record,
+      sourceOwner: owner,
+      provider: undefined,
+      modelOptions: live,
+      configOptions: [],
+      currentModel: "live",
+      providerModelIds: new Set(["live"]),
+    });
+    const byId = new Map(projected.modelOptions.map((option) => [option.id, option]));
+    const marked = byId.get("new-model")?.description ?? "";
+    expect(marked).toContain("Fast frontier model.");
+    expect(marked).toContain(
+      t("task:sessionCatalogChoiceDescriptionRequiresRefresh", {
+        description: "Fast frontier model.",
+      }),
+    );
+    expect(marked).not.toContain("..");
+    expect(marked).not.toContain(". R");
+    expect(byId.get("bare-model")?.description).toBe(t("task:sessionCatalogChoiceRequiresRefresh"));
+    expect(byId.get("live")?.description).toBe("Advertised model.");
+    expect(JSON.stringify(projected)).not.toContain("..");
   });
 });

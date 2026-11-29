@@ -27,6 +27,14 @@ type Input = {
 
 type ConfigItem = SelectConfigOption["options"][number];
 
+// Locale templates own the punctuation between a provider description and the
+// refresh requirement, so sentence descriptions and CJK copy stay well formed.
+export function withRefreshRequirement(description: string | undefined): string {
+  return description
+    ? t("task:sessionCatalogChoiceDescriptionRequiresRefresh", { description })
+    : t("task:sessionCatalogChoiceRequiresRefresh");
+}
+
 // Projected config items keep the live config's raw entry, then the provider's
 // raw choice, so presentation annotations on the rows (such as the fallback
 // suffix) never reach the trigger label a second time.
@@ -150,11 +158,7 @@ function projectHostNavigation(
           : !!node.id && refreshGroups.has(node.id);
       return {
         ...node,
-        description: requiresRefresh
-          ? [node.description, t("task:sessionCatalogChoiceRequiresRefresh")]
-              .filter(Boolean)
-              .join(". ")
-          : node.description,
+        description: requiresRefresh ? withRefreshRequirement(node.description) : node.description,
         ...(node.children ? { children: decorate(node.children) } : {}),
       };
     });
@@ -225,11 +229,7 @@ export function projectSessionModelChoices(input: Input) {
         name: choice.name || choice.id,
         source: "dynamic",
         requiresRefresh: needsRefresh,
-        description: needsRefresh
-          ? [choice.description, t("task:sessionCatalogChoiceRequiresRefresh")]
-              .filter(Boolean)
-              .join(". ")
-          : choice.description,
+        description: needsRefresh ? withRefreshRequirement(choice.description) : choice.description,
       },
     ];
   });

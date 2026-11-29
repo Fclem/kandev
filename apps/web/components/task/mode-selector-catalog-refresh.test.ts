@@ -1,7 +1,11 @@
 import { describe, expect, it } from "vitest";
 import { agentProfileId, sessionId, taskId } from "@/lib/types/http";
 import type { TaskSession } from "@/lib/types/http";
-import { sessionProviderCatalogSchema } from "@/lib/types/session-catalog";
+import {
+  sessionCatalogRecordSchema,
+  sessionProviderCatalogSchema,
+} from "@/lib/types/session-catalog";
+import { t } from "@/lib/i18n";
 import { projectSessionModeChoices } from "./mode-selector-catalog-refresh";
 import type { ModeOption } from "./mode-selector-state";
 
@@ -68,5 +72,53 @@ describe("provider-only mode presentation", () => {
 
   it("hides the selector for a default current mode when no source offers modes", () => {
     expect(project("default", undefined)).toBeUndefined();
+  });
+});
+
+describe("host-only mode refresh marker", () => {
+  it("keeps a sentence description intact beside the refresh requirement", () => {
+    const record = sessionCatalogRecordSchema.parse({
+      version: 1,
+      revision: 1,
+      owner,
+      profile_id: "profile",
+      digest: "host",
+      disposition: "host_candidates",
+      reason: "new_candidates",
+      source: "task_probe_v1",
+      probe: {
+        outcome: "complete",
+        models: { present: true, supported: true, choices: null },
+        modes: { present: true, supported: true, choices: null },
+      },
+      models: [],
+      modes: [
+        { id: "review", name: "Review", description: "Reviews the diff." },
+        { id: "build", name: "Build", description: "Builds things." },
+      ],
+    });
+    const state = projectSessionModeChoices({
+      state: undefined,
+      currentModeId: "build",
+      currentModeName: "Build",
+      liveModes: undefined,
+      session,
+      entry: {
+        ...providerEntry([{ id: "build", name: "Build", description: "Builds things." }]),
+        record,
+      },
+      sourceOwner: owner,
+    });
+    const byId = new Map(state?.availableModes.map((mode) => [mode.id, mode]));
+    const marked = byId.get("review")?.description ?? "";
+    expect(marked).toBe(
+      t("task:sessionCatalogChoiceDescriptionRequiresRefresh", {
+        description: "Reviews the diff.",
+      }),
+    );
+    expect(marked).toContain("Reviews the diff.");
+    expect(marked).not.toContain("..");
+    expect(marked).not.toContain(". R");
+    expect(byId.get("build")?.description).toBe("Builds things.");
   });
 });

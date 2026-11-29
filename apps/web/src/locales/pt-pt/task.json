@@ -3109,6 +3109,7 @@
   "sessionCatalogRefreshTitle": "Atualizar as opções desta sessão?",
   "sessionCatalogRefreshConsent": "Esta ação para e retoma o agente no executor existente e pode interromper o turno atual. A retoma utiliza o ambiente, as opções CLI e o wrapper atuais do perfil, não as definições de arranque anteriores. A conversa, o modelo e o modo selecionados, as substituições de configuração e o texto por enviar mantêm-se inalterados. Se o restauro falhar, a conversa guardada continua disponível para recuperação; não é criada uma nova conversa. As novas opções são verificadas, não selecionadas automaticamente.",
   "sessionCatalogRefreshAction": "Atualizar sessão",
+  "sessionCatalogChoiceDescriptionRequiresRefresh": "{{description}} (requer atualização da sessão)",
   "sessionCatalogChoiceRequiresRefresh": "Requer atualização da sessão",
   "sessionCatalogChoiceUnavailable": "Não é possível selecionar esta opção a partir da descoberta da sessão atual.",
   "sessionCatalogNoticeLabel": "Opções da sessão",

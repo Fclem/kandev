@@ -11,6 +11,7 @@ import type {
 } from "@/lib/types/session-catalog";
 import type { TaskSession } from "@/lib/types/http";
 import type { ModeOption, ModeSelectorState } from "./mode-selector-state";
+import { withRefreshRequirement } from "./model-selector-catalog-refresh";
 import { presentModeChoices, withCurrentModeFirst } from "./mode-selector-presentation";
 
 type Input = {
@@ -129,11 +130,7 @@ function mergeHostModes(
         id: mode.id,
         name: mode.name || mode.id,
         requiresRefresh,
-        description: requiresRefresh
-          ? [mode.description, t("task:sessionCatalogChoiceRequiresRefresh")]
-              .filter(Boolean)
-              .join(". ")
-          : mode.description,
+        description: requiresRefresh ? withRefreshRequirement(mode.description) : mode.description,
       },
     ];
   });

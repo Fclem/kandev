@@ -3109,6 +3109,7 @@
   "sessionCatalogRefreshTitle": "このセッションの選択肢を更新しますか？",
   "sessionCatalogRefreshConsent": "この操作は既存の実行環境でエージェントを停止して再開するため、現在のターンが中断される場合があります。再開には、固定された起動設定ではなく、プロファイルの現在の環境、CLI フラグ、ラッパーが使用されます。会話、選択済みのモデルとモード、設定の上書き、未送信の入力は変更されません。復元に失敗しても、保存された会話は復旧用に保持され、新しい会話は作成されません。新しい選択肢は確認するだけで、自動選択されません。",
   "sessionCatalogRefreshAction": "セッションを更新",
+  "sessionCatalogChoiceDescriptionRequiresRefresh": "{{description}}（セッションの更新が必要）",
   "sessionCatalogChoiceRequiresRefresh": "セッションの更新が必要",
   "sessionCatalogChoiceUnavailable": "現在のセッションの検出結果からは選択できません。",
   "sessionCatalogNoticeLabel": "セッションの選択肢",

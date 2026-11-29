@@ -3109,6 +3109,7 @@
   "sessionCatalogRefreshTitle": "重新整理此工作階段的選項？",
   "sessionCatalogRefreshConsent": "此操作會在現有執行器上停止並恢復代理，可能會中斷目前輪次。恢復時使用設定檔目前的環境、CLI 旗標和包裝器，而不是凍結的啟動設定。您的對話、所選模型和模式、設定覆蓋以及未傳送的輸入均保持不變。如果恢復失敗，已儲存的對話仍可用於恢復，不會建立新對話。系統只會檢查新選項，不會自動選擇。",
   "sessionCatalogRefreshAction": "重新整理工作階段",
+  "sessionCatalogChoiceDescriptionRequiresRefresh": "{{description}}（需要重新整理工作階段）",
   "sessionCatalogChoiceRequiresRefresh": "需要重新整理工作階段",
   "sessionCatalogChoiceUnavailable": "無法從目前工作階段的發現結果中選擇此選項。",
   "sessionCatalogNoticeLabel": "工作階段選項",

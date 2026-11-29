@@ -3109,6 +3109,7 @@
   "sessionCatalogRefreshTitle": "Refresh this session's choices?",
   "sessionCatalogRefreshConsent": "This stops and resumes the agent on its existing executor and may interrupt its current turn. Resume uses the profile's current environment, CLI flags, and wrapper, not frozen launch settings. Your conversation, selected model and mode, configuration overrides, and unsent input stay unchanged. If restore fails, the saved conversation remains available for recovery; no new conversation is created. New choices are checked, not automatically selected.",
   "sessionCatalogRefreshAction": "Refresh session",
+  "sessionCatalogChoiceDescriptionRequiresRefresh": "{{description}} (requires session refresh)",
   "sessionCatalogChoiceRequiresRefresh": "Requires session refresh",
   "sessionCatalogChoiceUnavailable": "Not selectable from the current session's discovery.",
   "sessionCatalogNoticeLabel": "Session choices",

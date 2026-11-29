@@ -3109,6 +3109,7 @@
   "sessionCatalogRefreshTitle": "刷新此会话的选项？",
   "sessionCatalogRefreshConsent": "此操作会在现有执行器上停止并恢复代理，可能会中断当前轮次。恢复时使用配置文件当前的环境、CLI 标志和包装器，而不是冻结的启动设置。您的对话、所选模型和模式、配置覆盖以及未发送的输入均保持不变。如果恢复失败，已保存的对话仍可用于恢复，不会创建新对话。系统只会检查新选项，不会自动选择。",
   "sessionCatalogRefreshAction": "刷新会话",
+  "sessionCatalogChoiceDescriptionRequiresRefresh": "{{description}}（需要刷新会话）",
   "sessionCatalogChoiceRequiresRefresh": "需要刷新会话",
   "sessionCatalogChoiceUnavailable": "无法从当前会话的发现结果中选择此选项。",
   "sessionCatalogNoticeLabel": "会话选项",

@@ -918,3 +918,24 @@ Review round 30 raised one suggestion; it is fixed.
   `./internal/orchestrator -run 'SessionCatalog|Catalog'` passed;
   `lint-go-changed` passed in the commit hook; `list-docs.py validate`,
   `lint-spec-files.py --all` and `git diff --check` passed.
+
+### Review round 32 fixes (2026-11-29)
+
+- **Pin updater validation.** `TestSessionCatalogTaskDiscoveryQualifiesReviewedDefaultCodex`
+  fails when the default `@openai/codex` pin has no exact
+  `codexQualifications` entry. The scheduled pin updater did not run that
+  package. It would have written a completed delivery record with
+  `--validation-passed` and opened a grouped PR that `backend-tests.yml` then
+  failed. The updater's "Test managed runtime catalogue and commands" step
+  now also runs
+  `./internal/agentctl/server/process -run '^TestSessionCatalogTaskDiscovery(QualifiesReviewedDefaultCodex|CapabilityTable)$'`.
+  The filter is a separate command, so it does not narrow the existing
+  package set. The workflow contract test pins the command and its order
+  before `--validation-passed`. `runtime-updates-01.md` states that a
+  Codex bump stops the updater until it is requalified.
+- **Evidence.** The contract test passed (13 tests). The qualification tests
+  passed at the 0.171.0 default. A temporary catalogue edit to 0.172.0
+  failed with "reviewed default @openai/codex@0.172.0 is not a qualified
+  catalog capability", and the catalogue was restored with no diff.
+  `list-docs.py validate`, `lint-spec-files.py --all` and `git diff --check`
+  passed.

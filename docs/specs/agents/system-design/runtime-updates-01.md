@@ -543,7 +543,12 @@ The generated PR includes a delivery record under
 `task-01-refresh-pins.md`. The record lists the changed packages, previous and
 proposed versions, requirement/design references, and actual validation results.
 The generator writes a completed record only after managed-runtime validation
-succeeds. An unchanged catalogue produces no record change.
+succeeds. That validation includes the native task-catalog qualification check
+from [session catalog task discovery](session-catalog-task-discovery.md): a
+bumped `@openai/codex` default must already have an exact
+`codexQualifications` entry backed by real-binary evidence. Until it is
+requalified, the updater stops before writing the record or opening the
+grouped PR. An unchanged catalogue produces no record change.
 
 The workflow commits the catalogue and those two record files together. This
 satisfies the existing

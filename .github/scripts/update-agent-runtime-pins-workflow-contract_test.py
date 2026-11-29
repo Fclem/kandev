@@ -161,6 +161,12 @@ class ManagedRuntimePinWorkflowContractTest(unittest.TestCase):
             "./internal/agent/settings/controller ./internal/agent/settings/handlers",
             self.workflow,
         )
+        qualification_pos = self.workflow.index(
+            "go test -trimpath -tags fts5 ./internal/agentctl/server/process "
+            "-run '^TestSessionCatalogTaskDiscovery"
+            "(QualifiesReviewedDefaultCodex|CapabilityTable)$'"
+        )
+        self.assertLess(qualification_pos, self.workflow.index("--validation-passed"))
         self.assertIn("if: steps.update.outputs.changed == 'true'", self.workflow)
 
     def test_workflow_stages_the_catalogue_and_generated_delivery_record(self) -> None:

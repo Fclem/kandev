@@ -260,17 +260,25 @@ tracker design).
   - **Boundary per producer:** the boundary is an additive `fresh_epoch`
     field on the producer's persisted owner evidence, not on a row, so it
     also covers a job with no row yet. On backend start, and on transport
-    loss for that producer, the boundary becomes pending. The next attach
+    loss for that producer, the boundary becomes pending and records the
+    last attach epoch K the backend knew for that producer. The next attach
     for that producer sets it to the epoch the handshake returned.
   - **Attach barrier:** agentctl starts replay as soon as the stream is
     upgraded (`api/agent.go`), and the backend routes received events
     independently of repository writes (`agentctl/agent.go`). The boundary
-    commit for an attach is therefore generation-qualified, and while the
-    boundary is pending a nonterminal effect is not applied at all: it
-    stays pending. Once the attach's boundary commits, the sweeper runs and
-    judges those effects against it. A refused boundary write leaves them
-    pending, and a superseded attach's late commit is ignored. A fresh
-    `running` in the new epoch is therefore never consumed as stale.
+    commit for an attach is therefore generation-qualified. While the
+    boundary is pending:
+    - A nonterminal effect stamped at or below K is known to predate the
+      loss. It is stale and applies at once as below, with no attach
+      needed. A retained helper that is never reattached, as after a plain
+      Docker Stop with lazy recovery (`executor_docker.go`), therefore does
+      not strand acknowledged history or pin the retention prefix.
+    - A nonterminal effect stamped above K could belong to an attach not yet
+      committed. It stays pending until the attach's boundary commits, and
+      the sweeper then judges it against that boundary.
+    - A refused boundary write leaves those effects pending, and a
+      superseded attach's late commit is ignored. A fresh `running` in the
+      new epoch is therefore never consumed as stale.
   - **Backend transition before recovery:** lifecycle runs
     `initialDeliveryReplayCursor` before it dials or installs the new
     attachment (`streams.go`), and that preflight can project received

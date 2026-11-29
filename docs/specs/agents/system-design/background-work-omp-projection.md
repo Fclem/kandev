@@ -233,6 +233,14 @@ reset buffer:
   commits before the lifecycle callback runs. The current noncanonical path
   calls back first (`stream_event_processor.go`); this order applies to
   inspection events only. The effect is durable before the ACK.
+- **Admission failure:** a refused write of the inbox projection with its
+  effect is separate from a later refused workload write. It fails closed:
+  the projection error propagates (`durable_delivery_stream.go`,
+  `stream_event_processor.go`), the sequence stays unacknowledged, and the
+  stream reconnects and replays from the last acknowledged sequence, as for
+  any projection error today. The effect is keyed by stream and sequence,
+  so a replay inserts exactly one. Foreground events behind it are
+  delivered after the replay.
 - **Arming:** committing a `pending` effect also arms the sweeper, whether
   or not a callback follows. A suppressed callback for a retired startup
   attempt (`manager_events.go`) or a failed bus publish (`events.go`) cannot
@@ -329,6 +337,14 @@ reset buffer:
     lingering A registration on a socket that has lost access to A but
     gained B never receives A's delayed event. Private command and output
     never reach a B-only recipient.
+  - **Queued writes:** the hub enqueues the serialized frame after
+    authorization (`hub.go`), the scheduler can reduce it to bytes
+    (`notification_scheduler.go`), and control ACKs go out ahead of queued
+    notifications (`client.go`). So an observation frame carries its
+    incarnation and the recipient registration's generation through the
+    outbound queue. The socket writer rechecks both against the socket's
+    current registration and access right before the write, and drops a
+    frame that no longer matches.
   - **Qualified eviction:** `authorizedSessionRecipients` snapshots
     clients, authorizes outside `h.mu`, and later deletes subscription and
     focus by bare session ID (`hub.go`). A delayed denial for A could then

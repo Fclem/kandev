@@ -647,7 +647,13 @@ stamping, and any new card-mutation path.
      refused, while the sole `running` refresh in the new epoch arrives. The
      refresh stays pending, not stale. When the boundary commits, the row
      revives with no further frame. A superseded attach's late boundary
-     commit changes nothing.
+     commit changes nothing. With a live retained helper and no reattach
+     after a backend restart, an ACKed first launch whose workload write was
+     refused, stamped at or below the last known epoch, is inserted as
+     `unknown` by the sweeper and does not pin the retention prefix.
+   - Admission failure: only the inspection effect's insertion fails once.
+     There is no early ACK; after the stream replays, exactly one inspection
+     effect exists, and the foreground completion behind it is delivered.
    - Legacy delivery (no durable journal): an authorized observation applies
      through the legacy callback, an old-handle one is rejected, and a
      refused write is not retried. A verified reap with no successor
@@ -911,11 +917,16 @@ stamping, and any new card-mutation path.
      subscription, and separately a focus-only A registration. It loses
      access to A, B takes the ID, and the socket gains access to B, with
      B's refreshed registration deliberately not yet present. A's delayed
-     event is then released and is not sent.
-   - Ordered membership: with a B focus-only recipient, A's focus is held
-     after authorization while B's focus is installed, then released; and
-     separately a delayed A unfocus is released after B's focus. B's focus
-     survives both, and B receives later updates during subscription churn.
+     event is then released and is not sent. With the socket writer
+     blocked and A's observation already enqueued, A's access is revoked,
+     the ID is reused, and B refreshes: no A frame goes over the wire, and B
+     still receives later updates.
+   - Ordered membership: with A's focus held in the ordered path, B's focus
+     from the same socket cannot overtake it. Separately, a stale
+     generation-qualified A focus and A unfocus sent after B registers, and
+     a delayed eviction released from the fan-out path, all leave B's
+     registration intact, and B receives later updates during subscription
+     churn.
    - Live output for a non-OMP adapter through `session.background_work.output`
      is unchanged by the cutover.
    - A workload-only observation through the real stream dispatcher, with an

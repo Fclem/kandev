@@ -320,10 +320,15 @@ reset buffer:
     publish for A could therefore reach a subscriber authorized only for B.
     Every recipient path records the exact identity it was authorized for:
     session subscriptions and the focus-only registrations the hub routes
-    to during subscription churn (`hub.go`, `client.go`). Fan-out delivers
-    a background-work event only to recipients with the event's
-    incarnation. Private command and output never reach a B-only
-    recipient.
+    to during subscription churn (`hub.go`, `client.go`). The hub's
+    delivery-time reauthorization also takes the event's exact
+    incarnation, not the bare ID (`hub.go` today returns only a boolean
+    for the textual ID). A recipient receives the event only when three
+    things match it: the session's current incarnation, the caller's
+    access to that incarnation, and the registration's incarnation. A
+    lingering A registration on a socket that has lost access to A but
+    gained B never receives A's delayed event. Private command and output
+    never reach a B-only recipient.
   - **Qualified eviction:** `authorizedSessionRecipients` snapshots
     clients, authorizes outside `h.mu`, and later deletes subscription and
     focus by bare session ID (`hub.go`). A delayed denial for A could then

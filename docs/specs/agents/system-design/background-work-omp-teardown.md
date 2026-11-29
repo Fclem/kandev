@@ -184,10 +184,10 @@ Requirements: [OMP background work](../requirements/omp-background-work.md).
   - **Cutoff:** the drain first freezes every tracker of the instance, so no
     observation is produced after it. The flush target is the journal
     high-water after the frozen trackers' held slots and final projections
-    are appended. Drain appends are exempt from the inspection budget, not
-    from journal capacity or the disk reservation. A capacity refusal waits
-    for ACKs to free space, on the capacity generation counter, within the
-    same deadline.
+    are appended. Only a terminal, fenced disposal drain is exempt from the
+    inspection budget, never from journal capacity or the disk reservation.
+    A capacity refusal waits for ACKs to free space, on the capacity
+    generation counter, within the same deadline.
   - **Drain intent:** the drain is terminal only when the executor will
     dispose of the agentctl instance. Lifecycle derives the terminal flag
     from the executor's disposal decision, not from the caller or from
@@ -199,7 +199,9 @@ Requirements: [OMP background work](../requirements/omp-background-work.md).
     that keeps the instance therefore runs an owner-scoped flush of the
     reaped incarnation's final projections while the client is still
     attached, under the same 5 s deadline, without freezing anything else in
-    the instance.
+    the instance. It keeps the inspection occupancy cap: projections over
+    the cap stay parked, so a same-producer Resume never replays more than
+    the bounded inspection prefix ahead of foreground events.
   - **Exact disposal:** the standalone continuation calls
     `ControlClient.DeleteInstance` with only an instance ID
     (`executor_standalone.go`). The legacy DELETE reads only the path ID and

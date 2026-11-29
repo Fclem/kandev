@@ -61,6 +61,13 @@ protocol evidence, so later work orders replay reproducible frames.
   - `sleep`
 
   Every frame is written to the existing JSONL recorder.
+- Cross-channel ordering: a file record written by an OMP hook and an ACP
+  frame travel on independent channels, so their receipt order proves
+  nothing. A steps file asserts ordering only causally: a frame awaited
+  while a gate is positively held happened before the gated step, and a
+  step awaited after the gate is released happened after it. A gate is
+  held well under OMP's 30 s extension handler timeout, and a recorded
+  hook timeout invalidates the capture.
 - Permission servicing: each steps file declares the exact structured tool
   inputs it allows for ACP permission requests, which in OMP 19.0.0 cover only
   `bash`, `edit`, `delete`, and `move`. A request that matches is answered

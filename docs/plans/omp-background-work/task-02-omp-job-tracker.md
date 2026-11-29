@@ -110,7 +110,9 @@ liveness as the design specifies.
   - Teardown drain, before any connection closes, under one 5 s deadline
     for append, delivery, and ACK: freeze every tracker of the instance (the
     producer cutoff), append held slots and final projections (exempt from
-    the inspection budget, not from journal capacity; a capacity refusal
+    the inspection budget only for a terminal, fenced disposal, never from
+    journal capacity; a retained flush keeps the occupancy cap and parks
+    the excess; a capacity refusal
     waits for ACKs within the deadline), and wait for the backend's ACK of
     that flush target. The drain is terminal only when the executor will
     dispose of the agentctl instance: lifecycle derives the terminal flag
@@ -532,7 +534,12 @@ stamping, and any new card-mutation path.
      separately a spontaneous child reap. The queued terminal is reduced by
      the teardown reducer, and the item blocked in `sendUpdate` was
      reduced before its send. Both are stored with their real outcome, not
-     `ended`, within the teardown deadline.
+     `ended`, within the teardown deadline. With a barrier between dequeue
+     and inspection reduction, once for a launch `tool_call` and once for a
+     terminal, through Stop and through a spontaneous reap: the teardown
+     reducer waits for the claim, the launch is reduced before the later
+     `running` and `completed`, and the terminal is reduced exactly once
+     before the freeze.
    - Teardown drain with a held terminal retirement, the peer connected,
      and the stream writer paused between wake and replay: once through
      `StopAgentWithReason` on a real negotiated stream, and once through
@@ -574,6 +581,11 @@ stamping, and any new card-mutation path.
      ACK free space, and the held slots are appended and delivered. The
      broker and predecessor paths instead replace the producer, and its
      parked slots end under the replacement-deletion loss limit.
+   - Retained flush on a finite journal: a plain Docker Stop commits final
+     projections up to the inspection occupancy cap and misses the final
+     ACK at the deadline. Projections over the cap stay parked, and on a
+     same-producer Resume no more than the bounded inspection prefix
+     replays ahead of the first foreground event.
    - `DeleteSession` with a stalled append: deletion returns retryable
      incomplete and releases its token, the caller's request exits, the
      waiter finishes exact disposal, and a fresh deletion deletes with that
@@ -875,6 +887,11 @@ stamping, and any new card-mutation path.
      barriers for A's denial, B's refresh ACK, and A's eviction, the
      released A eviction removes only A's registration, and B still
      receives later updates.
+   - Delivery-time authorization: a socket keeps a lingering A
+     subscription, and separately a focus-only A registration. It loses
+     access to A, B takes the ID, and the socket gains access to B, with
+     B's refreshed registration deliberately not yet present. A's delayed
+     event is then released and is not sent.
    - A workload-only observation through the real stream dispatcher, with an
      armed clarification watchdog, updates the row and leaves the fallback
      armed.

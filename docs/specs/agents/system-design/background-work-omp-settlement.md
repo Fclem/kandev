@@ -104,15 +104,18 @@ tracker design).
     lifetime cancellation with an accepted prefix unprocessed
     (`adapter_updates.go`, `adapter.go`, `process/manager.go`). So the
     worker cannot be relied on to drain:
-    - For each item, the worker reduces inspection evidence into the
-      tracker before its foreground send, so an item blocked in
-      `sendUpdate` is already reduced.
+    - **One claim per item:** the worker dequeues the head and reduces its
+      inspection evidence into the tracker under one short claim, then
+      releases the claim before any foreground work. An item blocked in
+      `sendUpdate` is therefore already reduced, and no dequeued item is
+      ever unreduced outside the claim.
     - At teardown the adapter first closes intake. A teardown reducer then
-      takes the remaining accepted items from the queue under its lock, so
-      the worker finds it empty. It reduces only their inspection evidence
-      into the tracker, without any foreground send, before the freeze and
-      within the teardown deadline. Their foreground parts follow today's
-      teardown behavior.
+      takes the same claim, so it never runs while a dequeued head is
+      unreduced, and takes the remaining accepted items from the queue. It
+      reduces only their inspection evidence, in FIFO order, exactly once,
+      without any foreground send, before the freeze and within the
+      teardown deadline. The worker then finds the queue empty. The
+      foreground parts of those items follow today's teardown behavior.
     - A `completed` that was already accepted is therefore not lost to a
       reap that writes `ended`.
   - Only verified exit (reap) produces the final projections, before any

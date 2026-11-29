@@ -33,6 +33,10 @@ const (
 		started_at TIMESTAMP,
 		finished_at TIMESTAMP,
 		revision BIGINT NOT NULL DEFAULT 0,
+		adapter_revision BIGINT NOT NULL DEFAULT 0,
+		origin_submission_id TEXT NOT NULL DEFAULT '',
+		inspection_only BOOLEAN NOT NULL DEFAULT FALSE,
+		owner_producer_id TEXT NOT NULL DEFAULT '',
 		output_truncated BOOLEAN NOT NULL DEFAULT FALSE,
 		created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
 		updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
@@ -96,6 +100,10 @@ const (
 		started_at TIMESTAMP,
 		finished_at TIMESTAMP,
 		revision INTEGER NOT NULL DEFAULT 0,
+		adapter_revision INTEGER NOT NULL DEFAULT 0,
+		origin_submission_id TEXT NOT NULL DEFAULT '',
+		inspection_only INTEGER NOT NULL DEFAULT 0,
+		owner_producer_id TEXT NOT NULL DEFAULT '',
 		created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
 		updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
 		PRIMARY KEY (session_id, id),
@@ -148,6 +156,13 @@ func (r *Repository) initBackgroundWorkSchema() error {
 	_, err := r.db.Exec(schema)
 	return err
 }
+
+// backgroundWorkloadColumns lists every workload column in model order.
+const backgroundWorkloadColumns = `id, task_id, session_id, kind, title, state, parent_work_id,
+				origin_turn_id, source_message_id, source_call_id, capabilities, exit_code,
+				output, output_truncated, output_offset, started_at, finished_at,
+				revision, adapter_revision, origin_submission_id, inspection_only, owner_producer_id,
+				created_at, updated_at`
 
 func (r *Repository) UpsertBackgroundWorkload(ctx context.Context, workload *models.BackgroundWorkload) error {
 	if workload == nil {
@@ -207,10 +222,7 @@ func (r *Repository) UpsertBackgroundWorkload(ctx context.Context, workload *mod
 }
 
 func (r *Repository) GetBackgroundWorkload(ctx context.Context, sessionID, id string) (*models.BackgroundWorkload, error) {
-	query := `SELECT id, task_id, session_id, kind, title, state, parent_work_id,
-				origin_turn_id, source_message_id, source_call_id, capabilities, exit_code,
-				output, output_truncated, output_offset, started_at, finished_at,
-				revision, created_at, updated_at
+	query := `SELECT ` + backgroundWorkloadColumns + `
 	   FROM task_session_background_work WHERE session_id = ? AND id = ?`
 	var work models.BackgroundWorkload
 	err := r.ro.GetContext(ctx, &work, r.ro.Rebind(query), sessionID, id)
@@ -224,10 +236,7 @@ func (r *Repository) GetBackgroundWorkload(ctx context.Context, sessionID, id st
 }
 
 func (r *Repository) ListBackgroundWorkloadsBySession(ctx context.Context, sessionID string) ([]*models.BackgroundWorkload, error) {
-	query := `SELECT id, task_id, session_id, kind, title, state, parent_work_id,
-				origin_turn_id, source_message_id, source_call_id, capabilities, exit_code,
-				output, output_truncated, output_offset, started_at, finished_at,
-				revision, created_at, updated_at
+	query := `SELECT ` + backgroundWorkloadColumns + `
 	   FROM task_session_background_work WHERE session_id = ? ORDER BY created_at ASC`
 	var workloads []*models.BackgroundWorkload
 	err := r.ro.SelectContext(ctx, &workloads, r.ro.Rebind(query), sessionID)

@@ -263,3 +263,21 @@ func TestWSBackgroundWorkHandlers(t *testing.T) {
 func (r *bgWorkMockRepo) SettleBackgroundWorkloads(context.Context, string, time.Time) ([]*models.BackgroundWorkload, error) {
 	return nil, nil
 }
+
+func (r *bgWorkMockRepo) ApplyInspectionObservation(
+	ctx context.Context,
+	sessionID, workID string,
+	decide func(*models.BackgroundWorkload) (*models.BackgroundWorkload, *models.BackgroundRun, bool),
+) (*models.BackgroundWorkload, bool, error) {
+	existing, _ := r.GetBackgroundWorkload(ctx, sessionID, workID)
+	work, _, changed := decide(existing)
+	if !changed {
+		return existing, false, nil
+	}
+	r.workloads[work.ID] = work
+	return work, true, nil
+}
+
+func (r *bgWorkMockRepo) SessionHasOpenCancellableBackgroundWork(context.Context, string) (bool, error) {
+	return false, nil
+}

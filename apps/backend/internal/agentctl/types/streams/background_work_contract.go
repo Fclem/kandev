@@ -111,6 +111,29 @@ type WorkloadRunObservation struct {
 	StartedAt       *time.Time           `json:"started_at,omitempty"`
 	FinishedAt      *time.Time           `json:"finished_at,omitempty"`
 	Revision        int64                `json:"revision"`
+
+	// InspectionOnly marks a workload-only observation that never takes part
+	// in foreground ownership, accounting, or prompt admission. Revision is
+	// then the adapter's revision for the binding.
+	InspectionOnly bool `json:"inspection_only,omitempty"`
+	// RequiresCurrentNativeSession fences the observation to NativeSessionID:
+	// admission rejects it unless that is the execution's current native
+	// session, except for an allowlisted ScopeRetirement projection.
+	RequiresCurrentNativeSession bool   `json:"requires_current_native_session,omitempty"`
+	NativeSessionID              string `json:"native_session_id,omitempty"`
+	// ScopeRetirement marks a final projection for a retired scope. It can
+	// only end a row.
+	ScopeRetirement bool `json:"scope_retirement,omitempty"`
+	// Launch reference captured when the live tool call started the
+	// invocation. It is carried for inspection only, never for foreground
+	// attribution.
+	LaunchSubmissionID     string `json:"launch_submission_id,omitempty"`
+	LaunchPromptGeneration uint64 `json:"launch_prompt_generation,omitempty"`
+	LaunchCounterEpoch     string `json:"launch_counter_epoch,omitempty"`
+	// AttachEpoch is the producer's attach epoch when the provider frame
+	// arrived; ProducerID is the agentctl process-manager ID that emitted it.
+	AttachEpoch uint64 `json:"attach_epoch,omitempty"`
+	ProducerID  string `json:"producer_id,omitempty"`
 }
 
 func (o WorkloadRunObservation) GetSessionID() string {

@@ -27,8 +27,19 @@ type BackgroundWorkload struct {
 	StartedAt       *time.Time `json:"started_at,omitempty" db:"started_at"`
 	FinishedAt      *time.Time `json:"finished_at,omitempty" db:"finished_at"`
 	Revision        int64      `json:"revision" db:"revision"`
-	CreatedAt       time.Time  `json:"created_at" db:"created_at"`
-	UpdatedAt       time.Time  `json:"updated_at" db:"updated_at"`
+	// AdapterRevision is the last applied adapter revision of an inspection
+	// observation; Revision stays the public projection revision.
+	AdapterRevision int64 `json:"-" db:"adapter_revision"`
+	// OriginSubmissionID is the launch's delivery submission, kept so the
+	// origin turn can be filled once that submission settles.
+	OriginSubmissionID string `json:"-" db:"origin_submission_id"`
+	// InspectionOnly marks a workload-only row that never counts as
+	// cancellable foreground work.
+	InspectionOnly bool `json:"-" db:"inspection_only"`
+	// OwnerProducerID is the agentctl process-manager ID that wrote the row.
+	OwnerProducerID string    `json:"-" db:"owner_producer_id"`
+	CreatedAt       time.Time `json:"created_at" db:"created_at"`
+	UpdatedAt       time.Time `json:"updated_at" db:"updated_at"`
 }
 
 // BackgroundRun tracks an individual execution run of a workload.

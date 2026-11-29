@@ -113,6 +113,10 @@ func (r *Repository) runMigrations(ctx context.Context) error {
 		{"agent_delivery_effects.turn_id", `ALTER TABLE agent_delivery_effects ADD COLUMN turn_id TEXT NOT NULL DEFAULT ''`},
 		{"agent_delivery_effects.outcome", `ALTER TABLE agent_delivery_effects ADD COLUMN outcome TEXT NOT NULL DEFAULT ''`},
 		{"task_session_background_work.capabilities", `ALTER TABLE task_session_background_work ADD COLUMN capabilities TEXT NOT NULL DEFAULT ''`},
+		{"task_session_background_work.adapter_revision", `ALTER TABLE task_session_background_work ADD COLUMN adapter_revision BIGINT NOT NULL DEFAULT 0`},
+		{"task_session_background_work.origin_submission_id", `ALTER TABLE task_session_background_work ADD COLUMN origin_submission_id TEXT NOT NULL DEFAULT ''`},
+		{"task_session_background_work.inspection_only", `ALTER TABLE task_session_background_work ADD COLUMN inspection_only BOOLEAN NOT NULL DEFAULT FALSE`},
+		{"task_session_background_work.owner_producer_id", `ALTER TABLE task_session_background_work ADD COLUMN owner_producer_id TEXT NOT NULL DEFAULT ''`},
 	} {
 		if err := r.migrate.Apply(migration.name, migration.query); err != nil {
 			return fmt.Errorf("apply migration %q: %w", migration.name, err)

@@ -1268,4 +1268,13 @@ type BackgroundWorkRepository interface {
 	ReserveBackgroundActionReceipt(ctx context.Context, receipt *models.BackgroundActionReceipt) error
 	RecordBackgroundActionReceipt(ctx context.Context, receipt *models.BackgroundActionReceipt) error
 	GetBackgroundActionReceipt(ctx context.Context, sessionID, operationID string) (*models.BackgroundActionReceipt, error)
+	// ApplyInspectionObservation decides and writes one inspection-only
+	// observation inside the session's background-work transaction.
+	ApplyInspectionObservation(
+		ctx context.Context,
+		sessionID, workID string,
+		decide func(existing *models.BackgroundWorkload) (*models.BackgroundWorkload, *models.BackgroundRun, bool),
+	) (*models.BackgroundWorkload, bool, error)
+	// SessionHasOpenCancellableBackgroundWork ignores inspection-only rows.
+	SessionHasOpenCancellableBackgroundWork(ctx context.Context, sessionID string) (bool, error)
 }

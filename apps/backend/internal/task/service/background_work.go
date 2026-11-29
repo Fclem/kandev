@@ -197,6 +197,9 @@ func (s *Service) RecordBackgroundWorkloadObservationWithResult(
 	if workID == "" {
 		return obs, nil
 	}
+	if isInspectionObservation(obs) {
+		return s.recordInspectionObservation(ctx, obs, taskID, sessionID)
+	}
 	existing, err := s.backgroundWork.GetBackgroundWorkload(ctx, sessionID, workID)
 	if err != nil {
 		return streams.WorkloadRunObservation{}, err

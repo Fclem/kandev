@@ -95,7 +95,7 @@ func (s *Service) handleAgentStreamEvent(ctx context.Context, payload *lifecycle
 		eventExecutionID,
 		payload.Data.PromptGeneration,
 	) {
-		if eventType != streams.EventTypeMCPStartupWarning {
+		if eventType != streams.EventTypeMCPStartupWarning && !isWorkloadOnlyStreamEvent(eventType) {
 			s.cancelClarificationWatchdogsForSession(payload.SessionID, eventType, payload)
 		}
 		s.logger.Debug("ignoring stream event for execution outside cancellation identity",
@@ -190,7 +190,7 @@ func (s *Service) handleAgentStreamEvent(ctx context.Context, payload *lifecycle
 			true,
 		)
 	}
-	if eventType != agentEventToolCall {
+	if eventType != agentEventToolCall && !isWorkloadOnlyStreamEvent(eventType) {
 		s.observeContinuationActivity(ctx, taskID, sessionID, eventExecutionID, continuationActivityEventFrom(payload.Data))
 	}
 	if observedOutput || observedEffect {
@@ -214,10 +214,11 @@ func (s *Service) handleAgentStreamEvent(ctx context.Context, payload *lifecycle
 		)
 	}
 
-	if !terminalCompleteStream {
+	if !terminalCompleteStream && !isWorkloadOnlyStreamEvent(eventType) {
 		// Any live agent stream activity means the agent resumed after clarification.
 		// Cancel primary-path clarification watchdogs for this session. Late terminal
 		// completes are excluded because they belong to an already-finished execution.
+		// Workload observations never prove that the foreground consumed an answer.
 		s.cancelClarificationWatchdogsForSession(sessionID, eventType, payload)
 	}
 

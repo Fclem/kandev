@@ -11744,16 +11744,8 @@ func (s *Service) sessionHasCancellableWork(ctx context.Context, sessionID strin
 	if _, inFlight := s.steerInFlight.Load(sessionID); inFlight {
 		return true
 	}
-	if settler := s.backgroundWorkSettler(); settler != nil {
-		sessionIDs, err := settler.ListSessionIDsWithOpenBackgroundWork(ctx)
-		if err != nil {
-			return true
-		}
-		for _, candidate := range sessionIDs {
-			if candidate == sessionID {
-				return true
-			}
-		}
+	if s.sessionHasOpenCancellableBackgroundWork(ctx, sessionID) {
+		return true
 	}
 	return s.pendingQueuedDispatch(sessionID) != nil || s.isQueuedDispatchAccepted(sessionID)
 }

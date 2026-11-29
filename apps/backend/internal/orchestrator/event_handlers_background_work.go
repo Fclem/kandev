@@ -18,6 +18,12 @@ import (
 	"github.com/kandev/kandev/internal/task/models"
 )
 
+// isWorkloadOnlyStreamEvent reports a background-work observation. It updates
+// only the workload and is never foreground activity for any adapter.
+func isWorkloadOnlyStreamEvent(eventType string) bool {
+	return eventType == streams.EventTypeBackgroundWorkUpdated
+}
+
 func (s *Service) handleBackgroundWorkUpdatedEvent(ctx context.Context, payload *runtime.AgentStreamEventPayload) {
 	sessionID := payload.SessionID
 	if sessionID == "" || payload.Data.BackgroundWork == nil {
@@ -247,9 +253,41 @@ type BackgroundWorkRecordingObserver interface {
 var _ BackgroundWorkSettler = (*taskservice.Service)(nil)
 var _ BackgroundWorkRecordingObserver = (*taskservice.Service)(nil)
 
+// CancellableBackgroundWorkReader reports open background work that an
+// explicit cancel must reach. Inspection-only rows never count.
+type CancellableBackgroundWorkReader interface {
+	SessionHasOpenCancellableBackgroundWork(ctx context.Context, sessionID string) (bool, error)
+}
+
+var _ CancellableBackgroundWorkReader = (*taskservice.Service)(nil)
+
 func (s *Service) backgroundWorkSettler() BackgroundWorkSettler {
 	settler, _ := s.backgroundWorkObserver.(BackgroundWorkSettler)
 	return settler
+}
+
+// sessionHasOpenCancellableBackgroundWork treats a failed read as open work so
+// a cancel still reaches the session. Observers without the reader keep the
+// session-wide open-work list.
+func (s *Service) sessionHasOpenCancellableBackgroundWork(ctx context.Context, sessionID string) bool {
+	if reader, ok := s.backgroundWorkObserver.(CancellableBackgroundWorkReader); ok {
+		open, err := reader.SessionHasOpenCancellableBackgroundWork(ctx, sessionID)
+		return err != nil || open
+	}
+	settler := s.backgroundWorkSettler()
+	if settler == nil {
+		return false
+	}
+	sessionIDs, err := settler.ListSessionIDsWithOpenBackgroundWork(ctx)
+	if err != nil {
+		return true
+	}
+	for _, candidate := range sessionIDs {
+		if candidate == sessionID {
+			return true
+		}
+	}
+	return false
 }
 
 func backgroundWorkCleanupContext(ctx context.Context) (context.Context, context.CancelFunc) {

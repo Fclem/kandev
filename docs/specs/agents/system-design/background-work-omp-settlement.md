@@ -1,0 +1,268 @@
+---
+status: draft
+system: agents
+created: 2026-11-28
+requirements:
+  - REQ-AGENTS-BACKGROUND-WORK-012
+---
+
+# OMP background work liveness and settlement
+
+## Purpose and boundaries
+
+This design covers how Oh My Pi (`omp-acp`) workloads age, retire, and settle:
+grace expiry, context-reset retirement, subprocess reap, agentctl teardown,
+process-end settlement, and legacy delivery. The tracker is designed in
+[OMP background work](background-work-omp.md). Transport, the durable
+hand-off, the sweeper, and store writes are designed in
+[OMP background work projection](background-work-omp-projection.md).
+
+## Requirement mapping
+
+Requirements: [OMP background work](../requirements/omp-background-work.md).
+
+| Requirement | Design sections |
+| --- | --- |
+| REQ-AGENTS-BACKGROUND-WORK-012 | Liveness and settlement |
+
+## Liveness and settlement
+
+OMP reports job evidence only while a prompt is open (facts 3 and 5 of the
+tracker design).
+
+- While a prompt is open in the current scope, bound jobs stay `running`.
+- Grace is per binding. When the last prompt in the scope closes, every
+  running binding gets a deadline of `ompJobPromptGrace` (10 s, shortened in
+  tests) after that prompt's notification barrier. Live `running` evidence
+  that arrives while no prompt is locally open moves only that binding's
+  deadline. That covers a first `running` frame or a revival from a prompt
+  Kandev abandoned after its cancel join timeout
+  (`adapter_prompt_cancel.go`), whose response the SDK drops.
+  - One timer serves the earliest deadline. Each deadline is validated under
+    the tracker mutex when the timer fires, so an old callback that reaches
+    the mutex after fresh evidence does not age that binding.
+  - A prompt that opens in the same scope clears the deadlines. A scope
+    change or adapter close cancels the timer.
+  - A binding past its deadline emits `unknown` and stays bound, so a later
+    terminal frame in a later prompt of the same scope settles the row
+    (AC-012.5). One binding's repeated late evidence never postpones a silent
+    sibling.
+- On a context reset or replacement inside a live process, the tracker
+  retires the old scope after the replacement native session is committed. It
+  follows Cursor's pattern in `opencode_plugin_claims.go`: it keeps the old
+  workload identity and stamps the observations with the committed session.
+  - It reprojects the final state of every old-scope binding at a new
+    revision. Retired bindings re-emit their recorded terminal observation.
+    All others are emitted as `unknown`, including bindings already `unknown`
+    inside the tracker. Either kind of observation emitted under the old ID
+    during the reset window, or dropped by the native-session fence after
+    commit, can be lost, and this pass repairs that. A re-emitted terminal is
+    idempotent for an already-terminal row.
+  - These projections are sent from `newSession` before `ResetSession`
+    returns, and lifecycle writes `ACPSessionID` only after it returns, so
+    they land in the in-flight reset buffer. Each one sets an additive
+    `ScopeRetirement` flag.
+  - Retirement authority belongs to the retired scope, not to the receiver's
+    current handle. A retirement can only end a row, so admission authorizes
+    a flagged terminal, `unknown`, or `ended` projection from the
+    execution's own stream whatever its current native session is. The reset
+    buffer (`isContextResetRetiredWorkProjection`), both drains of any later
+    reset, and normal ingress follow the same rule. A flagged `running`
+    projection is rejected everywhere. A retirement delayed past a second
+    reset (A to B, then B to C) therefore still ends A's rows. Unflagged
+    old-session frames are still rejected, as `execution_context_test.go`
+    asserts.
+  - A reset that fails after its retirements were buffered clears the buffer
+    (`failContextReset`). This includes a lost reset reply after the adapter
+    already committed, and a runtime-config failure after `ACPSessionID` was
+    written. The retirements' effects stay pending, and the sweeper's
+    post-reset pass applies them. Prompt admission is not reopened.
+- **Subprocess end inside a live agentctl:** the OMP subprocess can end while
+  agentctl lives on: a context-reset fallback stops and restarts it within
+  the same `AgentExecution` (`stopAgentProcessForRestart` in
+  `manager_interaction.go`), and a spontaneous exit is reaped and then
+  replaced by `finishPreviousLifecycle` (`process/manager.go`). The shared
+  settler never runs for either. Agentctl therefore owns this settlement,
+  bound to each verified process-generation reap, whatever caused it.
+  - `Stop` does not prove exit: it closes the adapter and can return with
+    the reap pending. At `Stop`, or at a spontaneous exit, the process
+    manager freezes the old tracker: it accepts no more frames and keeps its
+    evidence, including observations still held in pending slots.
+  - Only verified exit (reap) produces the final projections, before any
+    replacement adapter starts. Reap ownership covers the whole process
+    incarnation, not only its current scope: the tracker keeps the
+    nonterminal (`unknown`) bindings of scopes retired by an earlier handle
+    reset in the same process until that process is reaped. Every binding
+    of every scope of the incarnation gets a final projection, at a new
+    revision and flagged `ScopeRetirement`. A nonterminal binding becomes
+    `ended` with an unknown outcome. A terminal binding is re-emitted with
+    its real outcome, finish time, output, and exit code.
+  - These projections never use the stopped adapter's forwarder, whose
+    ordered writer closes on exit and reopens only for a running or
+    starting subprocess. The process manager appends them through its own
+    journal writer for the execution's stream. That writer lives as long as
+    agentctl, works while no subprocess runs, and follows the inspection
+    capacity rule, retrying held projections on the capacity generation
+    counter. A replacement that fails before starting therefore still
+    delivers them. In legacy delivery the manager emits them instead as
+    unsequenced events through the agent stream's legacy forwarding path,
+    which also works while no subprocess runs.
+  - The incarnation is part of every work ID, so successor rows are never
+    touched. A delayed predecessor observation loses to the higher
+    retirement revision. If the reap never verifies, the rows stay until
+    agentctl ends and the shared settlement runs.
+- **Teardown drain:** both stop paths run one drain step before any
+  connection closes. A single 5 s deadline covers append, delivery, and ACK.
+  - **Cutoff:** the drain first freezes every tracker of the instance, so no
+    observation is produced after it. The flush target is the journal
+    high-water after the frozen trackers' held slots and final projections
+    are appended. Drain appends are exempt from the inspection budget, not
+    from journal capacity or the disk reservation. A capacity refusal waits
+    for ACKs to free space, on the capacity generation counter, within the
+    same deadline.
+  - **Drain intent:** the drain is terminal only when the executor will
+    dispose of the agentctl instance. Lifecycle derives the terminal flag
+    from the executor's disposal decision, not from the caller or from
+    whether it closes its client. A retained instance keeps
+    subprocess-only reap and projection, with no instance-wide cutoff. Its
+    stream outlives the stop, so its final projections are delivered when
+    the backend next reads it. Two examples: a context-reset restart, and a
+    plain Docker Stop, which keeps the container and agentctl for Resume
+    (`executor_docker.go`).
+  - Disposal can be decided only after the first stop RPC: Docker keeps the
+    helper only when that stop did not fail (`AgentStopFailed`). The stop
+    result therefore separates a verified native reap from an auxiliary
+    cleanup error (`process/manager.go`). Lifecycle keeps the delivery client
+    open through that result. When the executor then chooses disposal, it
+    runs a terminal drain-only request, under the same deadline and lock
+    phases, before it closes the client.
+  - **Force stop:** a force stop skips `client.Stop` but still closes the
+    client (session deletion passes `force=true`, `task_operations.go`).
+    When the peer is healthy and the instance will be disposed of, a force
+    stop issues the terminal stop itself: reap the subprocess, then drain,
+    all under the same deadline and lock phases below. It closes the client
+    only after that. The drain state is recorded on the instance, so the
+    executor's later `DeleteInstance` (`executor_standalone.go`) finds the
+    drain complete and opens no second window. An unhealthy peer falls
+    under the loss limit.
+  - **Idle suspension:** the idle path calls the reason-less
+    `stopExecutionAgentctl` and then, independently, `stopAgentViaBackend`
+    (`manager_idle_parking.go`), and standalone suspension ends in
+    `DeleteInstance` (`executor_standalone.go`). Idle suspension uses the
+    same protocol as the stops below: executor disposition, stop, terminal
+    drain when disposing, then close. A retained helper keeps the
+    nonterminal path.
+  - **Backend-initiated stop:** `StopAgentWithReason` calls
+    `stopExecutionAgentctl`, which today holds `agentctlLifecycleMu`
+    exclusively across `client.Stop` and the close
+    (`manager_interaction.go`). The ACK worker takes the same mutex for
+    reading (`AcquireAgentCtlClient` in `types.go`,
+    `durable_delivery_ack.go`), so waiting inside that critical section could
+    never ACK. The stop is therefore split into two phases:
+    - Under the exclusive lock, lifecycle marks the client `draining`, which
+      refuses replacement and new prompt admission, and releases the lock.
+    - Without the exclusive lock, it issues the stop RPC. Status and ACK
+      calls keep taking the read lock, so an ACK that frees capacity can run
+      before the RPC returns. The agentctl stop response returns after
+      verified reap and the drain's append step, carrying the flush target.
+      Lifecycle then waits until its stream processor has acknowledged that
+      target or the deadline passes.
+    - It re-takes the exclusive lock to close the client, clears `draining`,
+      and calls `StopInstance`.
+  - **Direct instance deletion:** today `CloseAdmission`
+    (`instance/manager.go`) cancels owned work and the hijacked stream
+    websocket through one manager lifetime (`process/manager.go`,
+    `api/agent.go`), and the native stop and reap happen later, inside
+    `StopForTeardown`. Deletion is reordered:
+    - `CloseAdmission` refuses new work, fences already-admitted starts, and
+      cancels ordinary owned work. It no longer cancels the delivery HTTP
+      routes or the stream websocket.
+    - The native subprocess is stopped and reaped next, so its final
+      projections exist before the cutoff.
+    - The drain flushes and waits for the ACK.
+    - The stream websocket and the journal are then closed explicitly, so
+      `WaitForAdmission` does not wait on them, and HTTP quiesce and the rest
+      of `StopForTeardown` follow.
+  - **Loss limit:** what is not acknowledged at the deadline, or while the
+    backend is disconnected, and unjournaled evidence lost to an abrupt
+    agentctl death, is not recovered. Shared settlement then marks existing
+    rows `ended` with an unknown outcome, and a job that never produced a
+    row stays absent. Public docs record this limit.
+- Verified agentctl death and idle reclaim use the shared process-end
+  settlement. Rows become `ended` with an unknown outcome, never `unknown`.
+  - Settlement runs only after its negative runtime probe
+    (`backgroundWorkProcessGone`). A failed execution whose process is live
+    or unprobed is not settled, and its rows keep their states.
+  - Settlement applies every pending `background_work.observation` effect
+    of the session and completes it, in bounded pages of at most 200
+    effects, each its own `beginBackgroundWorkTx` committed before the next.
+    The death fence below already blocks `running`, so a pass interrupted
+    between pages resumes on retry without losing progress. A nonterminal
+    observation is stored as `ended` with an unknown outcome, and a real
+    outcome is kept.
+  - **Death fence:** a verified-death decision first writes a durable
+    `background_work.stream_settled` effect for each delivery stream of the
+    execution, at sequence 0, before settlement runs. The fence write holds
+    that stream's delivery-write lock (`lockAgentDeliveryWrites`), then
+    `beginBackgroundWorkTx`. Every applicator reads the fence inside its own
+    `beginBackgroundWorkTx`: the live callback, the sweeper, and a sweep
+    already in flight. That transaction serializes with the fence write
+    through the SQLite single writer or the PostgreSQL session advisory
+    lock, so the fence commits either before an applicator's read or after
+    its commit. Admission reads it under the delivery-write lock.
+  - While the fence stands, a nonterminal observation is stored as `ended`
+    with an unknown outcome, and a real outcome is kept, as settlement
+    would store it. Nothing can write `running` for a fenced stream.
+  - **Fail closed until installed:** the fence write itself can be refused,
+    because `beginBackgroundWorkTx` starts an immediate SQLite writer or
+    takes a PostgreSQL advisory lock before anything exists. From the
+    verified-death decision until the fence commits, an in-memory gate for
+    the exact stream owner makes every applicator leave that owner's
+    pending effects untouched. A write already past the gate commits before
+    the fence, and settlement then ends its row. The fence write retries
+    with exponential backoff capped at 30 s, re-checking ownership and
+    liveness each time. At backend start the sweeper stays gated for every
+    stream that startup settlement has not yet fenced or revalidated as
+    live. Startup skips owners with pending remote recovery or an
+    inconclusive probe (`event_handlers_background_work.go`). Their probes
+    retry with the same backoff, and recovery resolution
+    (`remote_recovery.go`) revalidates the exact owner. Positive liveness
+    lifts the gate; verified loss installs the fence.
+  - A settlement transaction that fails is retried the same way. A live
+    probe cancels either retry, lifts the gate, and removes the fence under
+    the same locks. The fence is durable, so it survives a backend restart.
+  - Startup orphan settlement (`settleOrphanedBackgroundWorkOnStartup`) also
+    discovers sessions that have only pending observation effects, not just
+    sessions with open rows (`ListSessionIDsWithOpenBackgroundWork`). It
+    decides their liveness before the sweeper's start pass runs.
+  - `beginBackgroundWorkTx` is a leaf lock. It is never held across lifecycle
+    or event-bus calls, and publication follows commit. The orchestrator's
+    session lifecycle lock, which `ResetAgentContext` holds while it
+    synchronously projects buffered retirements, is never taken by a
+    projection.
+- **Legacy delivery:** with no durable journal (`DurableJournalPath` empty,
+  as the Kubernetes `emptyDir` executor sets in `executor_kubernetes.go`),
+  events are unsequenced and lifecycle uses its legacy callback
+  (`streams_events.go`). There the same inspection projector evaluates the
+  disposition at the callback, and an authorized observation is applied
+  directly through the conditional store write. No effect, sweeper, or
+  stream fence exists in this mode. An observation lost to a refusal, a
+  disconnect, or a backend restart is not recovered, and process-end
+  settlement marks existing rows `ended`. Public docs record this limit.
+- A backend-only restart is not process-death evidence. When the agentctl
+  process and OMP process are retained, startup reconciliation leaves the rows
+  as they are (`event_handlers_background_work.go` skips live processes and
+  failed probes). The sweeper's start pass applies any observation that was
+  acknowledged but not committed. The tracker keeps its scope, so later
+  terminal evidence settles the rows. When the process is verified dead, rows
+  settle as `ended`.
+- `Adapter.Close` itself emits nothing, because sends are rejected after
+  close; the process manager emits subprocess-end projections as above. A
+  browser reconnect changes nothing.
+- The generic prompt-end sweep in `adapter_prompt.go` and
+  `settleUnverifiedOpenCodeBackgroundWork` do not touch OMP bindings.
+
+## Validation
+
+Work order 02 owns the tests for every rule here, including SQLite and
+PostgreSQL settlement coverage.

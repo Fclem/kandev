@@ -20,6 +20,7 @@ acceptance_criteria:
 system_design:
   - ../../specs/agents/system-design/background-work-omp.md
   - ../../specs/agents/system-design/background-work-omp-projection.md
+  - ../../specs/agents/system-design/background-work-omp-settlement.md
   - ../../specs/agents/system-design/background-work.md
 ---
 
@@ -137,7 +138,17 @@ liveness as the design specifies.
     startup log.
   - Inspection bytes never count toward foreground delivery pressure:
     `journal/pressure.go` and `refreshDeliveryPressure` measure
-    foreground-owned bytes only.
+    foreground-owned bytes only. The logical inspection cap is the gap
+    between the effective nonterminal ceiling and the guard threshold,
+    minus the largest encoded nonterminal foreground batch. The physical
+    guard reserves the full inspection budget up front, so inspection writes
+    within it never change what the guard sees.
+  - Inspection observations never enter `sendUpdate` or `updatesCh`; the
+    ordered writer takes bounded, low-priority offers from tracker-owned
+    slots only when no foreground event waits, and a slot is marked emitted
+    only when its append commits at the same revision.
+  - Idle suspension uses the same disposition, stop, drain, and close
+    protocol as other stops.
   - Grace is per binding: each running binding has its own deadline, moved
     only by its own live evidence while no prompt is open. One timer serves
     the earliest deadline and validates it under the tracker mutex.
@@ -172,8 +183,8 @@ liveness as the design specifies.
   only while the stream's and journal's unacknowledged bytes plus the event
   stay within the inspection budget (half of each logical limit when set,
   otherwise a fixed 4 MiB; the production journal sets none), and while the
-  post-append disk reservation (`journal/disk_capacity.go`) keeps the
-  foreground guard's headroom for a maximum-sized foreground event.
+  physical inspection budget, which the foreground guard reserves up front,
+  has room.
   Otherwise, or on `ErrStreamFull` or `ErrJournalFull`, it hands the event
   back to the binding's pending slot and continues. A capacity generation
   counter, advanced by each successful `Journal.Acknowledge` and by
@@ -280,9 +291,11 @@ liveness as the design specifies.
   stores `origin_submission_id` for the fill that follows the submission's
   settlement.
 - Liveness:
-  - Run `ompJobPromptGrace` after the prompt's notification barrier. Only a
-    prompt opening, a native session change, or close invalidates the timer's
-    token. At expiry, move only the bindings still `running` to `unknown`.
+  - Grace is per binding: each running binding's deadline is set at the
+    prompt-close notification barrier and moved only by its own live
+    evidence while no prompt is open. The deadline, checked under the
+    tracker mutex, is authoritative; the scope token only fences stale
+    callbacks.
   - On a context reset or replacement, reproject the final state of every
     old-scope binding at a new revision, stamped with the committed
     replacement session, following Cursor's pattern in
@@ -332,8 +345,10 @@ stamping, and any new card-mutation path.
      its own row.
    - Launch A, then a `tool_call` B on the same raw call ID, then a late
      terminal A before B's first async frame, then B's launch and terminal B:
-     A settles without any tool update being forwarded. B's tool events and
-     its persisted transcript are the same as with no late A.
+     A is ambiguous from B's `tool_call` on, so the late terminal does not
+     settle it, and B creates no row. A goes `unknown` through grace and
+     `ended` at reap. No tool update is forwarded, and B's tool events and
+     persisted transcript are the same as with no late A.
    - Ambiguity variants:
      - A's launch was missed during a load, B starts on A's raw call ID, and
        A sends a `running` or terminal frame before B's first async frame. No
@@ -517,10 +532,21 @@ stamping, and any new card-mutation path.
    - Exact-triple collision: task A registers `bg_1-2`, finishes with no
      subscriber, and keeps an `unknown` row; task B gets job ID `bg_1-2` on
      the same raw call ID. B's frames neither revive nor settle A, and B
-     creates no row.
-   - Foreground pressure: the same admitted prompt, run with and without
-     inspection occupancy at its cap, writes through to completion with no
-     pressure cancel in either run.
+     creates no row. A still ends at reap.
+   - Logical pressure boundary, on both the stream limit and the journal
+     limit: inspection at its cap and foreground just below its guard; a
+     maximum nonterminal foreground batch still appends without waiting for
+     an ACK, as it does without inspection.
+   - Physical pressure boundary, production no-logical-limit configuration:
+     the same admitted prompt runs its first foreground writes near the
+     physical guard with and without inspection occupancy, and the guard
+     fires at the same foreground write in both runs.
+   - Reset burst with the ordered writer paused: inspection offers queue
+     outside `updatesCh`, and a following foreground completion is journaled
+     first.
+   - Standalone idle suspension with a held terminal and an ACK needed
+     before the client closes: the terminal is drained and acknowledged
+     before close; a retained helper takes the nonterminal path.
    - Force deletion with the OMP subprocess alive and a healthy peer: the
      observation generated by verified reap is acknowledged before the client
      closes, and `DeleteInstance` opens no second drain window.
@@ -538,14 +564,11 @@ stamping, and any new card-mutation path.
      marker. The checks use the real `MaxEventBytes`, the outer base64
      record, and a reduced replay limit with an actual append and a
      first-item replay after reconnect. When an inspection event cannot fit
-     but a foreground terminal can, the terminal journals alone. With a
-     finite logical limit, a foreground write that fits alone still fits
-     after the inspection budget is in use. With the
-     production no-logical-limit configuration and disk headroom just above
-     the foreground guard, an inspection append that would cross it is held,
-     the next foreground admission is still accepted, and the held event is
-     delivered by the 5 s disk re-check once headroom returns, with no ACK
-     or new traffic.
+     but a foreground terminal can, the terminal journals alone. With the
+     production no-logical-limit configuration and disk headroom inside the
+     reserved inspection budget's margin, an inspection append that would
+     exceed the budget is held and delivered by the 5 s disk re-check once
+     headroom returns, with no ACK or new traffic.
    - An event whose output the size fallback omitted reads back from the
      row with `OutputTruncated` set, on desktop and phone details.
    - Terminal intent and force: a force stop that starts connected to a

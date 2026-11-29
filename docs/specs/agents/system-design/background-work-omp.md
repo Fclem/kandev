@@ -19,8 +19,10 @@ provider branch.
 Delivery of a user message during OMP's background wait is designed in
 [OMP delivery during a background wait](background-work-omp-wait-delivery.md).
 This design changes no steering, admission, or queueing behavior.
-Transport, task-store projection, and settlement are designed in
-[OMP background work projection and settlement](background-work-omp-projection.md).
+Transport and task-store projection are designed in
+[OMP background work projection](background-work-omp-projection.md), and
+liveness and settlement in
+[OMP background work liveness and settlement](background-work-omp-settlement.md).
 
 ## Requirement mapping
 
@@ -89,9 +91,10 @@ The orchestrator records their `WorkloadRunObservation` through
 without accounting or admission effects (AC-012.7).
 
 These events are workload-only inspection observations (`InspectionOnly`).
-Their transport, durable hand-off, task-store projection, liveness, and
-settlement are designed in
-[OMP background work projection and settlement](background-work-omp-projection.md).
+Their transport, durable hand-off, and task-store projection are designed in
+[OMP background work projection](background-work-omp-projection.md); their
+liveness and settlement in
+[OMP background work liveness and settlement](background-work-omp-settlement.md).
 
 The tracker reads frames after the adapter has normalized them, as a tap. It
 depends on which restore RPC produced each frame, not on `isLoadingSession`.
@@ -233,14 +236,14 @@ Every observation increments the binding's revision, and the tracker sets
 the state change, the revision increment, and placement into the binding's
 single pending slot. A drainer emits pending slots through the ordinary event
 path outside the mutex, in revision order per binding. That covers frames,
-prompt open and close, timer
-expiry, and scope changes. A grace timer carries the scope token of the
-prompt-close that armed it. Only a prompt opening, a scope change, or adapter
-close invalidates that token. A terminal frame for one job does not. When the
-timer fires with a valid token, it checks each binding under the lock and
-moves only those still `running` to `unknown`. Because revisions only
-increase, a delayed HTTP snapshot of `running` cannot overwrite a later
-`unknown` or terminal row in the client store.
+prompt open and close, deadline expiry, and scope changes. Grace is per
+binding (see the projection design): each running binding has its own
+deadline, and the authoritative condition is that deadline, checked under
+the tracker mutex. A scope token, invalidated only by a prompt opening, a
+scope change, or adapter close, fences stale timer callbacks; it never
+proves that any binding is due. Because revisions only increase, a delayed
+HTTP snapshot of `running` cannot overwrite a later `unknown` or terminal
+row in the client store.
 
 Workload kinds: `bash` and `eval` map to shell, and `task` to subagent. A task
 workload is the call's async part. Blocking children remain ordinary
@@ -301,14 +304,16 @@ Routing for frames whose triple is bound:
   Public docs record this limitation.
 - A frame whose triple is bound to an earlier invocation is job evidence only.
   It settles that earlier workload when terminal and is never forwarded as a
-  tool update. An exact-triple collision is the exception. OMP's task
+  tool update. A reused raw call ID is the exception. OMP's task
   session-name allocator and job manager use separate namespaces
-  (`task/output-manager.ts`, `async/job-manager.ts`). A later task B can
-  therefore get the same job ID as an evicted task A and reuse its raw call
-  ID. Once a new `tool_call` starts on a raw call ID that has a bound or
-  retired binding, that binding's triple is ambiguous. Later frames matching
-  it neither revive nor settle A, and B creates no binding. A's row keeps its
-  state until its process incarnation is reaped.
+  (`task/output-manager.ts`, `async/job-manager.ts`), and a task can switch
+  from a provisional to a registered job ID (`task/index.ts`). A later task B
+  can therefore get the same job ID as an evicted task A, and no frame can
+  prove B's ID differs. Once a new `tool_call` starts on a raw call ID that
+  has a bound or retired binding, that binding is ambiguous for provider
+  transitions. Later frames matching its triple neither revive nor settle A,
+  and B creates no binding. Ambiguity does not block A's per-binding grace to
+  `unknown`, scope retirement, or reap.
 - An unbound frame on the current invocation follows the ordinary tool path
   while the prompt that started the invocation is open, even after the card
   is terminal. OMP's zero-registration mixed batch sends `async.failed`
@@ -435,7 +440,7 @@ Fencing:
   disposition: a flagged `BackgroundWorkUpdated` event is rejected unless
   that ID equals the execution's current native session. `ScopeRetirement`
   projections follow their own rule
-  ([projection and settlement](background-work-omp-projection.md#liveness-and-settlement)).
+  ([liveness and settlement](background-work-omp-settlement.md#liveness-and-settlement)).
   The flag is generic, with no provider branch, and adapters that do not set
   it keep today's behavior. The regression test injects an observation
   created under the old handle after the final drain and asserts that it

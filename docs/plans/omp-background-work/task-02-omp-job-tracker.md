@@ -1,7 +1,7 @@
 ---
 id: "02-omp-job-tracker"
 title: "Observation-only OMP job tracker"
-status: pending
+status: in_progress
 wave: 2
 depends_on:
   - "01-scripted-capture"
@@ -1039,6 +1039,127 @@ sequential
 
 ## Results
 
-Not started. Record SQLite and PostgreSQL results separately for the
-package tests, `sqlguard`, and store conformance, with the DSN source for
-PostgreSQL runs.
+Partially done on 2026-11-29. The pieces below are implemented and tested.
+The OMP tracker is not wired into the ACP adapter yet, so no OMP workload
+appears in a running product; every wiring, transport, durable hand-off,
+settlement, teardown, gateway, and web item listed under "Not done" stays
+open. Recorded fixtures do not exist (work order 01 is blocked), so the
+adapter tests use synthetic frames built from the OMP 19.0.0 shapes in
+`protocol-evidence.md`, labelled synthetic in the test files.
+
+Done:
+
+- Generic stream dispatch (`orchestrator/event_handlers_streaming.go`):
+  `BackgroundWorkUpdated` no longer cancels clarification watchdogs, on
+  either the owned or the outside-identity path, and no longer feeds
+  continuation-activity evidence. `TestBackgroundWorkUpdatedLeavesClarificationWatchdogArmed`
+  records the row, keeps the watchdog armed, and has a `session_mode`
+  positive control.
+- Additive observation fields on `streams.WorkloadRunObservation`:
+  `InspectionOnly`, `RequiresCurrentNativeSession`, `NativeSessionID`,
+  `ScopeRetirement`, `LaunchSubmissionID`, `LaunchPromptGeneration`,
+  `LaunchCounterEpoch`, `AttachEpoch`, `ProducerID`.
+- Tracker core in `acp/omp_background.go`, `omp_background_observe.go`,
+  `omp_background_emit.go`, `omp_background_scope.go`: the `ompAgentID`
+  gate, the pure `details.async` reader (with the `{rawOutput}` envelope),
+  launch-triple bindings, invocation ownership and the possibly-owned set
+  from `load-replay` frames, terminal-first holds under the 256 cap with
+  reconciliation marks, task rekeying (provisional to registered job ID,
+  work ID keeps the first-seen ID), ambiguity on raw call ID reuse, card
+  routing decisions, launch references with the post-cancel window,
+  per-binding grace with one timer validated under the mutex, attach-epoch
+  refresh, revisions with one pending slot per binding released only by a
+  same-revision commit, scope retirement stamped with the committed session,
+  freeze, and reap projections for every scope of the incarnation; titles,
+  snapshot output from `rawOutput` (64 KiB UTF-8-safe tail cap or OMP's
+  `details.truncation.truncated`), integer-only exit codes, capabilities.
+  Tests: `TestOMPJobTrackerReplay` (bash-complete, bash-failed,
+  job-cancelled, eval-auto-background, eval-failed, task-batch,
+  cancel-then-prompt, cancel-wait-grace), `TestOMPJobCardRouting`,
+  `TestOMPJobScopeFencing`, `TestOMPJobPromptGrace`,
+  `TestOMPBackgroundContextReset`, coalescing, freeze, and reader tests.
+  `task-mixed` replay is not covered: its recorded order does not exist.
+- Task store: `adapter_revision`, `origin_submission_id`, `inspection_only`,
+  and `owner_producer_id` columns with idempotent SQLite and PostgreSQL
+  migrations. `InspectionOnly` observations with a positive revision are
+  decided and written inside `beginBackgroundWorkTx`
+  (`ApplyInspectionObservation`): a higher adapter revision applies, an
+  equal one only fills an unset origin, a lower one is dropped; a
+  nonterminal never replaces a terminal row, a real outcome may replace
+  `ended`, nothing replaces a real outcome; `OutputTruncated` without output
+  is stored; the public `revision` advances on every change; workload and
+  run commit together. `sessionHasCancellableWork` ignores `inspection_only`
+  rows (`SessionHasOpenCancellableBackgroundWork`).
+
+Not done:
+
+- Adapter wiring: ingress stamping of `live`/`load-replay` in the ACP client
+  callback FIFO, the tracker tap before tool-state normalization, applying
+  card routing in `handleACPUpdate`, prompt open and close at the FIFO
+  barrier, same-handle restore gating (`promptGate`, rejection after an
+  unobserved prompt response, the WS-handler claim before
+  `mcpBackendClient.Reset()`), the load-to-live flip on the response
+  watermark, incarnation and native-session scope wiring, the prompt-end
+  sweep and OpenCode settle exclusions, the launch-reference resolver from
+  `deliveryPromptByGeneration`, and the lifecycle counter epoch per
+  `AgentExecution` passed with each prompt.
+- Inspection transport: the separate queue, the manager-lifetime append
+  arbiter, capacity, size ceiling and headroom rules, the capacity
+  generation counter, the off-writer disk recheck, and the size fallback.
+- Durable hand-off: the inspection projector at admission and in
+  received-prefix recovery, the `background_work.observation` effect,
+  commit-before-callback ordering, the typed retryable projection error,
+  arming, callback stream and sequence fields, retention, the sweeper,
+  origin fill, and the `queue_incarnation_id` checks.
+- Liveness and settlement: producer owner evidence with `fresh_epoch`, the
+  attach barrier and freshness rules (every inspection observation is
+  treated as fresh today), producer-qualified death decisions, the
+  `background_work.owner_settled` fence with the acquire-on-existing
+  transaction helper, the in-memory gate, paged producer-scoped settlement,
+  startup discovery of pending-only sessions, context-reset allowlist in
+  `execution_context_reset.go`, and the legacy-delivery projector.
+- Teardown: the drain, `closing`, attempts, seal and guarded routes,
+  guarded dispose with receipts and capability, tombstones, the deletion
+  token, idle reaper and idle suspension changes, force stop, the
+  manager-lifetime reap writer, and the ingress cutoff reducer.
+- Gateway fan-out by incarnation, the revocation fence and send admission,
+  qualified eviction, ordered focus membership, incarnation-bound list and
+  detail reads, and the web store, handler, hook, and membership refresh.
+- The storeconformance upgrade fixture was not regenerated; the schema
+  change is additive.
+
+Design note, not a contradiction: other adapters also set a positive
+`Revision`, so "an observation with a positive adapter revision" is applied
+as `InspectionOnly` plus a positive `Revision`. Other adapters keep the
+generic reducer, as the projection design requires.
+
+Verification on 2026-11-29 (PostgreSQL DSN: a local PostgreSQL 18.6
+instance started for this run on the cache drive, `127.0.0.1:55499`):
+
+- `go test -trimpath -race ./internal/agentctl/server/adapter/transport/acp -run 'Test(OMP|CursorShellWatchNativeResetRetiresRunningBinding|OpenCodePluginClaimsAreClearedOnSessionTransition)'`:
+  pass. Mutating the ambiguity marking and the post-terminal routing made
+  the fencing and routing tests fail; both were restored.
+- The lifecycle command was not run: no lifecycle code changed, and the
+  `TestOMPBackground*` lifecycle cases it names do not exist yet.
+- The multi-package command was run only for the changed packages, with
+  `-race`: `./internal/orchestrator` (background-work, clarification
+  watchdog, and cancel tests), `./internal/task/service`,
+  `./internal/task/repository/sqlite`, and `./internal/task/handlers`; all
+  pass on SQLite. Mutating the revision drop, the terminal precedence, and
+  the truncation flag made the three store tests fail; all were restored.
+  The unchanged packages it lists (websocket, process, api, instance,
+  journal, runtime/agentctl) were not run.
+- PostgreSQL:
+  `go test -trimpath -race ./internal/task/repository/sqlite -run 'TestPostgres(BackgroundWork|BackgroundSettlement|OMPBackground)' -v`
+  with `KANDEV_TEST_POSTGRES_DSN` set: `TestPostgresBackgroundWorkInspectionColumnsAndApply`,
+  `TestPostgresBackgroundWorkRepositoryRoundTrip`, and
+  `TestPostgresBackgroundSettlementSerializesDelayedRunObservation` PASS
+  (none skipped). No `TestPostgresOMPBackground*` case exists yet.
+- `go run ./cmd/sqlguard ./internal`: pass.
+- `go test -trimpath -race ./internal/persistence/storeconformance`: pass on
+  SQLite, and pass with the PostgreSQL DSN.
+- `pnpm exec vitest run hooks/domains/session/use-background-work-race.test.ts lib/state/slices/session-runtime/background-work-state.test.ts lib/state/slices/session lib/ws`:
+  134 files, 1430 tests pass. No web code changed.
+- `make -C apps/backend lint` was not run; `golangci-lint run --new-from-rev`
+  on every changed package reports 0 issues.
+- `git diff --check`: pass.

@@ -1,7 +1,7 @@
 ---
 id: "05-non-admission-fence"
 title: "Runtime non-admission fence for OMP steering failures"
-status: pending
+status: blocked
 wave: 2
 depends_on: []
 plan: "plan.md"
@@ -111,4 +111,9 @@ sequential
 
 ## Results
 
-Not started.
+Blocked on the OMP steering implementation (2026-11-29). This checkout has
+no `_session/steering` client: there is no `acp/session_steering.go`, no
+initialize parsing of `_meta.steering`, and no OMP steer reply mapping. The
+steering work exists only as a design on `feature/omp-mid-turn-steerin-83e`
+(`dfd9e676b3`, `012a7427e9`). Per this work order's dependency rule, nothing
+was implemented.

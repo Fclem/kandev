@@ -1,7 +1,7 @@
 ---
 id: "04-fixture-e2e-and-docs"
 title: "OMP background fixture, E2E, docs, and real-binary smoke"
-status: pending
+status: blocked
 wave: 3
 depends_on:
   - "02-omp-job-tracker"
@@ -153,4 +153,7 @@ sequential
 
 ## Results
 
-Not started.
+Blocked (2026-11-29) on the OMP steering implementation, which is absent from
+this checkout (only its design exists, on `feature/omp-mid-turn-steerin-83e`
+at `dfd9e676b3`/`012a7427e9`), and on the unfinished parts of work order 02
+listed in its Results. Nothing was implemented.

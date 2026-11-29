@@ -132,4 +132,9 @@ sequential
 
 ## Results
 
-Not started.
+Blocked (2026-11-29) on three dependencies, none of which is present: the OMP
+steering implementation (only its design exists, on
+`feature/omp-mid-turn-steerin-83e` at `dfd9e676b3`/`012a7427e9`; this
+checkout has no `_session/steering` client), work order 05 (blocked on the
+same), and an OMP release with can1357/oh-my-pi#20967. Work order 02 is only
+partly done. Nothing was implemented.

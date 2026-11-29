@@ -1149,14 +1149,82 @@ Done:
     after the cutoff carry no evidence. Test:
     `TestOMPAdapterReapReducesFramesQueuedBehindBlockedWorker`; removing the
     cutoff from `ReapInspection` made it fail.
+- Durable hand-off:
+  - Inspection projector (`sqlite/agent_delivery_inspection.go`): it runs
+    inside the transaction that marks the inbox event projected. Every
+    route reaches it. Live ingress, received-prefix recovery, journal replay,
+    replay-only recovery, and detached-journal recovery go through
+    `processPreparedAgentEvent`, which calls `ProjectInspectionDeliveryEvent`
+    with the route's admission facts. Any other caller of
+    `ProjectAgentDeliveryEvent` gets a disposition validated against the
+    persisted native session.
+  - Disposition rules:
+    - A `ScopeRetirement` event applies only with a state in the shared
+      allowlist (`ScopeRetirementStateAllowed`).
+    - An unflagged event must match the live execution's `ACPSessionID`. On
+      routes without a live execution it is checked against
+      `executors_running.resume_token`.
+    - A stale stream owner, a missing session, or another incarnation gets
+      the effect recorded already completed.
+    - An authorized event gets a pending `background_work.observation`
+      effect, keyed by stream and sequence, that records the session's
+      `queue_incarnation_id` (read `FOR SHARE` on PostgreSQL).
+  - Ordering (`lifecycle/inspection_delivery.go`): for inspection events the
+    projection with its effect commits before the callback, and the ACK
+    follows. Only a pending effect gets a callback, and its payload carries
+    `BackgroundWorkEffectStreamID` and `BackgroundWorkEffectSequence`.
+  - Typed retry: a refused projection returns
+    `ErrInspectionProjectionRetryable`, and the sequence stays
+    unacknowledged. The running stream's disconnect handler and the
+    received-prefix preflight in `connectUpdatesStream` reconnect the same
+    owner from the projected cursor, with backoff from 250 ms to 30 s.
+    Startup `ReplayRecoveredDelivery` keeps the execution tracked instead of
+    taking the unreconstructable-stop path (`replayRecoveredDeliveryAtStartup`).
+  - Applicators (`ApplyInspectionObservation` with a ref) apply only a
+    pending effect whose recorded incarnation is still current, complete it
+    in the same background-work transaction, and complete it as a no-op
+    otherwise. An unset origin is filled from the settled submission inside
+    that transaction.
+  - Live path: the orchestrator handler applies the named effect. A refused
+    write leaves it pending and schedules a sweep with backoff.
+  - Arming: the store calls the arm hook after every commit that leaves a
+    pending effect (`SetBackgroundWorkObservationArm`, wired in
+    `backendapp/orchestrator.go`).
+  - Sweeper (`orchestrator/background_work_observations.go`): runs at
+    service start after `settleOrphanedBackgroundWorkOnStartup`, on every
+    arm, after every context reset (success or failure), and after a refused
+    write, with backoff capped at 30 s. A trigger during a pass causes
+    another pass. It applies pending effects from retained payloads in
+    stream-sequence order, then fills settled origins.
+  - Origin fill: `settleAgentDeliveryEffect` fills origins after a
+    submission settles. A refused fill schedules a sweep.
+  - Retention: candidate SQL recognizes a `background_work_updated` row
+    whose observation effect is completed and retires that effect with the
+    row. A pending effect holds the prefix.
+  - Hook points for slice 4:
+    - Death fence: `inspectionOwnerSettledTx` in
+      `sqlite/agent_delivery_inspection.go`, called by the projector. It
+      always reports not settled until the owner-settled fence exists. The
+      apply-time check belongs in `observationEffectRunnableTx` in
+      `sqlite/background_work_inspection.go`.
+    - Attach boundary and freshness: `inspectionObservationAuthorizedTx` (at
+      admission) and the service reducer `reduceInspectionObservation` (at
+      write). The effect write does not depend on them.
+  - Tests:
+    - `TestInspectionProjectorDisposition`,
+      `TestInspectionProjectorUsesPersistedNativeSessionWithoutLiveExecution`,
+      `TestApplyObservationEffectCompletesOnceAndChecksIncarnation`,
+      `TestFillBackgroundWorkOriginsFromSettledSubmission`, and
+      `TestRetentionRetiresCompletedObservationEffects` (SQLite).
+    - `TestInspectionDeliveryProjectsBeforeCallback`,
+      `TestInspectionDeliveryRefusalIsRetryable`, and
+      `TestInspectionRetryDelayBacksOffToThirtySeconds`.
+    - `TestBackgroundWorkEffectLivePathAppliesNamedEffectOnce`,
+      `TestBackgroundWorkSweepAppliesPendingEffectsAndOrigins`, and
+      `TestBackgroundWorkSweeperRepassesAndRetries`.
 
 Not done:
 
-- Durable hand-off: the inspection projector at admission and in
-  received-prefix recovery, the `background_work.observation` effect,
-  commit-before-callback ordering, the typed retryable projection error,
-  arming, callback stream and sequence fields, retention, the sweeper,
-  origin fill, and the `queue_incarnation_id` checks.
 - Liveness and settlement: producer owner evidence with `fresh_epoch`, the
   attach barrier and freshness rules (every inspection observation is
   treated as fresh today), producer-qualified death decisions, the
@@ -1230,3 +1298,23 @@ Second session, 2026-11-29 (adapter wiring and inspection transport):
   (origin/main `8e0d003da8`, run in a separate worktree), so they are
   pre-existing.
 - `golangci-lint run --new-from-rev` on the changed packages: 0 issues.
+
+Third session (inspection transport completion and durable hand-off):
+
+- `go test -race ./internal/agentctl/server/adapter/transport/acp`: pass.
+  `go test -race ./internal/agentctl/server/process -run 'TestInspection|TestAppendArbiter|TestFitInspection|TestDelivery|TestDurable'`
+  and `go test ./internal/agentctl/journal`: pass.
+- `go test ./internal/task/repository/sqlite -run 'TestInspectionProjector|TestApplyObservationEffect|TestFillBackgroundWorkOrigins|TestRetentionRetiresCompletedObservation|BackgroundWork|TestPostgresBackground'`
+  with `KANDEV_TEST_POSTGRES_DSN` set: pass, PostgreSQL subtests run, none
+  skipped. Making the applicator ignore the recorded incarnation made
+  `TestApplyObservationEffectCompletesOnceAndChecksIncarnation` fail; restored.
+- `go test ./internal/task/repository/sqlite -run 'AgentDelivery|Retention|Delivery' -timeout 50m`
+  (SQLite): pass in 594 s. The same filter with the PostgreSQL DSN exceeded
+  the default 10-minute test timeout without a test failure.
+- `go test ./internal/agent/runtime/lifecycle -run 'TestInspectionDelivery|TestInspectionRetryDelay|TestDurableAgentEvent'`
+  and `go test ./internal/orchestrator -run TestBackgroundWork`: pass.
+- `go test ./internal/persistence/storeconformance` with the DSN: pass.
+  `go run ./cmd/sqlguard ./internal`: pass.
+- `golangci-lint run --new-from-rev` on journal, process, adapter/...,
+  lifecycle, orchestrator, task/..., and backendapp: 0 issues after splitting
+  `projectAgentDeliveryEvent` and `ApplyInspectionObservation`.

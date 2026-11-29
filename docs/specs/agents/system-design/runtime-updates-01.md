@@ -548,7 +548,10 @@ from [session catalog task discovery](session-catalog-task-discovery.md): a
 bumped `@openai/codex` default must already have an exact
 `codexQualifications` entry backed by real-binary evidence. Until it is
 requalified, the updater stops before writing the record or opening the
-grouped PR. An unchanged catalogue produces no record change.
+grouped PR, so no other package refresh lands either. The
+[requalification procedure](session-catalog-task-discovery.md#requalifying-a-codex-version)
+lists the evidence and the files to update. An unchanged catalogue produces no
+record change.
 
 The workflow commits the catalogue and those two record files together. This
 satisfies the existing

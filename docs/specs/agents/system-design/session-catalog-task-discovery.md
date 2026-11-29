@@ -227,6 +227,54 @@ settles the replacement notice under the parent design.
   `probe`; failures use `task_discovery_unsupported` or `task_discovery_failed`.
   The browser schema demotes legacy candidates to notices when it reads them.
 
+## Requalifying a Codex version
+
+Each `@openai/codex` version stays notice-only until it has its own evidence
+under this contract. The managed runtime pin updater changes every package in
+one grouped PR and runs
+`TestSessionCatalogTaskDiscoveryQualifiesReviewedDefaultCodex` before it writes
+the delivery record. An unqualified Codex default therefore blocks every
+grouped runtime pin refresh, not only the Codex pin, until the version is
+requalified on `main`.
+
+Required evidence for the exact version:
+
+| Rule | Evidence |
+| --- | --- |
+| Real managed binary | The production acquisition runs the managed `@openai/codex@<version> app-server` npx launch with production npm-prefix preparation; no shim, schema version or other installed CLI |
+| Helper frames | Recorded helper stdin contains only `initialize`, `initialized` and `model/list` |
+| Complete pagination | `model/list` follows `nextCursor` until absent within the bounds above, and the result is complete |
+| User agent | The initialize reply user agent starts with exactly `kandev/<version> ` |
+| No side effects | The helper adds no rollout or thread, and provider request counts are unchanged |
+| Local and Worktree proof | Real `kandev` and `agentctl` built with the version listed run the managed runtime with an isolated home and a fake Responses provider. Each task's helper returns its own catalog as `task_probe_v1` candidates while the live catalog and execution are unchanged. Consented Stop/Resume keeps the native thread ID, advertises that task's catalog and clears the notice |
+
+Use a throwaway harness and delete it afterwards; do not commit one. Keep raw
+captures outside tracked files. Record only sanitized observations, such as the
+version, frames, completion, user-agent prefix, rollout and request counts and
+Local/Worktree outcomes, in the delivery PR body or in a Results entry of the
+[implementation plan](../../../plans/session-catalog-refresh/plan.md) work order.
+Never record secrets, tokens, raw environments or private paths.
+
+Update these files in one change:
+
+1. Add a `codexQualifications` entry in
+   `apps/backend/internal/agentctl/server/process/catalog_probe_codex.go` with
+   `codex_app_server_model_list_v1@<version>`, `@openai/codex@<version>` and
+   `codexProbeClientName + "/<version> "`.
+2. Add a qualified case to `TestSessionCatalogTaskDiscoveryCapabilityTable` in
+   `catalog_probe_capability_test.go`, and keep an unlisted neighbouring
+   version unsupported.
+3. Update the Codex row of the acquisition table and the capability IDs under
+   [Implemented boundaries](#implemented-boundaries).
+4. Add the evidence record to the plan work order, or to a new plan and task
+   record.
+5. Update the supported Codex versions in
+   [Agents and profiles](../../../public/agents-and-profiles.md).
+
+Then run the updater's qualification command from `apps/backend`:
+`go test -trimpath -tags fts5 ./internal/agentctl/server/process -run '^TestSessionCatalogTaskDiscovery(QualifiesReviewedDefaultCodex|CapabilityTable)$'`.
+The next scheduled or manually dispatched updater run then passes the gate.
+
 ## Verification
 
 Behavioral, native-experiment, browser and gate evidence, with any remaining

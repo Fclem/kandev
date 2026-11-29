@@ -939,3 +939,34 @@ Review round 30 raised one suggestion; it is fixed.
   catalog capability", and the catalogue was restored with no diff.
   `list-docs.py validate`, `lint-spec-files.py --all` and `git diff --check`
   passed.
+
+### Review round 33 fixes (2026-11-29)
+
+- **Validation lists.** The updater PR body `## Validation` list and the
+  generator's `VALIDATION_COMMANDS` omitted the round 32 qualification command,
+  so generated records under-reported the gate. Both now list it, and the work
+  order Results prose names the qualification check. Existing records under
+  `docs/plans/managed-runtime-pin-automation/` are historical bot output; the
+  next refresh regenerates them. The workflow contract test now requires the
+  PR body list and `VALIDATION_COMMANDS` to equal the updater test plus every
+  `go test` line of the gate step, in order. The record test requires the
+  rendered Validation sections to contain the process command.
+- **Gate sensitivity.** A renamed Go test would have left the gate passing
+  with `[no tests to run]`. The contract test now extracts the `-run` value with
+  `shlex`, requires both test functions in `catalog_probe_capability_test.go`
+  to exist and fully match it, and requires
+  `TestSessionCatalogTaskDiscoveryFreshHelperUsesSealedLaunch` not to match.
+- **Requalification procedure.** `session-catalog-task-discovery.md` has a
+  "Requalifying a Codex version" section: the evidence contract, sanitized
+  recording, the five files to update and the fact that an unqualified Codex
+  default blocks every grouped pin refresh. `runtime-updates-01.md` links it.
+- **RED.** Before the list fix, the contract test failed with the PR body
+  missing the process command, and the record test failed with "catalog
+  qualification gate missing from Validation". Temporary mutations, each
+  reverted with no diff, failed the contract test: renaming
+  `TestSessionCatalogTaskDiscoveryQualifiesReviewedDefaultCodex` ("not found");
+  changing `CapabilityTable` to `CapabilityTables` in all three lists
+  ("unexpectedly None"); dropping the trailing `$` in the gate only; and
+  removing the command from `VALIDATION_COMMANDS`.
+- **GREEN.** The contract test (15 tests), the record test (9), the updater
+  test (9) and the qualification `go test` command passed.

@@ -1077,6 +1077,9 @@ func (a *Adapter) Close() error {
 	// handleACPUpdate may call sendUpdate, so updatesCh must remain open
 	// until the worker is gone.
 	a.workerWg.Wait()
+	// With the worker gone, reduce the inspection evidence of frames it left
+	// queued, then freeze the tracker; a verified exit still reaps it.
+	a.FreezeInspection()
 	a.updateSendWg.Wait()
 	a.mu.Lock()
 	a.clearCodexSubagentCorrelationsLocked("")

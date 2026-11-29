@@ -24,6 +24,14 @@ type Capacity struct {
 }
 
 func (j *Journal) Capacity(ctx context.Context, streamID string) (Capacity, error) {
+	return j.ForegroundCapacity(ctx, streamID, 0)
+}
+
+// ForegroundCapacity reports capacity with the logical pressure flags
+// measured on foreground-owned bytes: inspectionBytes, the retained
+// inspection-only events, never count toward foreground delivery pressure.
+// Reported byte totals still include them.
+func (j *Journal) ForegroundCapacity(ctx context.Context, streamID string, inspectionBytes int64) (Capacity, error) {
 	j.mu.RLock()
 	defer j.mu.RUnlock()
 	db, err := j.dbLocked()
@@ -56,9 +64,11 @@ func (j *Journal) Capacity(ctx context.Context, streamID string) (Capacity, erro
 		return Capacity{}, err
 	}
 	result.JournalReusableBytes = j.reusableJournalBytes(db)
-	logicalPressure := capacityAt(result.StreamBytes, result.StreamLimit, 75) || capacityAt(result.JournalBytes, result.JournalLimit, 75)
-	logicalGuard := logicalCapacityGuarded(result.StreamBytes, result.StreamLimit, j.capacityHeadroom()) ||
-		logicalCapacityGuarded(result.JournalBytes, result.JournalLimit, j.capacityHeadroom())
+	streamForeground := max(0, result.StreamBytes-inspectionBytes)
+	journalForeground := max(0, result.JournalBytes-inspectionBytes)
+	logicalPressure := capacityAt(streamForeground, result.StreamLimit, 75) || capacityAt(journalForeground, result.JournalLimit, 75)
+	logicalGuard := logicalCapacityGuarded(streamForeground, result.StreamLimit, j.capacityHeadroom()) ||
+		logicalCapacityGuarded(journalForeground, result.JournalLimit, j.capacityHeadroom())
 	physicalGuard := result.DiskCapacityKnown && diskCapacityGuarded(
 		result.DiskAvailableBytes,
 		result.JournalReusableBytes,
@@ -68,8 +78,8 @@ func (j *Journal) Capacity(ctx context.Context, streamID string) (Capacity, erro
 	)
 	result.Pressure = logicalPressure || physicalGuard
 	result.Guarded = logicalGuard || physicalGuard
-	result.Recovered = !capacityAt(result.StreamBytes, result.StreamLimit, 60) &&
-		!capacityAt(result.JournalBytes, result.JournalLimit, 60) && !physicalGuard
+	result.Recovered = !capacityAt(streamForeground, result.StreamLimit, 60) &&
+		!capacityAt(journalForeground, result.JournalLimit, 60) && !physicalGuard
 	return result, nil
 }
 

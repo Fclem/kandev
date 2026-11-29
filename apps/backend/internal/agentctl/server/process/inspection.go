@@ -25,6 +25,9 @@ const (
 	inspectionRecheckInterval = 5 * time.Second
 	inspectionCounterEpochCap = 64
 	inspectionTitleMarker     = "… [truncated]"
+	// inspectionRecordAllowance bounds the journal record fields around an
+	// inspection event's encoded payload.
+	inspectionRecordAllowance = 1024
 )
 
 // appendArbiter owns every journal append of the agentctl instance.
@@ -295,6 +298,7 @@ func (m *Manager) appendInspection(obs streams.WorkloadRunObservation) bool {
 	if eventLimit <= 0 {
 		eventLimit = deliverylimits.MaxEventBytes
 	}
+	eventLimit = min(eventLimit, deliveryJournal.MaxInspectionEventBytes())
 	event, size, fits := fitInspectionEvent(event, int(eventLimit))
 	if !fits {
 		m.logger.Warn("inspection observation cannot fit the journal event limit", zap.String("work_id", obs.WorkID))
@@ -347,6 +351,22 @@ func (m *Manager) releaseInspectionReservation(size int) {
 	state.mu.Unlock()
 }
 
+// inspectionOccupiedBytes is a lower bound on the committed, unacknowledged
+// inspection bytes, which the foreground pressure guard excludes: only the
+// encoded payload of each committed event counts, never the allowance for
+// record fields or an in-flight reservation, so foreground pressure is never
+// under-measured.
+func (m *Manager) inspectionOccupiedBytes() int64 {
+	state := &m.inspection
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	total := int64(0)
+	for _, size := range state.occupancy {
+		total += int64(max(0, size-inspectionRecordAllowance))
+	}
+	return total
+}
+
 func (m *Manager) recordInspectionOccupancy(sequence uint64, size int) {
 	state := &m.inspection
 	state.mu.Lock()
@@ -396,5 +416,5 @@ func inspectionEventSize(event adapter.AgentEvent) int {
 	if err != nil {
 		return int(^uint(0) >> 1)
 	}
-	return 4*((len(payload)+2)/3) + 1024
+	return 4*((len(payload)+2)/3) + inspectionRecordAllowance
 }

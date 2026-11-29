@@ -211,3 +211,44 @@ func TestInspectionAppendWaitsForPhysicalHeadroom(t *testing.T) {
 		t.Fatal("headroom returned but the append was still held")
 	}
 }
+
+// An ACK that lands after the writer's pass refused a slot but before the
+// writer parks still re-offers that slot: the wake stays pending, so the
+// writer's next wait returns at once instead of sleeping until the recheck.
+func TestInspectionACKBetweenRefusalAndParkingReoffersSlot(t *testing.T) {
+	manager, store := newInspectionTestManager(t, journal.Config{})
+	state := &manager.inspection
+	state.startOnce.Do(func() {
+		// Drive the writer's passes by hand instead of starting its loop.
+		state.wake = make(chan struct{}, 1)
+		state.arbiter.onRelease = state.signal
+		state.headroomOK.Store(true)
+	})
+	source := newFakeInspectionSource(inspectionObservation("omp:a", 1))
+	manager.registerInspectionSource(source)
+	if !manager.reserveInspectionOccupancy(journal.InspectionBudgetUnlimited, inspectionOccupancyNoLimit) {
+		t.Fatal("could not fill inspection occupancy")
+	}
+	manager.recordInspectionOccupancy(7, inspectionOccupancyNoLimit)
+
+	manager.flushInspection()
+	if events, _, _ := store.Replay(context.Background(), "stream-1", 0, 10); len(events) != 0 {
+		t.Fatalf("journal = %+v, want the slot refused while occupancy is full", events)
+	}
+	select {
+	case <-state.wake: // The pass consumed its wake; the writer is about to park.
+	default:
+	}
+
+	manager.DeliveryAcknowledged(7)
+
+	select {
+	case <-state.wake:
+	default:
+		t.Fatal("the ACK left no pending wake; the writer would park until the recheck")
+	}
+	manager.flushInspection()
+	if events, _, _ := store.Replay(context.Background(), "stream-1", 0, 10); len(events) != 1 {
+		t.Fatalf("journal = %+v, want the held slot appended after the ACK", events)
+	}
+}

@@ -61,6 +61,17 @@ func encodedRecordBytes(payloadBytes int64) int64 {
 	return 4*((payloadBytes+2)/3) + inspectionRecordOverhead
 }
 
+// MaxInspectionEventBytes is the encoded size ceiling for one inspection
+// event: the event limit, and a single-item replay page with stream metadata
+// of up to inspectionRecordOverhead bytes.
+func (j *Journal) MaxInspectionEventBytes() int64 {
+	if j == nil {
+		return 0
+	}
+	page := j.config.MaxReplayBytes - inspectionRecordOverhead - replayEnvelopeAllowanceBytes
+	return max(0, min(j.config.MaxEventBytes, page))
+}
+
 // physicalGuardBytes is the free disk space below which the physical guard
 // trips for a maximal write without reusable-page credit.
 func (j *Journal) physicalGuardBytes() int64 {

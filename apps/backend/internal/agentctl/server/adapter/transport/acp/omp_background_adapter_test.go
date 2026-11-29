@@ -196,3 +196,31 @@ func TestOMPAdapterNativeReplacementRetiresScope(t *testing.T) {
 		t.Fatalf("retirement offers = %+v", offers)
 	}
 }
+
+// A reap while the worker is stuck on foreground work still sees every frame
+// accepted before it: the cutoff reducer reduces the queued frames' evidence
+// and hands them back to the worker for their foreground part.
+func TestOMPAdapterReapReducesFramesQueuedBehindBlockedWorker(t *testing.T) {
+	a := newOMPTestAdapter(t, true)
+	turn := openOMPPrompt(a, 1)
+	entered, release := make(chan struct{}), make(chan struct{})
+	go a.syncNotifQueueThen(func() {
+		close(entered)
+		<-release
+	})
+	<-entered
+	a.enqueueACPUpdate(ompToolCall("call-a", map[string]any{"command": "sleep 3", "async": true}))
+	a.enqueueACPUpdate(ompToolUpdate("call-a", acp.ToolCallStatusCompleted, ompAsyncOutput("running", "bg_1", "bash", "", nil)))
+
+	a.ReapInspection()
+	offers := a.InspectionOffers()
+	close(release)
+	a.syncNotifQueueThen(nil)
+	a.clearPromptTurn(turn)
+	if len(offers) != 1 || !offers[0].ScopeRetirement || offers[0].State != streams.RunStateEnded {
+		t.Fatalf("reap offers = %+v, want the queued job's retirement projection", offers)
+	}
+	if got := toolUpdatesFor(drainEvents(a), "call-a"); got != 2 {
+		t.Fatalf("card events for call-a = %d, want the handed-back tool_call and launch result", got)
+	}
+}

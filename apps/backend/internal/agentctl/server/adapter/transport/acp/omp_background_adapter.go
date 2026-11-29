@@ -25,11 +25,26 @@ type ompAdapterState struct {
 	tracker *ompJobTracker
 	wake    chan struct{}
 
-	// mu orders ingress-mode stamps with mode transitions.
+	// mu orders ingress-mode stamps with mode transitions and the cutoff.
 	mu           sync.Mutex
 	mode         ompIngressMode
 	responseSeen bool
 	host         shared.InspectionHost
+	stamped      uint64
+	intakeClosed bool
+
+	// claim orders the worker's per-item reduction with the teardown
+	// reducer; claimCond wakes the reducer once the worker reduces an item it
+	// dequeued before the cutoff, or exits.
+	claim           sync.Mutex
+	claimCond       *sync.Cond
+	observedThrough uint64
+	workerDone      bool
+	// intake is held shared across each frame's stamp and queue send, and
+	// exclusively by the cutoff, so every frame stamped before the cutoff is
+	// queued when the reducer drains, and later frames queue behind the
+	// items it hands back.
+	intake sync.RWMutex
 }
 
 func newOMPAdapterState(agentID string, backgroundWorkEnabled bool) *ompAdapterState {
@@ -37,6 +52,7 @@ func newOMPAdapterState(agentID string, backgroundWorkEnabled bool) *ompAdapterS
 		return nil
 	}
 	state := &ompAdapterState{wake: make(chan struct{}, 1), responseSeen: true}
+	state.claimCond = sync.NewCond(&state.claim)
 	state.tracker = newOMPJobTracker(uuid.NewString(), nil, state.launchReference, state.signal)
 	return state
 }
@@ -60,18 +76,20 @@ func (s *ompAdapterState) launchReference(generation uint64) ompLaunchRef {
 }
 
 // stamp reads the restore mode and attach epoch at ingress, under the lock
-// that switches the mode.
-func (s *ompAdapterState) stamp() (ompIngressMode, uint64) {
+// that switches the mode, and numbers the frame in ingress order. A frame
+// stamped after the teardown cutoff closes intake carries no inspection
+// evidence.
+func (s *ompAdapterState) stamp() (mode ompIngressMode, epoch, seq uint64, open bool) {
 	if s == nil {
-		return ompIngressLive, 0
+		return ompIngressLive, 0, 0, true
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	var epoch uint64
 	if s.host != nil {
 		epoch = s.host.AttachEpoch()
 	}
-	return s.mode, epoch
+	s.stamped++
+	return s.mode, epoch, s.stamped, !s.intakeClosed
 }
 
 func (s *ompAdapterState) setMode(mode ompIngressMode) {
@@ -255,16 +273,20 @@ func (a *Adapter) InspectionWake() <-chan struct{} {
 	return a.omp.wake
 }
 
-// FreezeInspection stops the tracker and keeps its pending slots.
+// FreezeInspection closes intake, reduces the evidence of every frame
+// accepted before that, then stops the tracker and keeps its pending slots.
 func (a *Adapter) FreezeInspection() {
 	if a.omp != nil {
+		a.ompCutoff()
 		a.omp.tracker.freeze()
 	}
 }
 
-// ReapInspection places every final projection of this incarnation.
+// ReapInspection closes intake, reduces the evidence of every frame accepted
+// before that, then places every final projection of this incarnation.
 func (a *Adapter) ReapInspection() {
 	if a.omp != nil {
+		a.ompCutoff()
 		a.omp.tracker.reap()
 	}
 }

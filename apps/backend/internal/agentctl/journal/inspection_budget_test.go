@@ -70,3 +70,40 @@ func TestSampleInspectionHeadroomRequiresMarginAboveGuard(t *testing.T) {
 		t.Fatalf("unknown capacity = %v, %v; want admitted, as the physical guard is off", ok, err)
 	}
 }
+
+// An inspection event must also fit a single-item replay page, or a cursor
+// parked behind it could never advance.
+func TestMaxInspectionEventBytesFitsReplayPage(t *testing.T) {
+	j := openBudgetJournal(t, Config{MaxEventBytes: 1 << 20, MaxReplayBytes: 64 << 10})
+	got := j.MaxInspectionEventBytes()
+	if got <= 0 || got > replayPageBytes(Stream{StreamID: "stream-1"}, 64<<10) {
+		t.Fatalf("inspection event ceiling = %d, want within one replay page", got)
+	}
+	roomy := openBudgetJournal(t, Config{MaxEventBytes: 64 << 10})
+	if got := roomy.MaxInspectionEventBytes(); got != 64<<10 {
+		t.Fatalf("inspection event ceiling = %d, want the event limit when the page is larger", got)
+	}
+}
+
+// Retained inspection bytes never count toward foreground pressure, while
+// the reported totals still include them.
+func TestForegroundCapacityExcludesInspectionBytes(t *testing.T) {
+	j := openBudgetJournal(t, Config{MaxStreamBytes: 4096, MaxJournalBytes: 16384, ReserveBytes: 512})
+	ctx := context.Background()
+	for range 30 {
+		if _, err := j.Append(ctx, Event{SessionID: "session", StreamID: "stream", Type: "message", Payload: make([]byte, 200)}); err != nil {
+			break
+		}
+	}
+	total, err := j.Capacity(ctx, "stream")
+	if err != nil || !total.Guarded {
+		t.Fatalf("capacity = %+v, %v; want guarded on total bytes", total, err)
+	}
+	foreground, err := j.ForegroundCapacity(ctx, "stream", total.StreamBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if foreground.Guarded || foreground.Pressure || !foreground.Recovered || foreground.StreamBytes != total.StreamBytes {
+		t.Fatalf("foreground capacity = %+v, want no pressure from inspection bytes and the same totals", foreground)
+	}
+}

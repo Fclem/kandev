@@ -1071,3 +1071,43 @@ Review round 30 raised one suggestion; it is fixed.
   skips, including the SQLite and PostgreSQL concurrent-CAS and
   conditional-write cases. Focused `fts5` `Catalog` tests passed in
   `./internal/orchestrator`.
+
+### Review round 39 fixes (2026-11-29)
+
+- **Office rebind restarted the provider revision.** Rebinding a reused Office
+  session to another execution profile removed all of `acp_model_state`
+  through `UpdateTaskSessionIfCurrentStateRemovingMetadataKeys`. The durable
+  `catalog_discovery` record went with it, so the next owner's
+  `nextSessionProviderCatalog` started again at revision 1, which the web store
+  rejects against its cached higher revision. Removing `acp_model_state` now
+  keeps only the stored provider record, with its old owner and profile
+  provenance unchanged. The record is read inside the guarded write
+  transaction after the state-guarded row write locks the session, never from
+  the executor's earlier snapshot. The other native settings keys and the rest
+  of the old snapshot are still removed. Unrelated concurrent keys survive, and
+  a missing, null or non-object record removes the key as before. The
+  executor's local metadata still drops the key, so the returned session cannot
+  present old selections as current. The web revision guard is unchanged.
+- **RED/GREEN.** `TestEnsureSessionForAgentRebindKeepsProviderCatalogRevision`
+  uses the real SQLite repository. It seeds the old record at revision 4 and
+  stale ACP settings, rebinds through `EnsureSessionForAgent`, then reserves a
+  new owner with `BeginSessionCatalogDiscovery` and publishes its availability.
+  RED: the record was removed. GREEN: the new owner and profile publish
+  revision 5. A second case commits an old-owner write at revision 5 and an
+  unrelated key after the executor's read and before the guarded write; the
+  rebind keeps revision 5 and the key, and the new owner publishes 6. With no
+  record the new owner publishes 1. The shared repository exercise
+  `exerciseRemovingACPModelStateKeepsProviderCatalog` covers present, absent,
+  null and non-object records on SQLite and PostgreSQL.
+  `TestRemovingACPModelStateKeepsConcurrentProviderCatalogPostgres` holds an
+  uncommitted provider write on a second connection, waits on `pg_locks` until
+  the removal blocks on the session row, commits, and asserts the committed
+  revision 8 and its unrelated key are kept. With the previous removal call,
+  the record case of both repository exercises and the PostgreSQL concurrent
+  case failed.
+- **Checks.** Against the cache-backed disposable PostgreSQL 18.6 server,
+  `TestRemovingACPModelState`, `TestUpdateTaskSessionIfCurrentStateRemovingMetadataKeys`
+  and `TestSessionCatalog` passed in `./internal/task/repository/sqlite` with
+  no skips. The SQLite `Session|Catalog` repository tests passed, `Office` and
+  `EnsureSessionForAgent` tests passed with `-race` in
+  `./internal/orchestrator/executor`, and `sqlguard ./internal` was clean.

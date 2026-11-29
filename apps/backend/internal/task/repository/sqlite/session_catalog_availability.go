@@ -1,11 +1,14 @@
 package sqlite
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
 	"math"
+	"slices"
+	"time"
 
 	"github.com/jmoiron/sqlx"
 	"github.com/kandev/kandev/internal/common/sessioncatalog"
@@ -97,4 +100,53 @@ func nextSessionProviderCatalog(raw json.RawMessage, profileID string, owner *se
 		return nil, errors.New("provider catalog revision is exhausted")
 	}
 	return &sessioncatalog.ProviderCatalog{Revision: previous.Revision + 1, Owner: *owner, ProfileID: profileID, Result: *result}, nil
+}
+
+// removeSessionMetadataKeysKeepingProviderCatalog removes keys from the
+// session's current metadata. When acp_model_state is removed, its provider
+// catalog record survives alone, keeping its revision and owner provenance:
+// the revision stays monotonic across source rotations, and the next owner's
+// record supersedes it. The caller's row write has already locked the session,
+// so the record is the current stored one.
+func (r *Repository) removeSessionMetadataKeysKeepingProviderCatalog(ctx context.Context, tx *sqlx.Tx, sessionID string, keys []string, updatedAt time.Time) error {
+	var record json.RawMessage
+	if slices.Contains(keys, models.SessionMetaKeyACPModelState) {
+		var err error
+		if record, err = r.storedSessionProviderCatalog(ctx, tx, sessionID); err != nil {
+			return err
+		}
+	}
+	if err := r.removeSessionMetadataKeys(ctx, tx, sessionID, keys, updatedAt); err != nil || record == nil {
+		return err
+	}
+	payload, err := json.Marshal(map[string]json.RawMessage{sessioncatalog.ProviderMetadataField: record})
+	if err != nil {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, r.db.Rebind(metadataKeyUpdateQuery("task_sessions", r.db.DriverName())), metadataKeyUpdateArgs(r.db.DriverName(), models.SessionMetaKeyACPModelState, string(payload), updatedAt, sessionID)...)
+	return err
+}
+
+// storedSessionProviderCatalog returns the stored provider record, or nil when
+// acp_model_state is absent or carries no record object.
+func (r *Repository) storedSessionProviderCatalog(ctx context.Context, tx *sqlx.Tx, sessionID string) (json.RawMessage, error) {
+	var raw string
+	if err := tx.QueryRowContext(ctx, r.db.Rebind(`SELECT COALESCE(metadata, '{}') FROM task_sessions WHERE id = ?`), sessionID).Scan(&raw); err != nil {
+		return nil, err
+	}
+	metadata := make(map[string]json.RawMessage)
+	if raw != "" && raw != jsonNull {
+		if err := json.Unmarshal([]byte(raw), &metadata); err != nil {
+			return nil, err
+		}
+	}
+	var state map[string]json.RawMessage
+	if json.Unmarshal(metadata[models.SessionMetaKeyACPModelState], &state) != nil {
+		return nil, nil
+	}
+	record := bytes.TrimSpace(state[sessioncatalog.ProviderMetadataField])
+	if len(record) == 0 || record[0] != '{' {
+		return nil, nil
+	}
+	return record, nil
 }

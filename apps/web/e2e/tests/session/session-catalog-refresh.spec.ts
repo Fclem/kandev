@@ -66,6 +66,7 @@ test("publishes saved catalog drift to the open composer and requires consent be
       disposition: "host_candidates",
       reason: "new_candidates",
       source: "task_probe_v1",
+      probe: { outcome: "complete", models: { present: true, supported: true, choices: null } },
       owner: { execution_id: before.agent_execution_id },
     });
     assertCatalogProbeHelpersOnly(fixture);

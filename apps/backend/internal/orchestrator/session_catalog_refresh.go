@@ -269,7 +269,7 @@ func taskProbeProjection(projection sessioncatalog.Observation, reply sessioncat
 		return projection
 	}
 	projection.Disposition, projection.Reason = sessioncatalog.DispositionHostCandidates, sessioncatalog.ReasonNewCandidates
-	projection.Source, projection.Probe, projection.Digest = sessioncatalog.SourceTaskProbeV1, &result, digest
+	projection.Source, projection.Probe, projection.Digest = sessioncatalog.SourceTaskProbeV1, taskProbeSupport(result), digest
 	if result.Models.Present && result.Models.Supported {
 		projection.Models, projection.Catalog = result.Models.Choices, result.Models.Catalog
 	}
@@ -277,6 +277,18 @@ func taskProbeProjection(projection sessioncatalog.Observation, reply sessioncat
 		projection.Modes = result.Modes.Choices
 	}
 	return projection
+}
+
+// taskProbeSupport keeps only the per-surface support of a task probe. Its
+// candidates live once in the record's top-level fields; the digest still
+// covers the full result.
+func taskProbeSupport(result sessioncatalog.Discovery) *sessioncatalog.Discovery {
+	return &sessioncatalog.Discovery{
+		Outcome:    result.Outcome,
+		Generation: result.Generation,
+		Models:     sessioncatalog.Surface{Present: result.Models.Present, Supported: result.Models.Supported},
+		Modes:      sessioncatalog.Surface{Present: result.Modes.Present, Supported: result.Modes.Supported},
+	}
 }
 
 func catalogProbeDigest(result *sessioncatalog.Discovery) (string, error) {

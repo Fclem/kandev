@@ -73,16 +73,16 @@ const FIXTURE_TIME = "2026-11-16T00:00:00Z";
 
 const id = "catalog-session";
 const owner = { execution_id: "execution-1", attempt_id: "attempt-1", source_generation: 1 };
-type ProbeChoice = { id: string; name?: string };
 // The target's own complete task probe; only this provenance is selectable.
-function taskProbe(models?: ProbeChoice[], modes?: ProbeChoice[]) {
-  const unsupported = { present: false, supported: false, choices: null };
+// Like the server's record, the probe keeps per-surface support and the
+// candidates live once at the top level.
+function taskProbe(modelsSupported: boolean, modesSupported: boolean) {
   return {
     source: "task_probe_v1",
     probe: {
       outcome: "complete",
-      models: models ? { present: true, supported: true, choices: models } : unsupported,
-      modes: modes ? { present: true, supported: true, choices: modes } : unsupported,
+      models: { present: modelsSupported, supported: modelsSupported, choices: null },
+      modes: { present: modesSupported, supported: modesSupported, choices: null },
     },
   };
 }
@@ -149,13 +149,7 @@ beforeEach(() => {
         { id: "old-model", name: "Old model" },
       ],
       modes: [],
-      ...taskProbe(
-        [
-          { id: "new-model", name: "New model" },
-          { id: "old-model", name: "Old model" },
-        ],
-        [],
-      ),
+      ...taskProbe(true, true),
     }),
   );
 });
@@ -179,10 +173,7 @@ function prepareModeChoices() {
         { id: "host-mode", name: "Host mode" },
         { id: "default", name: "Default" },
       ],
-      ...taskProbe(undefined, [
-        { id: "host-mode", name: "Host mode" },
-        { id: "default", name: "Default" },
-      ]),
+      ...taskProbe(false, true),
     }),
   );
 }

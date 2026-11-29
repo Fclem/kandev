@@ -1211,7 +1211,11 @@ execution/attempt/source `owner`, and `disposition` (`host_candidates`,
 
 Only `host_candidates` records from a session's own task read include
 top-level candidate `models`, `modes`, or a structured `catalog`; they carry
-`source: "task_probe_v1"` and the per-surface `probe` result. The server does
+`source: "task_probe_v1"` and a `probe` support summary. `probe` has the read's
+`outcome`, optional `generation`, and `models` and `modes` surfaces with only
+`present` and `supported`. Each candidate appears once, at the top level:
+`probe` surfaces carry `choices: null` and no `catalog`, and clients read
+candidates only from the top-level fields. The server does
 not rewrite stored records, so clients must apply the same read rule: treat a
 `host_candidates` record that lacks `source: "task_probe_v1"` or a `probe` with
 `outcome: "complete"` as a same-revision `context_unverified` notice and ignore

@@ -63,7 +63,7 @@ function seedNotice() {
     source: "task_probe_v1",
     probe: {
       outcome: "complete",
-      models: { present: true, supported: true, choices: [{ id: "candidate", name: "Candidate" }] },
+      models: { present: true, supported: true, choices: null },
       modes: { present: false, supported: false, choices: null },
     },
   });

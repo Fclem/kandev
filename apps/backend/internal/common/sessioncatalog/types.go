@@ -63,9 +63,11 @@ type Discovery struct {
 
 // Observation is revisioned session metadata. A cleared disposition is a tombstone.
 // Host candidates are selectable only with Source SourceTaskProbeV1: Probe is
-// that target's own complete per-surface result, never another session's or
-// the generic settings probe. Consumers refuse host candidates without that
-// provenance when reading; stored records are never rewritten to qualify them.
+// the per-surface support of that target's own complete result, never another
+// session's or the generic settings probe. Its surfaces carry no choices or
+// catalog; candidates live once in Models, Modes and Catalog. Consumers refuse
+// host candidates without that provenance when reading; stored records are
+// never rewritten to qualify them.
 type Observation struct {
 	Version     int                   `json:"version"`
 	Revision    uint64                `json:"revision"`

@@ -23,8 +23,8 @@ const pending = {
   modes: [{ id: "new-mode", name: "New mode" }],
   probe: {
     outcome: "complete",
-    models: { present: true, supported: true, choices: [{ id: "new-model", name: "New model" }] },
-    modes: { present: true, supported: true, choices: [{ id: "new-mode", name: "New mode" }] },
+    models: { present: true, supported: true, choices: null },
+    modes: { present: true, supported: true, choices: null },
   },
 };
 const disposers: Array<() => void> = [];
@@ -153,7 +153,7 @@ it("accepts candidates only from the target's own task probe and keeps per-surfa
     revision: 8,
     probe: {
       outcome: "complete",
-      models: { present: true, supported: true, choices: [{ id: "new-model", name: "New model" }] },
+      models: { present: true, supported: true, choices: null },
       modes: { present: false, supported: false, choices: null },
     },
   };

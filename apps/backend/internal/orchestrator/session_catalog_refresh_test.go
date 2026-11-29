@@ -152,6 +152,8 @@ func TestSessionCatalogRefreshTaskProbeOutcomes(t *testing.T) {
 		reason      string
 		models      []sessioncatalog.Choice
 		modes       []sessioncatalog.Choice
+		catalog     *modelcatalog.Catalog
+		probe       *sessioncatalog.Discovery
 	}{
 		"unsupported capability": {reply: sessioncatalog.TaskProbeReply{Result: sessioncatalog.Discovery{Outcome: sessioncatalog.OutcomeUnsupported}}, disposition: sessioncatalog.DispositionRediscoveryRequired, reason: sessioncatalog.ReasonTaskDiscoveryUnsupported},
 		"failed helper":          {reply: sessioncatalog.TaskProbeReply{Result: sessioncatalog.Discovery{Outcome: sessioncatalog.OutcomeFailed}}, disposition: sessioncatalog.DispositionRediscoveryRequired, reason: sessioncatalog.ReasonTaskDiscoveryFailed},
@@ -159,13 +161,16 @@ func TestSessionCatalogRefreshTaskProbeOutcomes(t *testing.T) {
 		"supported empty models": {
 			reply:       sessioncatalog.TaskProbeReply{Capability: "fixture", Result: sessioncatalog.Discovery{Outcome: sessioncatalog.OutcomeComplete, Models: sessioncatalog.Surface{Present: true, Supported: true, Choices: []sessioncatalog.Choice{}}}},
 			disposition: sessioncatalog.DispositionHostCandidates, reason: sessioncatalog.ReasonNewCandidates,
+			probe: &sessioncatalog.Discovery{Outcome: sessioncatalog.OutcomeComplete, Models: sessioncatalog.Surface{Present: true, Supported: true}},
 		},
 		"models and modes": {
-			reply: sessioncatalog.TaskProbeReply{Capability: "fixture", Result: sessioncatalog.Discovery{Outcome: sessioncatalog.OutcomeComplete,
+			reply: sessioncatalog.TaskProbeReply{Capability: "fixture", Result: sessioncatalog.Discovery{Outcome: sessioncatalog.OutcomeComplete, Generation: 3,
 				Models: sessioncatalog.Surface{Present: true, Supported: true, Choices: []sessioncatalog.Choice{{ID: "grouped", Name: "Grouped"}}, Catalog: grouped},
 				Modes:  sessioncatalog.Surface{Present: true, Supported: true, Choices: []sessioncatalog.Choice{{ID: "plan", Name: "Plan"}}}}},
 			disposition: sessioncatalog.DispositionHostCandidates, reason: sessioncatalog.ReasonNewCandidates,
-			models: []sessioncatalog.Choice{{ID: "grouped", Name: "Grouped"}}, modes: []sessioncatalog.Choice{{ID: "plan", Name: "Plan"}},
+			models: []sessioncatalog.Choice{{ID: "grouped", Name: "Grouped"}}, modes: []sessioncatalog.Choice{{ID: "plan", Name: "Plan"}}, catalog: grouped,
+			probe: &sessioncatalog.Discovery{Outcome: sessioncatalog.OutcomeComplete, Generation: 3,
+				Models: sessioncatalog.Surface{Present: true, Supported: true}, Modes: sessioncatalog.Surface{Present: true, Supported: true}},
 		},
 	}
 	for name, tc := range cases {
@@ -183,11 +188,10 @@ func TestSessionCatalogRefreshTaskProbeOutcomes(t *testing.T) {
 			require.Equal(t, tc.reason, observation.Reason)
 			require.Equal(t, tc.models, observation.Models)
 			require.Equal(t, tc.modes, observation.Modes)
+			require.Equal(t, tc.catalog, observation.Catalog)
 			require.Nil(t, observation.Result, "a task probe is not provider startup evidence")
-			if tc.disposition == sessioncatalog.DispositionHostCandidates {
-				require.Equal(t, &tc.reply.Result, observation.Probe, "the record retains the target's own per-surface support")
-			} else {
-				require.Nil(t, observation.Probe)
+			require.Equal(t, tc.probe, observation.Probe, "the record keeps only the target's own per-surface support; candidates live once at top level")
+			if tc.probe == nil {
 				require.Empty(t, observation.Source)
 			}
 		})

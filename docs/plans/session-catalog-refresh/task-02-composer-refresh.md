@@ -1190,6 +1190,79 @@ Review round 21 raised three blockers and two suggestions; all are fixed.
   in the setup column and a selectable choice at desktop size and at 768 px
   on Pixel 5; it was deleted after capture.
 
+### Review round 23 fixes (2026-11-29)
+
+Review round 23 raised one blocker and two suggestions; all are fixed.
+
+- **Provider catalogues keep live model presentation.** Every ordinary
+  ACP/Codex startup publishes `catalog_discovery`, and the projection rebuilt
+  the model rows from the raw provider choices. That dropped the
+  `optionDescription` rule (#3726: a Copilot description equal to its name
+  showed twice and hid the id), legacy `usageMultiplier` values and the
+  `(fallback)` suffix. The provider now decides only which models are
+  available: each advertised choice reuses its enabled live row, and a choice
+  the live list lacks gets a row built with the exported `optionDescription`.
+  A live row marked gone is rebuilt once the provider advertises it again.
+  Projected config items keep the raw live or provider entry, so the trigger
+  label does not repeat the fallback suffix.
+  - RED/GREEN: `model-selector-catalog-presentation.test.ts`. Before the fix
+    the config case showed `GPT-5` instead of the id `gpt-5`, and the legacy
+    case lost `3x`/`1x` and `(fallback)`. Both pass after the fix. The
+    gone-then-advertised and unadvertised-current cases passed before and
+    after. Host-only candidates and disabled-current retention are covered by
+    the existing `model-selector-catalog-refresh.test.tsx` cases, which still
+    pass.
+- **Catalog modes follow the picker's presentation rules.** The rules of
+  `buildModeState` moved to `presentModeChoices`
+  (`mode-selector-presentation.ts`), which both the live state and the catalog
+  projection use: the selected mode leads (#2935) and an unavailable current
+  mode is prepended. Provider-only lists keep the one-mode and empty-`default`
+  hide rules; the `default` rule applies only when the live session had no
+  modes either, so a session whose provider stops advertising modes still
+  shows its current mode, disabled. Host candidates, and a list that lets the
+  user leave an unavailable current mode, are always offered.
+  - RED/GREEN: `mode-selector-catalog-refresh.test.ts`. Before the fix
+    `[build, plan]` with current `plan` kept `build` first, the unavailable
+    current mode was appended, a lone advertised current mode and an empty
+    `default` still showed a picker. All four pass after the fix, as do the
+    existing catalog-mode routing tests, including the lone `fresh-mode`
+    advertised while the session is in `default`.
+- **Launch tokens reuse the resolved launch inputs.** `catalogSavedSource` is
+  now a pure digest of already-resolved inputs. A standalone launch passes the
+  flag and prefix tokens and the managed runtime options its command build
+  resolved; `CurrentCatalogSavedSource` resolves the same inputs afresh with
+  the same resolvers, including the agent-specific flag normalization.
+  Profile environment entries are digested by binding (literal value or
+  secret ID, with the launch's precedence), as the provider key already was,
+  so neither path reveals a secret. A secret rebind still changes the token.
+  - RED/GREEN: `TestSessionCatalogLaunchTokenReusesResolvedLaunchInputs` uses
+    a counting native `opencode` fixture. Before the fix one
+    `buildAgentCommandWithContext` ran the version probe twice; after it, once
+    per build. The launch token equals `CurrentCatalogSavedSource` for literal
+    and secret-bound environments, and rebinding the secret changes it.
+- **Checks.** `go build ./...`; `scripts/lint-go-changed` on the three changed
+  lifecycle files with a fresh cache (0 issues). `go test -tags fts5 -count=1`
+  passed for orchestrator `-run Catalog` and for lifecycle
+  `-run 'Catalog|Launch|Managed|OpenCode'` except seven
+  `TestLaunchRepositoryReconciliation*`/`TestVerifyRetainedLaunchWorkspace*`
+  cases (`get process failed with status 404`); the same seven fail on a
+  detached worktree of the parent commit `1e8cae6902` on this host. Vitest on
+  the model, mode, model-config and session-catalog selector suites with the
+  new files (15 files, 172 tests), then the chat-input, composer,
+  session-catalog type/restart and session-runtime suites (49 files, 451
+  tests, repeating the model-config selector files);
+  `tsrs --noEmit --fast`; `oxlint --deny-warnings` (main and i18n) and
+  `prettier --check` on the changed web files; `list-docs.py validate`,
+  `lint-spec-files.py --all` and `git diff --check`.
+- **Browser.** On a fresh managed host build (`chromium`):
+  `session-catalog-refresh.spec.ts`, `model-selector-consecutive-switch`,
+  `model-selector-error`, `model-selector-provider-icon` and
+  `session-configuration-feedback` passed 29. On the same build
+  (`mobile-chrome`): `mobile-session-catalog-refresh.spec.ts`,
+  `mobile-model-selector`, `mobile-session-configuration-feedback` and
+  `mobile-session-mode-mismatch` passed 18. The cache drive was at 90%, so the
+  phone run reused the fresh build (`--no-build`) instead of rebuilding.
+
 ### Historical generic-candidate evidence
 
 In progress. Root formatting/typecheck, earlier scoped backend/PostgreSQL/race

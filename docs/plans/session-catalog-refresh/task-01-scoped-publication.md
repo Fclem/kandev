@@ -255,12 +255,13 @@ installer-sharing digest itself is unchanged.
 - **Lifecycle and publication.** The client records handshake epochs from
   New/Load/Resume/Reset replies; the manager ID comes from the authenticated
   delivery descriptor. A host launch records an in-memory saved-source digest of
-  resolved profile environment, flags, prefix, plugins, provider binding and
-  runtime selection; edited sources are not current. The publisher authorizes
-  before probing, admits two sessions, bounds fan-out to 60 seconds and probes to
-  15 seconds, then rechecks under the existing CAS. Records carry
-  `source: task_probe_v1` and the per-surface `probe`; unsupported/failed probes
-  become `task_discovery_unsupported`/`task_discovery_failed` notices.
+  profile environment bindings, flags, prefix, plugins, provider binding and
+  runtime selection (Task 02 review round 23); edited sources are not current.
+  The publisher authorizes before probing, admits two sessions, bounds fan-out
+  to 60 seconds and probes to 15 seconds, then rechecks under the existing CAS.
+  Records carry `source: task_probe_v1` and the per-surface `probe`;
+  unsupported/failed probes become
+  `task_discovery_unsupported`/`task_discovery_failed` notices.
 - **Legacy cutover.** The browser schema refuses generic-origin host candidates
   when it reads them and shows a `context_unverified` notice without touching
   provider choices or settings (Task 02). An earlier startup retirement scan

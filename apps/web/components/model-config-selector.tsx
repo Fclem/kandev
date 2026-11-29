@@ -106,7 +106,7 @@ export function usableConfigOptions(
 
 // Providers such as Copilot send description === name; showing it would
 // duplicate the label, so fall back to the id (when it differs) instead.
-function optionDescription(item: { value: string; name: string; description?: string }) {
+export function optionDescription(item: { value: string; name: string; description?: string }) {
   if (item.description && item.description !== item.name) return item.description;
   return item.value !== item.name ? item.value : undefined;
 }

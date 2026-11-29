@@ -1,6 +1,6 @@
 import { t } from "@/lib/i18n";
 import type { ModelCatalog, ModelCatalogNode } from "@kandev/types/model-catalog";
-import { isModelConfigOption } from "@/components/model-config-selector";
+import { isModelConfigOption, optionDescription } from "@/components/model-config-selector";
 import type { ModelSelectorOption, SelectConfigOption } from "@/components/model-config-selector";
 import type { TaskSession } from "@/lib/types/http";
 import {
@@ -8,6 +8,7 @@ import {
   sameSessionCatalogOwner,
 } from "@/lib/types/session-catalog";
 import type {
+  SessionCatalogChoice,
   SessionCatalogOwner,
   SessionCatalogRecord,
   SessionProviderCatalog,
@@ -24,21 +25,31 @@ type Input = {
   providerModelIds: Set<string>;
 };
 
+type ConfigItem = SelectConfigOption["options"][number];
+
+// Projected config items keep the live config's raw entry, then the provider's
+// raw choice, so presentation annotations on the rows (such as the fallback
+// suffix) never reach the trigger label a second time.
 function projectModelConfig(
   configOptions: SelectConfigOption[],
   models: ModelSelectorOption[],
   currentModel: string | null,
   catalog: ModelCatalog | undefined,
+  providerItems?: Map<string, ConfigItem>,
 ): SelectConfigOption[] {
+  const previous = configOptions.find(isModelConfigOption);
   const options = models
     .filter((choice) => !choice.disabled)
-    .map((choice) => ({
-      value: choice.id,
-      name: choice.name,
-      description: choice.description,
-    }));
+    .map(
+      (choice): ConfigItem =>
+        previous?.options.find((item) => item.value === choice.id) ??
+        providerItems?.get(choice.id) ?? {
+          value: choice.id,
+          name: choice.name,
+          description: choice.description,
+        },
+    );
   if (!options.length) return configOptions.filter((option) => !isModelConfigOption(option));
-  const previous = configOptions.find(isModelConfigOption);
   const model: SelectConfigOption = {
     ...previous,
     type: "select",
@@ -54,6 +65,24 @@ function projectModelConfig(
     : [model, ...configOptions];
 }
 
+// The provider decides which models are available; the live list decides how
+// each one is presented (description, usage multiplier, fallback suffix). A
+// live row marked gone is not reused once the provider advertises it again.
+function providerModelRow(
+  choice: SessionCatalogChoice,
+  live: ModelSelectorOption[],
+): ModelSelectorOption {
+  const existing = live.find((option) => option.id === choice.id && !option.disabled);
+  if (existing) return existing;
+  const name = choice.name || choice.id;
+  return {
+    id: choice.id,
+    name,
+    description: optionDescription({ value: choice.id, name, description: choice.description }),
+    source: "acp",
+  };
+}
+
 function projectProviderModelChoices(input: Input) {
   const { session, sourceOwner, currentModel } = input;
   const projected = projectedSessionProviderCatalog(
@@ -66,14 +95,14 @@ function projectProviderModelChoices(input: Input) {
   const surface = provider.result.models;
   const advertised =
     current && provider.result.outcome === "complete" && surface.present && surface.supported;
-  const modelOptions: ModelSelectorOption[] = advertised
-    ? (surface.choices ?? []).map((choice) => ({
-        id: choice.id,
-        name: choice.name || choice.id,
-        description: choice.description,
-        source: "acp",
-      }))
-    : [];
+  const choices = advertised ? (surface.choices ?? []) : [];
+  const modelOptions = choices.map((choice) => providerModelRow(choice, input.modelOptions));
+  const providerItems = new Map(
+    choices.map((choice): [string, ConfigItem] => [
+      choice.id,
+      { value: choice.id, name: choice.name || choice.id, description: choice.description },
+    ]),
+  );
   const providerModelIds = new Set(modelOptions.map((choice) => choice.id));
   if (currentModel && !providerModelIds.has(currentModel)) {
     const previous = input.modelOptions.find((choice) => choice.id === currentModel);
@@ -89,6 +118,7 @@ function projectProviderModelChoices(input: Input) {
     modelOptions,
     currentModel,
     advertised ? surface.catalog : undefined,
+    providerItems,
   );
   return { ...input, modelOptions, configOptions, providerModelIds };
 }

@@ -312,10 +312,12 @@ reset buffer:
     textual session ID, and the hub authorizes recipients against whoever
     owns that ID now (`session_notifications.go`, `hub.go`). A delayed
     publish for A could therefore reach a subscriber authorized only for B.
-    Each session subscription records the incarnation it was authorized
-    for, and fan-out delivers a background-work event only to
-    subscriptions with the event's incarnation. Private command and output
-    never reach a B-only subscriber.
+    Every recipient path records the exact identity it was authorized for:
+    session subscriptions and the focus-only registrations the hub routes
+    to during subscription churn (`hub.go`, `client.go`). Fan-out delivers
+    a background-work event only to recipients with the event's
+    incarnation. Private command and output never reach a B-only
+    recipient.
   - Every background-work notification and list response carries the
     `queue_incarnation_id` it was committed or read under. The list read
     today authorizes the textual ID and then reads workloads in a separate
@@ -338,7 +340,13 @@ reset buffer:
     incarnation first becomes known, the store clears that session's
     workload cache, readiness, and selection, and invalidates pending
     reads. The mounted hook (`use-background-work.ts`) keys its fetch by
-    session ID and incarnation, so it fetches a new snapshot.
+    session ID and incarnation.
+  - **Membership refresh:** the web WS client keys membership and
+    readiness by textual session ID and suppresses a second subscribe once
+    one has started (`lib/ws/client.ts`). On A to B hydration it therefore
+    refreshes the retained subscription and focus explicitly with B's
+    incarnation, even with other refs outstanding, and fetches B's snapshot
+    only after that subscribe is acknowledged.
 
 ### Origin
 

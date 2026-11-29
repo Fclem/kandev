@@ -127,16 +127,20 @@ Requirements: [OMP background work](../requirements/omp-background-work.md).
       stay, so held slots are appended when the I/O returns and delivered on
       the next attach. agentctl clears `flush_incomplete` then. The backend
       waiter finishes the retained stop as a plain Docker Stop does and
-      clears `draining`. That restores admission, not readiness: Resume's
-      preflight needs `GetDeliveryStatus` (`delivery_stream_preflight.go`),
-      which reads through `db.View` (`journal/recovery.go`), and a bbolt
-      append blocked at remap can hold `mmaplock`, which a new read
-      transaction also takes. Resume bounds that status read. When it does
-      not return in time, Resume reports a retryable `retained storage
-      busy` outcome, with no destructive fallback, and a later Resume
-      retries. The deadline is persisted as an absolute time with the
-      attempt, so a waiter restarted after a backend restart keeps it, and
-      reloading a `retained` attempt never blocks Resume.
+      clears `draining`. That restores admission, not readiness. Resume's
+      preflight needs `GetDeliveryStatus` (`delivery_stream_preflight.go`)
+      through `db.View` (`journal/recovery.go`). A bbolt append blocked at
+      remap can hold `mmaplock`, and bbolt takes that lock before it checks
+      the context, so a bounded caller would still leave readers stuck. The
+      preflight also runs only after the retained child has started
+      (`manager_startup.go`). So while `flush_incomplete` is set, agentctl
+      inventory reports it, and lifecycle checks it before child start
+      without any journal read. Resume then returns a typed retryable
+      `retained storage busy` outcome through the launch and rollback path,
+      with no child start, bbolt read, or destructive fallback. A later
+      Resume, after the I/O returns, proceeds. The deadline is persisted as
+      an absolute time with the attempt, so a waiter restarted after a
+      backend restart keeps it.
     - A terminal disposal where the executor can dispose of the container:
       the waiter runs the executor's existing destructive fallback, and
       releases ownership only after it succeeds.

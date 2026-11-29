@@ -50,8 +50,10 @@ protocol evidence, so later work orders replay reproducible frames.
   - `assert_reply_contains`, which checks a prompt's reply against a named
     capture
   - `await_frame` can also save the whole matched frame under a name.
-    `assert_frame_contains` then checks that a saved frame's text, at a
-    JSON path, contains a named capture.
+    `assert_frame_contains` then checks that a saved frame's string value
+    at an exact JSON path contains a named capture. A path that resolves to
+    an object or array fails; the frame is never searched as serialized
+    text.
   - `await_text_contains`, which accumulates one prompt's assistant text
     deltas from a named step onward, such as after a gate is created, and
     waits until the accumulated text contains a named capture. A marker
@@ -109,9 +111,10 @@ upstream-dependent `steering-during-wait` fixture.
      sends. A regex capture extracts the marker from a real-shaped OMP text
      block with notices and a wall-time footer, across varying markers, and
      an assertion against a wrong marker fails. `assert_frame_contains`
-     fails for a wrong independent marker, and `await_text_contains`
-     matches a marker split across two deltas and ignores text from before
-     its start step.
+     fails for a wrong independent marker, and for a marker present only in
+     `rawOutput` metadata or in the outer ACP `content`, not at the asserted
+     path. `await_text_contains` matches a marker split across two deltas
+     and ignores text from before its start step.
    - an exact-input permission request approved one-shot while a step waits,
      and an out-of-scope request that fails the capture
 

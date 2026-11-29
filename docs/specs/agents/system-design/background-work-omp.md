@@ -124,8 +124,13 @@ mutation, and the tracker and card routing use only the stamp.
   with `features.agentBackgroundWork` on), Kandev therefore starts a
   same-handle restore (`session/resume` or `session/load`) only when
   the previous prompt on that handle has a peer terminal boundary: its
-  `session/prompt` response was observed. The adapter holds `promptGate` from
-  before the restore request until after the mode flip.
+  `session/prompt` response was observed. The prompt-boundary claim is
+  taken in the agentctl WS handlers before any restore side effect: before
+  `mcpBackendClient.Reset()`, which cancels every pending MCP request
+  (`api/agent.go`, `mcp/server/backend_client.go`), and before the
+  attachment attempt. The adapter's `promptGate` carries that claim across
+  the restore request until after the mode flip. A refused restore
+  therefore leaves pending MCP requests intact.
   - The gate alone is not proof. Kandev releases it after an unacknowledged
     cancel (`adapter_prompt_cancel.go`), and OMP handles `session/load`
     independently of its prompt queue. If the previous prompt's response was

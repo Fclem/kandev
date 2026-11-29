@@ -431,7 +431,10 @@ stamping, and any new card-mutation path.
      A restore requested while a prompt is open waits for its response. After
      a withheld cancel acknowledgement, a same-handle restore is rejected,
      and a terminal job frame from the still-open remote prompt is still
-     observed live.
+     observed live. Through both real agentctl WS restore handlers, with an
+     MCP request held and the previous prompt boundary withheld, the
+     refused restore leaves the MCP request intact: no
+     `mcpBackendClient.Reset()` and no attachment attempt.
    - Cancel, then grace to `unknown`, then a later prompt with a fresh
      `running` frame returns the same row to `running`, and a terminal frame
      then settles it.
@@ -553,10 +556,10 @@ stamping, and any new card-mutation path.
      `draining` clears, and Resume is admitted; once unblocked, with no
      second Stop, the held slots are appended and `flush_incomplete`
      clears. The same holds with a backend restart across the 60 s
-     boundary, which keeps the persisted deadline. With the stall at a
-     bbolt remap that blocks reads, Resume's status read times out and
-     Resume reports retryable `retained storage busy`, with no destructive
-     fallback; with a stall that leaves reads available, Resume succeeds.
+     boundary, which keeps the persisted deadline. With a bbolt remap held,
+     several real Resumes each return typed retryable `retained storage
+     busy`, with no child start, no journal read on the server, and no
+     disposal; after the I/O returns, a retry succeeds.
    - `DeleteSession` with a stalled append: deletion returns retryable
      incomplete and releases its token, the caller's request exits, the
      waiter finishes exact disposal, and a fresh deletion deletes with that
@@ -846,7 +849,11 @@ stamping, and any new card-mutation path.
      dropped, the early notification is dropped, and a new B snapshot is
      fetched.
    - Server fan-out: an authenticated WebSocket authorized only for B, with
-     A's publish delayed past the ID reuse, receives no A frame.
+     A's publish delayed past the ID reuse, receives no A frame, including
+     through a focus-only registration. After B hydrates over A on the same
+     socket with another subscription ref outstanding, the membership is
+     refreshed with B's incarnation, B's snapshot is fetched after the
+     subscribe ACK, and a later B update is received.
    - A workload-only observation through the real stream dispatcher, with an
      armed clarification watchdog, updates the row and leaves the fallback
      armed.
@@ -869,7 +876,7 @@ From the Kandev root:
 # without KANDEV_TEST_POSTGRES_DSN.
 (cd apps/backend && go run ./cmd/sqlguard ./internal)
 (cd apps/backend && go test -trimpath -race ./internal/persistence/storeconformance -count=1)
-(cd apps/web && pnpm exec vitest run hooks/domains/session/use-background-work-race.test.ts lib/state/slices/session-runtime/background-work-state.test.ts lib/state/slices/session)
+(cd apps/web && pnpm exec vitest run hooks/domains/session/use-background-work-race.test.ts lib/state/slices/session-runtime/background-work-state.test.ts lib/state/slices/session lib/ws)
 make -C apps/backend lint
 git diff --check
 ~~~

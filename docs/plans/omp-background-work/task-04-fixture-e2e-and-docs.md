@@ -94,9 +94,12 @@ New UI components, new translations, and the steering UX.
 1. Desktop and phone specs pass. They prove immediate delivery while the job
    is still running, not eventual delivery. A bash job whose command is
    longer than 1 KiB shows the full command, wrapped, in the details view on
-   both. A mock observation whose command exceeds the size ceiling shows the
-   shortened command with its truncation marker and the truncated-output
-   notice on both.
+   both. For the oversize path, the E2E run uses a test journal configuration
+   whose inspection size ceiling is smaller than the foreground launch limit.
+   The full command is sent over ACP. The foreground turn completes
+   normally, and the persisted row shows the shortened command with its
+   truncation marker and the truncated-output notice on both viewports. An
+   eval job's details show its cell title.
 2. Public docs describe the behavior and its limits accurately.
 3. A labelled real-`omp` smoke result is recorded with its exact version.
 

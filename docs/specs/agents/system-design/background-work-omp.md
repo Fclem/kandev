@@ -301,7 +301,14 @@ Routing for frames whose triple is bound:
   Public docs record this limitation.
 - A frame whose triple is bound to an earlier invocation is job evidence only.
   It settles that earlier workload when terminal and is never forwarded as a
-  tool update.
+  tool update. An exact-triple collision is the exception. OMP's task
+  session-name allocator and job manager use separate namespaces
+  (`task/output-manager.ts`, `async/job-manager.ts`). A later task B can
+  therefore get the same job ID as an evicted task A and reuse its raw call
+  ID. Once a new `tool_call` starts on a raw call ID that has a bound or
+  retired binding, that binding's triple is ambiguous. Later frames matching
+  it neither revive nor settle A, and B creates no binding. A's row keeps its
+  state until its process incarnation is reaped.
 - An unbound frame on the current invocation follows the ordinary tool path
   while the prompt that started the invocation is open, even after the card
   is terminal. OMP's zero-registration mixed batch sends `async.failed`

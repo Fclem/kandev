@@ -54,17 +54,19 @@ additive `InspectionOnly` flag and never take part in foreground ownership.
   with foreground events (`delivery_batch.go`), so a refused inspection
   append cannot roll back or delay a foreground member. It admits the event
   only while two checks pass:
-  - **Logical:** after the append, the stream and the journal must still
-    leave the foreground reserve free. When a logical limit is set, the
-    check uses the effective nonterminal ceilings after the reserve
-    (`journal.go`), not the raw limits. The foreground reserve is the
-    largest foreground batch the ordered writer may form
-    (`delivery_batch.go`), encoded, and the logical admission guard
-    (`journal/pressure.go`), which counts inspection bytes, must still admit
-    a foreground submission. Inspection bytes are further capped at half of
-    each logical limit. With no logical limit, as in the production journal
-    (`process/manager.go`), the cap is a fixed 4 MiB and only the physical
-    check below protects foreground writes.
+  - **Logical:** inspection bytes never count toward foreground delivery
+    pressure. The pressure guard (`journal/pressure.go`) and its refresh
+    for a submission (`refreshDeliveryPressure` in `delivery_pressure.go`)
+    measure foreground-owned bytes only, so inspection occupancy can never
+    cancel or refuse a foreground prompt. When a logical limit is set,
+    inspection occupancy is capped at the gap between the effective
+    nonterminal ceiling after the reserve (`journal.go`) and the pressure
+    guard's threshold, for the stream and the journal. Foreground writes can
+    therefore always reach their own guard, for the whole prompt and not
+    just at admission, before inspection bytes matter. Inspection bytes are
+    further capped at half of each logical limit. With no logical limit, as
+    in the production journal (`process/manager.go`), the cap is a fixed
+    4 MiB and only the physical check below protects foreground writes.
   - **Physical:** after the event's estimated bytes are reserved
     (`journal/disk_capacity.go`), the journal still has the headroom that
     the existing foreground guard requires for a maximum-sized foreground
@@ -226,19 +228,22 @@ OMP reports job evidence only while a prompt is open (facts 3 and 5 of the
 tracker design).
 
 - While a prompt is open in the current scope, bound jobs stay `running`.
-- When the last prompt in the scope closes, the tracker starts
-  `ompJobPromptGrace` (10 s, shortened in tests). The timer starts after that
-  prompt's notification barrier.
-  - A prompt that opens in the same scope cancels the timer.
-  - A scope change or adapter close cancels it.
-  - Live `running` evidence that arrives while no prompt is locally open
-    re-arms the timer. That covers a first `running` frame or a revival
-    from a prompt Kandev abandoned after its cancel join timeout
-    (`adapter_prompt_cancel.go`), whose response the SDK drops. Such
-    evidence cannot leave a row `running` with nothing left to age it.
-  - If the timer fires, every running binding emits `unknown` and stays
-    bound, so a later terminal frame in a later prompt of the same scope
-    settles the row (AC-012.5).
+- Grace is per binding. When the last prompt in the scope closes, every
+  running binding gets a deadline of `ompJobPromptGrace` (10 s, shortened in
+  tests) after that prompt's notification barrier. Live `running` evidence
+  that arrives while no prompt is locally open moves only that binding's
+  deadline. That covers a first `running` frame or a revival from a prompt
+  Kandev abandoned after its cancel join timeout
+  (`adapter_prompt_cancel.go`), whose response the SDK drops.
+  - One timer serves the earliest deadline. Each deadline is validated under
+    the tracker mutex when the timer fires, so an old callback that reaches
+    the mutex after fresh evidence does not age that binding.
+  - A prompt that opens in the same scope clears the deadlines. A scope
+    change or adapter close cancels the timer.
+  - A binding past its deadline emits `unknown` and stays bound, so a later
+    terminal frame in a later prompt of the same scope settles the row
+    (AC-012.5). One binding's repeated late evidence never postpones a silent
+    sibling.
 - On a context reset or replacement inside a live process, the tracker
   retires the old scope after the replacement native session is committed. It
   follows Cursor's pattern in `opencode_plugin_claims.go`: it keeps the old
@@ -321,6 +326,13 @@ tracker design).
     the backend next reads it. Two examples: a context-reset restart, and a
     plain Docker Stop, which keeps the container and agentctl for Resume
     (`executor_docker.go`).
+  - Disposal can be decided only after the first stop RPC: Docker keeps the
+    helper only when that stop did not fail (`AgentStopFailed`). The stop
+    result therefore separates a verified native reap from an auxiliary
+    cleanup error (`process/manager.go`). Lifecycle keeps the delivery client
+    open through that result. When the executor then chooses disposal, it
+    runs a terminal drain-only request, under the same deadline and lock
+    phases, before it closes the client.
   - **Force stop:** a force stop skips `client.Stop` but still closes the
     client (session deletion passes `force=true`, `task_operations.go`).
     When the peer is healthy and the instance will be disposed of, a force

@@ -431,9 +431,12 @@ Fencing:
 - The tracker keeps every launch triple seen in a scope, bound or retired,
   until the scope ends, with no eviction. A late frame for a retired triple
   therefore cannot create a phantom row or settle twice. Memory is bounded by
-  the scope's job count. The nonterminal bindings of a scope retired by a
-  handle reset are kept further, until the process incarnation is reaped,
-  so reap can end them.
+  the scope's job count. A scope retired by a handle reset keeps more until
+  the process incarnation is reaped: its nonterminal bindings, and every
+  pending slot, terminal ones included, whose append has not committed. A
+  slot holding a terminal is released only once its retirement is durably
+  journaled. Reap can therefore end the nonterminal bindings and still emit
+  an unjournaled terminal with its real outcome.
 - Each frame is attributed to the native session ID it names, read when the
   adapter accepts the notification. Frames from an earlier native session go
   to that session's retired scope and change nothing.

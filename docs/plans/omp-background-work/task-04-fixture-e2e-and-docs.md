@@ -74,7 +74,10 @@ fixture results.
     steering enabled and an OMP release that supports steering during a
     background wait; otherwise they queue
   - the limits: no job controls and no live output
-  - the card limitation for mixed task batches
+  - the card limitation for mixed task batches: the workload settles, but
+    the card can lose the batch's final inline-child result
+  - after a backend restart, OMP rows show as unknown until the agent
+    reports on them again
   - delivery limits: a command too long to deliver is shown shortened with a
     marker (AC-012.8); updates lost to an abrupt agentctl death, a
     disconnected teardown, legacy (journal-less) delivery, or a replacement

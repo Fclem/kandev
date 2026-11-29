@@ -126,8 +126,9 @@ All copy comes from existing localized components.
   during a wait then stays queued, and work order 03 stays blocked until the
   design is revisited.
 - A mixed task batch can make OMP mark the card terminal before the call
-  returns. The workload still settles correctly, and the card keeps today's
-  behavior.
+  returns. The workload still settles correctly, but the card can lose the
+  batch's final inline-child result, which OMP sends after the card is
+  already terminal. Work order 04's public docs record this.
 - `details.async` is an OMP vendor shape. Without it, no workload appears.
 
 ## Exclusions

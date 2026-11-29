@@ -159,8 +159,11 @@ liveness as the design specifies.
     other stop entry point honors, releases its cancel-in-flight mutex while
     the drain waits, and deletes only with the token-bound disposal result.
   - Reap covers every scope of the process incarnation: nonterminal
-    bindings of scopes retired by an earlier handle reset are kept until
-    reap and then retired as `ended`.
+    bindings of scopes retired by an earlier handle reset, and any pending
+    slot (terminal ones included) whose append has not committed, are kept
+    until reap. A terminal slot is released only once its retirement is
+    durably journaled. Reap retires nonterminal ones as `ended` and emits
+    held terminals with their real outcome.
 - Admission disposition: one inspection projector, called from live ingress
   (`prepareDurableAgentDeliveryEvent`) and from received-prefix recovery
   (`received_delivery_projection.go`), decides inside the delivery-write
@@ -310,8 +313,11 @@ liveness as the design specifies.
     rejected.
   - Exclude OMP bindings from the generic prompt-end sweep and from the
     OpenCode settle.
-  - A backend-only restart with retained processes leaves rows and tracker
-    scope intact. Verified process death settles rows as `ended`.
+  - A backend-only restart is not death. Under the shared contract
+    (`background-work.md`, AC-AGENTS-BACKGROUND-WORK-002.3), event-only rows
+    become `unknown` on backend start or transport loss until fresh evidence
+    from the same producer returns them to `running` or settles them.
+    Verified producer death settles rows as `ended`.
 - Titles from structured input with fallbacks. A task title is the shared
   agent name or the tool title, never a count.
 
@@ -495,7 +501,12 @@ stamping, and any new card-mutation path.
      proceeds after the 5 s deadline. With a bbolt transaction blocked in
      flight at the deadline, teardown reports the retryable `closing` state
      and neither releases the journal nor reports verified disposal until
-     that transaction returns.
+     that transaction returns. Run that blocked case through both an
+     ordinary and a forced Docker stop: lifecycle does not record
+     `AgentStopFailed`, the container is not torn down or sent SIGKILL, the
+     owner's `draining` fence and execution record stay, and a retried stop
+     joins the same attempt. Past the 60 s hard limit, the destructive
+     fallback runs.
    - Task ID collision: with a live bash `bg_1`, a task named `bg_1` whose
      adopted speculative child already reported progress yields
      `running/bg_1`, then `running/bg_1-2`, then a terminal for `bg_1-2`.
@@ -536,17 +547,23 @@ stamping, and any new card-mutation path.
    - Replacement deletion through the real control endpoint, through Docker
      reconnect with the fallback forced, the broker-backed branch with the
      old instance live, and standalone reconnect with a retained owner. The
-     DELETE carries `no-drain` and the expected producer, and the server
-     skips the drain wait, while ordinary direct deletion through the same
-     endpoint still drains. With a final terminal projection held and the
-     Stop-time flush prevented, the old producer's rows become `ended`
-     through producer-scoped settlement, and the successor's rows are
-     untouched. With the flush completed at Stop, the real outcome
-     persists. A never-started instance is deleted the same way; it owns no
-     projection. With the instance ID reused before the DELETE, and
-     separately with a lost DELETE response, death is recorded only from a
-     disposal result naming the expected producer, or from verified absence.
-     A plain Docker Stop with a verified reap, a pending terminal
+     guarded dispose request carries `no-drain` and the expected producer,
+     and the server skips the drain wait, while ordinary direct deletion
+     through the legacy endpoint still drains. With a final terminal
+     projection held and the Stop-time flush prevented, the old producer's
+     rows become `ended` through producer-scoped settlement, and the
+     successor's rows are untouched. With the flush completed at Stop, the
+     real outcome persists. A never-started instance is deleted the same
+     way; it owns no projection. With the instance ID reused by B before the
+     request, the server refuses and B is not stopped. With a lost response,
+     death is recorded only from verified absence. Against an older peer
+     without the guarded endpoint, replacement uses today's legacy DELETE
+     and records no death from its response.
+   - Reap barrier: A's terminal is refused by capacity through a reset A to
+     B, with A's retirement still parked. At reap, the terminal still
+     emerges with its real outcome, and the slot is released only after
+     the append commits.
+   - A plain Docker Stop with a verified reap, a pending terminal
      projection, and an auxiliary cleanup error that makes the executor
      dispose: the terminal is drained and acknowledged before the client
      closes.
@@ -684,8 +701,10 @@ stamping, and any new card-mutation path.
      drain changes nothing.
    - The existing stale-monitor test and the Claude, Cursor, and OpenCode
      reset results are unchanged.
-   - Verified process death yields `ended`. A backend-only restart with
-     retained processes keeps rows, and later evidence settles them.
+   - Verified process death yields `ended`. A backend-only restart with a
+     retained helper and no fresh evidence from the same producer makes the
+     rows `unknown`, not `ended`; a later observation from that producer
+     returns a row to `running` or settles it.
    - A workload-only observation through the real stream dispatcher, with an
      armed clarification watchdog, updates the row and leaves the fallback
      armed.

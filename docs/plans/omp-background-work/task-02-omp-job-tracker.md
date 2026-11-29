@@ -141,8 +141,8 @@ liveness as the design specifies.
     foreground-owned bytes only. The logical inspection cap is the gap
     between the effective nonterminal ceiling and the guard threshold,
     minus the largest encoded nonterminal foreground batch. The physical
-    guard reserves the full inspection budget up front, so inspection writes
-    within it never change what the guard sees.
+    guard reserves the full inspection budget up front; because bbolt page
+    reuse is shared, it may trip at most one inspection budget earlier.
   - Inspection observations never enter `sendUpdate` or `updatesCh`; the
     ordered writer takes bounded, low-priority offers from tracker-owned
     slots only when no foreground event waits, and a slot is marked emitted
@@ -536,14 +536,19 @@ stamping, and any new card-mutation path.
    - Logical pressure boundary, on both the stream limit and the journal
      limit: inspection at its cap and foreground just below its guard; a
      maximum nonterminal foreground batch still appends without waiting for
-     an ACK, as it does without inspection.
-   - Physical pressure boundary, production no-logical-limit configuration:
-     the same admitted prompt runs its first foreground writes near the
-     physical guard with and without inspection occupancy, and the guard
-     fires at the same foreground write in both runs.
+     an ACK, as it does without inspection. A second nonterminal batch
+     already queued after the guard, with the ACK withheld, may wait (the
+     stated limit); terminal completion still appends.
+   - Physical pressure boundary, production no-logical-limit configuration,
+     including reused bbolt pages and an ACK without compaction: the same
+     admitted prompt runs its first foreground writes near the physical
+     guard with and without inspection occupancy, and the guard trips no
+     more than one inspection budget of disk earlier with inspection.
    - Reset burst with the ordered writer paused: inspection offers queue
      outside `updatesCh`, and a following foreground completion is journaled
-     first.
+     first. On reconnect after an already-committed inspection burst, the
+     completion is delivered after those records, behind no more than the
+     inspection budget.
    - Standalone idle suspension with a held terminal and an ACK needed
      before the client closes: the terminal is drained and acknowledged
      before close; a retained helper takes the nonterminal path.
@@ -596,8 +601,11 @@ stamping, and any new card-mutation path.
      cancellation of prompt B is in progress, settles the row.
    - On the real different-ID reset path, OMP rows become `unknown`, including
      when grace fires while `session/new` is blocked.
-   - The replacement-stamped retirement projection itself is delivered before
-     lifecycle commits, and it persists in both terminal and `unknown` states.
+   - The retirement projections are in tracker slots before `newSession`
+     returns. On a connected reset with the writer held across the reset
+     reply, they apply after lifecycle commits, through normal ingress; when
+     they arrive early, they apply through the buffer. Both persist in
+     terminal and `unknown` states.
    - An old terminal observation held until the reset starts, and separately
      until after the final drain, still leaves the row terminal. In both, no
      old row stays `running` and no successor row changes.

@@ -60,7 +60,13 @@ additive `InspectionOnly` flag and never take part in foreground ownership.
   marked emitted only when the append commits at the same revision. A newer
   revision or a refusal leaves it pending. At teardown, the cutoff freezes
   the slots and the drain takes them. A reset burst therefore never delays
-  foreground text or completion.
+  foreground appends.
+- **Delivery order limit:** append priority does not reorder committed
+  records. The durable stream replays the journal in sequence
+  (`api/agent.go`), so a foreground completion appended after inspection
+  records is delivered after them, notably on reconnect. The delay is
+  bounded by inspection occupancy, at most the inspection budget below.
+  Public docs record this limit.
 - **Capacity:** an inspection append never waits for journal capacity
   (`waitForDeliveryCapacity` in `delivery_pressure.go`). The ordered writer
   appends each inspection event in its own `AppendBatch`, never combined
@@ -77,18 +83,25 @@ additive `InspectionOnly` flag and never take part in foreground ownership.
     guard's threshold, minus the largest encoded nonterminal foreground
     batch the ordered writer may form (`delivery_batch.go`), for the stream
     and the journal. A foreground batch that starts just below its guard
-    therefore still fits with inspection at its cap, and the writer makes
-    the same progress it would without inspection. Inspection bytes are
+    therefore still fits with inspection at its cap, so the first write
+    across the guard makes the same progress it would without inspection.
+    Terminal completion and the stop tail always fit, because inspection
+    never enters the journal's terminal reserve. Limit: a second nonterminal
+    batch already queued after the guard is crossed can wait for an ACK
+    with inspection present where it would fit without it. Kandev is
+    cancelling that prompt by then. Inspection bytes are
     further capped at half of each logical limit. With no logical limit, as
     in the production journal (`process/manager.go`), the cap is a fixed
     4 MiB.
   - **Physical:** the physical guard (`journal/disk_capacity.go`, fed into
     `Guarded` by `journal/pressure.go`) reserves the full inspection budget
-    up front. It measures free space minus the unused part of that budget,
-    so inspection writes within the budget never change what the guard
-    sees. An admitted prompt therefore crosses the physical guard exactly
-    when it would without inspection. An inspection append is admitted only
-    within that reserved budget.
+    up front: it measures free space minus the unused part of that budget.
+    An inspection append is admitted only within that budget. bbolt page
+    reuse and file growth are not partitioned per writer: an inspection
+    write can consume reusable pages the guard credits, and an ACK compacts
+    only conditionally (`journal.go`). The guarantee is therefore bounded:
+    with inspection, the physical guard trips at most one inspection budget
+    of disk earlier than without it. Public docs record this limit.
 
   Otherwise, or on `ErrStreamFull` or `ErrJournalFull`, the writer hands the
   observation back to its binding's pending slot and moves on. Foreground

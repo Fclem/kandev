@@ -207,6 +207,17 @@ reset buffer:
     event's producer in the same transaction.
   - Only `pending` effects are runnable, so the live path, the sweeper, and
     settlement never apply an event the fences reject.
+- **Session incarnation:** every observation effect records the session's
+  `queue_incarnation_id` at admission. Session deletion queues delivery
+  retirement asynchronously and deletes the session row at once
+  (`purgeTaskSessionStateTx` in `sqlite/session.go`), so a replacement
+  session can reuse the textual ID before cleanup purges the old effect.
+  Every applicator (live path, sweeper, settlement) therefore checks,
+  inside its own write transaction, that `task_sessions` still holds that
+  ID with that incarnation. On PostgreSQL it reads the row `FOR SHARE`, so
+  the check serializes with the deleting transaction; SQLite's single
+  writer serializes them already. A missing row or another incarnation
+  completes the effect as a no-op, and nothing is written to the workload.
 - **Ordering:** for these events the inbox projection, with its effect,
   commits before the lifecycle callback runs. The current noncanonical path
   calls back first (`stream_event_processor.go`); this order applies to
@@ -258,10 +269,10 @@ reset buffer:
   not an owner: it derives from session incarnation and harness generation
   (`executor_delivery_identity.go`), and an ordinary resume or Docker
   replacement keeps it (`executor_docker.go`, `process/manager.go`).
-- An additive `fresh_epoch` column holds the freshness boundary set when a
-  row goes `unknown` on backend start or transport loss. Each inspection
-  observation carries the attach epoch at which the OMP frame arrived.
-  Stale nonterminal observations advance `adapter_revision` only
+- Each inspection observation carries the attach epoch at which its OMP
+  frame arrived. A stale nonterminal observation, judged against the
+  producer's `fresh_epoch` boundary, advances `adapter_revision` only, or
+  inserts a missing row as `unknown`
   ([freshness boundary](background-work-omp-settlement.md)).
 - `sessionHasCancellableWork` (`task_operations.go`) ignores
   `inspection_only` rows. An idle explicit cancel therefore behaves exactly

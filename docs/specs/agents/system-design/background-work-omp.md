@@ -20,9 +20,10 @@ Delivery of a user message during OMP's background wait is designed in
 [OMP delivery during a background wait](background-work-omp-wait-delivery.md).
 This design changes no steering, admission, or queueing behavior.
 Transport and task-store projection are designed in
-[OMP background work projection](background-work-omp-projection.md), and
+[OMP background work projection](background-work-omp-projection.md),
 liveness and settlement in
-[OMP background work liveness and settlement](background-work-omp-settlement.md).
+[OMP background work liveness and settlement](background-work-omp-settlement.md),
+and teardown in [OMP background work teardown](background-work-omp-teardown.md).
 
 ## Requirement mapping
 

@@ -21,6 +21,7 @@ system_design:
   - ../../specs/agents/system-design/background-work-omp.md
   - ../../specs/agents/system-design/background-work-omp-projection.md
   - ../../specs/agents/system-design/background-work-omp-settlement.md
+  - ../../specs/agents/system-design/background-work-omp-teardown.md
   - ../../specs/agents/system-design/background-work.md
 ---
 
@@ -207,11 +208,16 @@ liveness as the design specifies.
   is sent without output, with `OutputTruncated` set, and then with a
   UTF-8-safe title cut that ends in a visible truncation marker.
 - Task store: add additive `adapter_revision`, `origin_submission_id`,
-  `inspection_only`, `owner_producer_id` (agentctl's UUID process-manager
-  ID, carried on every journaled inspection observation), and `fresh_epoch`
-  columns with idempotent SQLite and PostgreSQL migrations;
-  inspection observations carry the attach epoch of their OMP frame, and a
-  stale nonterminal advances only `adapter_revision`; `revision` stays
+  `inspection_only`, and `owner_producer_id` (agentctl's UUID
+  process-manager ID, carried on every journaled inspection observation)
+  columns with idempotent SQLite and PostgreSQL migrations, plus an
+  additive `fresh_epoch` field on persisted producer owner evidence.
+  Inspection observations carry the attach epoch allocated at attach
+  handoff; a stale nonterminal advances only `adapter_revision`, or
+  inserts a missing row as `unknown`. Every observation effect records the
+  session's `queue_incarnation_id`, and each applicator checks it against
+  `task_sessions` in its write transaction (`FOR SHARE` on PostgreSQL),
+  completing a mismatched effect as a no-op; `revision` stays
   the public projection revision and advances on every committed change,
   settlement and origin enrichment included. Inside `beginBackgroundWorkTx`,
   an observation with a positive adapter revision applies only when it
@@ -516,9 +522,17 @@ stamping, and any new card-mutation path.
      owner's `draining` fence and execution record stay, and a retried stop
      joins the same attempt. With no second stop request, the bounded
      waiter completes the stop when the transaction returns, and past the
-     60 s hard limit the destructive fallback runs. Through direct deletion
-     on a shared helper, the same timeout marks the instance `abandoned`,
-     drops it from inventory, and the waiter removes the owner.
+     60 s hard limit the destructive fallback runs; ownership is released
+     only after exact-target cleanup succeeds, and a failed runtime cleanup
+     is retried with no successor admitted in between. A blocked retained
+     flush on a plain Docker Stop, released after the deadline, leaves the
+     container, the instance, and its journal for a Resume that succeeds.
+     A direct control DELETE on a shared helper with no lifecycle waiter
+     ends at agentctl's own 60 s limit: the instance becomes an `abandoned`
+     tombstone naming its producer and journal. A same-journal standalone
+     Resume then gets the retryable `journal held` error, not a Create lock
+     timeout. After the I/O returns, and separately after a helper restart,
+     the tombstone is gone and Resume succeeds.
    - Task ID collision: with a live bash `bg_1`, a task named `bg_1` whose
      adopted speculative child already reported progress yields
      `running/bg_1`, then `running/bg_1-2`, then a terminal for `bg_1-2`.
@@ -725,7 +739,17 @@ stamping, and any new card-mutation path.
      `adapter_revision` but leaves the row `unknown`. A pre-disconnect
      terminal still settles. A tracker still locally `running` emits a
      refresh on its first `running` frame after reattach, which returns the
-     row to `running`.
+     row to `running`. A pending-only first launch, with no row, is
+     inserted as `unknown` after a restart, after a reconnect, and when its
+     first append lands after the attach handshake. A new handshake and
+     replay run while the old attachment's detach is blocked: the
+     pre-loss `running` stays stale, and a fresh provider frame afterwards
+     returns the row to `running`.
+   - Session reuse, on SQLite and PostgreSQL: with an observation effect
+     pending, the session is deleted and a replacement reuses its textual
+     ID; the sweeper runs before retirement cleanup. The effect completes as
+     a no-op, and the replacement gets no row, including for a death-fenced
+     producer's `ended` or real outcome.
    - A workload-only observation through the real stream dispatcher, with an
      armed clarification watchdog, updates the row and leaves the fallback
      armed.

@@ -120,204 +120,10 @@ tracker design).
     touched. A delayed predecessor observation loses to the higher
     retirement revision. If the reap never verifies, the rows stay until
     agentctl ends and the shared settlement runs.
-- **Teardown drain:** both stop paths run one drain step before any
-  connection closes. A single 5 s deadline bounds appending held slots and
-  waiting for the ACK. It cannot bound uncancellable I/O: `AppendBatch`
-  holds the journal read lock across `db.Update`, including commit, and
-  `Journal.Close` needs the exclusive lock (`journal.go`). The drain is
-  therefore an owned attempt. At the deadline it stops waiting for ACKs,
-  but if an append or close is still in flight, teardown reports a
-  retryable `closing` state. It releases the journal, and reports verified
-  disposal, only after that I/O has returned.
-  - **`closing` end to end:** the agentctl stop result carries `closing` as
-    its own disposition. Lifecycle no longer reduces it to
-    `AgentStopFailed` (`manager_interaction.go`). It keeps the exact owner's
-    `draining` admission fence and the execution record. The executor does
-    not take its failure path, so there is no container teardown and no
-    forced SIGKILL (`executor_docker.go`). A retried or forced stop joins
-    the same attempt instead of starting a destructive fallback.
-  - **Attempt owner:** callers such as `scheduleStop` stop once and only log
-    an error (`executor_interaction.go`), and the control DELETE runs under
-    a detached 15 s request context (`control_server.go`). So neither a
-    caller retry nor the request may own completion:
-    - Inside agentctl, the instance manager owns the attempt, independent
-      of any request context. A `closing` instance stays in inventory with
-      that state until the I/O returns. It is then removed as usual.
-    - In the backend, lifecycle starts one bounded waiter per exact owner
-      when it receives `closing`. The waiter polls that instance's
-      inventory state. When the attempt completes, it closes the client,
-      clears `draining`, removes the owner, and calls `StopInstance`, as
-      the stop would have.
-  - **Hard limit:** if the in-flight I/O has not returned 60 s after the
-    drain began, the waiter gives up:
-    - Where the executor can dispose of the container, its existing
-      destructive fallback runs.
-    - Where it cannot, as with direct deletion on a shared helper, agentctl
-      marks the instance `abandoned`. It drops the instance from inventory
-      and keeps the journal handle until the agentctl process exits. The
-      waiter then removes the owner as on completion.
-    - Either way the abrupt-teardown loss limit applies.
-  - **Cutoff:** the drain first freezes every tracker of the instance, so no
-    observation is produced after it. The flush target is the journal
-    high-water after the frozen trackers' held slots and final projections
-    are appended. Drain appends are exempt from the inspection budget, not
-    from journal capacity or the disk reservation. A capacity refusal waits
-    for ACKs to free space, on the capacity generation counter, within the
-    same deadline.
-  - **Drain intent:** the drain is terminal only when the executor will
-    dispose of the agentctl instance. Lifecycle derives the terminal flag
-    from the executor's disposal decision, not from the caller or from
-    whether it closes its client. A retained instance keeps
-    subprocess-only reap and projection, with no instance-wide cutoff.
-    Two examples: a context-reset restart, and a plain Docker Stop, which
-    keeps the container and agentctl for Resume (`executor_docker.go`).
-  - **Retained-instance flush:** the next reader is not guaranteed. A stop
-    that keeps the instance therefore runs an owner-scoped flush of the
-    reaped incarnation's final projections while the client is still
-    attached, under the same 5 s deadline, without freezing anything else in
-    the instance.
-  - **Replacement deletion:** some paths delete a previous same-session
-    instance before opening a replacement: Docker reconnect
-    (`executor_docker_reconnect_owner.go`), the broker-backed branch
-    (`executor_docker.go`), and standalone reconnect
-    (`executor_standalone_reconnect.go`). All three call
-    `ControlClient.DeleteInstance`, the same endpoint as direct deletion
-    (`control_server.go`, `instance/manager.go`).
-    - **No drain:** these paths do not drain the old instance. A
-      historical-owner drain would need backend admission for a non-current
-      owner (`agent_delivery_owner.go`), transcript effects without the
-      successor's foreground state, and a detached ACK path. None of those
-      exists, and each would be a new delivery contract.
-    - **Support and identity:** the authenticated inventory (`InstanceInfo`
-      from `control.go`) gains the instance's producer ID and a
-      `guarded_dispose` capability. Every new agentctl reports both, so an
-      older peer is positively identified by a successful inventory
-      response that lacks the capability field. The backend reads the
-      expected producer from that same inventory.
-    - **Guarded endpoint:** replacement deletion on a supporting peer uses
-      a new guarded dispose endpoint. The legacy DELETE reads only the path
-      ID and stops whichever instance it finds (`control_server.go`), and
-      Docker reconnect explicitly permits older peers
-      (`executor_docker_reconnect_owner.go`). So a moved ID could dispose of
-      the wrong instance before the backend saw a mismatched result. The
-      guarded request carries a `no-drain` intent and the expected producer
-      ID. The server compares that producer with the instance it holds
-      under its stop claim, and disposes of it only on a match. It returns
-      a disposal result naming the producer. Ordinary direct deletion keeps
-      the legacy endpoint and its drain.
-    - **No fallback:** a guarded 404, mismatch, or transport failure never
-      falls back to the legacy DELETE. The replacement reports the failure
-      for retry, and records death only from verified absence: a supporting
-      peer's inventory no longer lists that producer.
-    - **Older peers:** on a positively identified older peer, replacement
-      keeps today's legacy DELETE unchanged. Its reused-ID hazard predates
-      this package and stays out of scope. No death is recorded from that
-      response, and an older peer's inventory cannot show absence, so its
-      rows wait for the shared settlement when agentctl ends.
-    - **Death and settlement:** death of that producer is recorded only
-      from that exact disposal result, or from verified absence. That
-      installs the death fence and runs producer-scoped settlement, so the
-      old instance's open rows become `ended` with an unknown outcome. The
-      successor is untouched.
-    - The Stop-time retained-instance flush is the only delivery attempt
-      for the old instance's final projections.
-    - **Loss limit:** a real outcome that was held and not flushed at Stop
-      is lost when the instance is deleted, and its row ends as `ended`.
-      Public docs record this limit.
-  - Disposal can be decided only after the first stop RPC: Docker keeps the
-    helper only when that stop did not fail (`AgentStopFailed`). The stop
-    result therefore separates a verified native reap from an auxiliary
-    cleanup error (`process/manager.go`). Lifecycle keeps the delivery client
-    open through that result. When the executor then chooses disposal, it
-    runs a terminal drain-only request, under the same deadline and lock
-    phases, before it closes the client.
-  - **Force stop:** a force stop skips `client.Stop` but still closes the
-    client (session deletion passes `force=true`, `task_operations.go`).
-    When the peer is healthy and the instance will be disposed of, a force
-    stop issues the terminal stop itself: reap the subprocess, then drain,
-    all under the same deadline and lock phases below. It closes the client
-    only after that. The drain state is recorded on the instance, so the
-    executor's later `DeleteInstance` (`executor_standalone.go`) finds the
-    drain complete and opens no second window. An unhealthy peer falls
-    under the loss limit.
-  - **Session deletion:** `DeleteSession` holds the orchestrator's
-    cancel-in-flight mutex across the synchronous force stop
-    (`task_operations.go`, `executor_interaction.go`), and
-    `handleAgentStreamEvent` takes that mutex before it handles a
-    retirement (`event_handlers_streaming.go`). Waiting for the drain's ACK
-    under the mutex would therefore always time out. Deletion takes an
-    exclusive deletion token for the session, then classifies the owner at
-    claim time:
-    - It checks both tracked and retained owners: the tracked execution,
-      the executor-running record, and the retained-helper inventory.
-    - With no owner, the result is a token-bound, positively verified
-      no-owner result, and deletion proceeds without a drain. Sessions that
-      never started take this path (`task_operations.go`).
-    - With an owner, it captures the exact stop target (execution ID,
-      agentctl instance, producer ID) and the session incarnation. The
-      connected drain needs a current, admitted stream: a current
-      `AgentExecution` with its attached client (`durable_delivery_ack.go`).
-      A healthy retained-only owner without one, such as a persisted
-      standalone record stopped through `stopPersistedStandaloneRecord`
-      (`manager_standalone_restart_cleanup.go`), takes the disconnected
-      teardown path. It falls under the loss limit and still requires the
-      exact token-bound disposal result.
-
-    While the token stands, new prompts, steering, queue dispatch, context
-    reset, resume, a second deletion, and every other stop entry point
-    (task and execution stops in `task_operations.go`, the plain Docker
-    stop) are refused. Only deletion's own forced stop may act on the
-    captured target, and it returns a disposal result bound to the token.
-    Deletion releases the mutex for the drain wait and reacquires it after.
-    With a captured owner, it deletes only with that token-bound disposal
-    result. `NotFound` without it aborts and leaves the session intact, as
-    does a different execution or session incarnation. The token is cleared
-    on success, on abort, and when the stop fails, so a retry starts clean.
-  - **Idle suspension:** the idle path calls the reason-less
-    `stopExecutionAgentctl` and then, independently, `stopAgentViaBackend`
-    (`manager_idle_parking.go`), and standalone suspension ends in
-    `DeleteInstance` (`executor_standalone.go`). Idle suspension uses the
-    same protocol as the stops below: executor disposition, stop, terminal
-    drain when disposing, then close. A retained helper keeps the
-    nonterminal path.
-  - **Backend-initiated stop:** `StopAgentWithReason` calls
-    `stopExecutionAgentctl`, which today holds `agentctlLifecycleMu`
-    exclusively across `client.Stop` and the close
-    (`manager_interaction.go`). The ACK worker takes the same mutex for
-    reading (`AcquireAgentCtlClient` in `types.go`,
-    `durable_delivery_ack.go`), so waiting inside that critical section could
-    never ACK. The stop is therefore split into two phases:
-    - Under the exclusive lock, lifecycle marks the client `draining`, which
-      refuses replacement and new prompt admission, and releases the lock.
-    - Without the exclusive lock, it issues the stop RPC. Status and ACK
-      calls keep taking the read lock, so an ACK that frees capacity can run
-      before the RPC returns. The agentctl stop response returns after
-      verified reap and the drain's append step, carrying the flush target.
-      Lifecycle then waits until its stream processor has acknowledged that
-      target or the deadline passes.
-    - When the stop result is not `closing`, it re-takes the exclusive lock,
-      closes the client, clears `draining`, and calls `StopInstance`. On
-      `closing`, it keeps the fence and the client and hands completion to
-      the bounded waiter above. A retry joins the same attempt.
-  - **Direct instance deletion:** today `CloseAdmission`
-    (`instance/manager.go`) cancels owned work and the hijacked stream
-    websocket through one manager lifetime (`process/manager.go`,
-    `api/agent.go`), and the native stop and reap happen later, inside
-    `StopForTeardown`. Deletion is reordered:
-    - `CloseAdmission` refuses new work, fences already-admitted starts, and
-      cancels ordinary owned work. It no longer cancels the delivery HTTP
-      routes or the stream websocket.
-    - The native subprocess is stopped and reaped next, so its final
-      projections exist before the cutoff.
-    - The drain flushes and waits for the ACK.
-    - The stream websocket and the journal are then closed explicitly, so
-      `WaitForAdmission` does not wait on them, and HTTP quiesce and the rest
-      of `StopForTeardown` follow.
-  - **Loss limit:** what is not acknowledged at the deadline, or while the
-    backend is disconnected, and unjournaled evidence lost to an abrupt
-    agentctl death, is not recovered. Shared settlement then marks existing
-    rows `ended` with an unknown outcome, and a job that never produced a
-    row stays absent. Public docs record this limit.
+- **Teardown:** the drain before a connection closes, the `closing`
+  continuation, replacement and session deletion, idle suspension, and
+  every stop entry point are designed in
+  [OMP background work teardown](background-work-omp-teardown.md).
 - Verified agentctl death and idle reclaim use the shared process-end
   settlement. Rows become `ended` with an unknown outcome, never `unknown`.
   - Death decisions are producer-qualified. `backgroundWorkProcessGone`
@@ -417,19 +223,27 @@ tracker design).
   settles rows as `ended`.
 - **Freshness boundary:** freshness is decided at provider observation, not
   at journal append, because an old slot can be appended or applied later.
-  - agentctl keeps an attach epoch per producer. It increments the epoch
-    whenever the backend delivery stream detaches (`api/agent.go`), and
-    returns the current epoch in the attach handshake. The tracker stamps
-    each observation with the epoch current when the OMP frame arrived.
-  - When the backend marks a row `unknown` on start or transport loss, it
-    sets an additive `fresh_epoch` boundary on the row. The boundary stays
-    unset, meaning every earlier epoch is stale, until the next attach for
-    that producer supplies the epoch.
-  - A nonterminal observation stamped below the boundary, including one
-    the sweeper's start pass replays, advances `adapter_revision` but
-    leaves the row `unknown`. A real outcome settles whatever its epoch.
-    A `running` observation at or above the boundary returns the row to
-    `running` and clears the boundary.
+  - **Epoch:** agentctl allocates a new attach epoch per producer at the
+    authoritative attach handoff, when a new attachment takes stream
+    ownership and before replay (`process/attachment.go`, `api/agent.go`).
+    The attach handshake returns it. Overlapping reconnect is supported,
+    and an old handler's detach is deferred until its goroutines finish, so
+    a detach never changes the epoch. A late detach is fenced by attachment
+    identity and cannot touch the new attachment. The tracker stamps each
+    observation with the epoch current when the OMP frame arrived.
+  - **Boundary per producer:** the boundary is an additive `fresh_epoch`
+    field on the producer's persisted owner evidence, not on a row, so it
+    also covers a job with no row yet. On backend start, and on transport
+    loss for that producer, the boundary becomes pending: every epoch is
+    stale. The next attach for that producer sets it to the epoch the
+    handshake returned.
+  - A nonterminal observation stamped below the boundary, or seen while it
+    is pending, is stale. This includes one the sweeper's start pass
+    replays. On an existing row it advances `adapter_revision` and leaves
+    the row `unknown`. With no row yet, it inserts the row as `unknown`,
+    with its identity, origin, and adapter revision. A real outcome settles
+    whatever its epoch. A nonterminal observation at or above the boundary
+    applies normally.
   - The tracker emits a refresh observation, at a new adapter revision, for
     the first `running` frame of a binding in a new epoch, even when its
     local state is still `running`.

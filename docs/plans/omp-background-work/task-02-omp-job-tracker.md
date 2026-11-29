@@ -1278,12 +1278,16 @@ Done:
     Shared Kubernetes stop and attach rollback carry a captured producer.
     The agentctl idle reaper revalidates both the instance object and idle
     activity under the admission lock. Public docs record the cutoff loss.
+  - `DeleteSession` snapshots the task and incarnation before authorization,
+    revalidates that identity before touching the runtime and after stopping
+    it, and passes the captured row to the transactional delete. It no
+    longer looks up whichever session happens to own the textual ID at
+    deletion time.
 
 Not done:
 
 - Teardown: the incarnation-qualified `DeleteSession` token and lock
-  split (including passing the claimed row to SQL instead of reloading by
-  textual ID); reload and resolution of unresolved attempts before backend
+  split; reload and resolution of unresolved attempts before backend
   startup adoption and Resume; the sealed terminal and exact hard-limit
   fallback matrix; and restart settlement of persisted idle suspension.
 - Teardown validation: deterministic blocked-bbolt hard-limit and
@@ -1492,3 +1496,20 @@ Fifth session (teardown checkpoint):
   packages: 0 issues. Package loading alone took 7m12s, exceeding the
   checked-in pre-commit deadline of five minutes. The retry uses a
   worktree-local deadline extension; the hook and its checks are unchanged.
+
+Sixth session (deletion identity and retained storage):
+
+- `TestDeleteSessionPreservesReplacementOfAuthorizedIncarnation` replaces A
+  with B after authorizing A and, separately, during stop. Both paths use
+  real SQLite deletion, retirement, and re-creation. With the code from
+  `b9ee9a4a26`, both calls wrongly succeeded; the fix rejects both as stale
+  and leaves B intact. The authorization case also asserts no runtime stop.
+- Focused orchestrator `DeleteSession` and workflow reset admission tests
+  passed.
+- Focused agentctl process tests passed with `-race`. The stalled-append
+  test blocks the disk capacity read inside a real journal append and
+  evaluates the inventory at both deadlines. The hard limit reports
+  `journal_io_stalled` without admitting a replacement or releasing the
+  journal. Completing the append clears the storage gate. This test is
+  not a bbolt remap or end-to-end forced-deletion test.
+- Changed-package lint for orchestrator and agentctl process: 0 issues.

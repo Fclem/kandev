@@ -31,8 +31,9 @@ type guardedStop struct {
 	flushed  chan struct{}
 	done     chan struct{}
 
-	mu     sync.Mutex
-	result types.TeardownResult
+	mu             sync.Mutex
+	result         types.TeardownResult
+	retainedBusyAt time.Time
 }
 
 // GuardedStop admits exactly one producer/generation-qualified stop. The
@@ -158,10 +159,6 @@ func (m *Manager) runGuardedStop(parent context.Context, attempt *guardedStop) {
 		attempt.publishFlushTarget(target)
 	}
 	if reaped {
-		if !terminal {
-			hardLimit := time.AfterFunc(types.TeardownHardLimit, attempt.markRetainedStorageBusy)
-			defer hardLimit.Stop()
-		}
 		m.drainInspection(ctx, terminal, source, ready)
 		// The append arbiter may still be owned after the bounded slot pass.
 		release := m.acquireForegroundAppend()
@@ -181,7 +178,6 @@ func (m *Manager) finishGuardedStop(attempt *guardedStop, terminal bool) {
 	defer m.startMu.Unlock()
 	attempt.mu.Lock()
 	attempt.result.State = types.TeardownRetainedState
-	attempt.result.JournalIOStalled = false
 	attempt.mu.Unlock()
 	if terminal {
 		m.guardedStops.terminal = attempt
@@ -194,6 +190,9 @@ func (a *guardedStop) recordReap(reaped bool, err error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.result.Reaped = reaped
+	if reaped && a.request.Intent == types.TeardownRetained {
+		a.retainedBusyAt = time.Now().Add(types.TeardownHardLimit)
+	}
 	if err != nil {
 		a.result.CleanupError = err.Error()
 	}
@@ -207,24 +206,25 @@ func (a *guardedStop) publishFlushTarget(target inspectionCheckpoint) {
 	close(a.flushed)
 }
 
-func (a *guardedStop) markRetainedStorageBusy() {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	if a.result.State == types.TeardownRunning && a.result.Reaped {
-		a.result.State = types.TeardownRetainedState
-		a.result.JournalIOStalled = true
-	}
+func (a *guardedStop) snapshot() types.TeardownResult {
+	return a.snapshotAt(time.Now())
 }
 
-func (a *guardedStop) snapshot() types.TeardownResult {
+func (a *guardedStop) snapshotAt(now time.Time) types.TeardownResult {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	result := a.result
-	if result.State == types.TeardownRunning {
-		result.Deadline = a.deadline
-		if !time.Now().Before(a.deadline) {
-			result.State = types.TeardownClosing
-		}
+	if result.State != types.TeardownRunning {
+		return result
+	}
+	if !a.retainedBusyAt.IsZero() && !now.Before(a.retainedBusyAt) {
+		result.State = types.TeardownRetainedState
+		result.JournalIOStalled = true
+		return result
+	}
+	result.Deadline = a.deadline
+	if !now.Before(a.deadline) {
+		result.State = types.TeardownClosing
 	}
 	return result
 }
@@ -232,6 +232,10 @@ func (a *guardedStop) snapshot() types.TeardownResult {
 // TeardownInventory is process-only; it never reads the journal or waits
 // for its writer lock, including while an attempt is closing.
 func (m *Manager) TeardownInventory() types.TeardownInventory {
+	return m.teardownInventoryAt(time.Now())
+}
+
+func (m *Manager) teardownInventoryAt(now time.Time) types.TeardownInventory {
 	m.startMu.Lock()
 	defer m.startMu.Unlock()
 	result := types.TeardownInventory{
@@ -240,7 +244,7 @@ func (m *Manager) TeardownInventory() types.TeardownInventory {
 		TeardownAttempts: make([]types.TeardownResult, 0, len(m.guardedStops.attempts)),
 	}
 	for _, attempt := range m.guardedStops.attempts {
-		snapshot := attempt.snapshot()
+		snapshot := attempt.snapshotAt(now)
 		result.TeardownAttempts = append(result.TeardownAttempts, snapshot)
 		result.JournalIOStalled = result.JournalIOStalled || snapshot.JournalIOStalled
 	}

@@ -5,6 +5,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/require"
+
 	"github.com/kandev/kandev/internal/events"
 	"github.com/kandev/kandev/internal/events/bus"
 	"github.com/kandev/kandev/internal/orchestrator/executor"
@@ -105,5 +107,55 @@ func TestDeleteSessionPublishesTerminalOrderedEvent(t *testing.T) {
 
 	if received["session_id"] != "session-terminal" || received["task_id"] != "task-terminal" {
 		t.Fatalf("terminal event payload = %#v", received)
+	}
+}
+
+func TestDeleteSessionPreservesReplacementOfAuthorizedIncarnation(t *testing.T) {
+	for _, stage := range []string{"authorization", "stop"} {
+		t.Run(stage, func(t *testing.T) {
+			const taskID, sessionID = "task-delete-identity", "session-delete-identity"
+			ctx := t.Context()
+			repo := setupTestRepo(t)
+			seedTaskAndSession(t, repo, taskID, sessionID, models.TaskSessionStateWaitingForInput)
+			original, err := repo.GetTaskSession(ctx, sessionID)
+			require.NoError(t, err)
+			replacement := &models.TaskSession{
+				ID: sessionID, TaskID: taskID,
+				State: models.TaskSessionStateWaitingForInput,
+			}
+			replace := func(ctx context.Context) error {
+				require.NoError(t, repo.DeleteTaskSession(ctx, original))
+				for range 8 {
+					result, err := repo.RunAgentDeliveryRetirementBatch(ctx, models.AgentDeliveryRetirementBatchOptions{MaxCandidates: 1})
+					require.NoError(t, err)
+					if result.Completed == 1 {
+						break
+					}
+				}
+				require.NoError(t, repo.CreateTaskSession(ctx, replacement), "A must finish retirement before B can reuse its ID")
+				require.NotEqual(t, original.QueueIncarnationID, replacement.QueueIncarnationID)
+				return nil
+			}
+			manager := &mockAgentManager{
+				getExecutionIDForSessionFunc: func(context.Context, string) (string, error) { return "original-execution", nil },
+			}
+			if stage == "stop" {
+				manager.stopAgentWithReasonFunc = func(ctx context.Context, _ string, _ string, _ bool) error {
+					return replace(ctx)
+				}
+			}
+			svc := createTestServiceWithAgent(repo, newMockStepGetter(), newMockTaskRepo(), manager)
+			svc.executor = withTestCapabilities(executor.NewExecutor(manager, repo, testLogger(), executor.ExecutorConfig{}))
+			if stage == "authorization" {
+				svc.SetSessionAccessChecker(func(ctx context.Context, _ string) error { return replace(ctx) })
+			}
+			require.ErrorIs(t, svc.DeleteSession(ctx, sessionID), models.ErrTaskSessionNotFound)
+			actual, err := repo.GetTaskSession(ctx, sessionID)
+			require.NoError(t, err)
+			require.Equal(t, replacement.QueueIncarnationID, actual.QueueIncarnationID)
+			if stage == "authorization" {
+				require.Empty(t, manager.stopAgentWithReasonArgs)
+			}
+		})
 	}
 }

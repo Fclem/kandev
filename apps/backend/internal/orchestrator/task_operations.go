@@ -6019,6 +6019,14 @@ func (s *Service) deleteSessionAndPublishRemoval(ctx context.Context, taskID, se
 	if err != nil {
 		return err
 	}
+	if session.TaskID != taskID {
+		return models.ErrTaskSessionNotFound
+	}
+	return s.deleteCapturedSessionAndPublishRemoval(ctx, session)
+}
+
+func (s *Service) deleteCapturedSessionAndPublishRemoval(ctx context.Context, session *models.TaskSession) error {
+	taskID, sessionID := session.TaskID, session.ID
 	previousTask, _ := s.repo.GetTask(ctx, taskID)
 	if err := s.deleteSessionAndCleanAttachments(ctx, session); err != nil {
 		return err
@@ -6042,11 +6050,14 @@ func (s *Service) deleteSessionAndPublishRemoval(ctx context.Context, taskID, se
 		}
 	}
 	return nil
-
 }
 
 // DeleteSession deletes a session that is not currently running.
 func (s *Service) DeleteSession(ctx context.Context, sessionID string) error {
+	authorized, err := s.repo.GetTaskSession(ctx, sessionID)
+	if err != nil {
+		return fmt.Errorf("session not found: %w", err)
+	}
 	if err := s.authorizeSession(ctx, sessionID); err != nil {
 		return err
 	}
@@ -6058,9 +6069,9 @@ func (s *Service) DeleteSession(ctx context.Context, sessionID string) error {
 		return ErrSessionResetInProgress
 	}
 
-	session, err := s.repo.GetTaskSession(ctx, sessionID)
+	session, err := s.sessionForDeletion(ctx, authorized)
 	if err != nil {
-		return fmt.Errorf("session not found: %w", err)
+		return err
 	}
 
 	// Prevent deleting active sessions
@@ -6075,6 +6086,9 @@ func (s *Service) DeleteSession(ctx context.Context, sessionID string) error {
 	// A settled DB state can still own a workspace execution or detached
 	// background work. Quiesce that runtime boundary before removing the row.
 	if err := s.quiesceSessionExecutionBeforeDeletion(ctx, taskID, sessionID); err != nil {
+		return err
+	}
+	if _, err := s.sessionForDeletion(ctx, session); err != nil {
 		return err
 	}
 	// Deletion ends the session incarnation even when no execution remains.
@@ -6137,6 +6151,17 @@ func (s *Service) DeleteSession(ctx context.Context, sessionID string) error {
 	return nil
 }
 
+func (s *Service) sessionForDeletion(ctx context.Context, authorized *models.TaskSession) (*models.TaskSession, error) {
+	current, err := s.repo.GetTaskSession(ctx, authorized.ID)
+	if err != nil {
+		return nil, fmt.Errorf("read session under deletion claim: %w", err)
+	}
+	if current.TaskID != authorized.TaskID || current.QueueIncarnationID != authorized.QueueIncarnationID {
+		return nil, fmt.Errorf("session changed before deletion: %w", models.ErrTaskSessionNotFound)
+	}
+	return current, nil
+}
+
 func (s *Service) deleteSessionAndCleanAttachments(ctx context.Context, session *models.TaskSession) error {
 	var deletedAttachments []*models.TaskMessageAttachment
 	var err error
@@ -6162,7 +6187,7 @@ func (s *Service) deleteSessionAndPublishError(ctx context.Context, session *mod
 	lock.Lock()
 	defer lock.Unlock()
 
-	if err := s.deleteSessionAndPublishRemoval(ctx, session.TaskID, session.ID); err != nil {
+	if err := s.deleteCapturedSessionAndPublishRemoval(ctx, session); err != nil {
 		return err
 	}
 	s.publishDeletedSessionError(ctx, session.TaskID, session.ID)

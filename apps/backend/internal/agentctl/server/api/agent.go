@@ -151,6 +151,9 @@ type PromptRequest struct {
 	// otherwise it degrades silently to an ordinary prompt, which is the
 	// specified behavior for an agent that cannot steer.
 	Steer bool `json:"steer,omitempty"`
+	// CounterEpoch qualifies PromptGeneration with the lifecycle execution
+	// object that owns the generation counter. It is not hashed.
+	CounterEpoch string `json:"counter_epoch,omitempty"`
 }
 
 // PromptResponse is the response to a prompt call
@@ -1420,6 +1423,7 @@ func (s *Server) handleWSPrompt(ctx context.Context, msg *ws.Message) *ws.Messag
 	// accepting this prompt so recovery cannot replay an old completion as the
 	// result of the new turn.
 	s.procMgr.ClearTurnOutcome(req.PromptGeneration)
+	s.procMgr.TrackPromptCounterEpoch(req.PromptGeneration, req.CounterEpoch)
 
 	// Cancel any pending permissions so the agent isn't blocked waiting for
 	// the user to approve a previous tool call while processing the new prompt.

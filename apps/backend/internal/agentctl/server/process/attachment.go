@@ -62,6 +62,11 @@ func (m *Manager) AttachStream(streamID string) {
 	}
 	_, existed := t.streams[streamID]
 	t.streams[streamID] = false
+	if !existed {
+		// A new attachment takes stream ownership: frames that arrive from
+		// now on belong to the next inspection attach epoch.
+		m.inspection.attachEpoch.Add(1)
+	}
 	if !existed && len(t.streams) == 1 {
 		m.armStabilityLocked()
 	}

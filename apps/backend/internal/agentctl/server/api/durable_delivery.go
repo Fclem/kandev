@@ -321,6 +321,7 @@ func (s *Server) handleDeliveryAcknowledgement(c *gin.Context) {
 		writeDeliveryError(c, err)
 		return
 	}
+	s.procMgr.DeliveryAcknowledged(request.Sequence)
 	c.Status(http.StatusNoContent)
 }
 

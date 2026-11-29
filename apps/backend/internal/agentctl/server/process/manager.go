@@ -171,8 +171,11 @@ type Manager struct {
 	deliveryCancellationFailed  bool
 	deliveryPromptMu            sync.Mutex
 	deliveryPromptByGeneration  map[uint64]string
-	deliverySubmissionHistory   map[uint64]string
-	deliverySubmissionOrder     []uint64
+	// inspection is the manager-lifetime transport for inspection-only
+	// workload observations and the append arbiter every append shares.
+	inspection                inspectionState
+	deliverySubmissionHistory map[uint64]string
+	deliverySubmissionOrder   []uint64
 
 	openCodePluginMu        sync.Mutex
 	openCodePluginSyncMu    sync.Mutex
@@ -978,7 +981,7 @@ func (m *Manager) submissionForGeneration(generation uint64) string {
 }
 
 func (m *Manager) deliverySubmissionIDForEvent(update adapter.AgentEvent) string {
-	if update.Type == streams.EventTypeMCPStartupWarning {
+	if update.Type == streams.EventTypeMCPStartupWarning || isInspectionEvent(update) {
 		return ""
 	}
 	active := m.activeDeliverySubmissionID()
@@ -998,6 +1001,13 @@ func (m *Manager) deliverySubmissionIDForEvent(update adapter.AgentEvent) string
 		return active
 	}
 	return ""
+}
+
+// isInspectionEvent reports a workload-only observation. It has no
+// submission owner, so it never cancels or attributes a prompt.
+func isInspectionEvent(update adapter.AgentEvent) bool {
+	return update.Type == streams.EventTypeBackgroundWorkUpdated &&
+		update.BackgroundWork != nil && update.BackgroundWork.InspectionOnly
 }
 
 // DeliverySubmissionIdentity returns the durable owner identity used by
@@ -1115,6 +1125,9 @@ func (m *Manager) CancelDeliverySubmission(ctx context.Context, id string) error
 	if err != nil {
 		return err
 	}
+	// The cancel's reads, transition, and terminal are one foreground append.
+	release := m.inspection.arbiter.foreground()
+	defer release()
 	submission, err := deliveryJournal.GetSubmission(ctx, id)
 	if err != nil {
 		return err
@@ -2552,7 +2565,13 @@ func (m *Manager) startManagedProcess() (uint64, error) {
 	stderrDone := make(chan stderrReadResult, 1)
 	m.wg.Add(2)
 	go m.readStderr(stderrDone)
-	go m.waitForExitGeneration(stderrDone, processGeneration)
+	// Verified exit of this generation reaps its inspection tracker: final
+	// projections go out through the manager-lifetime writer whether or not a
+	// successor starts.
+	go func(agent adapter.AgentAdapter) {
+		m.waitForExitGeneration(stderrDone, processGeneration)
+		m.reapInspectionSource(agent)
+	}(m.adapter)
 
 	// Forward adapter updates to our channel
 	m.wg.Add(1)
@@ -3293,6 +3312,9 @@ func (m *Manager) createAdapter() error {
 	m.mu.Lock()
 	m.adapter = adpt
 	m.mu.Unlock()
+	if source, ok := adpt.(adapter.InspectionSource); ok && source.InspectionWake() != nil {
+		m.registerInspectionSource(source)
+	}
 	return nil
 }
 
@@ -3444,7 +3466,9 @@ func (m *Manager) persistDeliveryEventContext(ctx context.Context, update adapte
 		}
 		return persisted, err
 	}
+	release := m.inspection.arbiter.foreground()
 	committed, err := m.persistDeliveryBatch(ctx, []adapter.AgentEvent{update})
+	release()
 	if err != nil {
 		m.recordDeliveryWriteFailure(err, update, eventLimit)
 		return update, err

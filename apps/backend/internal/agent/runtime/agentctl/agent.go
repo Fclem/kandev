@@ -669,9 +669,10 @@ func (c *Client) prompt(
 		PromptGeneration     uint64                 `json:"prompt_generation,omitempty"`
 		DeliverySubmissionID string                 `json:"delivery_submission_id,omitempty"`
 		Steer                bool                   `json:"steer,omitempty"`
+		CounterEpoch         string                 `json:"counter_epoch,omitempty"`
 	}{
 		Text: text, Attachments: attachments, PromptGeneration: promptGeneration,
-		DeliverySubmissionID: submissionID, Steer: steer,
+		DeliverySubmissionID: submissionID, Steer: steer, CounterEpoch: PromptCounterEpochFromContext(ctx),
 	}
 
 	resp, err := c.sendStreamRequest(ctx, "agent.prompt", payload)

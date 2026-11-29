@@ -36,6 +36,8 @@ const AgentCtlPort = ports.AgentCtl
 // AgentExecution represents a running agent execution
 type AgentExecution struct {
 	builtinMCPMu sync.Mutex
+	// counterEpoch qualifies this object's prompt generations.
+	counterEpoch executionCounterEpoch
 	// registrationSettled closes after this newly created execution is either
 	// persisted as the session's current runtime or rolled back.
 	registrationSettled     chan struct{}

@@ -2444,6 +2444,9 @@ func (sm *SessionManager) callAgentctlPrompt(
 	if err := sm.acpClientPromptAdmission(client); err != nil {
 		return &agentctl.RequestNotSentError{Err: err}
 	}
+	// The epoch qualifies promptGeneration: a rebuilt execution object reuses
+	// generation numbers, so a launch reference resolves only in its epoch.
+	ctx = agentctl.WithPromptCounterEpoch(ctx, execution.CounterEpoch())
 	if steer {
 		if submissionID != "" {
 			err = client.PromptSteerWithSubmissionID(ctx, prompt, attachments, promptGeneration, submissionID)

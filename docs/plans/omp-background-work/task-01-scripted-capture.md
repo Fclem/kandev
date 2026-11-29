@@ -49,6 +49,13 @@ protocol evidence, so later work orders replay reproducible frames.
     for any assertion about a terminal frame's own output.
   - `assert_reply_contains`, which checks a prompt's reply against a named
     capture
+  - `await_frame` can also save the whole matched frame under a name.
+    `assert_frame_contains` then checks that a saved frame's text, at a
+    JSON path, contains a named capture.
+  - `await_text_contains`, which accumulates one prompt's assistant text
+    deltas from a named step onward, such as after a gate is created, and
+    waits until the accumulated text contains a named capture. A marker
+    split across chunks still matches.
   - `sleep`
 
   Every frame is written to the existing JSONL recorder.
@@ -101,7 +108,10 @@ upstream-dependent `steering-during-wait` fixture.
      frame fails, and a capture never appears in any prompt the harness
      sends. A regex capture extracts the marker from a real-shaped OMP text
      block with notices and a wall-time footer, across varying markers, and
-     an assertion against a wrong marker fails.
+     an assertion against a wrong marker fails. `assert_frame_contains`
+     fails for a wrong independent marker, and `await_text_contains`
+     matches a marker split across two deltas and ignores text from before
+     its start step.
    - an exact-input permission request approved one-shot while a step waits,
      and an out-of-scope request that fails the capture
 

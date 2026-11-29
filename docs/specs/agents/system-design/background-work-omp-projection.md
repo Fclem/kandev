@@ -308,6 +308,14 @@ reset buffer:
   deleted and its textual ID reused. The gateway routes by session ID
   (`session_notifications.go`), and the web store inserts any missing
   `work_id` (`session-runtime-background-work.ts`).
+  - **Server fan-out:** the gateway serializes the payload and routes by
+    textual session ID, and the hub authorizes recipients against whoever
+    owns that ID now (`session_notifications.go`, `hub.go`). A delayed
+    publish for A could therefore reach a subscriber authorized only for B.
+    Each session subscription records the incarnation it was authorized
+    for, and fan-out delivers a background-work event only to
+    subscriptions with the event's incarnation. Private command and output
+    never reach a B-only subscriber.
   - Every background-work notification and list response carries the
     `queue_incarnation_id` it was committed or read under. The list read
     today authorizes the textual ID and then reads workloads in a separate

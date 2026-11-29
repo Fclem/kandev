@@ -127,10 +127,16 @@ Requirements: [OMP background work](../requirements/omp-background-work.md).
       stay, so held slots are appended when the I/O returns and delivered on
       the next attach. agentctl clears `flush_incomplete` then. The backend
       waiter finishes the retained stop as a plain Docker Stop does and
-      clears `draining`, so Resume may proceed on that instance. The
-      deadline is persisted as an absolute time with the attempt, so a
-      waiter restarted after a backend restart keeps it, and reloading a
-      `retained` attempt never blocks Resume.
+      clears `draining`. That restores admission, not readiness: Resume's
+      preflight needs `GetDeliveryStatus` (`delivery_stream_preflight.go`),
+      which reads through `db.View` (`journal/recovery.go`), and a bbolt
+      append blocked at remap can hold `mmaplock`, which a new read
+      transaction also takes. Resume bounds that status read. When it does
+      not return in time, Resume reports a retryable `retained storage
+      busy` outcome, with no destructive fallback, and a later Resume
+      retries. The deadline is persisted as an absolute time with the
+      attempt, so a waiter restarted after a backend restart keeps it, and
+      reloading a `retained` attempt never blocks Resume.
     - A terminal disposal where the executor can dispose of the container:
       the waiter runs the executor's existing destructive fallback, and
       releases ownership only after it succeeds.
@@ -257,9 +263,17 @@ Requirements: [OMP background work](../requirements/omp-background-work.md).
     (`task_operations.go`, `executor_interaction.go`), and
     `handleAgentStreamEvent` takes that mutex before it handles a
     retirement (`event_handlers_streaming.go`). Waiting for the drain's ACK
-    under the mutex would therefore always time out. Deletion takes an
-    exclusive deletion token for the session, then classifies the owner at
-    claim time:
+    under the mutex would therefore always time out.
+    - **Authorized identity:** today the request authorizes the textual ID,
+      then takes the guard and reads the row (`task_operations.go`), and
+      access is checked through the task of the row found
+      (`service_access.go`). Deletion therefore captures the task and
+      session incarnation it authorized, and revalidates that exact
+      identity under the deletion claim before any owner lookup or stop. A
+      different incarnation aborts with nothing stopped.
+
+    Deletion takes an exclusive deletion token for the session, then
+    classifies the owner at claim time:
     - It checks both tracked and retained owners: the tracked execution,
       the executor-running record, and the retained-helper inventory.
     - With no owner, the result is a token-bound, positively verified
@@ -295,9 +309,13 @@ Requirements: [OMP background work](../requirements/omp-background-work.md).
   - **Agentctl idle reaper:** the helper's own reaper snapshots bare IDs and
     later calls `StopInstance(id)` (`instance/idle_reaper.go`,
     `instance/manager.go`). It now captures the instance and its producer
-    with each candidate and, under the teardown claim, revalidates both the
-    owner and idleness before any side effect. A reused ID or a no longer
-    idle instance is skipped.
+    with each candidate. Today request activity increments without the
+    teardown claim (`instance/idle_reaper.go`), and the instance-map lock is
+    released before `CloseAdmission` (`instance/manager.go`). So the final
+    idle decision and the admission fence take one admission boundary: the
+    same lock under which a request registers its activity. If the request
+    wins, the reap is skipped; if the reap wins, the request is rejected
+    before its handler starts. A reused ID is skipped too.
   - **Idle suspension:** the idle path calls the reason-less
     `stopExecutionAgentctl` and then, independently, `stopAgentViaBackend`
     (`manager_idle_parking.go`), and standalone suspension ends in

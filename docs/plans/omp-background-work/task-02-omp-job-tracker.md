@@ -550,17 +550,26 @@ stamping, and any new card-mutation path.
      container, the instance, and its journal for a Resume that succeeds.
      An append blocked beyond 60 s on a retained flush, with inventory
      reachable: the attempt becomes `retained` with `flush_incomplete`,
-     `draining` clears, and Resume proceeds; once unblocked, with no second
-     Stop, the held slots are appended and `flush_incomplete` clears. The
-     same holds with a backend restart across the 60 s boundary, which
-     keeps the persisted deadline.
+     `draining` clears, and Resume is admitted; once unblocked, with no
+     second Stop, the held slots are appended and `flush_incomplete`
+     clears. The same holds with a backend restart across the 60 s
+     boundary, which keeps the persisted deadline. With the stall at a
+     bbolt remap that blocks reads, Resume's status read times out and
+     Resume reports retryable `retained storage busy`, with no destructive
+     fallback; with a stall that leaves reads available, Resume succeeds.
    - `DeleteSession` with a stalled append: deletion returns retryable
      incomplete and releases its token, the caller's request exits, the
      waiter finishes exact disposal, and a fresh deletion deletes with that
      receipt. No token is stranded and no other incarnation is deleted.
+   - `DeleteSession` authorization: A is replaced by B between
+     authorization and the deletion claim, for an authenticated caller who
+     cannot access B. The claim's revalidation aborts, and B is not
+     stopped or deleted.
    - Agentctl idle reaper with its scan paused, A removed, and B published
-     at the same ID: B is not torn down, and a no longer idle instance is
-     skipped.
+     at the same ID: B is not torn down. With a barrier between the final
+     idle recheck and the admission fence, a request that registers first
+     skips the reap, and a request that arrives after the fence is
+     rejected before its handler starts.
    - A direct control DELETE on a shared helper with no lifecycle waiter
      ends at agentctl's own 60 s limit: the instance becomes an `abandoned`
      tombstone naming its producer and journal. A same-journal standalone
@@ -836,6 +845,8 @@ stamping, and any new card-mutation path.
      arrives before hydration: A's rows are cleared, the held A response is
      dropped, the early notification is dropped, and a new B snapshot is
      fetched.
+   - Server fan-out: an authenticated WebSocket authorized only for B, with
+     A's publish delayed past the ID reuse, receives no A frame.
    - A workload-only observation through the real stream dispatcher, with an
      armed clarification watchdog, updates the row and leaves the fallback
      armed.
@@ -850,7 +861,7 @@ From the Kandev root:
 ~~~bash
 (cd apps/backend && go test -trimpath -race ./internal/agentctl/server/adapter/transport/acp -run 'Test(OMP|CursorShellWatchNativeResetRetiresRunningBinding|OpenCodePluginClaimsAreClearedOnSessionTransition)' -count=1)
 (cd apps/backend && go test -trimpath -race ./internal/agent/runtime/lifecycle -run 'Test(OMPBackground|ContextReset|FinishContextResetReturnsEventsBufferedDuringFinalization|Manager_ResetAgentContext_ReappliesSessionRuntimeConfig|Manager_ResetAgentContext_DelayedProviderSessionIsFenced)' -count=1)
-(cd apps/backend && go test -trimpath -race ./internal/orchestrator ./internal/task/service ./internal/task/repository/sqlite ./internal/task/handlers ./internal/agentctl/server/process ./internal/agentctl/server/api ./internal/agentctl/server/instance ./internal/agentctl/journal ./internal/agent/runtime/agentctl -run 'Test(OMPBackground|BackgroundWork|ClarificationWatchdog|HandleAgentStreamEvent_CancelsClarificationWatchdogs|DeliverySubmission|DeliveryRetention|InspectionOnly|IdleReaper)' -count=1)
+(cd apps/backend && go test -trimpath -race ./internal/orchestrator ./internal/task/service ./internal/task/repository/sqlite ./internal/task/handlers ./internal/gateway/websocket ./internal/agentctl/server/process ./internal/agentctl/server/api ./internal/agentctl/server/instance ./internal/agentctl/journal ./internal/agent/runtime/agentctl -run 'Test(OMPBackground|BackgroundWork|ClarificationWatchdog|HandleAgentStreamEvent_CancelsClarificationWatchdogs|DeliverySubmission|DeliveryRetention|InspectionOnly|IdleReaper)' -count=1)
 # With KANDEV_TEST_POSTGRES_DSN set (CI's postgres-boot job sets it); the new
 # cases must report PASS, not SKIP.
 (cd apps/backend && go test -trimpath -race ./internal/task/repository/sqlite -run 'TestPostgres(BackgroundWork|BackgroundSettlement|OMPBackground)' -count=1 -v)

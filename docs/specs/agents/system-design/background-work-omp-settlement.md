@@ -265,20 +265,23 @@ tracker design).
     for that producer sets it to the epoch the handshake returned.
   - **Attach barrier:** agentctl starts replay as soon as the stream is
     upgraded (`api/agent.go`), and the backend routes received events
-    independently of repository writes (`agentctl/agent.go`). The boundary
-    commit for an attach is therefore generation-qualified. While the
-    boundary is pending:
+    independently of repository writes (`agentctl/agent.go`). Each attach
+    therefore commits its boundary, which also makes its epoch E the
+    durable last-known epoch K, before the stream acknowledges any event.
+    A refused write fails the attach, and it is retried; a superseded
+    attach's late commit is ignored. No effect from an epoch above the
+    durable K is ever acknowledged, so a backend restart can always
+    recognize it. While the boundary is pending:
     - A nonterminal effect stamped at or below K is known to predate the
       loss. It is stale and applies at once as below, with no attach
       needed. A retained helper that is never reattached, as after a plain
       Docker Stop with lazy recovery (`executor_docker.go`), therefore does
       not strand acknowledged history or pin the retention prefix.
-    - A nonterminal effect stamped above K could belong to an attach not yet
-      committed. It stays pending until the attach's boundary commits, and
-      the sweeper then judges it against that boundary.
-    - A refused boundary write leaves those effects pending, and a
-      superseded attach's late commit is ignored. A fresh `running` in the
-      new epoch is therefore never consumed as stale.
+    - A nonterminal effect stamped above K belongs to an attach whose
+      boundary has not committed, so it was never acknowledged. It stays
+      pending until that boundary commits, and the sweeper then judges it
+      against it. A fresh `running` in the new epoch is therefore never
+      consumed as stale.
   - **Backend transition before recovery:** lifecycle runs
     `initialDeliveryReplayCursor` before it dials or installs the new
     attachment (`streams.go`), and that preflight can project received

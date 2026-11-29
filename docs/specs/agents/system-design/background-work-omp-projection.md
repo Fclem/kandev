@@ -235,12 +235,16 @@ reset buffer:
   inspection events only. The effect is durable before the ACK.
 - **Admission failure:** a refused write of the inbox projection with its
   effect is separate from a later refused workload write. It fails closed:
-  the projection error propagates (`durable_delivery_stream.go`,
-  `stream_event_processor.go`), the sequence stays unacknowledged, and the
-  stream reconnects and replays from the last acknowledged sequence, as for
-  any projection error today. The effect is keyed by stream and sequence,
-  so a replay inserts exactly one. Foreground events behind it are
-  delivered after the replay.
+  the sequence stays unacknowledged. Today an arbitrary projection error
+  cancels the connection (`stream_event_processor.go`), and only expired
+  replay and queue overflow schedule a reconnect; other errors reconnect
+  only through submission reconciliation (`streams.go`). An inspection
+  event between turns has no submission. So the refusal raises an explicit
+  retryable inspection-projection error, and lifecycle reconnects the
+  current owner and replays from the SQL projected cursor with backoff,
+  without requiring or failing a foreground submission. The effect is
+  keyed by stream and sequence, so a replay inserts exactly one.
+  Foreground events behind it are delivered after the replay.
 - **Arming:** committing a `pending` effect also arms the sweeper, whether
   or not a callback follows. A suppressed callback for a retired startup
   attempt (`manager_events.go`) or a failed bus publish (`events.go`) cannot
@@ -342,9 +346,15 @@ reset buffer:
     (`notification_scheduler.go`), and control ACKs go out ahead of queued
     notifications (`client.go`). So an observation frame carries its
     incarnation and the recipient registration's generation through the
-    outbound queue. The socket writer rechecks both against the socket's
-    current registration and access right before the write, and drops a
-    frame that no longer matches.
+    outbound queue.
+  - **Send claim:** a recheck alone is not a fence, because `WriteMessage`
+    is a separate step and membership changes run independently
+    (`client.go`). The writer therefore takes a short per-socket send claim
+    that covers the recheck and the start of the write. Registration
+    invalidation, access revocation for that socket, and incarnation
+    changes take the same claim. Either the write is claimed first, while A
+    is still authorized, or the invalidation wins and the frame is dropped
+    with no bytes sent. A merely dequeued frame has no claim.
   - **Qualified eviction:** `authorizedSessionRecipients` snapshots
     clients, authorizes outside `h.mu`, and later deletes subscription and
     focus by bare session ID (`hub.go`). A delayed denial for A could then

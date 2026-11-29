@@ -60,6 +60,11 @@ liveness as the design specifies.
     ID becomes ambiguous or the scope ends.
   - Live `running` evidence for an `unknown` binding returns it to
     `running`.
+  - Task bindings belong to their invocation: each records every job ID it
+    reported, a task frame with a new `jobId` on the current unambiguous
+    invocation rekeys its open task binding (provisional to registered), and
+    a terminal with a new `jobId` settles it. The work ID keeps the
+    first-seen job ID.
   - On a terminal state, emit one terminal observation, mapping cancelled to
     interrupted. Include the exit code only when it is an integer. Take
     snapshot output from the job result in `rawOutput` for `bash` only, and
@@ -78,21 +83,28 @@ liveness as the design specifies.
   - Coalesce: one pending slot per binding, newest revision wins, emitted by
     a drainer outside the tracker mutex.
   - Keep the scope's seen triples with no eviction.
-  - Subprocess end inside a live agentctl: at `Stop`, freeze the old
-    tracker, keeping held pending slots. Only verified exit (reap) emits
+  - Subprocess end inside a live agentctl, from `Stop` or a spontaneous exit
+    reaped before `finishPreviousLifecycle` starts a replacement: freeze the
+    old tracker, keeping held pending slots. Only verified exit (reap) emits
     final projections for every predecessor binding at a new revision,
     flagged `ScopeRetirement`: nonterminal ones as `ended` with an unknown
     outcome, terminal ones with their real outcome, time, output, and exit
     code. The process manager appends them through its own agentctl-lifetime
     journal writer for the execution's stream, never the stopped adapter's
     forwarder, so they are delivered even if no successor starts.
-- Admission disposition: `prepareDurableAgentDeliveryEvent` decides once,
-  before the inbox projection commits, whether an `InspectionOnly` event may
-  apply. A non-running `ScopeRetirement` projection from the execution's own
-  stream is authorized whatever the current native session is. A flagged
-  `running`, a stale stream owner, and an unflagged event whose native
-  session is not current are rejected. The reset buffer, both drains, and
-  normal ingress follow the same rule.
+  - Graceful agentctl teardown appends every held inspection projection,
+    exempt from the inspection budget, before the stream drain and journal
+    close.
+- Admission disposition: one inspection projector, called from live ingress
+  (`prepareDurableAgentDeliveryEvent`) and from received-prefix recovery
+  (`received_delivery_projection.go`), decides inside the delivery-write
+  transaction whether an `InspectionOnly` event may apply, and reads the
+  stream-settled fence there. A non-running `ScopeRetirement` projection
+  from the execution's own stream is authorized whatever the current native
+  session is. A flagged `running`, a stale stream owner, and an unflagged
+  event whose native session is not current are rejected. In legacy delivery
+  (no durable journal) the same projector runs at the legacy callback and
+  applies authorized events directly, with no effect or sweeper.
 - Stream dispatch: `BackgroundWorkUpdated` events stop cancelling
   clarification watchdogs and recording foreground progress in
   `event_handlers_streaming.go`. This change is generic.
@@ -109,11 +121,13 @@ liveness as the design specifies.
   advanced by each successful `Journal.Acknowledge` and by
   `applyDeliveryCapacityLocked` freeing capacity, re-offers held slots; the
   writer re-checks it once after parking. Output is capped at 64 KiB; the
-  title keeps the full command. The size limit is the smallest of the empty
-  inspection budget, `MaxEventBytes` (2 MiB), and the replay page limit, on
-  the encoded event. An event over it is sent without output, with
-  `OutputTruncated` set, and then with a UTF-8-safe title cut that ends in a
-  visible truncation marker if it still does not fit.
+  title keeps the full command. Using the journal's own encoders, the writer
+  checks the inner payload against `MaxEventBytes` (2 MiB), the outer
+  base64 record with its sequence against the empty inspection budget, and a
+  single-item replay response against the replay page limit. An event that
+  fails any check is sent without output, with `OutputTruncated` set, and
+  then with a UTF-8-safe title cut that ends in a visible truncation marker
+  if it still fails.
 - Task store: add additive `adapter_revision` and `origin_submission_id`
   columns with idempotent SQLite and PostgreSQL migrations; `revision` stays
   the public projection revision and advances on every committed change,
@@ -129,19 +143,23 @@ liveness as the design specifies.
   rejected events get the same effect already `completed`. For these events
   the inbox projection, with its effect, commits before the lifecycle
   callback and before the ACK. Only `pending` effects are runnable. The live
-  handler applies synchronously and completes the effect; a refusal leaves
-  it pending without blocking the stream.
+  handler applies synchronously and completes the effect named by the
+  callback payload's additive stream and sequence fields; a refusal leaves
+  it pending without blocking the stream. Committing a pending effect also
+  arms the sweeper, so a suppressed callback or failed bus publish still
+  gets it applied.
 - Retention: keep the generic `agent_delivery.event` receipt beside the
   observation effect. Normal and direct retention recognize a
   `background_work_updated` inbox event whose observation effect is
   `completed` and retire that effect with its inbox row.
 - Sweeper: apply `pending` observation effects from retained payloads in
   stream-sequence order, and fill unresolved origins whose submission has
-  settled. Run at backend start after startup settlement, after every
-  context reset ends, successful or not, and after any refused write (live
-  path, origin fill, or sweep pass) with exponential backoff capped at
-  30 s. A trigger during a pass causes another pass. No live execution is
-  needed.
+  settled. Run at backend start after startup settlement, when a pending
+  effect commits, after every context reset ends, successful or not, and
+  after any refused write (live path, origin fill, or sweep pass) with
+  exponential backoff capped at 30 s. A trigger during a pass causes another
+  pass. No live execution is needed. Skip a session whose verified-death
+  settlement has not yet committed.
 - Origin fill: when a submission settles with a `TerminalTurnID`, a
   following `beginBackgroundWorkTx` fills `origin_turn_id` on rows with that
   `origin_submission_id` and no origin. A row write with an unresolved
@@ -157,8 +175,9 @@ liveness as the design specifies.
   delivery-write lock, then `beginBackgroundWorkTx`). Events admitted after
   the fence store nonterminal states as `ended`. Startup orphan settlement
   also discovers sessions with only pending observation effects, before the
-  sweeper's start pass. Failed-but-live or unprobed executions are not
-  settled.
+  sweeper's start pass. A failed settlement transaction retries with backoff
+  capped at 30 s, re-checking ownership and liveness each time.
+  Failed-but-live or unprobed executions are not settled.
 - Serialize validation, state, and revision under one tracker mutex: frames,
   prompt open and close, token-checked grace expiry, and scope changes.
 - Card routing: read raw `details.async` before the normalizer mutates call
@@ -340,15 +359,34 @@ stamping, and any new card-mutation path.
      staying closed: a forced runtime-config restoration failure after
      native replacement, and a withheld reset reply after the adapter
      committed. In both, the old rows end retired through the sweeper.
-   - Context-reset fallback restart within one `AgentExecution`: the
-     predecessor incarnation's rows become final only after verified reap,
-     including a failed reap followed by a verified one with the backend
-     detached. A predecessor terminal held in a pending slot at `Stop` is
-     stored with its real outcome; a still-running predecessor becomes
-     `ended`. The successor's first row stays `running`, and a delayed
-     predecessor observation changes nothing. With agentctl retained and the
-     replacement failing before any new adapter writer opens, the final
-     projections are still delivered.
+   - Subprocess end within one `AgentExecution`, once through a context-reset
+     fallback restart and once through a spontaneous exit reaped before
+     `finishPreviousLifecycle` starts a replacement: the predecessor
+     incarnation's rows become final only after verified reap, including a
+     failed reap followed by a verified one with the backend detached. A
+     predecessor terminal held in a pending slot is stored with its real
+     outcome; a still-running predecessor becomes `ended`. The successor's
+     first row stays `running`, and a delayed predecessor observation changes
+     nothing. With agentctl retained and the replacement failing before any
+     new adapter writer opens, the final projections are still delivered.
+   - Graceful agentctl teardown with a terminal held under the inspection
+     budget: it is journaled before the stream drain and reaches the row.
+   - Task ID collision: with a live bash `bg_1`, a task named `bg_1` whose
+     adopted speculative child already reported progress yields
+     `running/bg_1`, then `running/bg_1-2`, then a terminal for `bg_1-2`.
+     One task row results, and it settles.
+   - Received-prefix recovery (`delivery_stream_preflight.go`): an authorized
+     inspection event recovered on this path gets a `pending` effect and
+     applies; an old-handle event gets a completed no-op.
+   - Callback skipped after the effect commits (a retired startup attempt,
+     and separately a failed bus publish): the sweeper applies the effect
+     without a restart or further traffic.
+   - Startup settlement refused once, then a healthy sweep with no provider
+     traffic: the pending-only `running@1` is never stored as `running`; the
+     retried settlement stores `ended`.
+   - Legacy delivery (no durable journal): an authorized observation applies
+     through the legacy callback, an old-handle one is rejected, and a
+     refused write is not retried.
    - A disconnect after the reset reply and before the retirement observation
      is delivered: after reconnect, journal replay settles the old row with no
      further provider frame.
@@ -364,9 +402,10 @@ stamping, and any new card-mutation path.
      delivered, including when the ACK lands between refusal and parking. An
      event over the size limit is delivered without output, and a command
      longer than the remaining limit arrives with a visible truncation
-     marker. The limit is checked against the real `MaxEventBytes` on the
-     encoded event, JSON escaping included. When an inspection event cannot
-     fit but a foreground terminal can, the terminal journals alone.
+     marker. The checks use the real `MaxEventBytes`, the outer base64
+     record, and a reduced replay limit with an actual append and a
+     first-item replay after reconnect. When an inspection event cannot fit
+     but a foreground terminal can, the terminal journals alone.
    - Migration and serialization on both SQLite and PostgreSQL: an old-schema
      database upgrades idempotently, and concurrent settlement and observation
      writes serialize.
@@ -403,10 +442,14 @@ From the Kandev root:
 ~~~bash
 (cd apps/backend && go test -trimpath -race ./internal/agentctl/server/adapter/transport/acp -run 'Test(OMP|CursorShellWatchNativeResetRetiresRunningBinding|OpenCodePluginClaimsAreClearedOnSessionTransition)' -count=1)
 (cd apps/backend && go test -trimpath -race ./internal/agent/runtime/lifecycle -run 'Test(OMPBackground|ContextReset|FinishContextResetReturnsEventsBufferedDuringFinalization|Manager_ResetAgentContext_ReappliesSessionRuntimeConfig|Manager_ResetAgentContext_DelayedProviderSessionIsFenced)' -count=1)
-(cd apps/backend && go test -trimpath -race ./internal/orchestrator ./internal/task/service ./internal/task/repository/sqlite ./internal/agentctl/server/process ./internal/agentctl/server/api ./internal/agent/runtime/agentctl -run 'Test(OMPBackground|BackgroundWork|ClarificationWatchdog|HandleAgentStreamEvent_CancelsClarificationWatchdogs|DeliverySubmission|DeliveryRetention|InspectionOnly)' -count=1)
+(cd apps/backend && go test -trimpath -race ./internal/orchestrator ./internal/task/service ./internal/task/repository/sqlite ./internal/agentctl/server/process ./internal/agentctl/server/api ./internal/agentctl/journal ./internal/agent/runtime/agentctl -run 'Test(OMPBackground|BackgroundWork|ClarificationWatchdog|HandleAgentStreamEvent_CancelsClarificationWatchdogs|DeliverySubmission|DeliveryRetention|InspectionOnly)' -count=1)
 # With KANDEV_TEST_POSTGRES_DSN set (CI's postgres-boot job sets it); the new
 # cases must report PASS, not SKIP.
 (cd apps/backend && go test -trimpath -race ./internal/task/repository/sqlite -run 'TestPostgres(BackgroundWork|BackgroundSettlement|OMPBackground)' -count=1 -v)
+# Persistence gates (apps/backend/AGENTS.md); run conformance with and
+# without KANDEV_TEST_POSTGRES_DSN.
+(cd apps/backend && go run ./cmd/sqlguard ./internal)
+(cd apps/backend && go test -trimpath -race ./internal/persistence/storeconformance -count=1)
 (cd apps/web && pnpm exec vitest run hooks/domains/session/use-background-work-race.test.ts)
 make -C apps/backend lint
 git diff --check
@@ -427,6 +470,10 @@ Use TDD with `TestOMPJobTrackerReplay`, `TestOMPJobCardRouting`,
   attribution, and the load guard).
 - `internal/agent/runtime/lifecycle/execution_context_reset.go` and its tests.
 - An orchestrator or task-service integration test.
+- The schema history change updates the explicit-tag upgrade fixture and
+  manifest under
+  `internal/persistence/storeconformance/testdata/upgrades/` (this work
+  order owns them).
 
 ## Dependencies
 
@@ -445,4 +492,6 @@ sequential
 
 ## Results
 
-Not started.
+Not started. Record SQLite and PostgreSQL results separately for the
+package tests, `sqlguard`, and store conformance, with the DSN source for
+PostgreSQL runs.

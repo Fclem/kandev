@@ -67,14 +67,18 @@ additive `InspectionOnly` flag and never take part in foreground ownership.
   once more after parking if it changed, so an ACK that lands between
   refusal and parking is not lost.
 - **Size:** output is capped at 64 KiB, UTF-8 safe. The title carries the
-  full command, as the shared details view requires. The size limit is the
-  smallest of the inspection budget at zero occupancy, the journal's
-  per-event limit (`MaxEventBytes` in `types/deliverylimits`, 2 MiB), and
-  the replay page limit, measured on the encoded event, JSON escaping
-  included. An event over that limit is sent without output, with
-  `OutputTruncated` set. If it still does not fit, the title is cut
-  UTF-8-safely to fit and ends with a visible truncation marker, which the
-  details view shows. A terminal state is never stuck behind its own size.
+  full command, as the shared details view requires. Before appending, the
+  writer measures the event with the journal's own encoders and requires
+  all three: the inner payload is within `MaxEventBytes`
+  (`types/deliverylimits`, 2 MiB); the outer `journal.Event` record, whose
+  payload is base64-encoded, with its assigned sequence, fits the
+  inspection budget at zero occupancy; and a single-item replay response
+  carrying that record, envelope and per-record overhead included, fits
+  the replay page limit (`journal.go`). An event that fails any check is
+  re-encoded without output, with `OutputTruncated` set. If it still fails,
+  the title is cut UTF-8-safely until it passes and ends with a visible
+  truncation marker, which the details view shows. A terminal state is
+  never stuck behind its own size.
 
 ### Durable hand-off
 
@@ -86,21 +90,34 @@ effects in the transaction that marks an inbox event projected
 observation survives an ACK followed by teardown, a refusal, or a cleared
 reset buffer:
 
-- **Disposition at admission:** `prepareDurableAgentDeliveryEvent` decides
-  once, before the inbox projection commits, whether an `InspectionOnly`
-  `BackgroundWorkUpdated` event may apply. A `ScopeRetirement` projection in
-  a non-running state is authorized. A flagged `running` projection, an
-  event from a stale stream owner, and an unflagged event whose native
-  session is not the execution's current one are rejected. An authorized
-  event gets a `pending` effect of the new type
-  `background_work.observation`, keyed by stream and sequence. A rejected
-  event gets the same effect already `completed`, as a no-op. Only `pending`
-  effects are runnable, so the live path, the sweeper, and settlement can
-  never apply an event the fences reject.
+- **Disposition at admission:** one inspection projector decides once,
+  inside the delivery-write transaction that projects the inbox event,
+  whether an `InspectionOnly` `BackgroundWorkUpdated` event may apply. Live
+  ingress (`prepareDurableAgentDeliveryEvent`) and received-prefix recovery
+  (`delivery_stream_preflight.go`, `received_delivery_projection.go`) both
+  call it, so no path projects an inspection event without a disposition.
+  - A `ScopeRetirement` projection in a non-running state is authorized. A
+    flagged `running` projection, an event from a stale stream owner, and an
+    unflagged event whose native session is not the execution's current one
+    are rejected.
+  - An authorized event gets a `pending` effect of the new type
+    `background_work.observation`, keyed by stream and sequence. A rejected
+    event gets the same effect already `completed`, as a no-op. The
+    projector reads the stream-settled fence (see Liveness and settlement)
+    in the same transaction.
+  - Only `pending` effects are runnable, so the live path, the sweeper, and
+    settlement never apply an event the fences reject.
 - **Ordering:** for these events the inbox projection, with its effect,
   commits before the lifecycle callback runs. The current noncanonical path
   calls back first (`stream_event_processor.go`); this order applies to
   inspection events only. The effect is durable before the ACK.
+- **Arming:** committing a `pending` effect also arms the sweeper, whether
+  or not a callback follows. A suppressed callback for a retired startup
+  attempt (`manager_events.go`) or a failed bus publish (`events.go`) cannot
+  leave a pending effect without an applicator. The callback payload
+  carries the effect's stream and sequence as additive fields, so the live
+  path completes exactly that effect. Whichever applicator commits first
+  wins; the other finds the effect `completed` and does nothing.
 - **Retention:** the generic `agent_delivery.event` receipt is kept beside
   the observation effect. Normal and direct retention
   (`agent_delivery_retention_candidates.go`,
@@ -114,12 +131,14 @@ reset buffer:
   stream, and the effect stays pending.
 - **Sweeper:** a backend worker applies `pending` observation effects from
   their retained payloads, in stream-sequence order, and runs the origin
-  fill below. It runs at backend start, after startup settlement; after
-  every context reset ends, whether it succeeded or failed; and after any
-  refused write, with exponential backoff capped at 30 s. A refused write
-  can come from the live path, an origin fill, or a sweep pass. A trigger
-  that arrives during a pass causes another pass. It needs no live
-  execution or agentctl.
+  fill below. It runs at backend start, after startup settlement; when a
+  pending effect commits; after every context reset ends, whether it
+  succeeded or failed; and after any refused write, with exponential
+  backoff capped at 30 s. A refused write can come from the live path, an
+  origin fill, or a sweep pass. A trigger that arrives during a pass causes
+  another pass. It needs no live execution or agentctl. It skips sessions
+  whose verified-death settlement has not yet committed (see Liveness and
+  settlement).
 - Applying is order-independent. The store's revision rules make the
   highest adapter revision win, and a binding's retirement outranks every
   earlier observation of that binding. An old-scope observation authorized
@@ -219,20 +238,22 @@ tracker design).
     already committed, and a runtime-config failure after `ACPSessionID` was
     written. The retirements' effects stay pending, and the sweeper's
     post-reset pass applies them. Prompt admission is not reopened.
-- **Subprocess end inside a live agentctl:** a context-reset fallback stops
-  and restarts the OMP subprocess within the same `AgentExecution` and
-  agentctl (`stopAgentProcessForRestart` in `manager_interaction.go`), and
-  the shared settler never runs for it. Agentctl therefore owns this
-  settlement.
+- **Subprocess end inside a live agentctl:** the OMP subprocess can end while
+  agentctl lives on: a context-reset fallback stops and restarts it within
+  the same `AgentExecution` (`stopAgentProcessForRestart` in
+  `manager_interaction.go`), and a spontaneous exit is reaped and then
+  replaced by `finishPreviousLifecycle` (`process/manager.go`). The shared
+  settler never runs for either. Agentctl therefore owns this settlement,
+  bound to each verified process-generation reap, whatever caused it.
   - `Stop` does not prove exit: it closes the adapter and can return with
-    the reap pending (`process/manager.go`). At `Stop`, the process manager
-    freezes the old tracker: it accepts no more frames and keeps its
+    the reap pending. At `Stop`, or at a spontaneous exit, the process
+    manager freezes the old tracker: it accepts no more frames and keeps its
     evidence, including observations still held in pending slots.
-  - Only verified exit (reap) produces the final projections. Every
-    predecessor binding gets one, at a new revision and flagged
-    `ScopeRetirement`. A nonterminal binding becomes `ended` with an unknown
-    outcome. A terminal binding is re-emitted with its real outcome, finish
-    time, output, and exit code.
+  - Only verified exit (reap) produces the final projections, before any
+    replacement adapter starts. Every predecessor binding gets one, at a new
+    revision and flagged `ScopeRetirement`. A nonterminal binding becomes
+    `ended` with an unknown outcome. A terminal binding is re-emitted with
+    its real outcome, finish time, output, and exit code.
   - These projections never use the stopped adapter's forwarder, whose
     ordered writer closes on exit and reopens only for a running or
     starting subprocess. The process manager appends them through its own
@@ -245,6 +266,15 @@ tracker design).
     touched. A delayed predecessor observation loses to the higher
     retirement revision. If the reap never verifies, the rows stay until
     agentctl ends and the shared settlement runs.
+- **Agentctl teardown:** before graceful instance teardown closes the
+  journal (`process/manager.go`, `instance/manager.go`), the process manager
+  appends every held inspection projection, exempt from the inspection
+  budget but within the per-event and replay limits, ahead of the existing
+  stream drain. What the backend has not received when the instance stops,
+  and any unjournaled evidence lost to an abrupt agentctl death, is not
+  recovered. Shared settlement then marks existing rows `ended` with an
+  unknown outcome, and a job that never produced a row stays absent. Public
+  docs record this limit.
 - Verified agentctl death and idle reclaim use the shared process-end
   settlement. Rows become `ended` with an unknown outcome, never `unknown`.
   - Settlement runs only after its negative runtime probe
@@ -254,6 +284,12 @@ tracker design).
     `background_work.observation` effect of the session and completes it. A
     nonterminal observation is stored as `ended` with an unknown outcome,
     and a real outcome is kept.
+  - From a verified-death decision until its settlement commits, the
+    sweeper skips that session's pending effects. A settlement transaction
+    that fails is retried with exponential backoff capped at 30 s, and each
+    retry re-checks ownership and liveness first; a live probe cancels it.
+    The skip lives in memory; after a backend restart, startup settlement
+    makes the decision again before the sweeper's start pass.
   - Settlement also writes a completed `background_work.stream_settled`
     effect for each settled delivery stream, at sequence 0, while holding
     that stream's delivery-write lock (`lockAgentDeliveryWrites`). Lock
@@ -271,6 +307,15 @@ tracker design).
     session lifecycle lock, which `ResetAgentContext` holds while it
     synchronously projects buffered retirements, is never taken by a
     projection.
+- **Legacy delivery:** with no durable journal (`DurableJournalPath` empty,
+  as the Kubernetes `emptyDir` executor sets in `executor_kubernetes.go`),
+  events are unsequenced and lifecycle uses its legacy callback
+  (`streams_events.go`). There the same inspection projector evaluates the
+  disposition at the callback, and an authorized observation is applied
+  directly through the conditional store write. No effect, sweeper, or
+  stream fence exists in this mode. An observation lost to a refusal, a
+  disconnect, or a backend restart is not recovered, and process-end
+  settlement marks existing rows `ended`. Public docs record this limit.
 - A backend-only restart is not process-death evidence. When the agentctl
   process and OMP process are retained, startup reconciliation leaves the rows
   as they are (`event_handlers_background_work.go` skips live processes and

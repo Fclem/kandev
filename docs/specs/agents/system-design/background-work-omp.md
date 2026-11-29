@@ -151,6 +151,24 @@ provider can also reuse raw call IDs. Bindings and tombstones are keyed by the
 full triple. Each binding holds the title, the launch prompt generation, a
 revision counter, and the last emitted state.
 
+A task call can report a provisional job ID before its registered one. OMP
+starts the task body before `register` returns, sets the call's
+`primaryJobId` to the requested agent name until then, and suffixes an
+occupied preferred ID (`task/index.ts`, `async/job-manager.ts`). An adopted
+speculative child's progress can therefore arrive as `running/bg_1`, then
+`running/bg_1-2`, then a terminal for `bg_1-2` only. A task call carries one
+aggregate `details.async` (fact 1), so a task binding belongs to its
+invocation, not to one job ID:
+
+- A task binding records every job ID it has reported. A frame matches the
+  binding whose set holds its `jobId`.
+- On the current unambiguous invocation, a task frame with a new `jobId`
+  rekeys that invocation's open task binding (provisional to registered)
+  instead of creating a second binding. A terminal frame with a new `jobId`
+  settles it.
+- The work ID keeps the first-seen job ID, so the row is stable. Bash and
+  eval bindings keep the full triple.
+
 - **Create:** a valid frame whose triple has not been seen in this scope
   creates a binding only if its state is `running` and its ownership is
   unambiguous (see Card routing). The tracker emits one `running`

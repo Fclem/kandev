@@ -130,11 +130,20 @@ tracker design).
     dispose of the agentctl instance. Lifecycle derives the terminal flag
     from the executor's disposal decision, not from the caller or from
     whether it closes its client. A retained instance keeps
-    subprocess-only reap and projection, with no instance-wide cutoff. Its
-    stream outlives the stop, so its final projections are delivered when
-    the backend next reads it. Two examples: a context-reset restart, and a
-    plain Docker Stop, which keeps the container and agentctl for Resume
-    (`executor_docker.go`).
+    subprocess-only reap and projection, with no instance-wide cutoff.
+    Two examples: a context-reset restart, and a plain Docker Stop, which
+    keeps the container and agentctl for Resume (`executor_docker.go`).
+  - **Retained-instance flush:** the next reader is not guaranteed. The
+    Docker reconnect path deletes a stopped previous same-session journal
+    owner before opening its replacement
+    (`executor_docker_reconnect_owner.go`). A stop that keeps the instance
+    therefore runs an owner-scoped flush of the reaped incarnation's final
+    projections while the client is still attached, under the same 5 s
+    deadline, without freezing anything else in the instance. Before the
+    reconnect path deletes a previous owner, it replays that owner's
+    unacknowledged events to the backend and waits for their ACK, under the
+    same deadline. Only then does it delete. What remains unacknowledged at
+    either deadline falls under the loss limit.
   - Disposal can be decided only after the first stop RPC: Docker keeps the
     helper only when that stop did not fail (`AgentStopFailed`). The stop
     result therefore separates a verified native reap from an auxiliary
@@ -151,6 +160,17 @@ tracker design).
     executor's later `DeleteInstance` (`executor_standalone.go`) finds the
     drain complete and opens no second window. An unhealthy peer falls
     under the loss limit.
+  - **Session deletion:** `DeleteSession` holds the orchestrator's
+    cancel-in-flight mutex across the synchronous force stop
+    (`task_operations.go`, `executor_interaction.go`), and
+    `handleAgentStreamEvent` takes that mutex before it handles a
+    retirement (`event_handlers_streaming.go`). Waiting for the drain's ACK
+    under the mutex would therefore always time out. Deletion first
+    installs a deletion admission fence on the session, which refuses new
+    prompts, steering, and queue dispatch, and then releases the mutex for
+    the drain wait. It reacquires the mutex afterwards and revalidates that
+    the session and execution are the ones it fenced before deleting. If
+    they changed, it aborts the deletion.
   - **Idle suspension:** the idle path calls the reason-less
     `stopExecutionAgentctl` and then, independently, `stopAgentViaBackend`
     (`manager_idle_parking.go`), and standalone suspension ends in
@@ -208,14 +228,20 @@ tracker design).
     outcome is kept.
   - **Death fence:** a verified-death decision first writes a durable
     `background_work.stream_settled` effect for each delivery stream of the
-    execution, at sequence 0, before settlement runs. The fence write holds
-    that stream's delivery-write lock (`lockAgentDeliveryWrites`), then
-    `beginBackgroundWorkTx`. Every applicator reads the fence inside its own
-    `beginBackgroundWorkTx`: the live callback, the sweeper, and a sweep
-    already in flight. That transaction serializes with the fence write
-    through the SQLite single writer or the PostgreSQL session advisory
-    lock, so the fence commits either before an applicator's read or after
-    its commit. Admission reads it under the delivery-write lock.
+    execution, at sequence 0, before settlement runs. The fence write is
+    one transaction. It begins, takes the delivery-write locks on that
+    transaction in their established order (`lockAgentDeliveryWrites`,
+    `agent_delivery_locks.go`), takes the background-work advisory lock on
+    the same transaction, writes, and commits. A new
+    acquire-on-existing-transaction helper takes the advisory lock;
+    `beginBackgroundWorkTx` opens its own transaction and cannot be nested
+    on SQLite's single-writer pool (`db/sqlite.go`). Every applicator reads
+    the fence inside its own `beginBackgroundWorkTx`: the live callback, the
+    sweeper, and a sweep already in flight. Those transactions serialize
+    with the fence write through the SQLite single writer or the same
+    PostgreSQL advisory lock, so the fence commits either before an
+    applicator's read or after its commit. Admission reads it under the
+    delivery-write lock.
   - While the fence stands, a nonterminal observation is stored as `ended`
     with an unknown outcome, and a real outcome is kept, as settlement
     would store it. Nothing can write `running` for a fenced stream.

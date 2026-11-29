@@ -158,7 +158,12 @@ liveness as the design specifies.
   - Stop results separate a verified native reap from an auxiliary cleanup
     error. Lifecycle keeps the client open through the result, and runs a
     terminal drain-only request before closing whenever the executor then
-    chooses disposal.
+    chooses disposal. A stop that keeps the instance runs an owner-scoped
+    flush of the reaped incarnation while the client is attached, and the
+    Docker reconnect path replays and awaits ACK for a previous owner's
+    unacknowledged events before deleting it. `DeleteSession` installs a
+    deletion admission fence and releases its cancel-in-flight mutex while
+    the drain waits, then revalidates before deleting.
   - Reap covers every scope of the process incarnation: nonterminal
     bindings of scopes retired by an earlier handle reset are kept until
     reap and then retired as `ended`.
@@ -249,7 +254,9 @@ liveness as the design specifies.
   pending observation effects, before the sweeper's start pass.
 - Death fence: a verified-death decision first writes a durable completed
   `background_work.stream_settled` effect per stream of the execution,
-  holding the stream's delivery-write lock and then `beginBackgroundWorkTx`.
+  in one transaction: begin, take the stream's delivery-write locks, take
+  the background-work advisory lock through a new
+  acquire-on-existing-transaction helper, write, commit.
   Every applicator (live callback, sweeper, a sweep in flight) reads it
   inside its own `beginBackgroundWorkTx`, which serializes with the fence
   write through the SQLite single writer or the PostgreSQL session advisory
@@ -499,10 +506,13 @@ stamping, and any new card-mutation path.
      without a restart or further traffic.
    - Startup settlement refused once, then a healthy sweep with no provider
      traffic: the pending-only `running@1` is never stored as `running`; the
-     retried settlement stores `ended`. Lock order: a fence write that
-     starts while a sweep holds its transaction blocks until the sweep
-     commits, then commits, and settlement ends the row; a sweep that starts
-     after the fence commits stores `ended`. A refused fence write leaves
+     retried settlement stores `ended`. Lock order, on SQLite and PostgreSQL:
+     the fence write is one transaction that takes the delivery-write locks
+     and then the background-work advisory lock through the new
+     acquire-on-existing-transaction helper. A fence write that starts
+     while a sweep holds its transaction blocks until the sweep commits,
+     then commits, and settlement ends the row; a sweep that starts after
+     the fence commits stores `ended`. A refused fence write leaves
      the owner gated, so a healthy sweep before the retried fence commits
      changes nothing for it. A live callback delayed past the fence write,
      once before settlement and once after a refused settlement, stores
@@ -521,12 +531,15 @@ stamping, and any new card-mutation path.
    - In-process reset A to B leaves A's rows `unknown`; a verified reap then
      ends both A's and B's rows, and a successor scope C started afterwards is
      untouched.
-   - Plain Docker Stop, then Resume on the same helper: no instance-wide
-     cutoff happens, the predecessor's rows are retired by its reap, and the
-     successor OMP's observations flow. A plain Docker Stop with a verified
-     reap, a pending terminal projection, and an auxiliary cleanup error
-     that makes the executor dispose: the terminal is drained and
-     acknowledged before the client closes.
+   - Plain Docker Stop, then Resume through the production Docker reconnect
+     branch, with a final terminal projection held at the inspection cap: the
+     owner-scoped flush delivers it while the client is attached, or the
+     reconnect path replays it before deleting the previous owner. Its real
+     outcome persists without any successor frame, and no instance-wide
+     cutoff happens. A plain Docker Stop with a verified reap, a pending
+     terminal projection, and an auxiliary cleanup error that makes the
+     executor dispose: the terminal is drained and acknowledged before the
+     client closes.
    - Grace per binding: with A's late `running` updates repeating after a
      local cancel abandonment and B silent, B goes `unknown` on schedule. An
      old expiry that reaches the tracker mutex after A's fresh evidence
@@ -543,7 +556,9 @@ stamping, and any new card-mutation path.
      Through the real forwarder and ordered writer, with a terminal behind
      that refused batch, including in a mixed batch, the terminal commits
      with no ACK: the delivery-failure drain discards the cancelled
-     submission's nonterminal tail and the terminal appends alone.
+     submission's nonterminal tail and the terminal appends alone. A
+     maximal encoded terminal still commits at both finite limits with
+     inspection at its cap and the ACK withheld.
    - Retirement allowlist: flagged `waiting`, empty, and unrecognized states
      from a superseded handle are rejected no-ops at admission, legacy
      ingress, and both reset drains, as `running` is.
@@ -562,7 +577,11 @@ stamping, and any new card-mutation path.
      before close; a retained helper takes the nonterminal path.
    - Force deletion with the OMP subprocess alive and a healthy peer: the
      observation generated by verified reap is acknowledged before the client
-     closes, and `DeleteInstance` opens no second drain window.
+     closes, and `DeleteInstance` opens no second drain window. Run through
+     `DeleteSession` on the real stream, with a held retirement: deletion
+     installs its admission fence, releases the cancel-in-flight mutex while
+     the drain waits, and revalidates the session and execution before
+     deleting.
    - An empty finite journal and a record that fits the nominal half-limit
      but not the effective ceiling: it is trimmed to fit and delivered.
    - Inspection budget, once with the production journal configuration (no

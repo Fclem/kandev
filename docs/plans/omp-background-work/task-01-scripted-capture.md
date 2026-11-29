@@ -93,8 +93,9 @@ upstream-dependent `steering-during-wait` fixture.
    (for example, a write outside the scratch directory) has no host effect;
    the intended `eval`, `task`, and kill `write` inputs run; and a mismatched
    `eval`, `task`, or `write`, such as a write to a different path, is blocked
-   by the guard extension. A tool call that references the capture-local
-   marker directory is blocked as well.
+   by the guard extension. The one exact `cancel-wait` launch input writes
+   its marker to the capture-local directory, and any other tool call that
+   references that directory, including a later model read, is blocked.
 2. Every fixture that can be produced is committed with its steps file, and its
    marker appears where the evidence table says it must.
 3. In the `cancel-wait` fixture, the job's completion is gated until `cancel`

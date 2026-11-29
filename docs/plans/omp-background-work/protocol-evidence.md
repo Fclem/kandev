@@ -76,9 +76,13 @@ Markers:
     the script takes the marker from that frame on the harness side.
   - Where no frame does (`cancel-wait`, whose job ends with no prompt open),
     the job writes the value to a capture-local directory outside the
-    agent's workspace. The capture-only guard extension blocks any tool call
-    whose input references that directory, and the dry run verifies the
-    block.
+    agent's workspace. Tagged OMP runs `tool_call` hooks before scheduling
+    and ACP approval (`omp://hooks.md`), so an ACP allow-once cannot
+    override the guard. The capture-only guard extension therefore blocks
+    every tool call whose input references that directory, with one exact
+    exception: the fixture's own launch call, matched on its exact `bash`
+    input. The dry run proves both that this job writes the marker and that
+    a later model read of the directory is denied.
 - A later prompt asks for the job's output without passing the value. Only
   a reply that exactly contains it shows that the result reached the agent.
   The context-hook records below are the independent proof of delivery.

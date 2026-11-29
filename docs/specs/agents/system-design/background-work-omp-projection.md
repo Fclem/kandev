@@ -85,8 +85,14 @@ additive `InspectionOnly` flag and never take part in foreground ownership.
     and the journal. A foreground batch that starts just below its guard
     therefore still fits with inspection at its cap, so the first write
     across the guard makes the same progress it would without inspection.
-    Terminal completion always fits, because inspection never enters the
-    journal's terminal reserve. Limit: a second nonterminal batch already
+    Terminal completion fits with inspection at its cap. The journal's
+    terminal reserve is only `min(ReserveBytes, limit/10)` (`journal.go`), and
+    a terminal also grows its submission record in the same transaction
+    (`journal_submissions.go`). The cap therefore also subtracts any
+    shortfall between that reserve and the bound for a maximal encoded
+    terminal plus its submission-record growth. A configuration that cannot
+    hold that bound disables inspection appends, like an undersized size
+    ceiling. Limit: a second nonterminal batch already
     queued after the guard is crossed can be refused for capacity with
     inspection present where it would fit without it. The ordered writer
     must not let that refusal strand the terminal behind it. Once the guard

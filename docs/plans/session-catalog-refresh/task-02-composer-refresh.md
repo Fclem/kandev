@@ -979,6 +979,70 @@ Review round 12 made two suggestions; both are applied.
   `probe` as a same-revision `context_unverified` notice, ignoring its
   candidates and any surface that is not present and supported.
 
+### Review round 15 fixes (2026-11-28)
+
+Review round 15 made five suggestions; all are applied.
+
+- **Unexported commit guard.** `ProfileCapabilityResult.CommitIfCurrent` is now
+  the unexported `commitIfCurrent`; `Manager.CommitProfileCapability` is its
+  only caller. `TestSavedProfileCatalogRefreshRuntimeCurrency` exercises
+  `Manager.CommitProfileCapability` directly and the test-only
+  `catalogProbeCommitter` interface is gone. It still asserts that
+  invalidation and a newer probe reject an older result and that a fresh probe
+  commits.
+- **Candidates stored once.** `taskProbeProjection` stored each candidate twice:
+  in `Probe` (full choices and catalog) and in the top-level `Models`, `Modes`
+  and `Catalog`. No reader uses `probe.*.choices` or `probe.*.catalog`; the
+  browser reads only `probe.outcome` and per-surface `present`/`supported`.
+  The digest still covers the full result. `Probe` now keeps only `outcome`,
+  `generation` and per-surface `present`/`supported`, through
+  `taskProbeSupport`. Consumer audit: `catalogProjectionMatches` compares the
+  digest, not `Probe`. Settlement clears `Probe`. The repository CAS compares
+  whole JSON values and never validates `Probe`. `ValidateDiscovery` is not
+  applied to stored records, and it accepts empty supported surfaces anyway.
+  The web `sessionCatalogSurfaceSchema` already allows `choices: null` and no
+  `catalog`. RED: `TestSessionCatalogRefreshTaskProbeOutcomes` expected the
+  stripped probe and the top-level catalog, and failed on the persisted
+  record's probe choices and catalog. GREEN after the change. The web fixtures
+  in the WebSocket, hydration-restart and both selector tests now use the
+  stripped wire shape and still project the same candidates. The desktop E2E
+  asserts that the published record's probe has `choices: null`.
+  `docs/public/websocket-api.md` describes `probe` as a support summary.
+- **No-op E2E release removed.** `releaseBackend` (field, no-op definition,
+  its try/catch and the cleanup `finally`) is gone.
+  `cleanupSessionCatalogScenario` deletes only the task and profile. No caller
+  referenced the field.
+- **Timeout copy.** `docs/public/agents-and-profiles.md` now says checking ends
+  with an unavailable status, the notice stays, and the user can choose
+  **Refresh session** again, matching `sessionCatalogUnavailable`.
+- **Explicit refresh in the executor notice.** AC-001.5 requires the notice to
+  say that checking this executor needs an explicit session refresh.
+  `sessionCatalogNoticeExecutor` is now "The saved profile was refreshed.
+  Refresh this session to check this executor's own choices." in en, with
+  ja, ko, pt-pt and zh-cn translated, zh-hk and zh-tw from `i18n:zh-hant` and
+  pseudo from `i18n:pseudo`. Unrelated drift that both generators rewrote was
+  reverted. No unit or E2E test pinned the old text.
+- **Checks.** These all passed:
+  - `go build ./...` and `scripts/lint-go-changed` on the touched Go files
+    (0 issues).
+  - `go test -tags fts5 -count=1` for `agent/hostutility` and
+    `common/sessioncatalog`, and with `-run Catalog` for `orchestrator`,
+    `task/repository/sqlite` and `agentctl/server/process`. PostgreSQL was not
+    rerun: the CAS compares whole JSON values and the stored shape only drops
+    nested probe choices.
+  - Vitest for eight catalog files (hydration, WebSocket, restart hook,
+    composer, both selector tests, notice, reconciler): 61/61.
+  - `tsrs --noEmit`, `oxlint --deny-warnings` (main, i18n and e2e-sleeps
+    configs), the e2e sleep ratchet, `prettier --check`, `i18n:parity` and
+    `i18n:check`.
+  - `validate-public-docs.mjs`, `list-docs.py validate`,
+    `lint-spec-files.py --all` and `git diff --check`.
+  - On a fresh managed host build, `session-catalog-refresh.spec.ts`
+    (`chromium`) passed 13/13 and `mobile-session-catalog-refresh.spec.ts`
+    (`mobile-chrome`) passed 11/11. An earlier run against a backend binary
+    built without the projection change failed the new assertion with the
+    full probe choices, which confirms that the E2E detects the stored shape.
+
 ### Historical generic-candidate evidence
 
 In progress. Root formatting/typecheck, earlier scoped backend/PostgreSQL/race

@@ -24,31 +24,22 @@ true`. Otherwise it maps to uncertain. This fence does not wait for upstream.
 
 ## In scope
 
-- Parse `_meta.steering.failedIsNonAdmission` at initialize, next to
-  `supported` and `backgroundWait`. Only a JSON boolean `true` counts as
-  evidence. An absent, `false`, or malformed value is not evidence.
-- In the delivered steering work's outcome mapping (`acp/session_steering.go`),
-  map an `outcome: "failed"` reply without that evidence to an uncertain error
-  instead of `SteerResult{Failed}`. `promptRequired` and `injected` keep their
-  current mapping. So do JSON-RPC `-32601` and `-32602` rejections, which are
-  definite non-admission because OMP rejects them before injection.
+- The adapter rule is owned by the steering package (design `566d33458a`,
+  AC-PLATFORM-ACP-SESSION-STEERING-002.3/.4, its work orders 01, 03, 04):
+  `failed` requeues only with negotiated top-level boolean
+  `failedIsNonAdmission: true`; absent, false, or malformed is uncertain.
+  This work order does not reimplement it.
 - Carry the evidence to lifecycle: agentctl's steer reply gains an
   additive `non_admission_proven: true`, set for a definite `-32601` or
   `-32602` rejection and for a `failed` from a peer that advertised
   `failedIsNonAdmission: true`. Lifecycle requeues a `failed` only with that
   field, so a bare `failed` from a retained helper built without this work
   order is uncertain.
-- Landing condition: update the Platform contract in the same change set, or
-  confirm it was already updated by the steering task. That means
-  AC-PLATFORM-ACP-SESSION-STEERING-002.3 and 002.4, the Platform outcome map in
-  `acp-session-steering.md`, its generic outcome tests, and its mock-agent and
-  browser scenarios (steering plan task 04). Those scenarios advertise only
-  `supported` for the mock `failed` reply and expect a silent requeue. They
-  must be migrated: without proof, the steer shows as uncertain with no queue
-  insert; with `failedIsNonAdmission: true` advertised, it requeues.
-  This work order cannot be `done` while the Platform documents still require every `failed`
-  to requeue. If the steering work already ships an equivalent rule and
-  contract, do not duplicate them. Add only the regression below.
+- Cross-boundary verification only: once the steering implementation
+  lands, confirm its outcome map, Platform contract, and migrated mock and
+  browser scenarios match the rule above, and add the regressions below.
+  If the steering work also carries the evidence across agentctl to
+  lifecycle, the item above is satisfied and is not duplicated.
 
 ## Out of scope
 

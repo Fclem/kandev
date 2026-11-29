@@ -1093,6 +1093,103 @@ Review round 19 made three suggestions; all are applied.
   validate`, `lint-spec-files.py --all`, `list-docs.py decisions --format
   paths` (lists the ADR) and `git diff --check` passed.
 
+### Review round 21 fixes (2026-11-29)
+
+Review round 21 raised three blockers and two suggestions; all are fixed.
+
+- **ACP mode presence uses the adapter's mode predicate.**
+  `catalogSurfacePresence` built `streams.ConfigOption` values without `Type`,
+  so `isModeConfigOption` (which requires `select`) never matched, and it
+  ignored the Pi `thought_level` alias. It is now an adapter method that
+  normalizes with `convertACPConfigOptions` (SDK options) or
+  `extractConfigOptions` (meta) and applies `a.modeConfigOption` and
+  `hasModelConfigOption`. `noteCatalogOptionsLocked` uses the same two
+  predicates, and `ResumeSession` now derives config-option modes with the
+  agent-aware `a.sessionModesFromConfig`.
+  - RED/GREEN: `TestSessionCatalogDiscoveryConfigOptionModes` covers New, Load
+    and Resume for a typed config-option mode, a meta-only config-option mode
+    and Pi `thought_level`. Before the fix the typed and Pi cases (6) failed
+    with outcome `unsupported`; the meta cases were added after that run. After
+    the fix all 9 cases report complete, present and supported modes with the
+    advertised choices. `TestSessionCatalogDiscoveryPiThinkingUpdate` covers the
+    later `config_option_update` path.
+- **Codex startup follows every `model/list` page.** The task helper's
+  paginated reader moved to `codexappserver.ReadModelCatalog`, and both the
+  helper and the live adapter's `Initialize` use it. The bounds and failure
+  rules are therefore the same: 16 pages, 1,024 choices, 1 MiB, and an empty,
+  repeated or unfollowed cursor fails. A failed read fails `Initialize`, as a
+  failed single-page read already did. The adapter therefore advertises, and
+  validates selection against, the complete catalogue, and a restart never
+  settles from a partial first page.
+  - RED/GREEN: `TestSessionCatalogDiscoveryFollowsEveryModelPage` (two pages
+    through `Initialize` and `LoadSession`) returned only the first page
+    before the fix. `TestSessionCatalogDiscoveryRejectsUnfollowablePages`
+    (repeated cursor, empty cursor, page bound) expected an error and got nil.
+    Both pass after the fix.
+- **Onboarding shows the publication failure.** `AgentSetupFields` renders the
+  shared `ProfileCatalogPublicationAlert` (`role="alert"`,
+  `agents:profileCatalogPublicationFailed`) below the model status, and the
+  settings profile row uses the same component.
+  - RED/GREEN: the new `agent-setup-fields.test.tsx` case resolves the saved
+    refresh with `publication: {status: "failed"}`. It failed on the missing
+    alert before the fix. After it, the alert shows and the refreshed choice
+    stays selectable.
+  - Composition: the alert is inline in the expanded agent row on desktop.
+    Phones do not show the first-run dialog; at the 768 px width where it
+    appears on a phone-class device, the alert stays inside the setup column.
+- **Task probe is instance-owned work.** `DiscoverCatalogCandidates` calls
+  `BeginOwnedOperation`, maps an admission failure to
+  `ErrTaskProbeUnavailable`, and runs capture, helper and recheck under the
+  owned context. Teardown cancellation also maps to unavailable; caller
+  cancellation still returns the caller's error.
+  - RED/GREEN: `TestSessionCatalogTaskDiscoveryTeardownDrainsHelper` failed
+    because `StopForTeardown` returned while the helper still ran.
+    `TestSessionCatalogTaskDiscoveryAfterCloseAdmission` failed because a
+    probe after `CloseAdmission` returned nil and spawned a helper. Both pass.
+- **Function limits.** Catalog additions moved into helpers:
+  `emitResumedSessionSettings`, `installResumedSessionSettingsLocked`,
+  `failResumeSession`, `emitResumeMCPAccepted` and
+  `resetCopilotNativeBinding` (ACP resume); `AgentExecution.applyAgentCommands`
+  (both launch paths); `loadSessionResponse` (agentctl WS load); and
+  `startupCatalogDiscovery` with `initializeCatalogOwnedACPConnection`
+  (lifecycle startup).
+  - Lint comparison: a full `golangci-lint run --new=false` with a fresh
+    cache on the acp, codexappserver, process, api and lifecycle packages,
+    against the same run on `8e0d003da8`. The four flagged metrics are gone:
+    `ResumeSession` (cyclop, and its statements drop from 61 at base to
+    within 50), `buildExecutionFromInstance`, `handleWSLoadSession` and
+    `InitializeAndPromptWithLayers` gocognit. `InitializeAndPromptWithLayers`
+    cyclop is back to its base value (24). Four functions that were already
+    over a limit at base each carry one inherent line or statement from the
+    branch: `initializeSessionWithSettingsPolicy` (83 lines, base 82),
+    `handleAgentStreamRequest` (cyclop 23, base 22, the catalog action case),
+    `setupRoutes` (136 statements, base 135, the catalog route) and
+    `startManagedProcess` (55 statements, base 54, the sealed launch store).
+    No other function-level issue differs from base.
+- **Checks.** `go build ./...`; `scripts/lint-go-changed` on every Go file
+  changed in this round (0 issues). `go test -tags fts5 -count=1` passed for
+  acp, codexappserver, lifecycle `-run 'Catalog|Initialize|Resume|Load'` and
+  orchestrator `-run Catalog`. The process and api packages passed except
+  `TestProcessRunnerCapturesOutput`, `TestProcessRunnerStopLogsSignalAttempts`,
+  `TestProcessLifecycle_StartListGetCapturesOutput` and
+  `TestHandleGetProcess_OmitsOutputByDefault`; all four fail identically on
+  an extracted `8e0d003da8` tree on this host. Vitest on
+  `components/onboarding`, `hooks/domains/settings` and
+  `components/settings/profile*` (96 files, 784 tests); `tsrs --noEmit
+  --fast`; `oxlint --deny-warnings` (main and i18n) and `prettier --check` on
+  the changed web files; `list-docs.py validate`, `lint-spec-files.py --all`
+  and `git diff --check`.
+- **Browser.** On a fresh managed host build: `session-catalog-refresh.spec.ts`
+  and `onboarding-agent-setup.spec.ts` (`chromium`) ran 18 passed and 1 flaky,
+  the known `opens the install catalog from a first run with no installed
+  agents` case, which passed on retry. `mobile-session-catalog-refresh.spec.ts`,
+  `mobile-onboarding-dialog.spec.ts` and `mobile-onboarding.spec.ts`
+  (`mobile-chrome`) passed 19. A throwaway spec in each project (passed, not
+  counted above) intercepted the saved refresh with
+  `publication: {status: "failed"}` and confirmed the alert, its containment
+  in the setup column and a selectable choice at desktop size and at 768 px
+  on Pixel 5; it was deleted after capture.
+
 ### Historical generic-candidate evidence
 
 In progress. Root formatting/typecheck, earlier scoped backend/PostgreSQL/race

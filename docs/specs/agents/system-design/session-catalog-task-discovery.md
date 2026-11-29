@@ -157,7 +157,9 @@ are unsupported rather than claimed side-effect-free.
 
 Request completion/error/cancellation/owner invalidation kills and waits for only
 the helper process group, closes pipes and releases admission. It must never kill
-the active agent. Bound stdout and stderr draining without deadlock; clean up on
+the active agent. The helper is instance-owned work: closed instance admission
+refuses it before any spawn, and instance teardown cancels it and drains it with
+other owned operations. Bound stdout and stderr draining without deadlock; clean up on
 pipe/start/protocol errors and backend disconnect. No retained warm helper pool:
 otherwise configuration caching would recreate the observed defect.
 
@@ -169,7 +171,9 @@ deadline. Repeated cursors, overflow, missing/null required data, malformed rows
 partial protocol failures or a nonterminal cursor at the bound are `failed`,
 never complete-empty. Explicit `[]` on a supported surface is complete. Normalize
 with existing catalog rules; preserve exact IDs/order and support per surface.
-No synthetic modes from collaboration APIs or static dialect defaults.
+No synthetic modes from collaboration APIs or static dialect defaults. The live
+native Codex adapter reads its startup catalogue with the same paginated reader
+and bounds, so a restart never reports a partial first page as complete.
 
 Only a complete task-owned result can supply candidate choices. An unsupported
 or failed task probe produces a revisioned notice without transferring the generic

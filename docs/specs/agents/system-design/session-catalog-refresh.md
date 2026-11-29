@@ -269,9 +269,14 @@ Produce that result after a successful New/Load/Resume handshake and applicable
 settings settlement, even when `GetSessionModelState` returns nil or
 `publishSettledConfigOptions` has nothing to emit. In particular, strict-policy
 ACP LoadSession must report terminal empty/unsupported surfaces rather than
-depending on the provider-restored-only empty model event. Native supported
-transports must supply the same normalized outcome; unimplemented/legacy result
-producers use the bounded no-report outcome below, never inferred success.
+depending on the provider-restored-only empty model event. A handshake proves a
+mode surface with the same agent-aware mode predicate the adapter uses for mode
+switching, including typed config-option modes and Pi's `thought_level` alias.
+Native supported transports must supply the same normalized outcome; native
+Codex reports `complete` only after its startup catalogue read follows every
+`model/list` page within the task-probe bounds, and a page it cannot follow fails
+startup. Unimplemented/legacy result producers use the bounded no-report outcome
+below, never inferred success.
 Reuse accepted source/attempt identity guards and exclude stale finalizers.
 
 For `complete`, replace stale candidate projection from that owner, clear the

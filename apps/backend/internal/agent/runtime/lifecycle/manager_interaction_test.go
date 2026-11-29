@@ -26,6 +26,7 @@ import (
 	agentctltypes "github.com/kandev/kandev/internal/agentctl/types"
 	"github.com/kandev/kandev/internal/agentctl/types/streams"
 	"github.com/kandev/kandev/internal/agentruntime"
+	"github.com/kandev/kandev/internal/common/launchwrapper"
 	"github.com/kandev/kandev/internal/events"
 	"github.com/kandev/kandev/internal/task/models"
 	v1 "github.com/kandev/kandev/pkg/api/v1"
@@ -85,6 +86,7 @@ type restartMockAgentctlServer struct {
 	newLateEventOnce                  sync.Once
 	processGeneration                 uint64
 	supportsManagedRuntimePreparation bool
+	supportsLaunchWrapper             bool
 	supportsSessionLoad               bool
 	preparationDirectives             []agentctltypes.ManagedRuntimePreparationDirective
 	loadedSessionIDs                  []string
@@ -213,10 +215,14 @@ func newRestartMockAgentctlServer(t *testing.T, failStop, failSessionNew bool) *
 	mux.HandleFunc("/identity", func(w http.ResponseWriter, _ *http.Request) {
 		m.mu.Lock()
 		supportsPreparation := m.supportsManagedRuntimePreparation
+		supportsLaunchWrapper := m.supportsLaunchWrapper
 		m.mu.Unlock()
 		capabilities := []string{}
 		if supportsPreparation {
 			capabilities = append(capabilities, agentctltypes.ManagedRuntimePrivatePreparationCapability)
+		}
+		if supportsLaunchWrapper {
+			capabilities = append(capabilities, launchwrapper.Capability)
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{"capabilities": capabilities})
 	})

@@ -99,6 +99,23 @@ func launchCatalogSavedSource(profile *AgentProfileInfo, agent agents.Agent, run
 	return source
 }
 
+// restartCatalogSavedSource is the token of a fresh process restart. The
+// restart takes flags, wrapper and runtime selection from the current profile
+// but reuses the launch environment snapshot, so the recorded token carries
+// over only when the current saved inputs resolve to it. Otherwise the
+// replacement mixes two saved sources and has none; a process recorded without
+// a token never gains one.
+func restartCatalogSavedSource(execution *AgentExecution, profile *AgentProfileInfo, agent agents.Agent, flags, prefix []string, runtimeOptions agents.CommandOptions) string {
+	recorded := execution.catalogSavedSource.Load()
+	if recorded == nil || *recorded == "" {
+		return ""
+	}
+	if launchCatalogSavedSource(profile, agent, execution.RuntimeName, flags, prefix, runtimeOptions) != *recorded {
+		return ""
+	}
+	return *recorded
+}
+
 // CurrentCatalogSavedSource resolves the profile's current saved-source token
 // afresh with the resolvers an ordinary standalone launch uses. A failed
 // resolution yields no token, never a guess.

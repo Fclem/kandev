@@ -1119,14 +1119,23 @@ Done:
   tracker. Tests: `TestInspectionWriterAppendsSlotsWithoutSubmissionOwner`,
   `TestAppendArbiterForegroundWaitsForOneInspectionAppend`,
   `TestFitInspectionEventDropsOutputThenCutsTitle`.
+- Inspection capacity (`journal/inspection_budget.go`): the occupancy cap
+  with a logical limit is the pressure-guard gap minus the largest
+  foreground batch and the terminal shortfall, at most half of each limit;
+  a configuration that cannot hold the bound disables inspection appends.
+  An off-lock disk sample, never holding `diskCapacityMu` during I/O, gates
+  inspection appends on a 64 MiB margin above the physical guard and is
+  republished every 5 s. Tests: `TestInspectionBudget`,
+  `TestSampleInspectionHeadroomRequiresMarginAboveGuard`,
+  `TestInspectionAppendWaitsForPhysicalHeadroom`.
 
 Not done:
 
-- Inspection transport remainder: the logical-cap gap and terminal
-  shortfall formula, the physical headroom margin with the off-lock disk
-  recheck, a capacity generation counter for refusals other than occupancy,
-  the replay-page term of the size ceiling, and the teardown ingress cutoff
-  reducer before the freeze.
+- Inspection transport remainder: excluding inspection bytes from the
+  foreground pressure guard inside the journal, the replay-page term of the
+  size ceiling, and the teardown ingress cutoff reducer before the freeze.
+  ACK wakes rely on the writer's level-triggered wake channel rather than a
+  separate generation counter.
 - Durable hand-off: the inspection projector at admission and in
   received-prefix recovery, the `background_work.observation` effect,
   commit-before-callback ordering, the typed retryable projection error,
@@ -1201,5 +1210,7 @@ Second session, 2026-11-29 (adapter wiring and inspection transport):
   `TestProcessLifecycle_StartListGetCapturesOutput` and
   `TestHandleGetProcess_OmitsOutputByDefault` (the shell process was retired
   before its output was read). They exercise the process runner, which this
-  work does not touch; whether they fail on the base commit was not checked.
+  work does not touch. They fail the same way on the base commit
+  (origin/main `8e0d003da8`, run in a separate worktree), so they are
+  pre-existing.
 - `golangci-lint run --new-from-rev` on the changed packages: 0 issues.

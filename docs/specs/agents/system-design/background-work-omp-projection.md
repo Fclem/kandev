@@ -205,6 +205,15 @@ reset buffer:
     unrecognized value. Also rejected are an event from a stale stream owner
     and an unflagged event whose native session is not the execution's
     current one.
+  - **Routes without a live execution:** replay without an execution
+    builds a replay-only execution with no `ACPSessionID`
+    (`delivery_recovery_without_execution.go`), and detached-journal
+    recovery uses a synthetic execution and the journal descriptor
+    (`retained_delivery_recovery.go`, `journal/retained.go`). There the
+    projector validates the native handle against the persisted ACP session
+    of the authenticated delivery owner, not the replay object, and keeps
+    the producer ID journaled with each event, never the reader's. A
+    matching ordinary terminal applies; a wrong handle is a completed no-op.
   - An authorized event gets a `pending` effect of the new type
     `background_work.observation`, keyed by stream and sequence. A rejected
     event gets the same effect already `completed`, as a no-op. The

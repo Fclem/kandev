@@ -171,8 +171,10 @@ liveness as the design specifies.
     dispose request carries an attempt ID and the expected producer, which
     the server checks before any side effect; an uncertain stop response
     keeps the `draining` fence while lifecycle seals or reads the attempt,
-    and only `sealed`, a failed attempt, or 60 s of an unreachable or
-    non-reporting peer reports `AgentStopFailed`. The synchronous stop path
+    and only 60 s of an unreachable or non-reporting peer, or a failed
+    attempt on an unhealthy peer, reports `AgentStopFailed`. On `sealed`
+    with a healthy exact owner, lifecycle issues a fresh guarded terminal
+    stop that reaps and drains. The synchronous stop path
     clears `draining` only after exact cleanup succeeds. The same exact
     disposal covers standalone startup duplicate and orphan recovery,
     joint-failure cleanup, and the Kubernetes normal stop and attach
@@ -659,9 +661,11 @@ stamping, and any new card-mutation path.
      E+1: `running@E` is stale, and only a fresh frame in E+1 revives the
      row. A superseded attach's late boundary commit changes nothing. With
      the boundary refused and the backend then crashing, with the helper
-     retained and no reattach: the SQL projected cursor, the outbound HTTP
-     ACK, including the pre-dial and recovered-replay ACKs, and retention
-     all stop at the last committed epoch, and no prefix is pinned. With a
+     retained: before recovery, neither the SQL projected cursor nor any
+     outbound HTTP ACK crosses the refused live receipt. After startup HTTP
+     replay, the cursor and the recovered-replay ACK may cross that
+     sequence: its effect completes as stale and historical, K is
+     unchanged, and it does not pin retention. With a
      live retained helper and no reattach after a backend restart, an
      ACKed first launch whose workload write was refused is inserted as
      `unknown` by the sweeper and does not pin the retention prefix.
@@ -680,6 +684,11 @@ stamping, and any new card-mutation path.
      with a frame stamped E already journaled. Startup HTTP replay receives
      it as historical: a `running` is stale, not fresh, and a later live
      frame under a committed attach revives the row.
+   - Replay without a live execution, through the real replay-only and
+     detached-journal recovery paths, with a still-live retained instance:
+     an ordinary terminal whose native handle matches the owner's persisted
+     ACP session applies with the journaled producer ID; a wrong handle is a
+     completed no-op; the ACK follows projection.
    - Legacy delivery (no durable journal): an authorized observation applies
      through the legacy callback, an old-handle one is rejected, and a
      refused write is not retried. A verified reap with no successor
@@ -724,8 +733,11 @@ stamping, and any new card-mutation path.
      finds the attempt `closing` by ID, and the executor neither leaves the
      retained path nor forces removal. With the stop request held and the
      seal overtaking it, the seal records `sealed` and the late stop is
-     refused with no side effect. A reachable peer that cannot report
-     attempts stays uncertain until the 60 s limit.
+     refused with no side effect. With a held terminal on a healthy
+     exact owner, lifecycle then issues a fresh guarded terminal stop that
+     reaps and drains, and the terminal is delivered before disposal; the
+     executor does not take its destructive path. A reachable peer that
+     cannot report attempts stays uncertain until the 60 s limit.
    - Producer guard: the instance's port and credential are reused by B
      before A's first stop arrives. The stop, reap, drain, and seal are
      refused with B untouched. With B served by an older listener that

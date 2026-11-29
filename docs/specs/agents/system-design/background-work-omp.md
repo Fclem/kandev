@@ -97,8 +97,11 @@ Their transport, durable hand-off, and task-store projection are designed in
 liveness and settlement in
 [OMP background work liveness and settlement](background-work-omp-settlement.md).
 
-The tracker reads frames after the adapter has normalized them, as a tap. It
-depends on which restore RPC produced each frame, not on `isLoadingSession`.
+The tracker has one tap: after SDK decoding and ingress stamping, before
+Kandev's tool-state normalization (`adapter_tools.go`). It reads the raw ACP
+input and output, so classification and the full command never depend on
+transcript normalization. It depends on which restore RPC produced each
+frame, not on `isLoadingSession`.
 That flag is set before Kandev chooses between resume and load. A successful
 load clears it at `installNativeBindingBarrier`. A mode read later on the
 notification worker can therefore misclassify frames that are still queued.

@@ -89,11 +89,17 @@ Requirements: [OMP background work](../requirements/omp-background-work.md).
       atomically either returns the attempt's state, or records the ID as
       `sealed`, which refuses a later-arriving request with that ID before
       any side effect. Only `sealed` proves the attempt never started.
-    - It reports `AgentStopFailed` to the executor only on `sealed`, on an
-      attempt that failed before its drain, or when the peer stays
+    - It reports `AgentStopFailed` to the executor only when the peer stays
       unreachable, or cannot report attempts, for the whole 60 s hard
-      limit. Only then may the executor leave the retained path or force
-      removal (`executor_docker.go`), and only for the exact target.
+      limit, or on an attempt that failed before its drain with the peer
+      unhealthy. Only then may the executor leave the retained path or
+      force removal (`executor_docker.go`), and only for the exact target.
+    - **Sealed is not reaped:** `sealed` proves the first stop never began,
+      so the child is still alive and its reap projections do not exist.
+      For a still-healthy exact owner, lifecycle issues a fresh guarded
+      terminal stop that reaps and drains before closing. Drain-only is
+      reserved for a verified reap with an auxiliary cleanup error, and the
+      destructive fallback for the documented loss path.
   - **Attempt owner:** callers such as `scheduleStop` stop once and only log
     an error (`executor_interaction.go`), and the control DELETE runs under
     a detached 15 s request context (`control_server.go`). So neither a

@@ -104,33 +104,26 @@ additive `InspectionOnly` flag and never take part in foreground ownership.
     further capped at half of each logical limit. With no logical limit, as
     in the production journal (`process/manager.go`), the cap is a fixed
     4 MiB.
-  - **Physical:** the 4 MiB logical inspection limit is separate from an
-    explicit physical allowance. A single bbolt append can grow the file by
-    up to its page-rounded size plus one allocation step: 16 MiB by
-    default (pinned bbolt v1.3.11 `grow` in `db.go`), and
-    `journal/disk_capacity_test.go` already encodes that bound. The
-    physical allowance is therefore one allocation step plus twice the
-    logical limit, 24 MiB by default. That covers growth and the reusable
-    pages an append can consume.
-    - Before an append, the writer reserves the proven upper bound for that
-      append: its page-rounded encoded size for growth, the same again for
-      consumed reuse credit, plus one allocation step. The append is held
-      only when that reservation does not fit the unused allowance.
-    - After commit, the growth and lost reuse credit that
-      `disk_capacity.go` measured replace the reservation. Usually that is
-      far smaller, because the file grows only at step boundaries.
-    - An ACK refunds only what `disk_capacity.go` proves recovered, through
-      compaction or restored reuse credit. An ACK without compaction refunds
-      nothing physical.
-    - The physical guard (`journal/disk_capacity.go`, fed into `Guarded`
-      by `journal/pressure.go`) measures free space minus the unused part
-      of the allowance.
-
-    An ordinary production-config append fits, because a reservation of
-    one step plus a small record fits the empty allowance. bbolt page reuse
-    is not partitioned per writer, so the guarantee is bounded: with
-    inspection, the physical guard trips at most one physical allowance of
-    disk earlier than without it. Public docs record this limit.
+  - **Physical:** bbolt allocation is not attributable per writer. One
+    transaction spills the copy-on-write tree, rewrites stream metadata and
+    byte accounting, sizes the freelist from existing state, and may add a
+    growth step (`journal.go`; pinned bbolt v1.3.11 `tx.go`, `db.go`). So
+    no per-append reservation or refund is claimed. The rule is a headroom
+    margin: an inspection append is admitted only while
+    `disk_capacity.go` reports free space, including reusable-page credit,
+    at least 64 MiB above the threshold of the physical guard (fed into
+    `Guarded` by `journal/pressure.go`). That margin is four bbolt
+    allocation steps at the default 16 MiB. Below it, inspection appends
+    wait in their slots. The 5 s disk recheck re-offers them when headroom
+    returns, through ACK and compaction on the journal's own schedule or
+    through disk freed elsewhere.
+  - Stated limits, recorded in public docs:
+    - Disk already used by journaled inspection records counts against
+      foreground headroom until compaction. With inspection present, the
+      physical guard can trip earlier, by the disk those records occupy.
+    - Under disk pressure within the margin, job updates wait. A row can
+      then keep its last committed state until headroom returns or
+      settlement ends it.
 
   Otherwise, or on `ErrStreamFull` or `ErrJournalFull`, the writer hands the
   observation back to its binding's pending slot and moves on. Foreground

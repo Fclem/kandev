@@ -148,19 +148,31 @@ tracker design).
       broker-backed branch replaces an existing instance without first
       classifying its subprocess. If the predecessor is live, the drain
       stops it and waits for the reap.
-    - Verifies the reap. `!IsAgentRunning()` is not enough, because it also
-      matches `stopping`, and `stopped` with `mainReapPending`
-      (`agentctl/client.go`, `process/manager.go`). The drain requires a
-      stopped state with no reap pending. If the reap cannot be verified
-      within the deadline, the replacement fails as retryable and the
-      predecessor is not deleted.
-    - Obtains the old peer's authenticated descriptor and native identity,
-      and opens that owner's own delivery stream. Replay and ACK are
-      enforced per peer stream (`api/durable_delivery.go`), so the resume
-      request's stream cannot stand in for it.
-    - Flushes the old owner's pending final slots, then projects and ACKs
-      that owner's high-water, all under one 5 s deadline. Only then does
-      deletion proceed.
+    - Verifies the reap through an affirmative result, not a status read.
+      `!IsAgentRunning()` is not enough: it also matches `stopping`, and
+      `process/manager.go` publishes `StatusStopped` before it sets
+      `mainReapPending` after a failed reap, so a concurrent read can see a
+      false success. agentctl therefore publishes a reap result
+      (`verified`, the producer ID, and the child generation) atomically
+      under its stop/start ownership boundary, exposed through the status
+      API (`api/server.go`). It holds that boundary through the drain and
+      disposal, so no new child can start. If a verified result for the
+      pinned generation cannot be obtained within the deadline, the
+      replacement fails as retryable and the predecessor is not deleted.
+    - Runs in an authenticated predecessor drain context. The Docker
+      branches drain before the replacement exists, and the ordinary
+      admission and ACK paths accept only the execution's current
+      negotiated stream and attached client (`streams_events.go`,
+      `durable_delivery_ack.go`). The context pins the old peer's
+      authenticated descriptor, producer ID, and stream identity, and
+      replays that stream through the old client. It projects every event
+      durably into the inbox under the old identity, applies inspection
+      effects, and suppresses foreground callbacks, so nothing reaches the
+      successor's live state. It ACKs through the pinned old client only
+      after durable projection.
+    - Flushes the old owner's pending final slots first, then projects and
+      ACKs that owner's high-water, all under one 5 s deadline. Only then
+      does deletion proceed.
 
     What remains unacknowledged at the deadline falls under the loss limit.
   - Disposal can be decided only after the first stop RPC: Docker keeps the
@@ -185,21 +197,26 @@ tracker design).
     `handleAgentStreamEvent` takes that mutex before it handles a
     retirement (`event_handlers_streaming.go`). Waiting for the drain's ACK
     under the mutex would therefore always time out. Deletion takes an
-    exclusive deletion token for the session and captures the exact stop
-    target (execution ID and agentctl instance) and the session's
-    incarnation. While the token stands, new prompts, steering, queue
-    dispatch, context reset, resume, and a second deletion are refused.
-    Every other stop entry point shares the claim: the task and execution
-    stops in `task_operations.go` and the plain Docker stop refuse while it
-    stands. Only deletion's own forced stop may act on the captured target,
-    and it returns a disposal result bound to the token. Deletion then
-    releases the mutex for the drain wait. When it reacquires the mutex, it
-    deletes only with that token-bound disposal result for the captured
-    helper. A missing execution alone does not prove disposal, so
-    `NotFound` without the result aborts and leaves the session intact. Any
-    other change also aborts: a different execution, or a different session
-    incarnation. The token is cleared on success, on abort, and when the
-    stop fails, so a retry starts clean.
+    exclusive deletion token for the session, then classifies the owner at
+    claim time:
+    - It checks both tracked and retained owners: the tracked execution,
+      the executor-running record, and the retained-helper inventory.
+    - With no owner, the result is a token-bound, positively verified
+      no-owner result, and deletion proceeds without a drain. Sessions that
+      never started take this path (`task_operations.go`).
+    - With an owner, it captures the exact stop target (execution ID,
+      agentctl instance, producer ID) and the session incarnation.
+
+    While the token stands, new prompts, steering, queue dispatch, context
+    reset, resume, a second deletion, and every other stop entry point
+    (task and execution stops in `task_operations.go`, the plain Docker
+    stop) are refused. Only deletion's own forced stop may act on the
+    captured target, and it returns a disposal result bound to the token.
+    Deletion releases the mutex for the drain wait and reacquires it after.
+    With a captured owner, it deletes only with that token-bound disposal
+    result. `NotFound` without it aborts and leaves the session intact, as
+    does a different execution or session incarnation. The token is cleared
+    on success, on abort, and when the stop fails, so a retry starts clean.
   - **Idle suspension:** the idle path calls the reason-less
     `stopExecutionAgentctl` and then, independently, `stopAgentViaBackend`
     (`manager_idle_parking.go`), and standalone suspension ends in
@@ -245,9 +262,17 @@ tracker design).
     row stays absent. Public docs record this limit.
 - Verified agentctl death and idle reclaim use the shared process-end
   settlement. Rows become `ended` with an unknown outcome, never `unknown`.
-  - Settlement runs only after its negative runtime probe
-    (`backgroundWorkProcessGone`). A failed execution whose process is live
-    or unprobed is not settled, and its rows keep their states.
+  - Death decisions are producer-qualified. `backgroundWorkProcessGone`
+    today probes the session's current execution (`manager_interaction.go`),
+    which says nothing about an earlier producer. At attach, lifecycle
+    persists owner evidence for each producer: its process-manager ID and
+    the agentctl instance identity that reported it. A producer is dead
+    only when that instance is verified gone, or reports a different
+    producer ID. A live successor B neither keeps dead A open nor lifts A's
+    gate. Startup settlement, every fence retry, and every settlement retry
+    probe the exact producer, never the session. A retained helper whose
+    child stopped is a live producer: its own reap projections settle those
+    rows, not this path. A failed or unprobed producer is not settled.
   - Settlement is scoped to the dead owner, not the whole session or
     stream. The owner is the producer incarnation, agentctl's UUID
     process-manager ID, which every journaled observation and OMP row
@@ -296,11 +321,13 @@ tracker design).
     with exponential backoff capped at 30 s, re-checking ownership and
     liveness each time. At backend start the sweeper stays gated for every
     producer that startup settlement has not yet fenced or revalidated as
-    live. Startup skips owners with pending remote recovery or an
-    inconclusive probe (`event_handlers_background_work.go`). Their probes
-    retry with the same backoff, and recovery resolution
-    (`remote_recovery.go`) revalidates the exact owner. Positive liveness
-    lifts the gate; verified loss installs the fence.
+    live. Startup classifies every producer that has pending effects or
+    open rows separately, even when the session's current execution is a
+    live successor; `settleOrphanedBackgroundWorkOnStartup` must not skip
+    the session for that reason. Producers with pending remote recovery or
+    an inconclusive probe are re-probed with the same backoff, and recovery
+    resolution (`remote_recovery.go`) revalidates the exact producer.
+    Positive liveness lifts the gate; verified loss installs the fence.
   - A settlement transaction that fails is retried the same way. A live
     probe cancels either retry, lifts the gate, and removes the fence under
     the same locks. The fence is durable, so it survives a backend restart.

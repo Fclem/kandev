@@ -82,8 +82,9 @@ fixture results.
   - a launch on a reused or ambiguous tool call ID gets no workload at all,
     which differs from a dropped update to an existing row; job updates can
     delay a completion's delivery on reconnect by at most the inspection
-    budget; and with inspection active, the disk-space guard can trip up
-    to one inspection budget earlier
+    budget; with inspection active, the disk-space guard can trip earlier
+    by the disk journaled inspection records occupy; and under disk
+    pressure job updates wait until headroom returns
 - Real-binary smoke through Kandev with both gates enabled and the evidence
   settings. Run A (visibility and settlement) runs now. Steering during a wait
   runs once a supporting OMP release exists; until then, record it as pending

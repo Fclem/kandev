@@ -131,7 +131,7 @@ liveness as the design specifies.
     and the websocket and journal are closed explicitly before HTTP quiesce.
   - Capacity, size ceiling, and pressure: implement the canonical rules in
     the projection design's Transport section (logical cap, terminal and
-    submission-record shortfall, physical charge, one effective size
+    submission-record shortfall, physical headroom margin, one effective size
     ceiling). This work order does not restate the formulas. Inspection
     bytes never count toward foreground delivery pressure.
   - Inspection observations never enter `sendUpdate` or `updatesCh`; the
@@ -563,14 +563,13 @@ stamping, and any new card-mutation path.
    - Retirement allowlist: flagged `waiting`, empty, and unrecognized states
      from a superseded handle are rejected no-ops at admission, legacy
      ingress, and both reset drains, as `running` is.
-   - Physical pressure boundary, production no-logical-limit configuration:
-     an ordinary inspection append succeeds with the default 16 MiB bbolt
-     allocation step. At a growth boundary, with reused pages, and over
-     repeated append/ACK cycles without compaction, the reservation of
-     page-rounded size twice plus one step covers the measured growth and
-     lost reuse credit. An ACK refunds nothing physical without compaction.
-     The same admitted prompt's guard trips no more than one physical
-     allowance of disk earlier with inspection.
+   - Physical headroom margin, production no-logical-limit configuration:
+     ordinary inspection appends succeed with the default 16 MiB bbolt
+     allocation step, including two consecutive appends across a growth
+     boundary with a populated tree and freelist. With free space inside
+     the 64 MiB margin, appends wait in their slots; after an ACK with
+     compaction skipped, they keep waiting only while the margin is short,
+     and are delivered by the 5 s recheck once headroom returns.
    - Idle explicit cancel with only an OMP `running` or `unknown` row left:
      the cancel RPC result, transcript, and queue behavior are identical to
      a session without the row.
@@ -579,7 +578,10 @@ stamping, and any new card-mutation path.
      fenced, its settlement pass is refused and separately interrupted, and
      B starts before the retry with both pending and committed work. The
      retry ends only A's rows and effects. B's running observations are not
-     stored as `ended`, and B's work is untouched.
+     stored as `ended`, and B's work is untouched. Producer-qualified death:
+     with live B and A's fence never installed, startup still classifies
+     and settles A, and B's liveness does not lift A's gate. A retained
+     helper whose child stopped is not treated as a dead producer.
    - Reset burst with the ordered writer paused: inspection offers queue
      outside `updatesCh`, and a following foreground completion is journaled
      first. On reconnect after an already-committed inspection burst, the
@@ -597,7 +599,18 @@ stamping, and any new card-mutation path.
      reset, and a competing task or plain Docker stop, are refused by the
      token. A forced `NotFound` without the disposal result aborts and leaves
      the session intact. After a failed stop, the token is cleared and a
-     retry succeeds.
+     retry succeeds. A never-started session gets a verified no-owner
+     result and deletes without a drain; a retained helper found at claim
+     time is captured as an owner.
+   - Reap evidence: a status read inside the failed-reap publication window
+     (`StatusStopped` published before `mainReapPending`) is not taken as a
+     verified reap; only the atomic reap result for the pinned child
+     generation is.
+   - Predecessor drain context: a detached predecessor with a different
+     stream and an already-advanced successor identity is replayed through
+     its pinned old client. Its events are projected under the old
+     identity, foreground callbacks are suppressed, and ACK follows durable
+     projection.
    - An empty finite journal and a record that fits the nominal half-limit
      but not the effective ceiling: it is trimmed to fit and delivered.
    - Inspection budget, once with the production journal configuration (no

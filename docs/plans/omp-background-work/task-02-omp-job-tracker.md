@@ -165,10 +165,17 @@ liveness as the design specifies.
     expected producer, verified absence, or an `abandoned` tombstone.
     A guarded 404, mismatch, or transport failure never falls back to the
     legacy DELETE. Only a positively identified older peer gets the legacy
-    DELETE, and no death is recorded from it. Every stop carries an attempt
-    ID; an uncertain stop response keeps the `draining` fence while
-    lifecycle queries the attempt, and only a failed attempt or 60 s of
-    unreachable inventory reports `AgentStopFailed`. A `closing` stop result
+    DELETE, and no death is recorded from it. Every stop, reap, drain, and
+    dispose request carries an attempt ID and the expected producer, which
+    the server checks before any side effect; an uncertain stop response
+    keeps the `draining` fence while lifecycle seals or reads the attempt,
+    and only `sealed`, a failed attempt, or 60 s of an unreachable or
+    non-reporting peer reports `AgentStopFailed`. The synchronous stop path
+    clears `draining` only after exact cleanup succeeds. The same exact
+    disposal covers standalone startup duplicate and orphan recovery,
+    joint-failure cleanup, and the Kubernetes normal stop and attach
+    rollback, with the producer threaded from candidate or create
+    evidence. A `closing` stop result
     is completed by one bounded lifecycle waiter per exact owner, and
     agentctl owns the attempt independent of the request context. Lifecycle
     begins a reconnect by setting the producer's freshness boundary pending
@@ -228,8 +235,10 @@ liveness as the design specifies.
   session's `queue_incarnation_id`, and each applicator checks it against
   `task_sessions` in its write transaction (`FOR SHARE` on PostgreSQL),
   completing a mismatched effect as a no-op. Background-work notifications
-  carry the committed `queue_incarnation_id`, and the web handler drops a
-  snapshot whose incarnation does not match the session's; `revision` stays
+  and list responses carry their `queue_incarnation_id`; the web store
+  drops mismatched data, and on an in-place incarnation change clears that
+  session's workload cache, readiness, selection, and pending reads, then
+  fetches a new snapshot; `revision` stays
   the public projection revision and advances on every committed change,
   settlement and origin enrichment included. Inside `beginBackgroundWorkTx`,
   an observation with a positive adapter revision applies only when it
@@ -603,11 +612,23 @@ stamping, and any new card-mutation path.
      and `DeleteSession` with a retained-only owner, each once with the
      dispose reply lost and once with A's ID reused by B. The lost reply is
      resolved from the receipt; the reused ID disposes of nothing and stops
-     no B; a bare 404 never satisfies the deletion token.
+     no B; a bare 404 never satisfies the deletion token. The same lost-reply
+     and reused-ID cases run at standalone startup duplicate and orphan
+     recovery, standalone joint-failure cleanup, and the Kubernetes normal
+     stop and attach rollback.
    - Uncertain stop response: with a journal append blocked and inventory
      reachable, the stop response is dropped. Lifecycle keeps `draining`,
      finds the attempt `closing` by ID, and the executor neither leaves the
-     retained path nor forces removal.
+     retained path nor forces removal. With the stop request held and the
+     seal overtaking it, the seal records `sealed` and the late stop is
+     refused with no side effect. A reachable peer that cannot report
+     attempts stays uncertain until the 60 s limit.
+   - Producer guard: the instance's port and credential are reused by B
+     before A's first stop arrives. The stop, reap, and drain are refused
+     with B untouched.
+   - Synchronous stop: after a successful drain, `StopInstance` is blocked
+     and then fails. No prompt or replacement enters before the retry
+     succeeds, and `draining` clears only then.
    - Reap barrier: A's terminal is refused by capacity through a reset A to
      B, with A's retirement still parked. At reap, the terminal still
      emerges with its real outcome, and the slot is released only after
@@ -705,10 +726,12 @@ stamping, and any new card-mutation path.
      record, and a reduced replay limit with an actual append and a
      first-item replay after reconnect. When an inspection event cannot fit
      but a foreground terminal can, the terminal journals alone. With the
-     production no-logical-limit configuration and disk headroom inside the
-     reserved inspection budget's margin, an inspection append that would
-     exceed the budget is held and delivered by the 5 s disk re-check once
-     headroom returns, with no ACK or new traffic.
+     production no-logical-limit configuration, an inspection event that
+     fits the fixed inspection occupancy cap but fails only the physical
+     headroom margin is held and delivered by the 5 s disk re-check once
+     headroom returns, with no ACK or new traffic. Separately, an event
+     blocked by the occupancy cap stays parked when headroom returns, and
+     is delivered only after an ACK frees occupancy.
    - An event whose output the size fallback omitted reads back from the
      row with `OutputTruncated` set, on desktop and phone details.
    - Terminal intent and force: a force stop that starts connected to a
@@ -775,7 +798,11 @@ stamping, and any new card-mutation path.
      a no-op, and the replacement gets no row, including for a death-fenced
      producer's `ended` or real outcome. With a publish blocked after
      commit, the session is deleted and its ID reused; the released
-     snapshot adds no row in the browser store.
+     snapshot adds no row in the browser store. Without a removal event or
+     a remount, B hydrates over A at the same ID while A's list response is
+     held and an early B notification arrives before hydration: A's rows
+     are cleared, the held A response is dropped, the early notification is
+     dropped, and a new B snapshot is fetched.
    - A workload-only observation through the real stream dispatcher, with an
      armed clarification watchdog, updates the row and leaves the fallback
      armed.
@@ -798,7 +825,7 @@ From the Kandev root:
 # without KANDEV_TEST_POSTGRES_DSN.
 (cd apps/backend && go run ./cmd/sqlguard ./internal)
 (cd apps/backend && go test -trimpath -race ./internal/persistence/storeconformance -count=1)
-(cd apps/web && pnpm exec vitest run hooks/domains/session/use-background-work-race.test.ts lib/state/slices/session-runtime/background-work-state.test.ts)
+(cd apps/web && pnpm exec vitest run hooks/domains/session/use-background-work-race.test.ts lib/state/slices/session-runtime/background-work-state.test.ts lib/state/slices/session)
 make -C apps/backend lint
 git diff --check
 ~~~

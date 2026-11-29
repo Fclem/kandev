@@ -302,13 +302,20 @@ reset buffer:
   publication. A commit can pause before publish while the session is
   deleted and its textual ID reused. The gateway routes by session ID
   (`session_notifications.go`), and the web store inserts any missing
-  `work_id` (`session-runtime-background-work.ts`). So every
-  background-work notification carries the `queue_incarnation_id` its
-  transaction committed under. The web handler (`ws/handlers/background-work.ts`)
-  applies a snapshot only when that incarnation matches the session's
-  known `queue_incarnation_id`. Otherwise, including when the incarnation
-  is not yet known, it drops the snapshot, and the session's next snapshot
-  fetch supplies the current rows.
+  `work_id` (`session-runtime-background-work.ts`).
+  - Every background-work notification and list response carries the
+    `queue_incarnation_id` it was committed or read under. The web handler
+    (`ws/handlers/background-work.ts`) and `readBackgroundWorkloads` apply
+    data only when that incarnation matches the session's known
+    `queue_incarnation_id`. Otherwise, including when the incarnation is
+    not yet known, they drop it.
+  - **In-place change:** `setTaskSessionsForTask` can hydrate B over A at
+    the same ID, and its reincarnation path clears only queue state
+    (`session-slice.ts`). On an incarnation change, or when the
+    incarnation first becomes known, the store clears that session's
+    workload cache, readiness, and selection, and invalidates pending
+    reads. The mounted hook (`use-background-work.ts`) keys its fetch by
+    session ID and incarnation, so it fetches a new snapshot.
 
 ### Origin
 

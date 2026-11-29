@@ -44,20 +44,35 @@ Requirements: [OMP background work](../requirements/omp-background-work.md).
     not take its failure path, so there is no container teardown and no
     forced SIGKILL (`executor_docker.go`). A retried or forced stop joins
     the same attempt instead of starting a destructive fallback.
-  - **Attempt identity:** every stop and drain request carries a
-    backend-generated attempt ID, persisted with the exact owner before the
-    RPC is sent. agentctl records the attempt under that ID and reports its
-    state in inventory with the producer ID: `running`, `closing`,
-    `retained`, `disposed`, or `abandoned`.
+  - **Attempt identity:** every stop, reap, drain, and dispose request
+    carries a backend-generated attempt ID and the captured producer ID,
+    both persisted with the exact owner before the RPC is sent.
+    - **Producer guard:** `/api/v1/stop` acts on the process manager bound
+      to the listener (`api/server.go`). Standalone clients can share a
+      helper credential (`executor_standalone_reconnect.go`), and a port
+      lease is released for reuse (`instance/manager.go`). So the server
+      compares the request's producer with the process manager it holds,
+      under its stop claim, before any side effect. A mismatch is refused
+      with nothing stopped, reaped, or drained.
+    - agentctl records the attempt under its ID and reports its state in
+      inventory with the producer ID: `running`, `closing`, `retained`,
+      `disposed`, `abandoned`, or `sealed`.
     - An uncertain response is not a failure: a transport or context error
       (`agentctl/client.go`), or the stop caller's 5 s deadline
       (`manager_interaction.go`). Lifecycle keeps the `draining` fence and
-      queries the attempt by ID.
-    - It reports `AgentStopFailed` to the executor only when agentctl shows
-      the attempt never started or failed before its drain, or when
-      inventory stays unreachable for the whole 60 s hard limit. Only then
-      may the executor leave the retained path or force removal
-      (`executor_docker.go`).
+      resolves the attempt.
+    - **Admission seal:** the stop and an inventory read are separate
+      requests (`agentctl/client.go`, `agentctl/control.go`), so a lookup
+      that finds no attempt is not proof that the stop never started.
+      Lifecycle therefore sends a seal for the attempt ID. agentctl
+      atomically either returns the attempt's state, or records the ID as
+      `sealed`, which refuses a later-arriving request with that ID before
+      any side effect. Only `sealed` proves the attempt never started.
+    - It reports `AgentStopFailed` to the executor only on `sealed`, on an
+      attempt that failed before its drain, or when the peer stays
+      unreachable, or cannot report attempts, for the whole 60 s hard
+      limit. Only then may the executor leave the retained path or force
+      removal (`executor_docker.go`), and only for the exact target.
   - **Attempt owner:** callers such as `scheduleStop` stop once and only log
     an error (`executor_interaction.go`), and the control DELETE runs under
     a detached 15 s request context (`control_server.go`). So neither a
@@ -134,17 +149,24 @@ Requirements: [OMP background work](../requirements/omp-background-work.md).
     stops whichever instance it finds (`control_server.go`), and the client
     treats 404 as success (`control.go`). After ID reuse, or once A has
     finished on its own, that can report success for nothing or dispose of
-    B. Every backend-owned disposal therefore follows one rule:
+    B. Every backend-owned disposal therefore follows one rule.
+    - **Entry points:** terminal stop continuations, idle suspension,
+      session deletion (retained-only owners included), replacement
+      deletion, standalone startup duplicate and orphan recovery, standalone
+      joint-failure cleanup (`executor_standalone.go`), and the task-owned
+      Kubernetes normal stop and attach rollback
+      (`executor_kubernetes_shared_cleanup.go`,
+      `executor_kubernetes_shared_control.go`). Each threads the expected
+      producer from its candidate inventory entry or from the create
+      result, never from a later lookup by instance ID alone.
     - **Support and identity:** the authenticated inventory (`InstanceInfo`
       from `control.go`) gains the instance's producer ID and a
       `guarded_dispose` capability. Every new agentctl reports both, so an
       older peer is positively identified by a successful inventory
       response that lacks the capability field. The backend reads the
       expected producer from that same inventory.
-    - **Guarded endpoint:** on a supporting peer, every backend-owned
-      disposal uses a new guarded dispose endpoint. That covers terminal
-      stop continuations, idle suspension, session deletion (retained-only
-      owners included), and replacement deletion. The request carries the
+    - **Guarded endpoint:** on a supporting peer, every entry point above
+      uses a new guarded dispose endpoint. The request carries the
       expected producer, the attempt ID, and an intent: `drain`, or
       `no-drain` for replacement deletion. The server compares that producer
       with the instance it holds under its stop claim, and disposes of it
@@ -258,9 +280,13 @@ Requirements: [OMP background work](../requirements/omp-background-work.md).
       Lifecycle then waits until its stream processor has acknowledged that
       target or the deadline passes.
     - When the stop result is not `closing`, it re-takes the exclusive lock,
-      closes the client, clears `draining`, and calls `StopInstance`. On
-      `closing`, it keeps the fence and the client and hands completion to
-      the bounded waiter above. A retry joins the same attempt.
+      closes the client, and disposes of the exact target through exact
+      disposal above. It clears `draining` only after that cleanup
+      succeeds. A failed runtime stop keeps the fence and the tracked
+      execution (`manager_interaction.go`), so no prompt or replacement
+      enters before a retry succeeds. On `closing`, it keeps the fence and
+      the client and hands completion to the bounded waiter above. A retry
+      joins the same attempt.
   - **Direct instance deletion:** today `CloseAdmission`
     (`instance/manager.go`) cancels owned work and the hijacked stream
     websocket through one manager lifetime (`process/manager.go`,

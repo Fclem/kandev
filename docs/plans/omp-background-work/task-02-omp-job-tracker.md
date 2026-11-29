@@ -56,8 +56,11 @@ liveness as the design specifies.
     owned live invocation its terminal is held until the matching `running`
     launch arrives, which then binds and settles at once. No update clears
     a held terminal, because an invocation's own result is not
-    wire-distinguishable from progress; it is dropped only when the raw call
-    ID becomes ambiguous or the scope ends.
+    wire-distinguishable from progress; it is dropped when the raw call ID
+    becomes ambiguous or the scope ends. Held payloads follow the shared cap
+    of 256 per connection: on overflow the oldest is discarded and its
+    triple marked as needing reconciliation, so a later matching launch
+    creates a `running` row that goes `unknown` through grace.
   - Live `running` evidence for an `unknown` binding returns it to
     `running`.
   - Task bindings belong to their invocation: each records every job ID it
@@ -77,11 +80,14 @@ liveness as the design specifies.
     `tool_call` starts the invocation: `LaunchSubmissionID` (from
     `deliveryPromptByGeneration`), `LaunchPromptGeneration`, and
     `LaunchCounterEpoch`. A later binding copies it unchanged and every
-    observation carries it with the source call ID. While a cancelled
-    prompt's `session/prompt` response is unobserved, a live `tool_call`
-    records no launch reference, so its origin stays unset. Lifecycle
-    creates a random epoch with each `AgentExecution` object and passes it
-    with each prompt. `AgentEvent.PromptGeneration` stays 0.
+    observation carries it with the source call ID. From a cancel whose
+    `session/prompt` response was not observed, a live `tool_call` records
+    no launch reference, so its origin stays unset. The window reopens once
+    the response of a later prompt sent after the cancel is observed with
+    its notification watermark; launches during that later prompt stay
+    unset. Lifecycle creates a random epoch with each `AgentExecution`
+    object and passes it with each prompt. `AgentEvent.PromptGeneration`
+    stays 0.
   - Coalesce: one pending slot per binding, newest revision wins, emitted by
     a drainer outside the tracker mutex.
   - Keep the scope's seen triples with no eviction.
@@ -96,11 +102,16 @@ liveness as the design specifies.
     forwarder, so they are delivered even if no successor starts. In legacy
     delivery it emits them as unsequenced events through the legacy
     forwarding path.
-  - Graceful agentctl teardown: before HTTP quiesces and `StopForTeardown`,
-    append every held inspection projection, exempt from the inspection
-    budget, wake the durable stream writer, and wait at most 5 s for the
-    backend's ACK of the last appended sequence before closing transport
-    and journal.
+  - Teardown drain, before any connection closes, under one 5 s deadline
+    for append, delivery, and ACK: freeze every tracker of the instance (the
+    producer cutoff), append held slots and final projections (exempt from
+    the inspection budget, not from journal capacity; a capacity refusal
+    waits for ACKs within the deadline), and wait for the backend's ACK of
+    that flush target. On a backend-initiated stop, the agentctl stop
+    response carries the flush target and lifecycle closes its client only
+    after its stream acknowledges it or the deadline passes. On direct
+    instance deletion, `CloseAdmission` no longer ends the stream's manager
+    lifetime, so the stream stays open for the drain.
 - Admission disposition: one inspection projector, called from live ingress
   (`prepareDurableAgentDeliveryEvent`) and from received-prefix recovery
   (`received_delivery_projection.go`), decides inside the delivery-write
@@ -169,7 +180,7 @@ liveness as the design specifies.
   effect commits, after every context reset ends, successful or not, and
   after any refused write (live path, origin fill, or sweep pass) with
   exponential backoff capped at 30 s. A trigger during a pass causes another
-  pass. No live execution is needed. Honor the verified-death barrier at
+  pass. No live execution is needed. Honor the durable death fence at
   mutation time.
 - Origin fill: when a submission settles with a `TerminalTurnID`, a
   following `beginBackgroundWorkTx` fills `origin_turn_id` on rows with that
@@ -181,18 +192,19 @@ liveness as the design specifies.
   orchestrator's session lifecycle lock. After its negative runtime probe,
   settlement applies the session's pending observation effects in the same
   transaction, storing nonterminal ones as `ended` and keeping real
-  outcomes, and writes a completed `background_work.stream_settled` fence
-  per settled stream under that stream's delivery-write lock (lock order:
-  delivery-write lock, then `beginBackgroundWorkTx`). Events admitted after
-  the fence store nonterminal states as `ended`. Startup orphan settlement
-  also discovers sessions with only pending observation effects, before the
-  sweeper's start pass. A verified-death decision installs an in-memory
-  barrier for that stream owner, checked at mutation time inside
-  `beginBackgroundWorkTx` by the live callback, the sweeper, and any sweep
-  in flight: while it stands, nonterminal observations are stored as
-  `ended`. A failed settlement transaction retries with backoff capped at
-  30 s, re-checking ownership and liveness each time; a live probe lifts
-  the barrier. Failed-but-live or unprobed executions are not settled.
+  outcomes. Startup orphan settlement also discovers sessions with only
+  pending observation effects, before the sweeper's start pass.
+- Death fence: a verified-death decision first writes a durable completed
+  `background_work.stream_settled` effect per stream of the execution,
+  holding the stream's delivery-write lock and then `beginBackgroundWorkTx`.
+  Every applicator (live callback, sweeper, a sweep in flight) reads it
+  inside its own `beginBackgroundWorkTx`, which serializes with the fence
+  write through the SQLite single writer or the PostgreSQL session advisory
+  lock; admission reads it under the delivery-write lock. While it stands,
+  nonterminal observations are stored as `ended`. A failed settlement
+  transaction retries with backoff capped at 30 s, re-checking ownership and
+  liveness each time; a live probe removes the fence under the same locks.
+  Failed-but-live or unprobed executions are not settled.
 - Serialize validation, state, and revision under one tracker mutex: frames,
   prompt open and close, token-checked grace expiry, and scope changes.
 - Card routing: read raw `details.async` before the normalizer mutates call
@@ -284,7 +296,13 @@ stamping, and any new card-mutation path.
    - Cancel A, then start B, then the first `running` for A's job arrives
      during B: the row's origin is A's turn, or unset, never B's. With A's
      cancel response withheld, A's first `tool_call` delivered after B
-     acquires the gate binds with its origin unset, never B's.
+     acquires the gate binds with its origin unset, never B's. A abandoned
+     locally, A's wire response arriving late, then B completing: a fresh
+     launch in C gets C's origin.
+   - Terminal-first overflow: more than 256 held terminal payloads on one
+     connection discard the oldest; a later valid launch for that triple
+     creates a `running` row that goes `unknown` through grace, with no
+     synthesized terminal.
 
      All of these are driven through lifecycle and the persisted transcript.
    - `load-replay` frames create, mutate, and rebind nothing, including replay
@@ -388,11 +406,14 @@ stamping, and any new card-mutation path.
      first row stays `running`, and a delayed predecessor observation changes
      nothing. With agentctl retained and the replacement failing before any
      new adapter writer opens, the final projections are still delivered.
-   - Graceful agentctl teardown through the real instance manager, with a
-     terminal held under the inspection budget and the stream writer paused
-     between wake and replay: the terminal reaches the row before transport
-     and journal close. With the backend disconnected, teardown proceeds
-     after the 5 s bound.
+   - Teardown drain with a held terminal retirement, the peer connected,
+     and the stream writer paused between wake and replay: once through
+     `StopAgentWithReason` on a real negotiated stream, and once through
+     direct instance deletion. The terminal reaches the row before any
+     connection closes. A capacity refusal during the drain is retried as
+     ACKs free space within the deadline, and an observation produced after
+     the cutoff is not part of the flush. With the backend disconnected,
+     teardown proceeds after the 5 s deadline.
    - Task ID collision: with a live bash `bg_1`, a task named `bg_1` whose
      adopted speculative child already reported progress yields
      `running/bg_1`, then `running/bg_1-2`, then a terminal for `bg_1-2`.
@@ -405,9 +426,11 @@ stamping, and any new card-mutation path.
      without a restart or further traffic.
    - Startup settlement refused once, then a healthy sweep with no provider
      traffic: the pending-only `running@1` is never stored as `running`; the
-     retried settlement stores `ended`. A live callback delayed past the
-     verified-death decision, once before settlement and once after a
-     refused settlement, stores `ended`, never `running`.
+     retried settlement stores `ended`. A sweep paused after reading the
+     death fence and before committing, with the fence written in between,
+     commits in a legal order for both successful and refused settlement.
+     A live callback delayed past the fence write, once before settlement
+     and once after a refused settlement, stores `ended`, never `running`.
    - Legacy delivery (no durable journal): an authorized observation applies
      through the legacy callback, an old-handle one is rejected, and a
      refused write is not retried. A verified reap with no successor

@@ -190,8 +190,15 @@ invocation, not to one job ID:
   terminal. The wire does not mark an invocation's own result apart from
   progress (`acp-event-mapper.ts` emits both as the same
   `tool_call_update`), so no update clears held evidence. It is dropped,
-  with no row, only when the raw call ID becomes ambiguous or the scope
-  ends. Memory is bounded by the scope's terminal-first triples. Without an
+  with no row, when the raw call ID becomes ambiguous or the scope ends.
+  Some never match: a zero-registration mixed batch sends `async.failed`
+  with the requested `jobId` and never starts a job (`task/index.ts`).
+  Held payloads therefore follow the shared early-evidence cap of 256 per
+  connection (`background-work.md`). On overflow the oldest held payload is
+  discarded and its triple is marked as needing reconciliation, with no
+  guess. OMP discovery is events-only, so reconciliation is the later
+  evidence itself: a matching `running` launch creates a `running` row, and
+  without a later terminal that row goes `unknown` through grace. Without an
   unambiguous live invocation, a terminal-first frame creates nothing (fail
   closed).
 - **Indistinguishable repeat:** a `running` frame for a retired triple is
@@ -370,10 +377,20 @@ Workload identity:
       releases its prompt gate (`adapter_prompt_cancel.go`) and installs the
       next prompt as current before that prompt's RPC is sent. A
       `tool_call` from the cancelled prompt can still arrive then, stamped
-      with the new prompt's generation (`adapter_updates.go`). Until the
-      cancelled prompt's response is observed, a live `tool_call` records no
-      launch reference: the invocation may still bind, and its origin stays
-      unset. Known bindings and prompt admission do not change.
+      with the new prompt's generation (`adapter_updates.go`). From that
+      cancel on, a live `tool_call` records no launch reference: the
+      invocation may still bind, and its origin stays unset.
+    - The window reopens only on proof that no cancelled-prompt frame can
+      still arrive. The cancelled prompt's own response cannot provide it:
+      the pinned SDK drops a response whose request was locally abandoned
+      (`acp-go-sdk` `connection.go`). OMP 19.0.0 serializes prompts
+      (`acp-agent.ts`), so the proof is the `session/prompt` response of a
+      later prompt that was sent after the cancel, observed through the
+      SDK's notification watermark. Every earlier notification has then
+      been delivered. Launches during that later prompt keep an unset
+      origin; the next prompt's launches get theirs. Known bindings and
+      prompt admission do not change. The same-handle restore rule keeps
+      its own stricter proof.
 
     None of these travels in `AgentEvent.PromptGeneration`.
   - Lifecycle resolves `OriginTurnID` only while the row has none. It tries

@@ -147,7 +147,7 @@ reset buffer:
   backoff capped at 30 s. A refused write can come from the live path, an
   origin fill, or a sweep pass. A trigger that arrives during a pass causes
   another pass. It needs no live execution or agentctl. Like the live path,
-  it honors the verified-death barrier at mutation time (see Liveness and
+  it honors the durable death fence at mutation time (see Liveness and
   settlement).
 - Applying is order-independent. The store's revision rules make the
   highest adapter revision win, and a binding's retirement outranks every
@@ -281,19 +281,33 @@ tracker design).
     touched. A delayed predecessor observation loses to the higher
     retirement revision. If the reap never verifies, the rows stay until
     agentctl ends and the shared settlement runs.
-- **Agentctl teardown:** graceful instance teardown gets a bounded flush
-  boundary. Before the instance manager quiesces HTTP and calls
-  `StopForTeardown` (`instance/manager.go`), the process manager appends
-  every held inspection projection, exempt from the inspection budget but
-  within the per-event and replay limits. It then wakes the durable stream
-  writer (`api/agent.go`) and waits until the backend acknowledges the last
-  appended sequence, for at most 5 s. Only then are transport and journal
-  closed (`process/manager.go`).
-  - The loss limit applies only when that wait expires or the backend is
-    not connected, and to unjournaled evidence lost to an abrupt agentctl
-    death. That evidence is not recovered. Shared settlement then marks
-    existing rows `ended` with an unknown outcome, and a job that never
-    produced a row stays absent. Public docs record this limit.
+- **Teardown drain:** both stop paths run one drain step before any
+  connection closes. A single 5 s deadline covers append, delivery, and ACK.
+  - **Cutoff:** the drain first freezes every tracker of the instance, so no
+    observation is produced after it. The flush target is the journal
+    high-water after the frozen trackers' held slots and final projections
+    are appended. Drain appends are exempt from the inspection budget, not
+    from journal capacity or the disk reservation. A capacity refusal waits
+    for ACKs to free space, on the capacity generation counter, within the
+    same deadline.
+  - **Backend-initiated stop:** `StopAgentWithReason` calls
+    `stopExecutionAgentctl`, which today closes the client, and with it the
+    updates websocket, as it returns (`manager_interaction.go`,
+    `agentctl/client.go`). The agentctl stop response now returns after
+    verified reap and the drain's append step, carrying the flush target.
+    Lifecycle keeps the client and its stream open until its stream
+    processor has acknowledged the flush target or the deadline passes. Only
+    then does it close the client and call `StopInstance`.
+  - **Direct instance deletion:** `CloseAdmission` (`instance/manager.go`)
+    stops new prompts and sessions but no longer ends the manager lifetime
+    that owns the stream websocket (`process/manager.go`, `api/agent.go`).
+    The stream stays open for the drain; HTTP quiesce and `StopForTeardown`
+    close transport and journal after it.
+  - **Loss limit:** what is not acknowledged at the deadline, or while the
+    backend is disconnected, and unjournaled evidence lost to an abrupt
+    agentctl death, is not recovered. Shared settlement then marks existing
+    rows `ended` with an unknown outcome, and a job that never produced a
+    row stays absent. Public docs record this limit.
 - Verified agentctl death and idle reclaim use the shared process-end
   settlement. Rows become `ended` with an unknown outcome, never `unknown`.
   - Settlement runs only after its negative runtime probe
@@ -303,26 +317,23 @@ tracker design).
     `background_work.observation` effect of the session and completes it. A
     nonterminal observation is stored as `ended` with an unknown outcome,
     and a real outcome is kept.
-  - A verified-death decision installs an in-memory barrier for that
-    stream owner before settlement starts. Every applicator checks it at
-    mutation time, inside its own `beginBackgroundWorkTx`: the live
-    callback, the sweeper, and a sweep already in flight. While the barrier
-    stands, a nonterminal observation is stored as `ended` with an unknown
-    outcome, and a real outcome is kept, as settlement would store it. A
-    settlement transaction that fails is retried with exponential backoff
-    capped at 30 s, and each retry re-checks ownership and liveness first; a
-    live probe cancels the retry and lifts the barrier. After a backend
-    restart, startup settlement makes the decision again before the
-    sweeper's start pass, and the durable stream fence below takes over once
-    settlement commits.
-  - Settlement also writes a completed `background_work.stream_settled`
-    effect for each settled delivery stream, at sequence 0, while holding
-    that stream's delivery-write lock (`lockAgentDeliveryWrites`). Lock
-    order is the delivery-write lock, then `beginBackgroundWorkTx`.
-    Admission reads the fence under the same delivery-write lock. An
-    inspection event admitted after it gets a runnable effect that stores
-    nonterminal states as `ended` and keeps real outcomes. Nothing can later
-    write `running` for a settled stream.
+  - **Death fence:** a verified-death decision first writes a durable
+    `background_work.stream_settled` effect for each delivery stream of the
+    execution, at sequence 0, before settlement runs. The fence write holds
+    that stream's delivery-write lock (`lockAgentDeliveryWrites`), then
+    `beginBackgroundWorkTx`. Every applicator reads the fence inside its own
+    `beginBackgroundWorkTx`: the live callback, the sweeper, and a sweep
+    already in flight. That transaction serializes with the fence write
+    through the SQLite single writer or the PostgreSQL session advisory
+    lock, so a read and its commit cannot straddle the fence. Admission
+    reads it under the delivery-write lock.
+  - While the fence stands, a nonterminal observation is stored as `ended`
+    with an unknown outcome, and a real outcome is kept, as settlement
+    would store it. Nothing can write `running` for a fenced stream.
+  - A settlement transaction that fails is retried with exponential backoff
+    capped at 30 s, and each retry re-checks ownership and liveness first.
+    A live probe cancels the retry and removes the fence under the same
+    locks. The fence is durable, so it survives a backend restart.
   - Startup orphan settlement (`settleOrphanedBackgroundWorkOnStartup`) also
     discovers sessions that have only pending observation effects, not just
     sessions with open rows (`ListSessionIDsWithOpenBackgroundWork`). It

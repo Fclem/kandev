@@ -54,9 +54,10 @@ liveness as the design specifies.
     for a retired triple is dropped. An
     unseen triple that first arrives terminal creates nothing; on a uniquely
     owned live invocation its terminal is held until the matching `running`
-    launch arrives, which then binds and settles at once. The held terminal
-    is dropped when the invocation's own launch result has no matching
-    `running`, the raw call ID becomes ambiguous, or the scope ends.
+    launch arrives, which then binds and settles at once. No update clears
+    a held terminal, because an invocation's own result is not
+    wire-distinguishable from progress; it is dropped only when the raw call
+    ID becomes ambiguous or the scope ends.
   - Live `running` evidence for an `unknown` binding returns it to
     `running`.
   - On a terminal state, emit one terminal observation, mapping cancelled to
@@ -82,34 +83,37 @@ liveness as the design specifies.
     final projections for every predecessor binding at a new revision,
     flagged `ScopeRetirement`: nonterminal ones as `ended` with an unknown
     outcome, terminal ones with their real outcome, time, output, and exit
-    code. Send them through the execution's current stream writer, or the
-    next one opened, never the stopped adapter's forwarder.
-- Lifecycle fence: `handleAgentEventState` drops flagged
-  `BackgroundWorkUpdated` events whose native session ID is not the
-  execution's current one. A `ScopeRetirement` projection in a terminal,
-  `unknown`, or `ended` state is accepted from the execution's own stream
-  whatever the current native session is: at the reset buffer, in both
-  drains of any later reset, and at normal ingress. A flagged `running`
-  projection is rejected at each of those points.
+    code. The process manager appends them through its own agentctl-lifetime
+    journal writer for the execution's stream, never the stopped adapter's
+    forwarder, so they are delivered even if no successor starts.
+- Admission disposition: `prepareDurableAgentDeliveryEvent` decides once,
+  before the inbox projection commits, whether an `InspectionOnly` event may
+  apply. A non-running `ScopeRetirement` projection from the execution's own
+  stream is authorized whatever the current native session is. A flagged
+  `running`, a stale stream owner, and an unflagged event whose native
+  session is not current are rejected. The reset buffer, both drains, and
+  normal ingress follow the same rule.
 - Stream dispatch: `BackgroundWorkUpdated` events stop cancelling
   clarification watchdogs and recording foreground progress in
   `event_handlers_streaming.go`. This change is generic.
 - Inspection transport: `InspectionOnly` events use the ordinary sequenced
   event path and the delivery journal. They have no submission owner, like
   `EventTypeMCPStartupWarning` in `deliverySubmissionIDForEvent`. The ordered
-  writer never calls `waitForDeliveryCapacity` for them. It admits one only
-  while the stream's and journal's unacknowledged bytes plus the event stay
-  within the inspection budget: half of each logical limit when set,
+  writer never calls `waitForDeliveryCapacity` for them and appends each in
+  its own `AppendBatch`, never mixed with foreground events. It admits one
+  only while the stream's and journal's unacknowledged bytes plus the event
+  stay within the inspection budget: half of each logical limit when set,
   otherwise a fixed 4 MiB (the production journal sets none). Otherwise, or
   on `ErrStreamFull` or `ErrJournalFull`, it hands the event back to the
   binding's pending slot and continues. A capacity generation counter,
   advanced by each successful `Journal.Acknowledge` and by
   `applyDeliveryCapacityLocked` freeing capacity, re-offers held slots; the
   writer re-checks it once after parking. Output is capped at 64 KiB; the
-  title keeps the full command. An event over the empty budget is sent
-  without output, with `OutputTruncated` set, and then with a UTF-8-safe
-  title cut that ends in a visible truncation marker if it still does not
-  fit.
+  title keeps the full command. The size limit is the smallest of the empty
+  inspection budget, `MaxEventBytes` (2 MiB), and the replay page limit, on
+  the encoded event. An event over it is sent without output, with
+  `OutputTruncated` set, and then with a UTF-8-safe title cut that ends in a
+  visible truncation marker if it still does not fit.
 - Task store: add additive `adapter_revision` and `origin_submission_id`
   columns with idempotent SQLite and PostgreSQL migrations; `revision` stays
   the public projection revision and advances on every committed change,
@@ -120,30 +124,41 @@ liveness as the design specifies.
   row; a real outcome may replace `ended`; nothing replaces a real outcome.
   Workload, run, and effect completion commit together, and only the
   committed projection is published.
-- Durable hand-off: `prepareDurableAgentDeliveryEvent` returns a `pending`
-  `background_work.observation` effect for `InspectionOnly` events, keyed by
-  stream and sequence, so it commits with the inbox projection before the
-  ACK. Inbox retention keeps the payload until the effect completes. The
-  live handler applies synchronously and completes the effect; a lifecycle
-  fence drop completes it too; a refusal leaves it pending without blocking
-  the stream.
-- Sweeper: apply pending `background_work.observation` effects from retained
-  payloads in stream-sequence order at backend start, after each live
-  refusal with exponential backoff capped at 30 s, and after every context
-  reset ends, successful or not. A trigger during a pass causes another
-  pass. No live execution is needed.
+- Durable hand-off: authorized events get a `pending`
+  `background_work.observation` effect, keyed by stream and sequence;
+  rejected events get the same effect already `completed`. For these events
+  the inbox projection, with its effect, commits before the lifecycle
+  callback and before the ACK. Only `pending` effects are runnable. The live
+  handler applies synchronously and completes the effect; a refusal leaves
+  it pending without blocking the stream.
+- Retention: keep the generic `agent_delivery.event` receipt beside the
+  observation effect. Normal and direct retention recognize a
+  `background_work_updated` inbox event whose observation effect is
+  `completed` and retire that effect with its inbox row.
+- Sweeper: apply `pending` observation effects from retained payloads in
+  stream-sequence order, and fill unresolved origins whose submission has
+  settled. Run at backend start after startup settlement, after every
+  context reset ends, successful or not, and after any refused write (live
+  path, origin fill, or sweep pass) with exponential backoff capped at
+  30 s. A trigger during a pass causes another pass. No live execution is
+  needed.
 - Origin fill: when a submission settles with a `TerminalTurnID`, a
   following `beginBackgroundWorkTx` fills `origin_turn_id` on rows with that
   `origin_submission_id` and no origin. A row write with an unresolved
-  origin re-reads the submission record in its own transaction. The
-  sweeper's start pass repeats the fill.
+  origin re-reads the submission record in its own transaction.
 - Settlement: settlement and OMP observation writes serialize on
   `beginBackgroundWorkTx`, a leaf lock never held across lifecycle or
   event-bus calls; publication follows commit. No projection takes the
   orchestrator's session lifecycle lock. After its negative runtime probe,
   settlement applies the session's pending observation effects in the same
   transaction, storing nonterminal ones as `ended` and keeping real
-  outcomes. Failed-but-live or unprobed executions are not settled.
+  outcomes, and writes a completed `background_work.stream_settled` fence
+  per settled stream under that stream's delivery-write lock (lock order:
+  delivery-write lock, then `beginBackgroundWorkTx`). Events admitted after
+  the fence store nonterminal states as `ended`. Startup orphan settlement
+  also discovers sessions with only pending observation effects, before the
+  sweeper's start pass. Failed-but-live or unprobed executions are not
+  settled.
 - Serialize validation, state, and revision under one tracker mutex: frames,
   prompt open and close, token-checked grace expiry, and scope changes.
 - Card routing: read raw `details.async` before the normalizer mutates call
@@ -213,8 +228,9 @@ stamping, and any new card-mutation path.
      nothing. `bash-complete` frames reordered so the terminal precedes the
      launch result, as a gated `tool_result` hook allows, yield one settled
      row once the launch arrives, including when that early terminal already
-     made the card terminal. A held terminal whose invocation's launch
-     result has no matching `running` creates no row.
+     made the card terminal. Byte-identical progress and result updates
+     after the held terminal do not clear it; it is dropped, with no row,
+     only when the raw call ID becomes ambiguous or the scope ends.
    - Late `running` and terminal frames after retirement change nothing.
    - Within one scope, a task launch that reuses a retired bash `jobId` gets
      its own row.
@@ -287,8 +303,16 @@ stamping, and any new card-mutation path.
      holds when agentctl is verified torn down before the restart: a held
      real `completed@2` is stored as `completed`, not `ended`.
    - Origin: a submission that settles before, and separately after, its
-     unresolved row is written still yields the origin, and a crash between
-     settlement and the fill is repaired by the sweeper's start pass.
+     unresolved row is written still yields the origin. A crash between
+     settlement and the fill is repaired by the sweeper's start pass, and a
+     refused fill with no later provider traffic is repaired by the
+     sweeper's backoff pass without a restart. A refused write inside a
+     sweep pass re-arms the sweeper.
+   - Admission disposition: after A to B, an unflagged `running` for A is
+     received; a sweep and, separately, a backend restart run between the
+     inbox projection and the callback. The effect was `completed` at
+     admission, so nothing applies it. A stale stream owner's event is
+     likewise a completed no-op.
    - SQLite writer sharing: an inspection transaction holding the single
      writer delays a following transcript write only for that transaction's
      duration; a refused inspection write never blocks the stream, and B's
@@ -297,9 +321,11 @@ stamping, and any new card-mutation path.
      backoff pass commits the terminal row, and a fresh viewer read shows it
      without a reset or a second provider terminal.
    - A pending `running@1` effect, then verified process death and
-     settlement: the row is `ended`, never `running`. A failed reset with a
-     live probe settles nothing, and a buffered `unknown` retirement stays
-     `unknown`.
+     settlement: the row is `ended`, never `running`. The same holds when
+     the session has only that pending effect and no row at backend start,
+     and when an inspection event is admitted right after settlement's scan.
+     A failed reset with a live probe settles nothing, and a buffered
+     `unknown` retirement stays `unknown`.
    - Revisions: `running@1`, then store-side settlement to `ended`, then a
      delayed real `completed@2` stores `completed`. A later `unknown` never
      replaces it. An origin fill advances the public revision, and a slower
@@ -320,7 +346,9 @@ stamping, and any new card-mutation path.
      detached. A predecessor terminal held in a pending slot at `Stop` is
      stored with its real outcome; a still-running predecessor becomes
      `ended`. The successor's first row stays `running`, and a delayed
-     predecessor observation changes nothing.
+     predecessor observation changes nothing. With agentctl retained and the
+     replacement failing before any new adapter writer opens, the final
+     projections are still delivered.
    - A disconnect after the reset reply and before the retirement observation
      is delivered: after reconnect, journal replay settles the old row with no
      further provider frame.
@@ -334,12 +362,17 @@ stamping, and any new card-mutation path.
      still journal, and inspection updates are held rather than awaited.
      With ACK as the only action after a hold, the held terminal is
      delivered, including when the ACK lands between refusal and parking. An
-     event over the empty budget is delivered without output, and a command
-     longer than the remaining budget arrives with a visible truncation
-     marker.
+     event over the size limit is delivered without output, and a command
+     longer than the remaining limit arrives with a visible truncation
+     marker. The limit is checked against the real `MaxEventBytes` on the
+     encoded event, JSON escaping included. When an inspection event cannot
+     fit but a foreground terminal can, the terminal journals alone.
    - Migration and serialization on both SQLite and PostgreSQL: an old-schema
      database upgrades idempotently, and concurrent settlement and observation
      writes serialize.
+   - Retention on both SQLite and PostgreSQL: an observation effect goes
+     pending, then completed, and its inbox row is pruned and retired with
+     ordinary events on both sides; a pending one holds the prefix.
    - A terminal observation for a job launched in prompt A, delivered while
      cancellation of prompt B is in progress, settles the row.
    - On the real different-ID reset path, OMP rows become `unknown`, including
@@ -370,7 +403,7 @@ From the Kandev root:
 ~~~bash
 (cd apps/backend && go test -trimpath -race ./internal/agentctl/server/adapter/transport/acp -run 'Test(OMP|CursorShellWatchNativeResetRetiresRunningBinding|OpenCodePluginClaimsAreClearedOnSessionTransition)' -count=1)
 (cd apps/backend && go test -trimpath -race ./internal/agent/runtime/lifecycle -run 'Test(OMPBackground|ContextReset|FinishContextResetReturnsEventsBufferedDuringFinalization|Manager_ResetAgentContext_ReappliesSessionRuntimeConfig|Manager_ResetAgentContext_DelayedProviderSessionIsFenced)' -count=1)
-(cd apps/backend && go test -trimpath -race ./internal/orchestrator ./internal/task/service ./internal/task/repository/sqlite ./internal/agentctl/server/process ./internal/agentctl/server/api ./internal/agent/runtime/agentctl -run 'Test(OMPBackground|BackgroundWork|ClarificationWatchdog|HandleAgentStreamEvent_CancelsClarificationWatchdogs|DeliverySubmission|InspectionOnly)' -count=1)
+(cd apps/backend && go test -trimpath -race ./internal/orchestrator ./internal/task/service ./internal/task/repository/sqlite ./internal/agentctl/server/process ./internal/agentctl/server/api ./internal/agent/runtime/agentctl -run 'Test(OMPBackground|BackgroundWork|ClarificationWatchdog|HandleAgentStreamEvent_CancelsClarificationWatchdogs|DeliverySubmission|DeliveryRetention|InspectionOnly)' -count=1)
 # With KANDEV_TEST_POSTGRES_DSN set (CI's postgres-boot job sets it); the new
 # cases must report PASS, not SKIP.
 (cd apps/backend && go test -trimpath -race ./internal/task/repository/sqlite -run 'TestPostgres(BackgroundWork|BackgroundSettlement|OMPBackground)' -count=1 -v)

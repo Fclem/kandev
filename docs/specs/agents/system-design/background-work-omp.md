@@ -164,10 +164,13 @@ revision counter, and the last emitted state.
   On a uniquely owned live invocation, the tracker holds that terminal as
   pending evidence for its triple. When the matching `running` launch
   arrives, it creates the binding and settles it at once with the held
-  terminal. The held evidence is dropped, with no row, when the invocation's
-  own launch result carries no matching `running`, when the raw call ID
-  becomes ambiguous, or when the scope ends. Without an unambiguous live
-  invocation, a terminal-first frame creates nothing (fail closed).
+  terminal. The wire does not mark an invocation's own result apart from
+  progress (`acp-event-mapper.ts` emits both as the same
+  `tool_call_update`), so no update clears held evidence. It is dropped,
+  with no row, only when the raw call ID becomes ambiguous or the scope
+  ends. Memory is bounded by the scope's terminal-first triples. Without an
+  unambiguous live invocation, a terminal-first frame creates nothing (fail
+  closed).
 - **Indistinguishable repeat:** a `running` frame for a retired triple is
   dropped and logged, never merged into the old row.
 - **Fresh liveness:** live `running` evidence for a binding that is `unknown`
@@ -367,10 +370,11 @@ Fencing:
 - Observations already emitted under an old handle can reach lifecycle after
   the reset drain. To fence them, every tracker observation sets an additive
   `RequiresCurrentNativeSession` flag and carries the native session ID it was
-  emitted for. At the lifecycle boundary (`handleAgentEventState`), a flagged
-  `BackgroundWorkUpdated` event is dropped unless that ID equals the
-  execution's current native session. `ScopeRetirement` projections follow
-  their own rule
+  emitted for. The fence is decided once, at durable admission
+  (`prepareDurableAgentDeliveryEvent`), and recorded as the event's effect
+  disposition: a flagged `BackgroundWorkUpdated` event is rejected unless
+  that ID equals the execution's current native session. `ScopeRetirement`
+  projections follow their own rule
   ([projection and settlement](background-work-omp-projection.md#liveness-and-settlement)).
   The flag is generic, with no provider branch, and adapters that do not set
   it keep today's behavior. The regression test injects an observation

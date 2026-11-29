@@ -50,13 +50,16 @@ additive `InspectionOnly` flag and never take part in foreground ownership.
   revision wins, and a drainer emits slots outside the tracker mutex.
 - **Capacity:** an inspection append never waits for journal capacity
   (`waitForDeliveryCapacity` in `delivery_pressure.go`). The ordered writer
-  admits it only while the stream's and the journal's unacknowledged bytes,
-  plus the event, stay within the inspection budget. The budget is half of
-  each logical limit when one is set, otherwise a fixed 4 MiB; the
-  production journal sets no logical limit (`process/manager.go`).
-  Otherwise, or on `ErrStreamFull` or `ErrJournalFull`, the writer hands the
-  observation back to its binding's pending slot and moves on. Foreground
-  text and completion therefore never wait behind it in agentctl.
+  appends each inspection event in its own `AppendBatch`, never combined
+  with foreground events (`delivery_batch.go`), so a refused inspection
+  append cannot roll back or delay a foreground member. It admits the event
+  only while the stream's and the journal's unacknowledged bytes, plus the
+  event, stay within the inspection budget. The budget is half of each
+  logical limit when one is set, otherwise a fixed 4 MiB; the production
+  journal sets no logical limit (`process/manager.go`). Otherwise, or on
+  `ErrStreamFull` or `ErrJournalFull`, the writer hands the observation back
+  to its binding's pending slot and moves on. Foreground text and completion
+  therefore never wait behind it in agentctl.
 - A capacity generation counter increments on each successful
   `Journal.Acknowledge` in the delivery ACK handler and whenever
   `applyDeliveryCapacityLocked` frees capacity. Each increment re-offers held
@@ -64,8 +67,11 @@ additive `InspectionOnly` flag and never take part in foreground ownership.
   once more after parking if it changed, so an ACK that lands between
   refusal and parking is not lost.
 - **Size:** output is capped at 64 KiB, UTF-8 safe. The title carries the
-  full command, as the shared details view requires. An event that exceeds
-  the budget at zero occupancy is sent without output, with
+  full command, as the shared details view requires. The size limit is the
+  smallest of the inspection budget at zero occupancy, the journal's
+  per-event limit (`MaxEventBytes` in `types/deliverylimits`, 2 MiB), and
+  the replay page limit, measured on the encoded event, JSON escaping
+  included. An event over that limit is sent without output, with
   `OutputTruncated` set. If it still does not fit, the title is cut
   UTF-8-safely to fit and ends with a visible truncation marker, which the
   details view shows. A terminal state is never stuck behind its own size.
@@ -80,27 +86,45 @@ effects in the transaction that marks an inbox event projected
 observation survives an ACK followed by teardown, a refusal, or a cleared
 reset buffer:
 
-- For an `InspectionOnly` `BackgroundWorkUpdated` event,
-  `prepareDurableAgentDeliveryEvent` returns a `pending` effect of the new
-  type `background_work.observation`, keyed by stream and sequence. The
-  effect is durable before the ACK. Inbox retention keeps that event's
-  payload until the effect completes.
-- **Live path:** the orchestrator's handler applies the observation
+- **Disposition at admission:** `prepareDurableAgentDeliveryEvent` decides
+  once, before the inbox projection commits, whether an `InspectionOnly`
+  `BackgroundWorkUpdated` event may apply. A `ScopeRetirement` projection in
+  a non-running state is authorized. A flagged `running` projection, an
+  event from a stale stream owner, and an unflagged event whose native
+  session is not the execution's current one are rejected. An authorized
+  event gets a `pending` effect of the new type
+  `background_work.observation`, keyed by stream and sequence. A rejected
+  event gets the same effect already `completed`, as a no-op. Only `pending`
+  effects are runnable, so the live path, the sweeper, and settlement can
+  never apply an event the fences reject.
+- **Ordering:** for these events the inbox projection, with its effect,
+  commits before the lifecycle callback runs. The current noncanonical path
+  calls back first (`stream_event_processor.go`); this order applies to
+  inspection events only. The effect is durable before the ACK.
+- **Retention:** the generic `agent_delivery.event` receipt is kept beside
+  the observation effect. Normal and direct retention
+  (`agent_delivery_retention_candidates.go`,
+  `agent_delivery_retention_events.go`) recognize a `background_work_updated`
+  inbox event whose observation effect is `completed`, and retire that
+  effect with its inbox row. A `pending` effect keeps its payload and holds
+  the prefix until it completes.
+- **Live path:** the orchestrator's handler applies a runnable observation
   synchronously, as for every adapter today, and completes the effect in the
-  same transaction. A lifecycle fence that drops the event completes it too.
-  On a task-store refusal the handler returns without blocking the stream,
-  and the effect stays pending.
-- **Sweeper:** a backend worker applies pending `background_work.observation`
-  effects from their retained payloads, in stream-sequence order. It runs at
-  backend start, after each live refusal with exponential backoff capped at
-  30 s, and after every context reset ends, whether it succeeded or failed.
-  A trigger that arrives during a pass causes another pass. It needs no live
+  same transaction. On a task-store refusal it returns without blocking the
+  stream, and the effect stays pending.
+- **Sweeper:** a backend worker applies `pending` observation effects from
+  their retained payloads, in stream-sequence order, and runs the origin
+  fill below. It runs at backend start, after startup settlement; after
+  every context reset ends, whether it succeeded or failed; and after any
+  refused write, with exponential backoff capped at 30 s. A refused write
+  can come from the live path, an origin fill, or a sweep pass. A trigger
+  that arrives during a pass causes another pass. It needs no live
   execution or agentctl.
 - Applying is order-independent. The store's revision rules make the
   highest adapter revision win, and a binding's retirement outranks every
-  earlier observation of that binding. An old-scope observation applied late
-  can show `running` only until its retirement, which is itself durable, is
-  applied.
+  earlier observation of that binding. An old-scope observation authorized
+  before a reset and applied late can show `running` only until its
+  retirement, which is itself durable, is applied.
 
 ### Store writes
 
@@ -134,8 +158,9 @@ reset buffer:
   `beginBackgroundWorkTx` fills `origin_turn_id` on the session's rows with
   that `origin_submission_id` and no origin, advancing their public
   revision. The two transactions serialize, so a settlement that lands
-  before or after the row write is never missed. The sweeper's start pass
-  repeats the fill for submissions that settled before a crash.
+  before or after the row write is never missed. A refused fill re-arms the
+  sweeper, and every sweeper pass also fills unresolved origins whose
+  submission has settled, so a fill is never left to the next restart.
 
 ### Ordering and activity
 
@@ -180,11 +205,11 @@ tracker design).
     they land in the in-flight reset buffer. Each one sets an additive
     `ScopeRetirement` flag.
   - Retirement authority belongs to the retired scope, not to the receiver's
-    current handle. A retirement can only end a row, so lifecycle accepts a
-    flagged terminal, `unknown`, or `ended` projection from the execution's
-    own stream whatever its current native session is. The same rule holds at
-    the reset buffer (`isContextResetRetiredWorkProjection`), in both drains
-    of any later reset, and at normal ingress. A flagged `running`
+    current handle. A retirement can only end a row, so admission authorizes
+    a flagged terminal, `unknown`, or `ended` projection from the
+    execution's own stream whatever its current native session is. The reset
+    buffer (`isContextResetRetiredWorkProjection`), both drains of any later
+    reset, and normal ingress follow the same rule. A flagged `running`
     projection is rejected everywhere. A retirement delayed past a second
     reset (A to B, then B to C) therefore still ends A's rows. Unflagged
     old-session frames are still rejected, as `execution_context_test.go`
@@ -209,8 +234,13 @@ tracker design).
     outcome. A terminal binding is re-emitted with its real outcome, finish
     time, output, and exit code.
   - These projections never use the stopped adapter's forwarder, whose
-    ordered writer closes on exit. The manager sends them through the
-    execution's current stream writer, or the next one it opens.
+    ordered writer closes on exit and reopens only for a running or
+    starting subprocess. The process manager appends them through its own
+    journal writer for the execution's stream. That writer lives as long as
+    agentctl, works while no subprocess runs, and follows the inspection
+    capacity rule, retrying held projections on the capacity generation
+    counter. A replacement that fails before starting therefore still
+    delivers them.
   - The incarnation is part of every work ID, so successor rows are never
     touched. A delayed predecessor observation loses to the higher
     retirement revision. If the reap never verifies, the rows stay until
@@ -223,8 +253,19 @@ tracker design).
   - In the same `beginBackgroundWorkTx`, settlement applies every pending
     `background_work.observation` effect of the session and completes it. A
     nonterminal observation is stored as `ended` with an unknown outcome,
-    and a real outcome is kept. Nothing pending can later write `running`
-    for a settled execution.
+    and a real outcome is kept.
+  - Settlement also writes a completed `background_work.stream_settled`
+    effect for each settled delivery stream, at sequence 0, while holding
+    that stream's delivery-write lock (`lockAgentDeliveryWrites`). Lock
+    order is the delivery-write lock, then `beginBackgroundWorkTx`.
+    Admission reads the fence under the same delivery-write lock. An
+    inspection event admitted after it gets a runnable effect that stores
+    nonterminal states as `ended` and keeps real outcomes. Nothing can later
+    write `running` for a settled stream.
+  - Startup orphan settlement (`settleOrphanedBackgroundWorkOnStartup`) also
+    discovers sessions that have only pending observation effects, not just
+    sessions with open rows (`ListSessionIDsWithOpenBackgroundWork`). It
+    decides their liveness before the sweeper's start pass runs.
   - `beginBackgroundWorkTx` is a leaf lock. It is never held across lifecycle
     or event-bus calls, and publication follows commit. The orchestrator's
     session lifecycle lock, which `ResetAgentContext` holds while it

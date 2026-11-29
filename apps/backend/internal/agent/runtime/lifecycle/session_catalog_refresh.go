@@ -196,10 +196,11 @@ func catalogExecutionOwner(execution *AgentExecution) sessioncatalog.Owner {
 // DiscoverTaskCatalogCandidates asks the execution's own authenticated
 // instance for one fresh catalog in its sealed launch context. The target is
 // derived from the current runtime lease, never from caller input; missing
-// process or handshake evidence is unavailable, not a guessed owner.
+// process or handshake evidence is unavailable, not a guessed owner. Only a
+// failed session access check is reported as sessioncatalog.TaskProbeAccessError.
 func (m *Manager) DiscoverTaskCatalogCandidates(ctx context.Context, sessionID string, expected sessioncatalog.Owner) (sessioncatalog.TaskProbeReply, error) {
 	if err := m.CheckSessionAccess(ctx, sessionID); err != nil {
-		return sessioncatalog.TaskProbeReply{}, err
+		return sessioncatalog.TaskProbeReply{}, &sessioncatalog.TaskProbeAccessError{Err: err}
 	}
 	execution, exists := m.executionStore.GetBySessionID(sessionID)
 	if !exists || execution.ID != expected.ExecutionID || catalogExecutionOwner(execution) != expected {

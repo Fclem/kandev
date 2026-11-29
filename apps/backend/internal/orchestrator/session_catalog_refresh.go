@@ -187,6 +187,10 @@ func (r *catalogRefresh) publishSession(ctx context.Context, observed *models.Ta
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return catalogPublishReasonDeadline, ctxErr
 	}
+	var accessErr *sessioncatalog.TaskProbeAccessError
+	if errors.As(err, &accessErr) {
+		return catalogProbeAccessOutcome(accessErr)
+	}
 	if err != nil {
 		return catalogPublishReasonBusy, err
 	}
@@ -196,15 +200,26 @@ func (r *catalogRefresh) publishSession(ctx context.Context, observed *models.Ta
 	return "", nil
 }
 
+// catalogProbeAccessOutcome classifies a task probe stopped by its own session
+// access check. A resolved denial or a departed session is excluded silently;
+// any other failure, including a not-found answer caused by a failed lookup,
+// is an authorization failure and never a probe result.
+func catalogProbeAccessOutcome(err *sessioncatalog.TaskProbeAccessError) (string, error) {
+	if catalogEvidenceExcluded(err.Err) {
+		return "", nil
+	}
+	return catalogPublishReasonAuthorization, err
+}
+
 // acquire classifies the actual execution. Only a host process launched under
 // the current saved source enters fresh task-side acquisition; remote,
 // isolated and unknown executors never receive an automatic probe.
 //
-// A busy instance is the only error: its single helper slot is held, so the
-// target produced no result of its own. Recording that as a failed discovery
+// A busy instance and a failed probe access check are the only errors: the
+// target produced no result of its own. Recording either as a failed discovery
 // would replace the owner's task-owned evidence with a false failure, so the
-// caller writes nothing and reports the session unpublished. Busy is never
-// retried automatically.
+// caller writes nothing and classifies the session. Neither is retried
+// automatically.
 func (r *catalogRefresh) acquire(ctx context.Context, sessionID string, evidence *sessioncatalog.ExecutionEvidence) (sessioncatalog.Observation, error) {
 	projection := sessioncatalog.Observation{
 		Version: 1, ProfileID: r.profileID, Owner: evidence.Owner,
@@ -223,7 +238,8 @@ func (r *catalogRefresh) acquire(ctx context.Context, sessionID string, evidence
 	probeCtx, cancel := context.WithTimeout(ctx, sessioncatalog.TaskProbeAcquireTimeout)
 	defer cancel()
 	reply, err := r.runtime.DiscoverTaskCatalogCandidates(probeCtx, sessionID, evidence.Owner)
-	if errors.Is(err, sessioncatalog.ErrTaskProbeBusy) {
+	var accessErr *sessioncatalog.TaskProbeAccessError
+	if errors.Is(err, sessioncatalog.ErrTaskProbeBusy) || errors.As(err, &accessErr) {
 		return projection, err
 	}
 	return taskProbeProjection(projection, reply, err), nil

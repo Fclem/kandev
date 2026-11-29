@@ -462,6 +462,68 @@ func catalogAccessLookupErr() error {
 	return errors.Join(repoerrors.ErrTaskNotFound, taskservice.ErrAccessLookupUnavailable)
 }
 
+// The task probe's own session access check runs after admission. A resolved
+// denial or a departed session is excluded silently. A failed lookup, including
+// a not-found answer marked as a lookup failure, is not a probe result: the
+// prior task-owned record stays unchanged, the sibling still publishes and the
+// publication reports a sanitized authorization failure.
+// @covers AC-AGENTS-SESSION-CATALOG-001.4
+// @covers AC-AGENTS-SESSION-CATALOG-001.7
+func TestSessionCatalogRefreshProbeAccessCheckKeepsPriorRecord(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		accessErr error
+		failed    bool
+	}{
+		{name: "storage error", accessErr: errors.New("TOKEN=private-storage-detail"), failed: true},
+		{name: "access lookup unavailable", accessErr: catalogAccessLookupErr(), failed: true},
+		{name: "wrapped access lookup unavailable", accessErr: fmt.Errorf("authorize session: %w", catalogAccessLookupErr()), failed: true},
+		{name: "task access denied", accessErr: repoerrors.ErrTaskNotFound},
+		{name: "scope forbidden", accessErr: taskservice.ErrForbidden},
+		{name: "session removed", accessErr: fmt.Errorf("%w: agent session not found: other-000", models.ErrTaskSessionNotFound)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			service, repo, manager := catalogFanoutFixture(t, 1)
+			seedCatalogSiblingTask(t, repo, manager)
+			ctx := context.WithValue(context.Background(), catalogWorkspaceContextKey{}, "ws1")
+			require.NoError(t, service.PublishProfileCatalog(ctx, "catalog-profile", "codex-app-server", catalogFanoutGuard))
+			manager.probe = func(_ context.Context, sessionID string) (sessioncatalog.TaskProbeReply, error) {
+				if sessionID == "other-000" {
+					return sessioncatalog.TaskProbeReply{}, &sessioncatalog.TaskProbeAccessError{Err: tc.accessErr}
+				}
+				reply := taskOwnedReply(sessionID)
+				reply.Result.Models.Choices = []sessioncatalog.Choice{{ID: "fresh-" + sessionID, Name: "Fresh " + sessionID}}
+				return reply, nil
+			}
+			logs := observeCatalogFailures(t, service)
+
+			err := service.PublishProfileCatalog(ctx, "catalog-profile", "codex-app-server", catalogFanoutGuard)
+
+			sibling := readCatalogObservation(t, repo, "own-000")
+			require.Equal(t, uint64(2), sibling.Revision)
+			require.Equal(t, []sessioncatalog.Choice{{ID: "fresh-own-000", Name: "Fresh own-000"}}, sibling.Models)
+			prior := readCatalogObservation(t, repo, "other-000")
+			require.Equal(t, uint64(1), prior.Revision, "an access check outcome never replaces the prior record")
+			require.Equal(t, sessioncatalog.ReasonNewCandidates, prior.Reason)
+			require.Equal(t, []sessioncatalog.Choice{{ID: "model-of-other-000", Name: "Model of other-000"}}, prior.Models)
+			failures := logs.FilterMessage("session catalog publication failed").All()
+			if !tc.failed {
+				require.NoError(t, err)
+				require.Empty(t, failures)
+				return
+			}
+			require.ErrorIs(t, err, errCatalogPublication)
+			require.NotContains(t, err.Error(), tc.accessErr.Error())
+			require.Len(t, failures, 1)
+			fields := failures[0].ContextMap()
+			require.Equal(t, "authorization_failed", fields["reason"])
+			require.Equal(t, sessioncatalog.FailureCauseError, fields["cause"])
+			require.Equal(t, "other-000", fields["session_id"])
+			requireNoCatalogErrorText(t, logs, tc.accessErr.Error())
+		})
+	}
+}
+
 // Authorization observed before the task probe cannot authorize the later
 // write. Each recheck filters a denial silently, but a lookup failure leaves
 // the publication incomplete while the sibling task still commits.

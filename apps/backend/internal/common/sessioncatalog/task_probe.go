@@ -71,6 +71,17 @@ var (
 	ErrTaskProbeUnavailable = errors.New("task catalog probe is unavailable")
 )
 
+// TaskProbeAccessError marks a task probe stopped by its own session access
+// check, before any task-side request. The cause stays reachable through
+// errors.Is and errors.As; its text never enters the message.
+type TaskProbeAccessError struct {
+	Err error
+}
+
+func (e *TaskProbeAccessError) Error() string { return "task catalog probe access check failed" }
+
+func (e *TaskProbeAccessError) Unwrap() error { return e.Err }
+
 // MockCatalogProbeMetaKey is the deterministic mock-agent fixture's read-only
 // initialize extension. It is test support, never provider qualification.
 const MockCatalogProbeMetaKey = "kandev.dev/catalogProbe"

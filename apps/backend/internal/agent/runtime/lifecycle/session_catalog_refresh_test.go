@@ -119,9 +119,19 @@ func TestSessionCatalogTaskDiscoveryRequiresCurrentRuntimeEvidence(t *testing.T)
 	stale.AttemptID = "replaced-attempt"
 	_, err = manager.DiscoverTaskCatalogCandidates(ctx, execution.SessionID, stale)
 	require.True(t, errors.Is(err, sessioncatalog.ErrTaskProbeOwner), "a stale owner must not reach agentctl: %v", err)
+	var accessErr *sessioncatalog.TaskProbeAccessError
+	require.False(t, errors.As(err, &accessErr), "only the access check carries access provenance")
 
 	_, err = manager.DiscoverTaskCatalogCandidates(ctx, execution.SessionID, evidence.Owner)
 	require.True(t, errors.Is(err, sessioncatalog.ErrTaskProbeUnavailable), "absent handshake epoch evidence is unavailable, not a guessed owner: %v", err)
+	require.False(t, errors.As(err, &accessErr), "a probe failure is not an access failure")
+
+	lookup := errors.New("TOKEN=private-lookup-detail")
+	manager.SetSessionAccessChecker(func(context.Context, string) error { return lookup })
+	_, err = manager.DiscoverTaskCatalogCandidates(ctx, execution.SessionID, evidence.Owner)
+	require.ErrorAs(t, err, &accessErr, "the access check failure keeps its provenance")
+	require.ErrorIs(t, err, lookup, "the access check cause stays classifiable")
+	require.NotContains(t, err.Error(), "private-lookup-detail")
 }
 
 // @covers AC-AGENTS-SESSION-CATALOG-001.7

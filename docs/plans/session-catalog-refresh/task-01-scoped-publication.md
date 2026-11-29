@@ -1205,3 +1205,48 @@ Starting HEAD `0013470e0f`.
   launch-reconciliation tests with `get process failed with status 404` from
   the agentctl process API; none of them reaches the changed code, matching
   the process/API failures previously seen on base in this environment.
+
+### Review round 46 fix (2026-11-29)
+
+Starting HEAD `3b56de64e9`.
+
+- **A probe access lookup failure replaced prior candidates.**
+  `Manager.DiscoverTaskCatalogCandidates` returned the raw
+  `CheckSessionAccess` error, so `acquire` projected a transient
+  membership or unit-reach lookup failure as `task_discovery_failed`,
+  replaced the session's prior task-owned record and reported the
+  publication complete. The later pre-write authorization cannot catch
+  this: by then the lookup may succeed again. The lifecycle now wraps only
+  that access-check failure in `sessioncatalog.TaskProbeAccessError`, whose
+  message is static and whose cause stays reachable through `errors.Is`.
+  Owner, unavailable, transport and helper failures keep their raw errors.
+- **Publication classification.** `acquire` returns the typed access error
+  without a projection, as it does for busy. `publishSession` still checks
+  cancellation first. A resolved denial (`ErrTaskNotFound` without
+  `ErrAccessLookupUnavailable`, forbidden) or session departure
+  (`ErrTaskSessionNotFound`, `ErrNoExecutionForSession`) is excluded
+  silently through `catalogEvidenceExcluded`. Any other cause, including a
+  not-found answer marked `ErrAccessLookupUnavailable`, writes nothing and
+  records `authorization_failed` with a sanitized cause. Actual probe
+  failures still commit their `task_discovery_failed` projection.
+- **RED/GREEN.** `TestSessionCatalogRefreshProbeAccessCheckKeepsPriorRecord`
+  publishes once, then makes the sibling's probe fail its access check with a
+  raw storage error, a masked lookup failure, a wrapped masked lookup failure,
+  a task denial, a forbidden scope or a removed session. RED: all six cases
+  replaced the prior record at revision 2. GREEN: the prior record keeps
+  revision 1 and its candidates, the other session publishes revision 2 with
+  fresh candidates, denials and departure report success without a failure
+  log, and lookup failures return `errCatalogPublication` with one
+  `authorization_failed` log carrying no error text.
+  `TestSessionCatalogTaskDiscoveryRequiresCurrentRuntimeEvidence` now asserts
+  the owner and unavailable errors carry no access provenance and that an
+  access-check failure is a `TaskProbeAccessError` that keeps its cause for
+  `errors.Is` and omits its text. RED: the raw cause was returned.
+  `TestSessionCatalogRefreshTaskProbeOutcomes` and
+  `TestSessionCatalogRefreshReplacesLegacyGenericCandidates` keep covering
+  actual probe failures.
+- **Checks.** With cache-backed `TMPDIR`/`GOTMPDIR`, `go test -tags fts5
+  -race -run Catalog` passed in `./internal/orchestrator`,
+  `./internal/agent/runtime/lifecycle` and `./internal/common/sessioncatalog`;
+  `gofmt -l` was clean and `scripts/list-docs.py validate` passed. The
+  commit hooks ran the repository lint.

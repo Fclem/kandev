@@ -140,9 +140,13 @@ func (r *catalogRefresh) recordFailure(session *models.TaskSession, reason strin
 
 // catalogAccessDenied reports a task access denial: the caller cannot reach
 // the task or lacks the scope. Such sessions are filtered without disclosure.
-// Any other authorization error, such as a lookup failure, is not a denial and
-// leaves the publication incomplete.
+// Any other authorization error, including a not-found answer caused by a
+// failed membership or unit-reach lookup, is not a denial and leaves the
+// publication incomplete.
 func catalogAccessDenied(err error) bool {
+	if errors.Is(err, taskservice.ErrAccessLookupUnavailable) {
+		return false
+	}
 	return errors.Is(err, repoerrors.ErrTaskNotFound) || taskservice.IsForbidden(err)
 }
 

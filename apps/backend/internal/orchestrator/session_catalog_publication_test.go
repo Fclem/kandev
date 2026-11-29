@@ -274,37 +274,54 @@ func requireNoCatalogErrorText(t *testing.T, logs *observer.ObservedLogs, text s
 	}
 }
 
-// A storage failure while authorizing one accessible task is not a denial:
-// the other target still commits, but the publication is not reported
-// complete.
+// A failure while authorizing one accessible task is not a denial, including
+// a not-found answer that the access service marks as a lookup failure: the
+// other target still commits, but the publication is not reported complete.
 // @covers AC-AGENTS-SESSION-CATALOG-001.4
 // @covers AC-AGENTS-SESSION-CATALOG-001.7
 func TestSessionCatalogRefreshAuthorizationLookupFailureFailsPublication(t *testing.T) {
-	service, repo, manager := catalogFanoutFixture(t, 1)
-	seedCatalogSiblingTask(t, repo, manager)
-	ctx := context.WithValue(context.Background(), catalogWorkspaceContextKey{}, "ws1")
-	service.taskAccessCheck = func(_ context.Context, taskID string) error {
-		if taskID == "catalog-other-task" {
-			return errors.New("storage unavailable")
-		}
-		return nil
+	for _, tc := range []struct {
+		name      string
+		accessErr error
+	}{
+		{name: "storage error", accessErr: errors.New("storage unavailable")},
+		{name: "access lookup unavailable", accessErr: catalogAccessLookupErr()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			service, repo, manager := catalogFanoutFixture(t, 1)
+			seedCatalogSiblingTask(t, repo, manager)
+			ctx := context.WithValue(context.Background(), catalogWorkspaceContextKey{}, "ws1")
+			service.taskAccessCheck = func(_ context.Context, taskID string) error {
+				if taskID == "catalog-other-task" {
+					return tc.accessErr
+				}
+				return nil
+			}
+			logs := observeCatalogFailures(t, service)
+
+			err := service.PublishProfileCatalog(ctx, "catalog-profile", "codex-app-server", catalogFanoutGuard)
+
+			require.ErrorIs(t, err, errCatalogPublication)
+			require.NotContains(t, err.Error(), tc.accessErr.Error())
+			requireCatalogRecord(t, repo, "own-000", true)
+			requireCatalogRecord(t, repo, "other-000", false)
+			require.Zero(t, manager.probeCount("other-000"), "an unauthorized task must not reach a task-side request")
+			failures := logs.FilterMessage("session catalog publication failed").All()
+			require.Len(t, failures, 1)
+			fields := failures[0].ContextMap()
+			require.Equal(t, "authorization_failed", fields["reason"])
+			require.Equal(t, sessioncatalog.FailureCauseError, fields["cause"])
+			require.Equal(t, "other-000", fields["session_id"])
+			requireNoCatalogErrorText(t, logs, tc.accessErr.Error())
+		})
 	}
-	logs := observeCatalogFailures(t, service)
+}
 
-	err := service.PublishProfileCatalog(ctx, "catalog-profile", "codex-app-server", catalogFanoutGuard)
-
-	require.ErrorIs(t, err, errCatalogPublication)
-	require.NotContains(t, err.Error(), "storage unavailable")
-	requireCatalogRecord(t, repo, "own-000", true)
-	requireCatalogRecord(t, repo, "other-000", false)
-	require.Zero(t, manager.probeCount("other-000"), "an unauthorized task must not reach a task-side request")
-	failures := logs.FilterMessage("session catalog publication failed").All()
-	require.Len(t, failures, 1)
-	fields := failures[0].ContextMap()
-	require.Equal(t, "authorization_failed", fields["reason"])
-	require.Equal(t, sessioncatalog.FailureCauseError, fields["cause"])
-	require.Equal(t, "other-000", fields["session_id"])
-	requireNoCatalogErrorText(t, logs, "storage unavailable")
+// catalogAccessLookupErr is the shape the task access service returns when a
+// membership or unit-reach lookup fails: a not-found denial marked as a
+// lookup failure.
+func catalogAccessLookupErr() error {
+	return errors.Join(repoerrors.ErrTaskNotFound, taskservice.ErrAccessLookupUnavailable)
 }
 
 // Authorization observed before the task probe cannot authorize the later
@@ -324,6 +341,8 @@ func TestSessionCatalogRefreshReauthorizesObservedTaskBeforeCommit(t *testing.T)
 		{name: "revoked scope inside commit fence", failCall: 3, accessErr: taskservice.ErrForbidden},
 		{name: "lookup failure before commit", failCall: 2, accessErr: storageErr, failed: true},
 		{name: "lookup failure inside commit fence", failCall: 3, accessErr: storageErr, failed: true},
+		{name: "access lookup unavailable before commit", failCall: 2, accessErr: catalogAccessLookupErr(), failed: true},
+		{name: "access lookup unavailable inside commit fence", failCall: 3, accessErr: catalogAccessLookupErr(), failed: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			service, repo, manager := catalogFanoutFixture(t, 1)
@@ -362,7 +381,7 @@ func TestSessionCatalogRefreshReauthorizesObservedTaskBeforeCommit(t *testing.T)
 			require.Equal(t, "commit_failed", fields["reason"])
 			require.Equal(t, sessioncatalog.FailureCauseError, fields["cause"])
 			require.Equal(t, "other-000", fields["session_id"])
-			requireNoCatalogErrorText(t, logs, "storage unavailable")
+			requireNoCatalogErrorText(t, logs, tc.accessErr.Error())
 		})
 	}
 }

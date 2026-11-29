@@ -66,9 +66,24 @@ func TestStopAgentWithReasonKeepsACKAdmissionDuringGuardedStop(t *testing.T) {
 	exec := &AgentExecution{ID: "execution", TaskID: "task", SessionID: "session", RuntimeName: executor.NameStandalone, agentctl: agentctl.NewClient(host, port, log)}
 	exec.setInspectionProducer("producer-a", 1)
 	require.NoError(t, manager.executionStore.Add(exec))
+	reserved := errors.New("session deletion owns this execution")
+	session, err := repo.GetTaskSession(ctx, exec.SessionID)
+	require.NoError(t, err)
+	identity := WithSessionDeletionIdentity(ctx, session)
+	manager.SetSessionDeletionAdmission(func(ctx context.Context, _, _ string, stop bool) error {
+		_, ownsDeletion := ctx.Value(sessionDeletionContextKey{}).(sessionDeletionIdentity)
+		if stop && ownsDeletion {
+			return nil
+		}
+		return reserved
+	})
+	require.ErrorIs(t, manager.StopAgentWithReason(ctx, exec.ID, "", false), reserved)
+	require.ErrorIs(t, manager.ResetAgentContext(ctx, exec.ID), reserved)
+	_, err = manager.SteerAgentWithDispatchCallback(ctx, exec.ID, "do not dispatch", nil, true, nil)
+	require.ErrorIs(t, err, reserved)
 	require.NoError(t, manager.persistExecutorRunningResult(ctx, exec))
 	done := make(chan error, 1)
-	go func() { done <- manager.StopAgentWithReason(ctx, exec.ID, "", false) }()
+	go func() { done <- manager.StopAgentWithReason(identity, exec.ID, StopReasonSessionDeleted, true) }()
 	var path string
 	select {
 	case path = <-entered:

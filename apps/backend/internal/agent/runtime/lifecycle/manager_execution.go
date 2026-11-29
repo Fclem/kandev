@@ -363,6 +363,9 @@ func (m *Manager) cachedWorkspaceExecutionForEnvironment(ctx context.Context, ta
 // cachedWorkspaceExecution waits for retirement and validates the cached owner.
 // An empty environment ID checks only the session registration and admission.
 func (m *Manager) cachedWorkspaceExecution(ctx context.Context, sessionID, taskEnvironmentID string) (*AgentExecution, error) {
+	if err := m.checkSessionDeletionAdmission(ctx, sessionID, "", false); err != nil {
+		return nil, err
+	}
 	execution, exists := m.executionStore.GetBySessionID(sessionID)
 	if !exists {
 		return nil, nil
@@ -1171,6 +1174,9 @@ func (m *Manager) ensureExecutionAdmission(
 ) error {
 	if agentLaunch {
 		return m.ensureLaunchSessionStillActive(ctx, info.SessionID, executionAdmissionAgent)
+	}
+	if err := m.checkSessionDeletionAdmission(ctx, info.SessionID, expectedExecutionID, false); err != nil {
+		return err
 	}
 	if err := m.ensureWorkspaceSessionAdmitted(ctx, taskID, info); err != nil {
 		return err

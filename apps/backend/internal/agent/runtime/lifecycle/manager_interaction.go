@@ -185,7 +185,7 @@ func (m *Manager) PromptAgentWithDispatchCallbackAndSubmissionID(
 	key := executionActivityKey(executionID)
 	m.trackActivity(key, lease)
 	m.setRuntimeInterest(execution.SessionID, true)
-	operationRelease, err := execution.acquireContextResetOperation(ctx)
+	operationRelease, err := m.acquirePromptOperation(ctx, execution)
 	if err != nil {
 		m.releaseActivity(key)
 		m.setRuntimeInterest(execution.SessionID, false)
@@ -247,7 +247,7 @@ func (m *Manager) PromptAgentWithAdmissionCallbackAndSubmissionID(
 	key := executionActivityKey(executionID)
 	m.trackActivity(key, lease)
 	m.setRuntimeInterest(execution.SessionID, true)
-	operationRelease, err := execution.acquireContextResetOperation(ctx)
+	operationRelease, err := m.acquirePromptOperation(ctx, execution)
 	if err != nil {
 		m.releaseActivity(key)
 		m.setRuntimeInterest(execution.SessionID, false)
@@ -288,7 +288,7 @@ func (m *Manager) SteerAgentWithDispatchCallback(ctx context.Context, executionI
 	key := executionActivityKey(executionID)
 	m.trackActivity(key, lease)
 	m.setRuntimeInterest(execution.SessionID, true)
-	operationRelease, err := execution.acquireContextResetOperation(ctx)
+	operationRelease, err := m.acquirePromptOperation(ctx, execution)
 	if err != nil {
 		m.releaseActivity(key)
 		m.setRuntimeInterest(execution.SessionID, false)
@@ -1259,6 +1259,9 @@ func (m *Manager) ResetAgentContext(ctx context.Context, executionID string) err
 	if current, currentExists := m.executionStore.Get(executionID); !currentExists || current != execution {
 		return fmt.Errorf("execution %q not found: %w", executionID, ErrExecutionNotFound)
 	}
+	if err := m.checkSessionDeletionAdmission(ctx, execution.SessionID, executionID, false); err != nil {
+		return err
+	}
 	if err := execution.beginContextReset(); err != nil {
 		return err
 	}
@@ -1493,6 +1496,9 @@ func (m *Manager) StopAgentWithReason(ctx context.Context, executionID string, r
 			return err
 		}
 	}
+	if err := m.checkStopDeletionAdmission(ctx, executionID); err != nil {
+		return err
+	}
 	var pendingRecovery *remoteRecoveryRetry
 	var attemptDone <-chan struct{}
 	if reason == StopReasonBackendShutdown || reason == StopReasonRecoverableAgentFailure {
@@ -1555,6 +1561,9 @@ func (m *Manager) StopAgentWithReason(ctx context.Context, executionID string, r
 	defer execution.remoteInstanceLifecycleMu.Unlock()
 	if current, currentExists := m.executionStore.Get(executionID); !currentExists || current != execution {
 		return fmt.Errorf("execution %q not found: %w", executionID, ErrExecutionNotFound)
+	}
+	if err := m.checkSessionDeletionAdmission(ctx, execution.SessionID, executionID, true); err != nil {
+		return err
 	}
 	if scopedDeletion && (execution.TaskID != identity.taskID || execution.SessionID != identity.sessionID) {
 		return models.ErrExecutionRotated
@@ -1889,6 +1898,9 @@ func (m *Manager) RestartAgentProcess(ctx context.Context, executionID string) e
 	defer execution.remoteInstanceLifecycleMu.Unlock()
 	if current, currentExists := m.executionStore.Get(executionID); !currentExists || current != execution {
 		return fmt.Errorf("execution %q not found: %w", executionID, ErrExecutionNotFound)
+	}
+	if err := m.checkSessionDeletionAdmission(ctx, execution.SessionID, executionID, false); err != nil {
+		return err
 	}
 	operationRelease, err := execution.acquireContextResetExclusive(ctx)
 	if err != nil {

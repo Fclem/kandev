@@ -6382,6 +6382,22 @@ type sessionDeletionClaim struct {
 	executionID string
 }
 
+type sessionDeletionClaimKey struct{}
+
+// CheckSessionDeletionAdmission authenticates deletion's sole stop against
+// the active in-process reservation. ACK and projection do not use this gate.
+func (s *Service) CheckSessionDeletionAdmission(ctx context.Context, sessionID, executionID string, allowDeletion bool) error {
+	owner, hasToken := ctx.Value(sessionDeletionClaimKey{}).(*sessionDeletionClaim)
+	active, reserved := s.sessionDeletionClaims.Load(sessionID)
+	if !reserved && (!allowDeletion || !hasToken) {
+		return nil
+	}
+	if allowDeletion && hasToken && active == owner && owner.executionID == executionID {
+		return nil
+	}
+	return ErrSessionDeletionInProgress
+}
+
 func (s *Service) isSessionDeletionInProgress(sessionID string) bool {
 	_, claimed := s.sessionDeletionClaims.Load(sessionID)
 	return claimed
@@ -6436,7 +6452,7 @@ func (s *Service) stopClaimedSessionForDeletion(
 	}
 	// The delivery callback takes the same guard before it can release an ACK.
 	guard.unlock()
-	stopCtx := agentruntime.WithSessionDeletionIdentity(ctx, session)
+	stopCtx := agentruntime.WithSessionDeletionIdentity(context.WithValue(ctx, sessionDeletionClaimKey{}, claim), session)
 	if err := s.executor.StopExecution(stopCtx, claim.executionID, lifecycle.StopReasonSessionDeleted, true); err != nil {
 		return fmt.Errorf("failed to stop session execution before deletion: %w", err)
 	}

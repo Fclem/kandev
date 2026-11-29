@@ -66,6 +66,9 @@ func (m *Manager) SuspendIdle(ctx context.Context, identity IdleSuspensionIdenti
 	if identity.ExecutionID == "" || identity.SessionID == "" {
 		return fmt.Errorf("idle suspension identity is incomplete")
 	}
+	if err := m.checkSessionDeletionAdmission(ctx, identity.SessionID, identity.ExecutionID, false); err != nil {
+		return err
+	}
 	stage = "inventory"
 	store, ok := m.runningWriter.(idleSuspensionInventory)
 	if !ok {

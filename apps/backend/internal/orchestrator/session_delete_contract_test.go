@@ -169,6 +169,7 @@ func TestDeleteSessionLetsStreamFinishWhileStopOwnsDeletion(t *testing.T) {
 	repo := setupTestRepo(t)
 	seedTaskAndSession(t, repo, taskID, sessionID, models.TaskSessionStateWaitingForInput)
 	stopEntered, streamFinished, acknowledge := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	var svc *Service
 	manager := &mockAgentManager{
 		getExecutionIDForSessionFunc: func(context.Context, string) (string, error) { return executionID, nil },
 		stopAgentWithReasonFunc: func(ctx context.Context, _ string, _ string, _ bool) error {
@@ -180,13 +181,13 @@ func TestDeleteSessionLetsStreamFinishWhileStopOwnsDeletion(t *testing.T) {
 			}
 			select {
 			case <-acknowledge:
-				return nil
+				return svc.CheckSessionDeletionAdmission(ctx, sessionID, executionID, true)
 			case <-ctx.Done():
 				return ctx.Err()
 			}
 		},
 	}
-	svc := createTestServiceWithAgent(repo, newMockStepGetter(), newMockTaskRepo(), manager)
+	svc = createTestServiceWithAgent(repo, newMockStepGetter(), newMockTaskRepo(), manager)
 	svc.executor = withTestCapabilities(executor.NewExecutor(manager, repo, testLogger(), executor.ExecutorConfig{}))
 
 	deleted := make(chan error, 1)
@@ -206,6 +207,7 @@ func TestDeleteSessionLetsStreamFinishWhileStopOwnsDeletion(t *testing.T) {
 	require.ErrorIs(t, svc.StopExecution(ctx, executionID, "competing stop", true), ErrSessionDeletionInProgress)
 	require.ErrorIs(t, svc.StopSessionSynchronously(ctx, sessionID, "competing stop", true), ErrSessionDeletionInProgress)
 	require.ErrorIs(t, svc.CancelTaskExecution(ctx, taskID, "competing task stop", true), ErrSessionDeletionInProgress)
+	require.ErrorIs(t, svc.CheckSessionDeletionAdmission(ctx, sessionID, executionID, true), ErrSessionDeletionInProgress)
 	close(acknowledge)
 	select {
 	case err := <-deleted:

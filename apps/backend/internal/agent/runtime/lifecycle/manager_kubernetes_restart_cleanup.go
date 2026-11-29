@@ -62,6 +62,9 @@ func (m *Manager) stopPersistedKubernetesRecord(
 	force bool,
 	stopWatch *stopWaitWatch,
 ) (bool, error) {
+	if err := m.checkSessionDeletionAdmission(ctx, row.SessionID, row.AgentExecutionID, true); err != nil {
+		return true, err
+	}
 	store, ok := m.runningWriter.(persistedKubernetesCleanupStore)
 	if !ok {
 		return true, errors.New("persisted Kubernetes executor inventory is unavailable")

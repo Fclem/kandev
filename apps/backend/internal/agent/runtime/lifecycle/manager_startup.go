@@ -165,7 +165,7 @@ func (m *Manager) startAgentProcess(ctx context.Context, executionID string) (re
 		return err
 	}
 	operationCtx := activityClaim.Context(ctx)
-	operationRelease, err := execution.acquireContextResetOperation(operationCtx)
+	operationRelease, err := m.acquirePromptOperation(operationCtx, execution)
 	if err != nil {
 		activityClaim.Release()
 		return err

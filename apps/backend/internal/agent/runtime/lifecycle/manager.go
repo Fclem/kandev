@@ -95,6 +95,7 @@ type Manager struct {
 
 	backgroundWorkProducerInstanceResolved func(sessionID, instanceID string, absent bool)
 	backgroundWorkProducerDisposed         func(context.Context, string, string) error
+	sessionDeletionAdmission               func(context.Context, string, string, bool) error
 
 	runtimeAvailabilityMu           sync.Mutex
 	runtimeAvailabilitySubscription bus.Subscription

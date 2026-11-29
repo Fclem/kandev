@@ -2930,6 +2930,9 @@ func (m *Manager) ensureLaunchSessionStillActive(
 	sessionID string,
 	purpose executionAdmissionPurpose,
 ) error {
+	if err := m.checkSessionDeletionAdmission(ctx, sessionID, "", false); err != nil {
+		return err
+	}
 	if m.executorProfileReader == nil || sessionID == "" {
 		return nil
 	}

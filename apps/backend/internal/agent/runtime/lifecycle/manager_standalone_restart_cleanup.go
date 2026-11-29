@@ -163,6 +163,9 @@ func (m *Manager) stopPersistedStandaloneRecord(
 	force bool,
 	stopWatch *stopWaitWatch,
 ) error {
+	if err := m.checkSessionDeletionAdmission(ctx, row.SessionID, row.AgentExecutionID, true); err != nil {
+		return err
+	}
 	stopWatch.advance(stopWaitActivity)
 	activityLease, err := m.acquireActivity(ctx, activity.KindExecutionStopping)
 	if err != nil {

@@ -41,6 +41,44 @@ func (a *executionTeardownAttempt) disposalRequest() types.TeardownRequest {
 	}
 }
 
+// SetSessionDeletionAdmission installs the gate shared with the session
+// deletion reservation. It must be wired before starting lifecycle workers.
+func (m *Manager) SetSessionDeletionAdmission(check func(context.Context, string, string, bool) error) {
+	m.sessionDeletionAdmission = check
+}
+
+func (m *Manager) checkSessionDeletionAdmission(ctx context.Context, sessionID, executionID string, stop bool) error {
+	if m.sessionDeletionAdmission == nil || sessionID == "" {
+		return nil
+	}
+	return m.sessionDeletionAdmission(ctx, sessionID, executionID, stop)
+}
+
+func (m *Manager) checkStopDeletionAdmission(ctx context.Context, executionID string) error {
+	if m.sessionDeletionAdmission == nil {
+		return nil
+	}
+	if execution, exists := m.executionStore.Get(executionID); exists {
+		return m.checkSessionDeletionAdmission(ctx, execution.SessionID, executionID, true)
+	}
+	if pending := m.remoteRecoveryForExecution(executionID); pending != nil {
+		return m.checkSessionDeletionAdmission(ctx, pending.record.SessionID, executionID, true)
+	}
+	return nil
+}
+
+func (m *Manager) acquirePromptOperation(ctx context.Context, execution *AgentExecution) (func(), error) {
+	release, err := execution.acquireContextResetOperation(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if err := m.checkSessionDeletionAdmission(ctx, execution.SessionID, execution.ID, false); err != nil {
+		release()
+		return nil, err
+	}
+	return release, nil
+}
+
 // HasPersistedExecutionTeardown also treats unreadable metadata as an
 // owned teardown, so recovery cannot bypass it with an ordinary stop.
 func HasPersistedExecutionTeardown(row *models.ExecutorRunning) bool {
@@ -357,6 +395,9 @@ func (m *Manager) checkScopedDeletionStop(
 ) (bool, error) {
 	if reason != StopReasonSessionDeleted || !force {
 		return false, errors.New("deletion identity is restricted to forced session deletion")
+	}
+	if err := m.checkSessionDeletionAdmission(ctx, identity.sessionID, executionID, true); err != nil {
+		return false, err
 	}
 	row, err := m.deletionStopInventory(ctx, identity, executionID)
 	if err != nil {

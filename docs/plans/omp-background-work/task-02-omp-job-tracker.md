@@ -1633,3 +1633,13 @@ Thirteenth session (idle restart disposition):
 - Focused orchestrator idle-restart and deletion tests passed. The
   guarded idle reconciliation test rejects a liveness RPC and verifies
   that it goes directly to the captured execution's continuation.
+
+Fourteenth session (deletion admission):
+
+- The orchestrator passes the live deletion reservation to lifecycle.
+  Competing tracked stops, persisted standalone/SSH/Kubernetes stops,
+  prompt and steer dispatch, reset/restart, idle suspension, and launch
+  admission check the reservation. Projection and ACK remain admitted.
+- Focused `TestDeleteSession` and lifecycle guarded-stop race tests
+  passed. Positive no-owner evidence and complete retained-owner
+  disposition are still open.

@@ -16,10 +16,6 @@ import (
 	"go.uber.org/zap/zaptest/observer"
 )
 
-type catalogPublisherInstaller interface {
-	SetCatalogRefreshPublisher(CatalogRefreshPublisher)
-}
-
 // @covers AC-AGENTS-SESSION-CATALOG-001.3
 func TestSavedRefreshDoesNotPublishDraftOrFailedProbe(t *testing.T) {
 	ctrl, repo, ctx, agentID, _ := newProviderTestController(t)
@@ -30,12 +26,8 @@ func TestSavedRefreshDoesNotPublishDraftOrFailedProbe(t *testing.T) {
 	utility := &recordingProfileDiscoveryUtility{}
 	ctrl.hostUtility = utility
 	ctrl.SetHostCLIRunner(&stubCLIRunner{listJSON: codexListJSON})
-	installer, ok := any(ctrl).(catalogPublisherInstaller)
-	if !ok {
-		t.Fatal("successful saved refresh has no publication boundary")
-	}
 	var published []string
-	installer.SetCatalogRefreshPublisher(func(ctx context.Context, id, agent string, commit func(context.Context, func() error) error) error {
+	ctrl.SetCatalogRefreshPublisher(func(ctx context.Context, id, agent string, commit func(context.Context, func() error) error) error {
 		if id != profile.ID || agent != "codex-acp" {
 			t.Fatal("publication lost saved profile identity")
 		}
@@ -67,7 +59,7 @@ func TestSavedRefreshDoesNotPublishDraftOrFailedProbe(t *testing.T) {
 		t.Fatal("failed probe published a session update")
 	}
 	assertCatalogPublicationStatus(t, result, "not_published")
-	installer.SetCatalogRefreshPublisher(func(context.Context, string, string, func(context.Context, func() error) error) error {
+	ctrl.SetCatalogRefreshPublisher(func(context.Context, string, string, func(context.Context, func() error) error) error {
 		return errors.New("TOKEN=private-session")
 	})
 	utility.capabilityResult = nil

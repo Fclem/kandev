@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { useStore, type StoreApi } from "zustand";
 import { createAppStore, type AppState } from "@/lib/state/store";
@@ -201,7 +201,18 @@ function renderComposer() {
   );
 }
 
-it("exposes refresh outside model hydration and toolbar visibility without touching an unsent draft", () => {
+function catalogNotice(revision: number, reason: string) {
+  return sessionCatalogRecordSchema.parse({
+    version: 1,
+    revision,
+    profile_id: "profile",
+    disposition: "rediscovery_required",
+    reason,
+    owner: { execution_id: "execution", attempt_id: "attempt", source_generation: 1 },
+  });
+}
+
+it("exposes refresh and keeps the unsent draft mounted when a newer catalog notice arrives", () => {
   mockStore.getState().upsertTaskSessionFromEvent("task-1", {
     id: sessionId("session-1"),
     task_id: taskId("task-1"),
@@ -210,24 +221,24 @@ it("exposes refresh outside model hydration and toolbar visibility without touch
     started_at: "2026-11-16T00:00:00Z",
     updated_at: "2026-11-16T00:00:00Z",
   });
-  mockStore.getState().applySessionCatalogRefresh(
-    "task-1",
-    "session-1",
-    sessionCatalogRecordSchema.parse({
-      version: 1,
-      revision: 1,
-      profile_id: "profile",
-      disposition: "rediscovery_required",
-      reason: "remote_executor",
-      owner: { execution_id: "execution", attempt_id: "attempt", source_generation: 1 },
-    }),
-  );
+  mockStore
+    .getState()
+    .applySessionCatalogRefresh("task-1", "session-1", catalogNotice(1, "remote_executor"));
   renderComposer();
   const editor = screen.getByRole("textbox", { name: "Draft" });
   fireEvent.change(editor, { target: { value: "Unsent work" } });
+  act(() => {
+    mockStore
+      .getState()
+      .applySessionCatalogRefresh("task-1", "session-1", catalogNotice(2, "context_unverified"));
+  });
+  expect(
+    mockStore.getState().sessionCatalogRefresh.bySessionId["session-1"]?.record?.revision,
+  ).toBe(2);
   const action = screen.getByRole("button", { name: "Refresh session" });
   expect(action.getAttribute("disabled")).toBeNull();
-  expect(screen.getByRole("textbox", { name: "Draft" })).toBe(editor);
-  expect(editor instanceof HTMLTextAreaElement && editor.value).toBe("Unsent work");
+  const current = screen.getByRole("textbox", { name: "Draft" });
+  expect(current).toBe(editor);
+  expect((current as HTMLTextAreaElement).value).toBe("Unsent work");
   expect(catalogLifecycleRequestMock).not.toHaveBeenCalled();
 });

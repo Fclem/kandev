@@ -24,7 +24,7 @@ type Input = {
 };
 
 export function projectSessionModeChoices(input: Input): ModeSelectorState | undefined {
-  const { state, currentModeId, currentModeName, liveModes, session, entry, sourceOwner } = input;
+  const { currentModeId, currentModeName, liveModes, session, entry, sourceOwner } = input;
   const profileId = session?.execution_profile_id || session?.agent_profile_id;
   const host = hostModeCatalog(entry?.record, profileId, sourceOwner);
   const provider = projectedSessionProviderCatalog(entry?.provider, profileId, sourceOwner);
@@ -48,7 +48,7 @@ export function projectSessionModeChoices(input: Input): ModeSelectorState | und
     host || leavesUnavailableMode
       ? offeredModeState(currentModeId, choices, unavailable)
       : presentModeChoices(currentModeId, choices, unavailable, !!liveModes?.length);
-  return projected && { ...projected, requestedModeId: state?.requestedModeId };
+  return projected;
 }
 
 function offeredModeState(

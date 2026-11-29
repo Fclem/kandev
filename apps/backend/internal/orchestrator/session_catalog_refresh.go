@@ -67,9 +67,11 @@ func (s *Service) PublishProfileCatalog(ctx context.Context, profileID, agentNam
 	if !storeOK || !runtimeOK {
 		return errors.New("catalog publication is unavailable")
 	}
+	// A lookup error is not an empty token: without the saved source no session
+	// can be classified, so nothing is listed, probed or written.
 	savedSource, err := runtime.CurrentCatalogSavedSource(ctx, profileID)
 	if err != nil {
-		savedSource = ""
+		return errors.Join(errCatalogPublication, err)
 	}
 	fanout, cancel := context.WithTimeout(ctx, sessioncatalog.TaskProbeFanoutTimeout)
 	defer cancel()

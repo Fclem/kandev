@@ -1250,3 +1250,39 @@ Starting HEAD `3b56de64e9`.
   `./internal/agent/runtime/lifecycle` and `./internal/common/sessioncatalog`;
   `gofmt -l` was clean and `scripts/list-docs.py validate` passed. The
   commit hooks ran the repository lint.
+
+### Review round 48 fixes (2026-11-29)
+
+Starting HEAD `4c1548a4d0`.
+
+- **A saved-source lookup error published notices.**
+  `PublishProfileCatalog` turned a `CurrentCatalogSavedSource` error into an
+  empty token, so every listed session failed the saved-source match and its
+  prior record was replaced by a notice. The lifecycle returns an error for
+  every unresolved input and a non-empty digest otherwise, so an error is
+  never a valid empty token. The publisher now returns
+  `errCatalogPublication` joined with the cause before listing, probing or
+  writing; the settings controller's existing `catalogPublicationFailed`
+  turns it into the generic failed response and a sanitized `fanout_failed`
+  log. A successful empty token still reaches the notice-only path.
+- **A failed settlement session read was silent.**
+  `handleSessionCatalogDiscovery` dropped every `GetTaskSession` error. A
+  read error other than `ErrTaskSessionNotFound` now logs the stable
+  `session_read_failed` category through `logCatalogSettlementFailure`,
+  carrying only the sanitized cause. Typed absence and task mismatch stay
+  quiet. Nothing is retried.
+- **RED/GREEN.**
+  `TestSessionCatalogRefreshSavedSourceLookupFailureKeepsPriorRecords`
+  publishes two sessions, then fails the saved-source lookup with a
+  `TOKEN`-bearing error. RED: the publication reported success. GREEN:
+  `errCatalogPublication` with an `error` cause, no evidence read, no new
+  probe, both prior records unchanged, and no log carrying the token.
+  `TestSessionCatalogSettlementFailureLogsCategoryOnly` gained a
+  `session read` case. RED: no log. GREEN: one `session_read_failed` entry
+  with the `error` cause and no token text.
+  `TestSessionCatalogSettlementSessionAbsenceIsQuiet` keeps a missing session
+  and a task mismatch free of settlement failure logs.
+- **Checks.** With cache-backed `TMPDIR`/`GOTMPDIR`, `go test -trimpath
+  -tags fts5 -race ./internal/orchestrator -run Catalog` passed; `gofmt -l`
+  was clean and `scripts/list-docs.py validate` passed. The commit hooks ran
+  the repository lint.

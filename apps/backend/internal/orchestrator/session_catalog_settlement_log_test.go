@@ -20,7 +20,14 @@ import (
 
 type catalogSettlementFaultRepository struct {
 	*sqliterepo.Repository
-	failSettle, failAvailability bool
+	failSettle, failAvailability, failRead bool
+}
+
+func (r *catalogSettlementFaultRepository) GetTaskSession(ctx context.Context, sessionID string) (*models.TaskSession, error) {
+	if r.failRead {
+		return nil, errors.New("TOKEN=private-storage-detail")
+	}
+	return r.Repository.GetTaskSession(ctx, sessionID)
 }
 
 func (r *catalogSettlementFaultRepository) SettleSessionCatalogDiscovery(ctx context.Context, sessionID, executionID, profileID string, expected any, next sessioncatalog.Observation) (*sessioncatalog.Observation, error) {
@@ -39,11 +46,12 @@ func (r *catalogSettlementFaultRepository) PersistSessionCatalogAvailability(ctx
 
 func TestSessionCatalogSettlementFailureLogsCategoryOnly(t *testing.T) {
 	for _, tc := range []struct {
-		name, reason                 string
-		failSettle, failAvailability bool
+		name, reason                           string
+		failSettle, failAvailability, failRead bool
 	}{
 		{name: "settlement", reason: "settlement_failed", failSettle: true},
 		{name: "availability", reason: "availability_failed", failAvailability: true},
+		{name: "session read", reason: "session_read_failed", failRead: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
@@ -66,7 +74,7 @@ func TestSessionCatalogSettlementFailureLogsCategoryOnly(t *testing.T) {
 			require.NotNil(t, notice)
 			service := createTestServiceWithAgent(repo, newMockStepGetter(), newMockTaskRepo(), &mockAgentManager{})
 			service.eventBus = bus.NewMemoryEventBus(testLogger())
-			service.repo = &catalogSettlementFaultRepository{Repository: repo, failSettle: tc.failSettle, failAvailability: tc.failAvailability}
+			service.repo = &catalogSettlementFaultRepository{Repository: repo, failSettle: tc.failSettle, failAvailability: tc.failAvailability, failRead: tc.failRead}
 			logCore, logs := observer.New(zap.WarnLevel)
 			service.logger, err = logger.NewFromZap(zap.New(logCore))
 			require.NoError(t, err)
@@ -86,6 +94,29 @@ func TestSessionCatalogSettlementFailureLogsCategoryOnly(t *testing.T) {
 				require.NoError(t, encodeErr)
 				require.NotContains(t, entry.Message+string(encoded), "TOKEN")
 			}
+		})
+	}
+}
+
+// A settlement for a session that no longer exists, or that belongs to
+// another task, is a resolved outcome rather than a failure.
+func TestSessionCatalogSettlementSessionAbsenceIsQuiet(t *testing.T) {
+	for _, tc := range []struct{ name, taskID, sessionID string }{
+		{name: "missing session", taskID: "quiet-task", sessionID: "missing-session"},
+		{name: "task mismatch", taskID: "other-task", sessionID: "quiet-session"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			repo := setupTestRepo(t)
+			seedTaskAndSession(t, repo, "quiet-task", "quiet-session", models.TaskSessionStateIdle)
+			service := createTestServiceWithAgent(repo, newMockStepGetter(), newMockTaskRepo(), &mockAgentManager{})
+			logCore, logs := observer.New(zap.WarnLevel)
+			var err error
+			service.logger, err = logger.NewFromZap(zap.New(logCore))
+			require.NoError(t, err)
+			payload := &lifecycle.AgentStreamEventPayload{TaskID: tc.taskID, SessionID: tc.sessionID, ExecutionID: "quiet-execution", AttemptID: "quiet-attempt", SessionSettingsSourceGeneration: 1, Data: &lifecycle.AgentStreamEventData{Type: streams.EventTypeSessionCatalogDiscovery, CatalogDiscovery: &sessioncatalog.Discovery{Outcome: "unsupported", Generation: 7}}}
+			service.handleSessionCatalogDiscovery(ctx, payload)
+			require.Empty(t, logs.FilterMessage("session catalog settlement failed").All())
 		})
 	}
 }

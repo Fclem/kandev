@@ -33,13 +33,14 @@ type catalogFanoutManager struct {
 	evidence    map[string]sessioncatalog.ExecutionEvidence
 	probes      map[string]int
 	savedSource string
+	sourceErr   error
 	observed    func(string)
 	evidenceErr map[string]error
 	probe       func(context.Context, string) (sessioncatalog.TaskProbeReply, error)
 }
 
 func (m *catalogFanoutManager) CurrentCatalogSavedSource(context.Context, string) (string, error) {
-	return m.savedSource, nil
+	return m.savedSource, m.sourceErr
 }
 
 func (m *catalogFanoutManager) CatalogRefreshExecution(_ context.Context, sessionID, savedSource string) (sessioncatalog.ExecutionEvidence, error) {

@@ -19,6 +19,7 @@ const (
 	catalogSettleReasonSettlement            = "settlement_failed"
 	catalogSettleReasonSettlementDelivery    = "settlement_delivery_failed"
 	catalogSettleReasonProviderAdvertisement = "provider_advertisement_failed"
+	catalogSettleReasonSessionRead           = "session_read_failed"
 )
 
 type catalogDiscoverySettlementStore interface {
@@ -41,7 +42,13 @@ func (s *Service) handleSessionCatalogDiscovery(ctx context.Context, payload *ag
 	lock.Lock()
 	defer lock.Unlock()
 	session, err := s.repo.GetTaskSession(ctx, payload.SessionID)
-	if err != nil || session.TaskID != payload.TaskID {
+	if err != nil {
+		if !errors.Is(err, models.ErrTaskSessionNotFound) {
+			s.logCatalogSettlementFailure(payload, catalogSettleReasonSessionRead, err)
+		}
+		return
+	}
+	if session.TaskID != payload.TaskID {
 		return
 	}
 	owner := sessioncatalog.Owner{ExecutionID: payload.ExecutionID, AttemptID: payload.AttemptID, SourceGeneration: payload.SessionSettingsSourceGeneration}

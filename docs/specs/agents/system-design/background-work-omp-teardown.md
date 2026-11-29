@@ -44,6 +44,20 @@ Requirements: [OMP background work](../requirements/omp-background-work.md).
     not take its failure path, so there is no container teardown and no
     forced SIGKILL (`executor_docker.go`). A retried or forced stop joins
     the same attempt instead of starting a destructive fallback.
+  - **Attempt identity:** every stop and drain request carries a
+    backend-generated attempt ID, persisted with the exact owner before the
+    RPC is sent. agentctl records the attempt under that ID and reports its
+    state in inventory with the producer ID: `running`, `closing`,
+    `retained`, `disposed`, or `abandoned`.
+    - An uncertain response is not a failure: a transport or context error
+      (`agentctl/client.go`), or the stop caller's 5 s deadline
+      (`manager_interaction.go`). Lifecycle keeps the `draining` fence and
+      queries the attempt by ID.
+    - It reports `AgentStopFailed` to the executor only when agentctl shows
+      the attempt never started or failed before its drain, or when
+      inventory stays unreachable for the whole 60 s hard limit. Only then
+      may the executor leave the retained path or force removal
+      (`executor_docker.go`).
   - **Attempt owner:** callers such as `scheduleStop` stop once and only log
     an error (`executor_interaction.go`), and the control DELETE runs under
     a detached 15 s request context (`control_server.go`). So neither a
@@ -64,11 +78,12 @@ Requirements: [OMP background work](../requirements/omp-background-work.md).
       Docker Stop does today (`executor_docker.go`), keeping the container
       and agentctl for Resume.
     - **Terminal completion:** the waiter resumes the normal stop
-      continuation under the fence. It closes the client and calls
-      `StopInstance` for the exact target. It clears `draining` and releases
-      the owner only after that cleanup succeeds. A runtime-stop error keeps
-      ownership, as today (`manager_interaction.go`), so a retry repeats the
-      cleanup and no successor is admitted early.
+      continuation under the fence. It closes the client and disposes of
+      the exact target through exact disposal below. It clears `draining`
+      and releases the owner only after that cleanup succeeds. A
+      runtime-stop error keeps ownership, as today
+      (`manager_interaction.go`), so a retry repeats the cleanup and no
+      successor is admitted early.
   - **Hard limit:** agentctl gives up on an attempt whose I/O has not
     returned 60 s after the drain began:
     - A retained flush stops waiting. The instance stays, and its journal
@@ -113,44 +128,53 @@ Requirements: [OMP background work](../requirements/omp-background-work.md).
     reaped incarnation's final projections while the client is still
     attached, under the same 5 s deadline, without freezing anything else in
     the instance.
-  - **Replacement deletion:** some paths delete a previous same-session
-    instance before opening a replacement: Docker reconnect
-    (`executor_docker_reconnect_owner.go`), the broker-backed branch
-    (`executor_docker.go`), and standalone reconnect
-    (`executor_standalone_reconnect.go`). All three call
-    `ControlClient.DeleteInstance`, the same endpoint as direct deletion
-    (`control_server.go`, `instance/manager.go`).
-    - **No drain:** these paths do not drain the old instance. A
-      historical-owner drain would need backend admission for a non-current
-      owner (`agent_delivery_owner.go`), transcript effects without the
-      successor's foreground state, and a detached ACK path. None of those
-      exists, and each would be a new delivery contract.
+  - **Exact disposal:** the standalone continuation calls
+    `ControlClient.DeleteInstance` with only an instance ID
+    (`executor_standalone.go`). The legacy DELETE reads only the path ID and
+    stops whichever instance it finds (`control_server.go`), and the client
+    treats 404 as success (`control.go`). After ID reuse, or once A has
+    finished on its own, that can report success for nothing or dispose of
+    B. Every backend-owned disposal therefore follows one rule:
     - **Support and identity:** the authenticated inventory (`InstanceInfo`
       from `control.go`) gains the instance's producer ID and a
       `guarded_dispose` capability. Every new agentctl reports both, so an
       older peer is positively identified by a successful inventory
       response that lacks the capability field. The backend reads the
       expected producer from that same inventory.
-    - **Guarded endpoint:** replacement deletion on a supporting peer uses
-      a new guarded dispose endpoint. The legacy DELETE reads only the path
-      ID and stops whichever instance it finds (`control_server.go`), and
-      Docker reconnect explicitly permits older peers
-      (`executor_docker_reconnect_owner.go`). So a moved ID could dispose of
-      the wrong instance before the backend saw a mismatched result. The
-      guarded request carries a `no-drain` intent and the expected producer
-      ID. The server compares that producer with the instance it holds
-      under its stop claim, and disposes of it only on a match. It returns
-      a disposal result naming the producer. Ordinary direct deletion keeps
-      the legacy endpoint and its drain.
+    - **Guarded endpoint:** on a supporting peer, every backend-owned
+      disposal uses a new guarded dispose endpoint. That covers terminal
+      stop continuations, idle suspension, session deletion (retained-only
+      owners included), and replacement deletion. The request carries the
+      expected producer, the attempt ID, and an intent: `drain`, or
+      `no-drain` for replacement deletion. The server compares that producer
+      with the instance it holds under its stop claim, and disposes of it
+      only on a match.
+    - **Receipt:** agentctl keeps a completion receipt (attempt ID,
+      producer, outcome) in inventory until the backend acknowledges it or
+      the helper exits. A lost reply is resolved from the receipt, or from
+      verified exact absence: the inventory lists neither that producer nor
+      a tombstone or receipt for it, and its journal is released.
     - **No fallback:** a guarded 404, mismatch, or transport failure never
-      falls back to the legacy DELETE. The replacement reports the failure
-      for retry, and records death only from verified absence: a supporting
-      peer's inventory lists neither that producer nor a tombstone for it.
-    - **Older peers:** on a positively identified older peer, replacement
-      keeps today's legacy DELETE unchanged. Its reused-ID hazard predates
-      this package and stays out of scope. No death is recorded from that
-      response, and an older peer's inventory cannot show absence, so its
-      rows wait for the shared settlement when agentctl ends.
+      falls back to the legacy DELETE. A bare 404 is never proof, and never
+      satisfies a deletion token.
+    - **Older peers:** a positively identified older peer keeps today's
+      legacy DELETE unchanged. Its reused-ID hazard predates this package and
+      stays out of scope. No death is recorded from that response, and an
+      older peer's inventory cannot show absence, so its rows wait for the
+      shared settlement when agentctl ends.
+  - **Replacement deletion:** some paths delete a previous same-session
+    instance before opening a replacement: Docker reconnect
+    (`executor_docker_reconnect_owner.go`), the broker-backed branch
+    (`executor_docker.go`), and standalone reconnect
+    (`executor_standalone_reconnect.go`). All three call
+    `ControlClient.DeleteInstance` today; under exact disposal above they
+    use the guarded endpoint on a supporting peer.
+    - **No drain:** these paths send the `no-drain` intent and do not drain
+      the old instance. A historical-owner drain would need backend
+      admission for a non-current owner (`agent_delivery_owner.go`),
+      transcript effects without the successor's foreground state, and a
+      detached ACK path. None of those exists, and each would be a new
+      delivery contract.
     - **Death and settlement:** death of that producer is recorded only
       from that exact disposal result, from verified absence, or from an
       `abandoned` tombstone naming it. That

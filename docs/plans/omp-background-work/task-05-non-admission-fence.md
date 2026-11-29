@@ -32,6 +32,12 @@ true`. Otherwise it maps to uncertain. This fence does not wait for upstream.
   instead of `SteerResult{Failed}`. `promptRequired` and `injected` keep their
   current mapping. So do JSON-RPC `-32601` and `-32602` rejections, which are
   definite non-admission because OMP rejects them before injection.
+- Carry the evidence to lifecycle: agentctl's steer reply gains an
+  additive `non_admission_proven: true`, set for a definite `-32601` or
+  `-32602` rejection and for a `failed` from a peer that advertised
+  `failedIsNonAdmission: true`. Lifecycle requeues a `failed` only with that
+  field, so a bare `failed` from a retained helper built without this work
+  order is uncertain.
 - Landing condition: update the Platform contract in the same change set, or
   confirm it was already updated by the steering task. That means
   AC-PLATFORM-ACP-SESSION-STEERING-002.3 and 002.4, the Platform outcome map in
@@ -61,6 +67,9 @@ Steering negotiation, any other outcome, queue routing, and UI changes.
    follows items 1 and 2.
 4. `-32601` and `-32602` rejections still requeue, and the updated Platform
    requirements, generic tests, and migrated browser scenarios pass.
+5. Mixed versions: a new backend paired with a helper that replies a bare
+   `steer_outcome: failed`, without `non_admission_proven`, after one
+   admission reports uncertain, with no resend and no queue insert.
 
 ## Verification
 

@@ -96,6 +96,16 @@ or malformed advertisement could still admit a message and then reply
   which requeues every `failed`. The change is requested from the steering
   task. Work order 05 implements the fence at the adapter's steering outcome
   mapping if the steering code lacks it. It is not blocked on upstream.
+- **Mixed versions:** the fence cannot live only in agentctl. A retained
+  helper built with the steering work but without work order 05 replies
+  with a bare `steer_outcome: failed`, shared by vendor `failed` and
+  definite JSON-RPC rejections (steering design at `dfd9e676b3`). So
+  agentctl carries the evidence to lifecycle as an additive
+  `non_admission_proven: true` on the steer reply. It sets the field for a
+  definite `-32601` or `-32602` rejection and for a `failed` from a peer
+  that advertised `failedIsNonAdmission: true`. Lifecycle requeues a
+  `failed` only with that field. A bare `failed`, as an older helper sends,
+  is uncertain.
 - The work order 05 regression uses a fake peer that records admission
   before replying `failed`. It covers absent, malformed, and `false` metadata.
   It counts provider submissions as well as transcript rows, because

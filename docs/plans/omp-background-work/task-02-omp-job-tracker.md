@@ -155,15 +155,25 @@ liveness as the design specifies.
     that delete a previous instance before a replacement (Docker reconnect,
     the broker-backed branch, standalone reconnect) do not drain it. The
     authenticated inventory gains the producer ID and a `guarded_dispose`
-    capability. On a supporting peer, replacement uses the guarded dispose
-    endpoint and records verified death only from a disposal result naming
-    the expected producer, or from inventory showing that producer absent.
+    capability. On a supporting peer, every backend-owned disposal (terminal
+    stop continuations, idle suspension, session deletion including
+    retained-only owners, and replacement with `no-drain`) uses the guarded
+    dispose endpoint with the expected producer and attempt ID. agentctl
+    keeps a completion receipt until acknowledged, so a lost reply is
+    resolved from it or from verified exact absence; a bare 404 is never
+    proof. Death is recorded only from a disposal result naming the
+    expected producer, verified absence, or an `abandoned` tombstone.
     A guarded 404, mismatch, or transport failure never falls back to the
     legacy DELETE. Only a positively identified older peer gets the legacy
-    DELETE, and no death is recorded from it. A `closing` stop result is
-    completed by one bounded lifecycle waiter per exact owner, and agentctl
-    owns the attempt independent of the request context. `DeleteSession`
-    takes an exclusive deletion token that every
+    DELETE, and no death is recorded from it. Every stop carries an attempt
+    ID; an uncertain stop response keeps the `draining` fence while
+    lifecycle queries the attempt, and only a failed attempt or 60 s of
+    unreachable inventory reports `AgentStopFailed`. A `closing` stop result
+    is completed by one bounded lifecycle waiter per exact owner, and
+    agentctl owns the attempt independent of the request context. Lifecycle
+    begins a reconnect by setting the producer's freshness boundary pending
+    and aging its `running` rows, before received-prefix preflight.
+    `DeleteSession` takes an exclusive deletion token that every
     other stop entry point honors, releases its cancel-in-flight mutex while
     the drain waits, and deletes only with the token-bound disposal result.
   - Reap covers every scope of the process incarnation: nonterminal
@@ -217,7 +227,9 @@ liveness as the design specifies.
   inserts a missing row as `unknown`. Every observation effect records the
   session's `queue_incarnation_id`, and each applicator checks it against
   `task_sessions` in its write transaction (`FOR SHARE` on PostgreSQL),
-  completing a mismatched effect as a no-op; `revision` stays
+  completing a mismatched effect as a no-op. Background-work notifications
+  carry the committed `queue_incarnation_id`, and the web handler drops a
+  snapshot whose incarnation does not match the session's; `revision` stays
   the public projection revision and advances on every committed change,
   settlement and origin enrichment included. Inside `beginBackgroundWorkTx`,
   an observation with a positive adapter revision applies only when it
@@ -587,6 +599,15 @@ stamping, and any new card-mutation path.
      records no death. Against a positively identified older peer,
      replacement uses today's legacy DELETE and records no death from its
      response.
+   - Exact disposal on non-replacement paths: a terminal stop continuation
+     and `DeleteSession` with a retained-only owner, each once with the
+     dispose reply lost and once with A's ID reused by B. The lost reply is
+     resolved from the receipt; the reused ID disposes of nothing and stops
+     no B; a bare 404 never satisfies the deletion token.
+   - Uncertain stop response: with a journal append blocked and inventory
+     reachable, the stop response is dropped. Lifecycle keeps `draining`,
+     finds the attempt `closing` by ID, and the executor neither leaves the
+     retained path nor forces removal.
    - Reap barrier: A's terminal is refused by capacity through a reset A to
      B, with A's retirement still parked. At reap, the terminal still
      emerges with its real outcome, and the slot is released only after
@@ -744,12 +765,17 @@ stamping, and any new card-mutation path.
      first append lands after the attach handshake. A new handshake and
      replay run while the old attachment's detach is blocked: the
      pre-loss `running` stays stale, and a fresh provider frame afterwards
-     returns the row to `running`.
+     returns the row to `running`. A received-prefix recovery runs while
+     the old disconnect is blocked: the recovered old-epoch `running`
+     stays stale, the late old disconnect changes nothing, and only a
+     post-handoff frame revives the row.
    - Session reuse, on SQLite and PostgreSQL: with an observation effect
      pending, the session is deleted and a replacement reuses its textual
      ID; the sweeper runs before retirement cleanup. The effect completes as
      a no-op, and the replacement gets no row, including for a death-fenced
-     producer's `ended` or real outcome.
+     producer's `ended` or real outcome. With a publish blocked after
+     commit, the session is deleted and its ID reused; the released
+     snapshot adds no row in the browser store.
    - A workload-only observation through the real stream dispatcher, with an
      armed clarification watchdog, updates the row and leaves the fallback
      armed.
@@ -772,7 +798,7 @@ From the Kandev root:
 # without KANDEV_TEST_POSTGRES_DSN.
 (cd apps/backend && go run ./cmd/sqlguard ./internal)
 (cd apps/backend && go test -trimpath -race ./internal/persistence/storeconformance -count=1)
-(cd apps/web && pnpm exec vitest run hooks/domains/session/use-background-work-race.test.ts)
+(cd apps/web && pnpm exec vitest run hooks/domains/session/use-background-work-race.test.ts lib/state/slices/session-runtime/background-work-state.test.ts)
 make -C apps/backend lint
 git diff --check
 ~~~

@@ -237,6 +237,19 @@ tracker design).
     loss for that producer, the boundary becomes pending: every epoch is
     stale. The next attach for that producer sets it to the epoch the
     handshake returned.
+  - **Backend transition before recovery:** lifecycle runs
+    `initialDeliveryReplayCursor` before it dials or installs the new
+    attachment (`streams.go`), and that preflight can project received
+    inbox entries and run callbacks (`delivery_stream_preflight.go`,
+    `received_delivery_projection.go`). The old disconnect handling can
+    still be blocked draining workers (`agentctl/agent.go`). So when
+    lifecycle begins a reconnect for a producer, before preflight, it runs
+    the transport-loss transition itself: it sets the boundary pending and
+    ages that producer's `running` rows to `unknown`.
+  - Boundary changes and row aging run inside `beginBackgroundWorkTx`, so
+    they serialize with every applicator. A disconnect callback carries its
+    attachment generation. Once a newer reconnect has begun, an older one
+    is a no-op for the boundary and the rows.
   - A nonterminal observation stamped below the boundary, or seen while it
     is pending, is stale. This includes one the sweeper's start pass
     replays. On an existing row it advances `adapter_revision` and leaves

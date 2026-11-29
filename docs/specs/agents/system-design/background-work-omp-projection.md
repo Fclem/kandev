@@ -298,6 +298,17 @@ reset buffer:
   the stream.
 - All new columns ship with idempotent SQLite and PostgreSQL migrations.
   The orchestrator publishes the committed projection only.
+- **Stale publication:** the incarnation check guards SQL writes, not
+  publication. A commit can pause before publish while the session is
+  deleted and its textual ID reused. The gateway routes by session ID
+  (`session_notifications.go`), and the web store inserts any missing
+  `work_id` (`session-runtime-background-work.ts`). So every
+  background-work notification carries the `queue_incarnation_id` its
+  transaction committed under. The web handler (`ws/handlers/background-work.ts`)
+  applies a snapshot only when that incarnation matches the session's
+  known `queue_incarnation_id`. Otherwise, including when the incarnation
+  is not yet known, it drops the snapshot, and the session's next snapshot
+  fetch supplies the current rows.
 
 ### Origin
 

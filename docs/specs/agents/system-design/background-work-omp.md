@@ -224,10 +224,12 @@ invocation, not to one job ID:
     OMP's structured result records truncation, or when Kandev applies its
     UTF-8-safe 64 KiB cap. For `task`, OMP's terminal aggregate carries a status
     line ("Background task … complete") or inline-child text, not the async
-    result, so output stays unavailable. For `eval`, output stays unavailable
-    unless the work order 01 fixture proves that the terminal frame carries
-    only the cell result. Capabilities declare `Output: "snapshot"` only for
-    kinds that produce one.
+    result, so output stays unavailable. For `eval`, OMP puts the final cell
+    text, or the failure text, in the terminal async update's own `content`
+    (`tools/eval.ts`), and the mapper passes the whole partial result as
+    `rawOutput` (`acp-event-mapper.ts`). The tracker extracts that text from
+    `rawOutput` as snapshot output when present. Capabilities declare
+    `Output: "snapshot"` for `bash` and `eval`, and `"none"` for `task`.
 
   The binding is then retired. A retired triple never emits again.
 

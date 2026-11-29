@@ -73,10 +73,11 @@ liveness as the design specifies.
     first-seen job ID.
   - On a terminal state, emit one terminal observation, mapping cancelled to
     interrupted. Include the exit code only when it is an integer. Take
-    snapshot output from the job result in `rawOutput` for `bash` only, and
-    for `eval` only if the fixture proves it. For `task`, output is
-    unavailable. Set `OutputTruncated` from OMP's structured truncation detail
-    or from the UTF-8-safe 64 KiB cap.
+    snapshot output from the job result in `rawOutput` for `bash`, and for
+    `eval` from the terminal async update's own content (final cell text or
+    failure text). For `task`, output is unavailable. Set `OutputTruncated`
+    from OMP's structured truncation detail or from the UTF-8-safe 64 KiB
+    cap.
   - Increase the revision on every observation, and set the additive flags
     `InspectionOnly` and `RequiresCurrentNativeSession` with the emitting
     native session ID. Capture the launch reference when the live
@@ -149,11 +150,14 @@ liveness as the design specifies.
     error. Lifecycle keeps the client open through the result, and runs a
     terminal drain-only request before closing whenever the executor then
     chooses disposal. A stop that keeps the instance runs an owner-scoped
-    flush of the reaped incarnation while the client is attached, and the
-    Docker reconnect path replays and awaits ACK for a previous owner's
-    unacknowledged events before deleting it. `DeleteSession` installs a
-    deletion admission fence and releases its cancel-in-flight mutex while
-    the drain waits, then revalidates before deleting.
+    flush of the reaped incarnation while the client is attached. Every
+    Docker path that deletes a previous instance, the reconnect fallback and
+    the broker-backed branch, first pins that owner, stops a live one, and
+    verifies the reap, failing as retryable if it cannot. It then drains
+    that owner's own stream and awaits ACK before deleting. `DeleteSession`
+    takes an exclusive deletion token that every other stop entry point
+    honors, releases its cancel-in-flight mutex while the drain waits, and
+    deletes only with the token-bound disposal result.
   - Reap covers every scope of the process incarnation: nonterminal
     bindings of scopes retired by an earlier handle reset are kept until
     reap and then retired as `ended`.
@@ -161,12 +165,13 @@ liveness as the design specifies.
   (`prepareDurableAgentDeliveryEvent`) and from received-prefix recovery
   (`received_delivery_projection.go`), decides inside the delivery-write
   transaction whether an `InspectionOnly` event may apply, and reads the
-  stream-settled fence there. A `ScopeRetirement` projection from the
-  execution's own stream is authorized whatever the current native session
-  is, only when its state is in the shared allowlist (`unknown`, `ended`,
-  `completed`, `failed`, `interrupted`); `running`, `waiting`, and empty or
-  unrecognized states are rejected. A stale stream owner and an unflagged
-  event whose native session is not current are rejected. In legacy delivery
+  owner-settled fence for the event's producer there. A `ScopeRetirement`
+  projection from the execution's own stream is authorized whatever the
+  current native session is, only when its state is in the shared allowlist
+  (`unknown`, `ended`, `completed`, `failed`, `interrupted`); `running`,
+  `waiting`, and empty or unrecognized states are rejected. A stale stream
+  owner and an unflagged event whose native session is not current are
+  rejected. In legacy delivery
   (no durable journal) the same projector runs at the legacy callback and
   applies authorized events directly, with no effect or sweeper.
 - Stream dispatch: `BackgroundWorkUpdated` events stop cancelling
@@ -188,7 +193,8 @@ liveness as the design specifies.
   is sent without output, with `OutputTruncated` set, and then with a
   UTF-8-safe title cut that ends in a visible truncation marker.
 - Task store: add additive `adapter_revision`, `origin_submission_id`,
-  `inspection_only`, and `owner_stream_id`
+  `inspection_only`, and `owner_producer_id` (agentctl's UUID
+  process-manager ID, carried on every journaled inspection observation)
   columns with idempotent SQLite and PostgreSQL migrations; `revision` stays
   the public projection revision and advances on every committed change,
   settlement and origin enrichment included. Inside `beginBackgroundWorkTx`,
@@ -200,8 +206,8 @@ liveness as the design specifies.
   Workload, run, and effect completion commit together, and only the
   committed projection is published. `sessionHasCancellableWork` ignores
   `inspection_only` rows. Settlement after a verified death is scoped to
-  the dead owner: its streams' pending effects and the open rows whose
-  `owner_stream_id` matches.
+  the dead producer, never the stream: its pending effects and the open
+  rows whose `owner_producer_id` matches.
 - Durable hand-off: authorized events get a `pending`
   `background_work.observation` effect, keyed by stream and sequence;
   rejected events get the same effect already `completed`. For these events
@@ -232,13 +238,14 @@ liveness as the design specifies.
   `beginBackgroundWorkTx`, a leaf lock never held across lifecycle or
   event-bus calls; publication follows commit. No projection takes the
   orchestrator's session lifecycle lock. After its negative runtime probe,
-  settlement applies the session's pending observation effects in bounded
-  pages of at most 200, each committed before the next, storing nonterminal
-  ones as `ended` and keeping real
+  settlement applies the dead producer's pending observation effects in
+  bounded pages of at most 200, each committed before the next, storing
+  nonterminal ones as `ended` and keeping real
   outcomes. Startup orphan settlement also discovers sessions with only
   pending observation effects, before the sweeper's start pass.
 - Death fence: a verified-death decision first writes a durable completed
-  `background_work.stream_settled` effect per stream of the execution,
+  `background_work.owner_settled` effect for the dead producer on each of
+  its streams,
   in one transaction: begin, take the stream's delivery-write locks, take
   the background-work advisory lock through a new
   acquire-on-existing-transaction helper, write, commit.
@@ -247,10 +254,10 @@ liveness as the design specifies.
   write through the SQLite single writer or the PostgreSQL session advisory
   lock; admission reads it under the delivery-write lock. While it stands,
   nonterminal observations are stored as `ended`. Until the fence commits,
-  an in-memory gate for the exact stream owner makes every applicator leave
-  that owner's pending effects untouched, and the fence write retries with
-  backoff capped at 30 s; at backend start the sweeper stays gated for
-  streams not yet fenced or revalidated. Owners skipped at startup for
+  an in-memory gate for the exact producer makes every applicator leave
+  that producer's pending effects untouched, and the fence write retries
+  with backoff capped at 30 s; at backend start the sweeper stays gated
+  for producers not yet fenced or revalidated. Owners skipped at startup for
   pending remote recovery or an inconclusive probe are re-probed with the
   same backoff and revalidated on recovery resolution; positive liveness
   lifts the gate, verified loss installs the fence. A failed settlement transaction
@@ -312,9 +319,11 @@ stamping, and any new card-mutation path.
 
 1. Fixture replay, with each emission drained before the next frame:
    `bash-complete`, `bash-failed`, `job-cancelled`, `eval-auto-background`,
-   `task-batch`, and `cancel-then-prompt` each yield exactly one `running`
+   `eval-failed`, `task-batch`, and `cancel-then-prompt` each yield exactly
+   one `running`
    and one real terminal observation per job, with the mapped state,
-   snapshot output, and strictly increasing revisions. `cancel-wait` is
+   snapshot output (including the eval marker and failure text), and
+   strictly increasing revisions. `cancel-wait` is
    replayed in a named variant, `cancel-wait-grace`, that advances the
    tracker clock past `ompJobPromptGrace` between the cancelled prompt and
    the next one. It yields `running`, then a grace-driven `unknown`, and no
@@ -516,7 +525,11 @@ stamping, and any new card-mutation path.
    - In-process reset A to B leaves A's rows `unknown`; a verified reap then
      ends both A's and B's rows, and a successor scope C started afterwards is
      untouched.
-   - Plain Docker Stop, then Resume with the reconnect fallback forced, and
+   - Docker replacement, through the reconnect fallback forced and through
+     the broker-backed branch with the predecessor separately live,
+     `stopping`, and stopped with `mainReapPending`. Live is stopped and
+     reaped first; an unverifiable reap fails as retryable without
+     deletion. Plain Docker Stop, then Resume with the reconnect fallback forced, and
      separately the broker-backed direct-delete branch, with a final
      terminal projection held at the inspection cap and the owner-scoped
      flush prevented: the predecessor drain refuses a peer that is
@@ -551,18 +564,22 @@ stamping, and any new card-mutation path.
      from a superseded handle are rejected no-ops at admission, legacy
      ingress, and both reset drains, as `running` is.
    - Physical pressure boundary, production no-logical-limit configuration:
-     at a bbolt growth boundary, with reused pages, and over repeated
-     append/ACK cycles without compaction, the conservative charge covers
-     the measured growth and lost reuse credit, ACK refunds nothing physical
-     without compaction, and the same admitted prompt's guard trips no more
-     than one inspection budget of disk earlier with inspection.
+     an ordinary inspection append succeeds with the default 16 MiB bbolt
+     allocation step. At a growth boundary, with reused pages, and over
+     repeated append/ACK cycles without compaction, the reservation of
+     page-rounded size twice plus one step covers the measured growth and
+     lost reuse credit. An ACK refunds nothing physical without compaction.
+     The same admitted prompt's guard trips no more than one physical
+     allowance of disk earlier with inspection.
    - Idle explicit cancel with only an OMP `running` or `unknown` row left:
      the cancel RPC result, transcript, and queue behavior are identical to
      a session without the row.
-   - Owner-scoped settlement: A is fenced, its settlement pass is refused
-     and separately interrupted, and B starts before the retry with both
-     pending and committed work. The retry ends only A's rows and effects,
-     and B's work is untouched.
+   - Owner-scoped settlement: producers A and B share the same delivery
+     stream and harness generation (resume or Docker replacement). A is
+     fenced, its settlement pass is refused and separately interrupted, and
+     B starts before the retry with both pending and committed work. The
+     retry ends only A's rows and effects. B's running observations are not
+     stored as `ended`, and B's work is untouched.
    - Reset burst with the ordered writer paused: inspection offers queue
      outside `updatesCh`, and a following foreground completion is journaled
      first. On reconnect after an already-committed inspection burst, the
@@ -576,9 +593,11 @@ stamping, and any new card-mutation path.
      closes, and `DeleteInstance` opens no second drain window. Run through
      `DeleteSession` on the real stream, with a held retirement: deletion
      takes its token, releases the cancel-in-flight mutex while the drain
-     waits, accepts its own stop's removal of the target, and deletes. A
-     concurrent reset during the wait is refused by the token. After a
-     failed stop, the token is cleared and a retry succeeds.
+     waits, and deletes with the token-bound disposal result. A concurrent
+     reset, and a competing task or plain Docker stop, are refused by the
+     token. A forced `NotFound` without the disposal result aborts and leaves
+     the session intact. After a failed stop, the token is cleared and a
+     retry succeeds.
    - An empty finite journal and a record that fits the nominal half-limit
      but not the effective ceiling: it is trimmed to fit and delivered.
    - Inspection budget, once with the production journal configuration (no

@@ -104,26 +104,33 @@ additive `InspectionOnly` flag and never take part in foreground ownership.
     further capped at half of each logical limit. With no logical limit, as
     in the production journal (`process/manager.go`), the cap is a fixed
     4 MiB.
-  - **Physical:** the inspection budget is charged in physical terms. The
-    physical guard (`journal/disk_capacity.go`, fed into `Guarded` by
-    `journal/pressure.go`) measures free space minus the unused part of
-    that charged budget.
-    - Before an append, the writer reserves a conservative charge: the
-      encoded size rounded up to bbolt's file-growth step (pinned bbolt
-      `db.go` allocation chunk), plus the reusable-page credit the append
-      may consume.
-    - After commit, the file growth and lost reuse credit that
-      `disk_capacity.go` actually measured replace the reservation when they
-      are larger.
+  - **Physical:** the 4 MiB logical inspection limit is separate from an
+    explicit physical allowance. A single bbolt append can grow the file by
+    up to its page-rounded size plus one allocation step: 16 MiB by
+    default (pinned bbolt v1.3.11 `grow` in `db.go`), and
+    `journal/disk_capacity_test.go` already encodes that bound. The
+    physical allowance is therefore one allocation step plus twice the
+    logical limit, 24 MiB by default. That covers growth and the reusable
+    pages an append can consume.
+    - Before an append, the writer reserves the proven upper bound for that
+      append: its page-rounded encoded size for growth, the same again for
+      consumed reuse credit, plus one allocation step. The append is held
+      only when that reservation does not fit the unused allowance.
+    - After commit, the growth and lost reuse credit that
+      `disk_capacity.go` measured replace the reservation. Usually that is
+      far smaller, because the file grows only at step boundaries.
     - An ACK refunds only what `disk_capacity.go` proves recovered, through
       compaction or restored reuse credit. An ACK without compaction refunds
       nothing physical.
+    - The physical guard (`journal/disk_capacity.go`, fed into `Guarded`
+      by `journal/pressure.go`) measures free space minus the unused part
+      of the allowance.
 
-    An append whose conservative charge does not fit the remaining budget
-    is held. bbolt page reuse is not partitioned per writer, so the
-    guarantee is bounded: with inspection, the physical guard trips at most
-    one inspection budget of disk earlier than without it. Public docs
-    record this limit.
+    An ordinary production-config append fits, because a reservation of
+    one step plus a small record fits the empty allowance. bbolt page reuse
+    is not partitioned per writer, so the guarantee is bounded: with
+    inspection, the physical guard trips at most one physical allowance of
+    disk earlier than without it. Public docs record this limit.
 
   Otherwise, or on `ErrStreamFull` or `ErrJournalFull`, the writer hands the
   observation back to its binding's pending slot and moves on. Foreground
@@ -183,9 +190,9 @@ reset buffer:
   - An authorized event gets a `pending` effect of the new type
     `background_work.observation`, keyed by stream and sequence. A rejected
     event gets the same effect already `completed`, as a no-op. The
-    projector reads the stream-settled fence
-    ([liveness and settlement](background-work-omp-settlement.md)) in the
-    same transaction.
+    projector reads the owner-settled fence
+    ([liveness and settlement](background-work-omp-settlement.md)) for the
+    event's producer in the same transaction.
   - Only `pending` effects are runnable, so the live path, the sweeper, and
     settlement never apply an event the fences reject.
 - **Ordering:** for these events the inbox projection, with its effect,
@@ -233,9 +240,12 @@ reset buffer:
   enrichment. A new additive `adapter_revision` column keeps the last
   applied adapter revision.
 - Two more additive columns mark OMP rows. `inspection_only` is set by every
-  inspection write. `owner_stream_id` records the delivery stream of the
-  execution whose observation created the row; it is the row's durable
-  owner provenance for settlement.
+  inspection write. `owner_producer_id` records the authenticated producer
+  incarnation that wrote the row: agentctl's UUID process-manager ID, which
+  every journaled inspection observation carries. The delivery stream ID is
+  not an owner: it derives from session incarnation and harness generation
+  (`executor_delivery_identity.go`), and an ordinary resume or Docker
+  replacement keeps it (`executor_docker.go`, `process/manager.go`).
 - `sessionHasCancellableWork` (`task_operations.go`) ignores
   `inspection_only` rows. An idle explicit cancel therefore behaves exactly
   as it would without the row: no reconciliation, queue pause, or

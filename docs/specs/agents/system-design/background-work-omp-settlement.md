@@ -144,10 +144,16 @@ tracker design).
     opening its replacement (`executor_docker_reconnect_owner.go`), and the
     broker-backed branch, which deletes an existing instance directly
     (`executor_docker.go`). The drain:
+    - Pins the exact predecessor owner after any broker preflight. The
+      broker-backed branch replaces an existing instance without first
+      classifying its subprocess. If the predecessor is live, the drain
+      stops it and waits for the reap.
     - Verifies the reap. `!IsAgentRunning()` is not enough, because it also
       matches `stopping`, and `stopped` with `mainReapPending`
       (`agentctl/client.go`, `process/manager.go`). The drain requires a
-      stopped state with no reap pending.
+      stopped state with no reap pending. If the reap cannot be verified
+      within the deadline, the replacement fails as retryable and the
+      predecessor is not deleted.
     - Obtains the old peer's authenticated descriptor and native identity,
       and opens that owner's own delivery stream. Replay and ACK are
       enforced per peer stream (`api/durable_delivery.go`), so the resume
@@ -182,13 +188,18 @@ tracker design).
     exclusive deletion token for the session and captures the exact stop
     target (execution ID and agentctl instance) and the session's
     incarnation. While the token stands, new prompts, steering, queue
-    dispatch, context reset, resume, and a second deletion are refused. It
-    then releases the mutex for the drain wait. When it reacquires the mutex,
-    the stop's own removal of the target from tracking
-    (`StopAgentWithReason`, `GetExecutionIDForSession`) is the expected
-    state. Any other change aborts the deletion: a different execution, or
-    a different session incarnation. The token is cleared on success, on
-    abort, and when the stop fails, so a retry starts clean.
+    dispatch, context reset, resume, and a second deletion are refused.
+    Every other stop entry point shares the claim: the task and execution
+    stops in `task_operations.go` and the plain Docker stop refuse while it
+    stands. Only deletion's own forced stop may act on the captured target,
+    and it returns a disposal result bound to the token. Deletion then
+    releases the mutex for the drain wait. When it reacquires the mutex, it
+    deletes only with that token-bound disposal result for the captured
+    helper. A missing execution alone does not prove disposal, so
+    `NotFound` without the result aborts and leaves the session intact. Any
+    other change also aborts: a different execution, or a different session
+    incarnation. The token is cleared on success, on abort, and when the
+    stop fails, so a retry starts clean.
   - **Idle suspension:** the idle path calls the reason-less
     `stopExecutionAgentctl` and then, independently, `stopAgentViaBackend`
     (`manager_idle_parking.go`), and standalone suspension ends in
@@ -237,21 +248,27 @@ tracker design).
   - Settlement runs only after its negative runtime probe
     (`backgroundWorkProcessGone`). A failed execution whose process is live
     or unprobed is not settled, and its rows keep their states.
-  - Settlement is scoped to the dead owner, not the whole session. It
-    applies the pending `background_work.observation` effects of the dead
-    owner's delivery streams and settles the open OMP rows whose
-    `owner_stream_id` is one of those streams (projection design, store
-    writes). It works in bounded pages of at most 200, each its own
-    `beginBackgroundWorkTx` committed before the next. A successor owner's
-    pending or committed work is never selected, even when a failed or
+  - Settlement is scoped to the dead owner, not the whole session or
+    stream. The owner is the producer incarnation, agentctl's UUID
+    process-manager ID, which every journaled observation and OMP row
+    carries (`owner_producer_id`, projection design). A resumed or replaced
+    successor can share the same delivery stream and harness generation, so
+    the stream alone never identifies the owner. Settlement applies the
+    dead producer's pending `background_work.observation` effects and
+    settles the open OMP rows whose `owner_producer_id` matches. It works in
+    bounded pages of at most 200, each its own `beginBackgroundWorkTx`
+    committed before the next. A successor's pending or committed work is
+    never selected, even on the same stream and even when a failed or
     interrupted pass retries after the successor starts. Rows without OMP
     provenance keep the shared session-wide `SettleBackgroundWorkloads`. The
-    death fence below already blocks `running`, so an interrupted pass
-    resumes on retry without losing progress. A nonterminal observation is
-    stored as `ended` with an unknown outcome, and a real outcome is kept.
+    death fence below already blocks `running` for the dead producer, so an
+    interrupted pass resumes on retry without losing progress. A
+    nonterminal observation is stored as `ended` with an unknown outcome,
+    and a real outcome is kept.
   - **Death fence:** a verified-death decision first writes a durable
-    `background_work.stream_settled` effect for each delivery stream of the
-    execution, at sequence 0, before settlement runs. The fence write is
+    `background_work.owner_settled` effect for the dead producer, keyed by
+    its process-manager ID on each of its delivery streams at sequence 0,
+    before settlement runs. The fence write is
     one transaction. It begins, takes the delivery-write locks on that
     transaction in their established order (`lockAgentDeliveryWrites`,
     `agent_delivery_locks.go`), takes the background-work advisory lock on
@@ -267,17 +284,18 @@ tracker design).
     delivery-write lock.
   - While the fence stands, a nonterminal observation is stored as `ended`
     with an unknown outcome, and a real outcome is kept, as settlement
-    would store it. Nothing can write `running` for a fenced stream.
+    would store it. Nothing can write `running` for a fenced producer, and
+    a successor producer on the same stream is unaffected.
   - **Fail closed until installed:** the fence write itself can be refused,
     because `beginBackgroundWorkTx` starts an immediate SQLite writer or
     takes a PostgreSQL advisory lock before anything exists. From the
     verified-death decision until the fence commits, an in-memory gate for
-    the exact stream owner makes every applicator leave that owner's
+    the exact producer makes every applicator leave that producer's
     pending effects untouched. A write already past the gate commits before
     the fence, and settlement then ends its row. The fence write retries
     with exponential backoff capped at 30 s, re-checking ownership and
     liveness each time. At backend start the sweeper stays gated for every
-    stream that startup settlement has not yet fenced or revalidated as
+    producer that startup settlement has not yet fenced or revalidated as
     live. Startup skips owners with pending remote recovery or an
     inconclusive probe (`event_handlers_background_work.go`). Their probes
     retry with the same backoff, and recovery resolution

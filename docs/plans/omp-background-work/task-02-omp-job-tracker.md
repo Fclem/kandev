@@ -1295,13 +1295,18 @@ Done:
     A reused instance ID is neither adopted nor stopped by recovery.
     Cached workspace access and cold allocation are refused while a
     guarded teardown still owns the execution.
+  - Standalone startup also recovers the exact shared-helper receipt when
+    the instance is gone. It fences that producer, conditionally records
+    disposal on the same runtime row without overwriting resume data, and
+    only then acknowledges the receipt.
 
 Not done:
 
 - Teardown: binding deletion reservations and receipts to the exact
   lifecycle/retained-helper owner, including direct runtime admission;
   resolving unresolved attempts before Docker/remote startup adoption and
-  Resume, and standalone receipt-only or unreachable-owner recovery;
+  Resume, and standalone recovery when neither a peer nor a receipt is
+  reachable;
   sealed terminal and hard-limit fallback; and persisted idle restart.
 - Teardown validation: deterministic blocked-bbolt hard-limit and
   forced-retry cases, token-bound retained-owner deletion, and the real
@@ -1554,3 +1559,12 @@ Eighth session (standalone restart):
 - The focused race run also verifies that cached workspace access cannot
   borrow a restored closing owner, and cold Docker workspace access
   cannot replace an unresolved owner even with a stopped inventory row.
+
+Ninth session (standalone disposal receipts):
+
+- Before the change, startup ignored a completed guarded receipt after
+  the instance was gone. Focused lifecycle and SQLite race tests now
+  verify the producer fence and stopped row commit before ACK, that the
+  resume token survives, and that startup does not acknowledge or mark
+  stopped a row rotated while it records the old producer's death.
+- Changed-package lint: 0 issues.

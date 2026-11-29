@@ -235,3 +235,97 @@ func TestStandaloneStartupFinishesPersistedGuardedTeardown(t *testing.T) {
 	require.Empty(t, probes, "teardown startup used an unrelated RPC")
 	require.Len(t, eventBus.PublishedEvents, 1, "startup should publish stop, not availability")
 }
+
+func TestStandaloneStartupCommitsExactDisposalReceiptBeforeAck(t *testing.T) {
+	t.Run("current", func(t *testing.T) { testStandaloneStartupDisposalReceipt(t, false) })
+	t.Run("rotated before commit", func(t *testing.T) { testStandaloneStartupDisposalReceipt(t, true) })
+}
+
+func testStandaloneStartupDisposalReceipt(t *testing.T, rotate bool) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	repo, _ := openRetentionLifecycleRepository(t, filepath.Join(t.TempDir(), "delivery.db"))
+	require.NoError(t, repo.CreateTask(ctx, &models.Task{ID: "task", Title: "Restore a lost disposal reply"}))
+	require.NoError(t, repo.CreateTaskSession(ctx, &models.TaskSession{ID: "session", TaskID: "task"}))
+	request := types.TeardownRequest{AttemptID: "admitted", ProducerID: "producer", Intent: types.TeardownTerminal}
+	require.NoError(t, repo.UpsertExecutorRunning(ctx, &models.ExecutorRunning{
+		SessionID: "session", TaskID: "task", AgentExecutionID: "execution", Runtime: executor.NameStandalone,
+		Status: models.ExecutorRunningStatusRunning, Resumable: true, ResumeToken: "keep-this",
+		Metadata: map[string]interface{}{executionTeardownMetadataKey: executionTeardownAttempt{
+			Request: request, Reason: StopReasonSessionDeleted, Force: true, HardDeadline: time.Now().Add(time.Minute),
+			Confirmed: true,
+		}},
+	}))
+	dispose := request
+	dispose.Intent = types.TeardownDrain
+	receipt := types.TeardownResult{TeardownRequest: dispose, InstanceID: "execution", State: types.TeardownDisposed, Reaped: true}
+	other := receipt
+	other.ProducerID = "other-producer"
+	death := make(chan string, 1)
+	acked := make(chan bool, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/health":
+			_, _ = w.Write([]byte(`{"status":"ok"}`))
+		case "/api/v1/instances":
+			_ = json.NewEncoder(w).Encode(agentctl.ControlInventory{
+				GuardedDispose: true, TeardownReceipts: []types.TeardownResult{other, receipt},
+			})
+		case "/api/v1/instances/execution/dispose/ack":
+			var got types.TeardownRequest
+			decodeErr := json.NewDecoder(r.Body).Decode(&got)
+			row, err := repo.GetExecutorRunningBySessionID(r.Context(), "session")
+			stored, loadErr := loadExecutionTeardown(row)
+			select {
+			case producer := <-death:
+				acked <- decodeErr == nil && got == dispose && err == nil && loadErr == nil &&
+					stored != nil && stored.Disposed && stored.Request == request && producer == request.ProducerID &&
+					row.Status == models.ExecutorRunningStatusStopped && row.ResumeToken == "keep-this"
+			default:
+				acked <- false
+			}
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			t.Errorf("receipt reconciliation issued %s %s", r.Method, r.URL.Path)
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(server.Close)
+	host, rawPort, err := net.SplitHostPort(server.Listener.Addr().String())
+	require.NoError(t, err)
+	port, err := strconv.Atoi(rawPort)
+	require.NoError(t, err)
+	log := newTestLogger()
+	runtime := NewStandaloneExecutor(agentctl.NewControlClient(host, port, log), host, port, log)
+	manager, _ := newRuntimeSelectionManager(t, runtime)
+	manager.SetExecutorRunningWriter(repo)
+	manager.backgroundWorkProducerDisposed = func(ctx context.Context, sessionID, producer string) error {
+		death <- producer
+		if !rotate {
+			return nil
+		}
+		replacement, err := repo.GetExecutorRunningBySessionID(ctx, sessionID)
+		if err != nil {
+			return err
+		}
+		replacement.AgentExecutionID = "replacement"
+		replacement.Metadata = nil
+		return repo.UpsertExecutorRunning(ctx, replacement)
+	}
+	require.NoError(t, manager.Start(ctx))
+	if rotate {
+		require.Empty(t, acked, "startup acknowledged a receipt without committing its disposition")
+		row, err := repo.GetExecutorRunningBySessionID(ctx, "session")
+		require.NoError(t, err)
+		require.Equal(t, "replacement", row.AgentExecutionID)
+		require.Equal(t, models.ExecutorRunningStatusRunning, row.Status)
+		require.False(t, hasPersistedExecutionTeardown(row), "old proof was applied to the replacement")
+		return
+	}
+	select {
+	case exactAndCommitted := <-acked:
+		require.True(t, exactAndCommitted, "receipt ACK preceded exact durable termination")
+	default:
+		t.Fatal("startup did not resolve the retained disposal receipt")
+	}
+}

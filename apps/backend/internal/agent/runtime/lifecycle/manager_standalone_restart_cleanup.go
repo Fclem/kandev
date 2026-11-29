@@ -4,11 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"strings"
 	"time"
 
 	"github.com/kandev/kandev/internal/agent/executor"
 	"github.com/kandev/kandev/internal/agent/runtime/activity"
+	"github.com/kandev/kandev/internal/agentctl/types"
 	"github.com/kandev/kandev/internal/agentruntime"
 	"github.com/kandev/kandev/internal/task/models"
 	v1 "github.com/kandev/kandev/pkg/api/v1"
@@ -16,6 +18,65 @@ import (
 
 type persistedStandaloneCleanupStore interface {
 	ListExecutorsRunning(ctx context.Context) ([]*models.ExecutorRunning, error)
+}
+
+type persistedTeardownCompletionStore interface {
+	CompleteExecutorRunningTeardownIfCurrent(context.Context, *models.ExecutorRunning) error
+}
+
+func (m *Manager) completeRecoveredStandaloneDisposal(ctx context.Context, instance *ExecutorInstance) error {
+	row, _, err := m.readRetainedInventory(ctx, instance.SessionID)
+	if err != nil {
+		return err
+	}
+	if row == nil || row.TaskID != instance.TaskID || row.AgentExecutionID != instance.InstanceID ||
+		row.Runtime != executor.NameStandalone {
+		return models.ErrExecutionRotated
+	}
+	attempt, err := loadExecutionTeardown(row)
+	if err != nil {
+		return err
+	}
+	receipt := instance.recoveredDisposal
+	if attempt == nil || receipt.TeardownRequest != attempt.disposalRequest() {
+		return models.ErrExecutionRotated
+	}
+	if err := m.persistStandaloneDisposal(ctx, row, attempt, *receipt); err != nil {
+		return err
+	}
+	backend, err := m.executorRegistry.GetBackend(executor.NameStandalone)
+	if runtime, ok := backend.(*StandaloneExecutor); err == nil && ok {
+		_ = runtime.acknowledgeRecoveredDisposal(ctx, receipt)
+	}
+	return nil
+}
+
+func (m *Manager) persistStandaloneDisposal(
+	ctx context.Context, row *models.ExecutorRunning, attempt *executionTeardownAttempt, result types.TeardownResult,
+) error {
+	if result.InstanceID != row.AgentExecutionID || result.TeardownRequest != attempt.disposalRequest() || !result.Reaped ||
+		(result.State != types.TeardownDisposed && result.State != types.TeardownAbandoned) {
+		return ErrExecutionTeardownClosing
+	}
+	if m.backgroundWorkProducerDisposed == nil {
+		return errors.New("cannot record exact producer death")
+	}
+	if err := m.backgroundWorkProducerDisposed(ctx, row.SessionID, result.ProducerID); err != nil {
+		return err
+	}
+	if result.State == types.TeardownAbandoned {
+		return nil
+	}
+	store, ok := m.runningWriter.(persistedTeardownCompletionStore)
+	if !ok {
+		return errors.New("cannot persist exact standalone disposal")
+	}
+	next := *attempt
+	next.Confirmed, next.Disposed = true, true
+	observed := *row
+	observed.Metadata = maps.Clone(row.Metadata)
+	observed.Metadata[executionTeardownMetadataKey] = &next
+	return store.CompleteExecutorRunningTeardownIfCurrent(ctx, &observed)
 }
 
 func (m *Manager) restoreStandaloneExecutionTeardown(instance *ExecutorInstance) error {
@@ -133,15 +194,25 @@ func (m *Manager) stopPersistedStandaloneRecord(
 		Metadata:             row.Metadata,
 		StopReason:           reason,
 	}
+	disposed := false
 	if attempt != nil {
 		instance.teardownRequest = attempt.disposalRequest()
+		instance.producerDisposed = func(ctx context.Context, _ string, result types.TeardownResult) error {
+			err := m.persistStandaloneDisposal(ctx, row, attempt, result)
+			disposed = err == nil && result.State == types.TeardownDisposed
+			return err
+		}
 	}
 	stopWatch.advance(stopWaitRuntime)
 	if err := m.stopWorkspaceRuntime(ctx, backend, instance, force); err != nil {
 		return fmt.Errorf("stop persisted standalone runtime: %w", err)
 	}
 	stopWatch.advance(stopWaitPersistence)
-	if err := m.repairPersistedStandaloneRow(ctx, row); err != nil {
+	if attempt != nil {
+		if !disposed {
+			return ErrExecutionTeardownClosing
+		}
+	} else if err := m.repairPersistedStandaloneRow(ctx, row); err != nil {
 		return fmt.Errorf("repair persisted standalone runtime row: %w", err)
 	}
 	m.clearRemoteStatus(row.SessionID)

@@ -261,6 +261,15 @@ func (m *Manager) Start(ctx context.Context) error {
 	if len(recovered) > 0 {
 		for _, ri := range recovered {
 			if ri != nil {
+				if ri.RuntimeName == executor.NameStandalone && ri.recoveredDisposal != nil {
+					if err := m.completeRecoveredStandaloneDisposal(recoveryCtx, ri); err != nil {
+						m.logger.Warn("standalone disposal receipt remains unacknowledged",
+							zap.String("session_id", ri.SessionID), zap.Error(err))
+					} else {
+						progress.advance(ctx, ri.SessionID)
+					}
+					continue
+				}
 				if ri.RuntimeName == executor.NameStandalone && ri.Metadata[executionTeardownMetadataKey] != nil {
 					if err := m.restoreStandaloneExecutionTeardown(ri); err != nil {
 						m.logger.Warn("standalone teardown remains guarded after startup",

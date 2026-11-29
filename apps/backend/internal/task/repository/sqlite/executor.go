@@ -877,6 +877,25 @@ func (r *Repository) RepairExecutorRunningDeadIfCurrent(
 	sessionID, expectedExecID string,
 	expectedUpdatedAt time.Time,
 ) error {
+	return r.repairExecutorRunningDeadIfCurrent(ctx, sessionID, expectedExecID, expectedUpdatedAt, nil)
+}
+
+// CompleteExecutorRunningTeardownIfCurrent records terminal teardown metadata
+// and the stopped state together on the observed row, preserving resume data.
+func (r *Repository) CompleteExecutorRunningTeardownIfCurrent(ctx context.Context, observed *models.ExecutorRunning) error {
+	if observed == nil || observed.ID == "" || observed.TaskID == "" ||
+		observed.AgentExecutionID == "" || observed.UpdatedAt.IsZero() {
+		return errors.New("exact executor running teardown row is required")
+	}
+	return r.repairExecutorRunningDeadIfCurrent(ctx, observed.SessionID, observed.AgentExecutionID, observed.UpdatedAt, observed)
+}
+
+func (r *Repository) repairExecutorRunningDeadIfCurrent(
+	ctx context.Context,
+	sessionID, expectedExecID string,
+	expectedUpdatedAt time.Time,
+	teardown *models.ExecutorRunning,
+) error {
 	if sessionID == "" {
 		return fmt.Errorf("session_id is required")
 	}
@@ -894,8 +913,20 @@ func (r *Repository) RepairExecutorRunningDeadIfCurrent(
 		   SET status = ?, local_pid = 0, last_seen_at = ?, updated_at = ?
 		 WHERE session_id = ? AND agent_execution_id = ?
 	`
-	args := []interface{}{
-		models.ExecutorRunningStatusStopped, now, now, sessionID, expectedExecID,
+	args := []interface{}{models.ExecutorRunningStatusStopped, now, now, sessionID, expectedExecID}
+	if teardown != nil {
+		metadata, err := json.Marshal(teardown.Metadata)
+		if err != nil {
+			return fmt.Errorf("serialize executor teardown metadata: %w", err)
+		}
+		query = `
+			UPDATE executors_running
+			   SET status = ?, local_pid = 0, last_seen_at = ?, updated_at = ?, metadata = ?
+			 WHERE session_id = ? AND agent_execution_id = ? AND id = ? AND task_id = ?
+		`
+		args = []interface{}{
+			models.ExecutorRunningStatusStopped, now, now, string(metadata), sessionID, expectedExecID, teardown.ID, teardown.TaskID,
+		}
 	}
 	if !expectedUpdatedAt.IsZero() {
 		query += " AND updated_at = ?\n"

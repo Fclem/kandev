@@ -195,10 +195,14 @@ func (r *StandaloneExecutor) listInstancesWithRetry(ctx context.Context) ([]*age
 		return nil, err
 	}
 	defer release()
-	return r.listInstancesWithRetryClient(controlCtx, control)
+	inventory, err := r.listTeardownInventoryWithRetry(controlCtx, control)
+	if err != nil {
+		return nil, err
+	}
+	return inventory.Instances, nil
 }
 
-func (r *StandaloneExecutor) listInstancesWithRetryClient(ctx context.Context, control *agentctl.ControlClient) ([]*agentctl.InstanceInfo, error) {
+func (r *StandaloneExecutor) listTeardownInventoryWithRetry(ctx context.Context, control *agentctl.ControlClient) (*agentctl.ControlInventory, error) {
 	timeout := r.recoveryReadTimeout
 	if timeout <= 0 {
 		timeout = defaultRecoveryReadTimeout
@@ -211,10 +215,10 @@ func (r *StandaloneExecutor) listInstancesWithRetryClient(ctx context.Context, c
 	var lastErr error
 	for attempt := 0; attempt <= retries; attempt++ {
 		attemptCtx, cancel := context.WithTimeout(ctx, timeout)
-		instances, err := control.ListInstances(attemptCtx)
+		inventory, err := control.ListTeardownInventory(attemptCtx)
 		cancel()
 		if err == nil {
-			return instances, nil
+			return inventory, nil
 		}
 		lastErr = err
 	}
@@ -546,16 +550,21 @@ func (r *StandaloneExecutor) RecoverInstancesDetailed(ctx context.Context, recor
 		return nil, enumerationFailedOutcomes(ctx, records), nil
 	}
 	defer release()
-	instances, err := r.listInstancesWithRetryClient(controlCtx, control)
+	inventory, err := r.listTeardownInventoryWithRetry(controlCtx, control)
 	if err != nil {
 		r.logger.Warn("failed to enumerate standalone instances for recovery; leaving every record to the existing repair path",
 			zap.Error(err))
 		return nil, enumerationFailedOutcomes(ctx, records), nil
 	}
+	instances := inventory.Instances
 
 	recordBySession := indexRecordsBySession(records)
 	correlation := CorrelateRecoveryInstances(records, instances)
 	guardStandaloneRecoveryCandidates(correlation, recordBySession, instances)
+	disposed := recoveredStandaloneDisposals(records, inventory)
+	for _, instance := range disposed {
+		delete(correlation.Winners, instance.SessionID)
+	}
 
 	// winnersBySession is a stable snapshot of every session's recovered
 	// winner, independent of correlation.Winners (which this call mutates
@@ -575,7 +584,52 @@ func (r *StandaloneExecutor) RecoverInstancesDetailed(ctx context.Context, recor
 
 	outcomes := r.classifyNonWinningOutcomes(ctx, records, instances, correlation.Winners, winnersBySession)
 	recovered := r.buildRecoveredInstancesWithLease(controlCtx, correlation.Winners, recordBySession, lease)
-	return recovered, outcomes, nil
+	return append(recovered, disposed...), outcomes, nil
+}
+
+func recoveredStandaloneDisposals(
+	records []*models.ExecutorRunning, inventory *agentctl.ControlInventory,
+) []*ExecutorInstance {
+	if !inventory.GuardedDispose || len(inventory.TeardownReceipts) == 0 {
+		return nil
+	}
+	type receiptKey struct {
+		instanceID string
+		request    agentctltypes.TeardownRequest
+	}
+	receipts := make(map[receiptKey]*agentctltypes.TeardownResult)
+	for i := range inventory.TeardownReceipts {
+		receipt := &inventory.TeardownReceipts[i]
+		if receipt.State == agentctltypes.TeardownDisposed && receipt.Reaped {
+			receipts[receiptKey{receipt.InstanceID, receipt.TeardownRequest}] = receipt
+		}
+	}
+	var recovered []*ExecutorInstance
+	for _, row := range records {
+		if !hasPersistedExecutionTeardown(row) || row.Runtime != executor.NameStandalone {
+			continue
+		}
+		attempt, err := loadExecutionTeardown(row)
+		if err != nil {
+			continue
+		}
+		if receipt := receipts[receiptKey{row.AgentExecutionID, attempt.disposalRequest()}]; receipt != nil {
+			recovered = append(recovered, &ExecutorInstance{
+				InstanceID: row.AgentExecutionID, SessionID: row.SessionID, TaskID: row.TaskID,
+				RuntimeName: executor.NameStandalone, recoveredDisposal: receipt,
+			})
+		}
+	}
+	return recovered
+}
+
+func (r *StandaloneExecutor) acknowledgeRecoveredDisposal(ctx context.Context, receipt *agentctltypes.TeardownResult) error {
+	control, controlCtx, release, _, err := r.acquireControl(ctx)
+	if err != nil {
+		return err
+	}
+	defer release()
+	return control.AckDisposalReceipt(controlCtx, receipt.InstanceID, receipt.TeardownRequest)
 }
 
 func guardStandaloneRecoveryCandidates(

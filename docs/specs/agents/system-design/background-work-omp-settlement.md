@@ -138,43 +138,27 @@ tracker design).
     reaped incarnation's final projections while the client is still
     attached, under the same 5 s deadline, without freezing anything else in
     the instance.
-  - **Predecessor-owner drain:** every Docker path that deletes a previous
-    same-session instance runs one predecessor drain first. That covers the
-    reconnect path, which deletes a stopped previous journal owner before
-    opening its replacement (`executor_docker_reconnect_owner.go`), and the
-    broker-backed branch, which deletes an existing instance directly
-    (`executor_docker.go`). The drain:
-    - Pins the exact predecessor owner after any broker preflight. The
-      broker-backed branch replaces an existing instance without first
-      classifying its subprocess. If the predecessor is live, the drain
-      stops it and waits for the reap.
-    - Verifies the reap through an affirmative result, not a status read.
-      `!IsAgentRunning()` is not enough: it also matches `stopping`, and
-      `process/manager.go` publishes `StatusStopped` before it sets
-      `mainReapPending` after a failed reap, so a concurrent read can see a
-      false success. agentctl therefore publishes a reap result
-      (`verified`, the producer ID, and the child generation) atomically
-      under its stop/start ownership boundary, exposed through the status
-      API (`api/server.go`). It holds that boundary through the drain and
-      disposal, so no new child can start. If a verified result for the
-      pinned generation cannot be obtained within the deadline, the
-      replacement fails as retryable and the predecessor is not deleted.
-    - Runs in an authenticated predecessor drain context. The Docker
-      branches drain before the replacement exists, and the ordinary
-      admission and ACK paths accept only the execution's current
-      negotiated stream and attached client (`streams_events.go`,
-      `durable_delivery_ack.go`). The context pins the old peer's
-      authenticated descriptor, producer ID, and stream identity, and
-      replays that stream through the old client. It projects every event
-      durably into the inbox under the old identity, applies inspection
-      effects, and suppresses foreground callbacks, so nothing reaches the
-      successor's live state. It ACKs through the pinned old client only
-      after durable projection.
-    - Flushes the old owner's pending final slots first, then projects and
-      ACKs that owner's high-water, all under one 5 s deadline. Only then
-      does deletion proceed.
-
-    What remains unacknowledged at the deadline falls under the loss limit.
+  - **Replacement deletion:** some paths delete a previous same-session
+    instance before opening a replacement: Docker reconnect
+    (`executor_docker_reconnect_owner.go`), the broker-backed branch
+    (`executor_docker.go`), and standalone reconnect
+    (`executor_standalone_reconnect.go`). These paths do not drain the old
+    instance. A historical-owner drain would need backend admission for a
+    non-current owner (`agent_delivery_owner.go`), transcript effects
+    without the successor's foreground state, and a detached ACK path.
+    None of those exists, and each would be a new delivery contract.
+    Instead:
+    - The Stop-time retained-instance flush is the only delivery attempt
+      for the old instance's final projections.
+    - Once the backend has deleted the old instance, the deletion itself is
+      verified death of its producer. The backend records that decision for
+      the producer ID it captured before deleting. That installs the death
+      fence and runs producer-scoped settlement, so the old instance's open
+      rows become `ended` with an unknown outcome, and the successor is
+      untouched.
+    - **Loss limit:** a real outcome that was held and not flushed at Stop
+      is lost when the instance is deleted, and its row ends as `ended`.
+      Public docs record this limit.
   - Disposal can be decided only after the first stop RPC: Docker keeps the
     helper only when that stop did not fail (`AgentStopFailed`). The stop
     result therefore separates a verified native reap from an auxiliary

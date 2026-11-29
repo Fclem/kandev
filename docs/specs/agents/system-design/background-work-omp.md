@@ -255,8 +255,11 @@ Titles come from structured launch input:
 
 - `bash`: the full command (see the projection design for transport size).
 - `eval`: the cell title, or else the language and the first code line.
-- `task`: the agent name when all items share one, plus the item count;
-  otherwise "N subagents".
+- `task`: the agent name when every launch item names the same agent,
+  otherwise the tool title, with no count. The launch input cannot show
+  which items run detached: the effective agent policy picks inline or
+  detached, and registration can fail per item (`task/index.ts`). A count
+  could therefore describe children the row does not represent.
 - Fallback: the tool title.
 
 Capabilities are inspection-only, with `Discovery: "events_only"` and no

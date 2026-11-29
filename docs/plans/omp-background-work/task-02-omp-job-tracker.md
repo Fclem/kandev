@@ -150,14 +150,14 @@ liveness as the design specifies.
     error. Lifecycle keeps the client open through the result, and runs a
     terminal drain-only request before closing whenever the executor then
     chooses disposal. A stop that keeps the instance runs an owner-scoped
-    flush of the reaped incarnation while the client is attached. Every
-    Docker path that deletes a previous instance, the reconnect fallback and
-    the broker-backed branch, first pins that owner, stops a live one, and
-    verifies the reap, failing as retryable if it cannot. It then drains
-    that owner's own stream and awaits ACK before deleting. `DeleteSession`
-    takes an exclusive deletion token that every other stop entry point
-    honors, releases its cancel-in-flight mutex while the drain waits, and
-    deletes only with the token-bound disposal result.
+    flush of the reaped incarnation while the client is attached. Paths
+    that delete a previous instance before a replacement (Docker reconnect,
+    the broker-backed branch, standalone reconnect) do not drain it: after
+    the delete succeeds, the backend records verified death for the
+    producer ID it captured, which fences and settles that producer's rows
+    as `ended`. `DeleteSession` takes an exclusive deletion token that every
+    other stop entry point honors, releases its cancel-in-flight mutex while
+    the drain waits, and deletes only with the token-bound disposal result.
   - Reap covers every scope of the process incarnation: nonterminal
     bindings of scopes retired by an earlier handle reset are kept until
     reap and then retired as `ended`.
@@ -308,7 +308,8 @@ liveness as the design specifies.
     OpenCode settle.
   - A backend-only restart with retained processes leaves rows and tracker
     scope intact. Verified process death settles rows as `ended`.
-- Titles from structured input with fallbacks.
+- Titles from structured input with fallbacks. A task title is the shared
+  agent name or the tool title, never a count.
 
 ## Out of scope
 
@@ -525,22 +526,17 @@ stamping, and any new card-mutation path.
    - In-process reset A to B leaves A's rows `unknown`; a verified reap then
      ends both A's and B's rows, and a successor scope C started afterwards is
      untouched.
-   - Docker replacement, through the reconnect fallback forced and through
-     the broker-backed branch with the predecessor separately live,
-     `stopping`, and stopped with `mainReapPending`. Live is stopped and
-     reaped first; an unverifiable reap fails as retryable without
-     deletion. Plain Docker Stop, then Resume with the reconnect fallback forced, and
-     separately the broker-backed direct-delete branch, with a final
-     terminal projection held at the inspection cap and the owner-scoped
-     flush prevented: the predecessor drain refuses a peer that is
-     `stopping` or has `mainReapPending`, then opens the old owner's own
-     stream, flushes its slots, and ACKs its high-water before deletion. The
-     real outcome persists without any successor frame, and no
-     instance-wide cutoff happens. A plain Docker Stop with a verified reap,
-     a pending terminal projection, and an auxiliary cleanup error that makes
-     the
-     executor dispose: the terminal is drained and acknowledged before the
-     client closes.
+   - Replacement deletion, through Docker reconnect with the fallback
+     forced, the broker-backed branch with the old instance live or never
+     started, and standalone reconnect with a retained owner: with a final
+     terminal projection held and the Stop-time flush prevented, the old
+     instance is deleted without a drain. Its producer's rows then become
+     `ended` through producer-scoped settlement, and the successor's rows
+     are untouched. With the flush completed at Stop, the real outcome
+     persists. A plain Docker Stop with a verified reap, a pending terminal
+     projection, and an auxiliary cleanup error that makes the executor
+     dispose: the terminal is drained and acknowledged before the client
+     closes.
    - Grace per binding: with A's late `running` updates repeating after a
      local cancel abandonment and B silent, B goes `unknown` on schedule. An
      old expiry that reaches the tracker mutex after A's fresh evidence
@@ -584,9 +580,14 @@ stamping, and any new card-mutation path.
      helper whose child stopped is not treated as a dead producer.
    - Reset burst with the ordered writer paused: inspection offers queue
      outside `updatesCh`, and a following foreground completion is journaled
-     first. On reconnect after an already-committed inspection burst, the
+     first. With one inspection append already in flight and more offers
+     queued, a foreground completion that arrives waits for that one append
+     only. On reconnect after an already-committed inspection burst, the
      completion is delivered after those records, behind no more than the
      inspection budget.
+   - Task title for a mixed batch of one inline and one detached item: the
+     row title is the shared agent name or the tool title, with no count,
+     and exactly one row exists.
    - Standalone idle suspension with a held terminal and an ACK needed
      before the client closes: the terminal is drained and acknowledged
      before close; a retained helper takes the nonterminal path.
@@ -602,15 +603,6 @@ stamping, and any new card-mutation path.
      retry succeeds. A never-started session gets a verified no-owner
      result and deletes without a drain; a retained helper found at claim
      time is captured as an owner.
-   - Reap evidence: a status read inside the failed-reap publication window
-     (`StatusStopped` published before `mainReapPending`) is not taken as a
-     verified reap; only the atomic reap result for the pinned child
-     generation is.
-   - Predecessor drain context: a detached predecessor with a different
-     stream and an already-advanced successor identity is replayed through
-     its pinned old client. Its events are projected under the old
-     identity, foreground callbacks are suppressed, and ACK follows durable
-     projection.
    - An empty finite journal and a record that fits the nominal half-limit
      but not the effective ceiling: it is trimmed to fit and delivered.
    - Inspection budget, once with the production journal configuration (no

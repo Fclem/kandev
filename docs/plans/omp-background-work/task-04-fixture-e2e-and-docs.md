@@ -77,8 +77,9 @@ fixture results.
   - the card limitation for mixed task batches
   - delivery limits: a command too long to deliver is shown shortened with a
     marker (AC-012.8); updates lost to an abrupt agentctl death, a
-    disconnected teardown, or legacy (journal-less) delivery are not
-    recovered
+    disconnected teardown, legacy (journal-less) delivery, or a replacement
+    that deletes a retained instance whose Stop-time flush did not complete
+    are not recovered (rows end as `ended`)
   - a launch on a reused or ambiguous tool call ID gets no workload at all,
     which differs from a dropped update to an existing row; job updates can
     delay a completion's delivery on reconnect by at most the inspection

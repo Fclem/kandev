@@ -59,8 +59,11 @@ additive `InspectionOnly` flag and never take part in foreground ownership.
   waiting. An offer is a copy. The slot stays owned by the tracker, and is
   marked emitted only when the append commits at the same revision. A newer
   revision or a refusal leaves it pending. At teardown, the cutoff freezes
-  the slots and the drain takes them. A reset burst therefore never delays
-  foreground appends.
+  the slots and the drain takes them. Foreground never waits for parked
+  slots or for further offers. It can wait for at most one inspection
+  append already in flight, because `AppendBatch` runs disk admission and a
+  durable bbolt transaction synchronously on the writer (`journal.go`).
+  The 5 s disk recheck runs off the writer, on the tracker side.
 - **Delivery order limit:** append priority does not reorder committed
   records. The durable stream replays the journal in sequence
   (`api/agent.go`), so a foreground completion appended after inspection
@@ -127,7 +130,8 @@ additive `InspectionOnly` flag and never take part in foreground ownership.
 
   Otherwise, or on `ErrStreamFull` or `ErrJournalFull`, the writer hands the
   observation back to its binding's pending slot and moves on. Foreground
-  text and completion therefore never wait behind it in agentctl.
+  text and completion wait behind at most the one inspection append already
+  in flight.
 - A capacity generation counter increments on each successful
   `Journal.Acknowledge` in the delivery ACK handler and whenever
   `applyDeliveryCapacityLocked` frees capacity. Each increment re-offers held

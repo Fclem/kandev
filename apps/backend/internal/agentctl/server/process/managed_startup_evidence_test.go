@@ -212,7 +212,7 @@ func waitManagedStartupEvidence(
 	stderrDone := make(chan stderrReadResult, 1)
 	mgr.wg.Add(2)
 	go mgr.readStderr(stderrDone)
-	mgr.waitForExitGeneration(stderrDone, generation)
+	mgr.waitForExitGeneration(stderrDone, generation, nil)
 	mgr.wg.Wait()
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()

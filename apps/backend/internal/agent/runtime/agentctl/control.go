@@ -151,10 +151,14 @@ type CreateInstanceResponse struct {
 	ID              string `json:"id"`
 	Port            int    `json:"port"`
 	ScopedMCPRoutes bool   `json:"scoped_mcp_routes"`
+	ProducerID      string `json:"producer_id,omitempty"`
+	GuardedDispose  bool   `json:"guarded_dispose,omitempty"`
 }
 
 // InstanceInfo contains information about an agent instance.
 type InstanceInfo struct {
+	agentctltypes.TeardownInventory
+	JournalHeldPath    string            `json:"journal_held_path,omitempty"`
 	ACPProtocolVersion uint16            `json:"acp_protocol_version,omitempty"`
 	ID                 string            `json:"id"`
 	ScopedMCPRoutes    bool              `json:"scoped_mcp_routes"`
@@ -702,6 +706,21 @@ func (c *ControlClient) ShutdownControlServer(ctx context.Context) error {
 
 // ListInstances lists all running agent instances.
 func (c *ControlClient) ListInstances(ctx context.Context) ([]*InstanceInfo, error) {
+	result, err := c.ListTeardownInventory(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return result.Instances, nil
+}
+
+// ControlInventory includes receipts even after the exact instance is gone.
+type ControlInventory struct {
+	Instances        []*InstanceInfo                `json:"instances"`
+	GuardedDispose   bool                           `json:"guarded_dispose"`
+	TeardownReceipts []agentctltypes.TeardownResult `json:"teardown_receipts"`
+}
+
+func (c *ControlClient) ListTeardownInventory(ctx context.Context) (*ControlInventory, error) {
 	req, err := http.NewRequestWithContext(ctx, "GET", c.baseURL+"/api/v1/instances", nil)
 	if err != nil {
 		return nil, err
@@ -717,13 +736,11 @@ func (c *ControlClient) ListInstances(ctx context.Context) ([]*InstanceInfo, err
 		return nil, fmt.Errorf("failed to list instances: status %d", resp.StatusCode)
 	}
 
-	var result struct {
-		Instances []*InstanceInfo `json:"instances"`
-	}
+	var result ControlInventory
 	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
 		return nil, fmt.Errorf("failed to decode response: %w", err)
 	}
-	return result.Instances, nil
+	return &result, nil
 }
 
 // TurnOutcome is a retained terminal turn outcome for one instance

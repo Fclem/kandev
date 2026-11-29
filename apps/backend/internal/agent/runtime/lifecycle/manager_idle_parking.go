@@ -156,18 +156,16 @@ func (m *Manager) claimIdleSuspension(
 ) (*models.ExecutorRunning, error) {
 	execution.beginIdleSuspension()
 	*stage = "execution_admission"
-	releaseAdmission, err := execution.acquireContextResetExclusive(ctx)
-	if err != nil {
-		return nil, err
-	}
-	defer releaseAdmission()
-	*stage, err = validateIdleSuspensionCandidate(execution, identity)
-	if err != nil {
-		return nil, err
-	}
-	if m.hasTrackedExecutionActivity(execution.ID) {
-		*stage = "active_execution_work"
-		return nil, fmt.Errorf("known execution activity is active: %w", ErrIdleSuspensionRejected)
+	if attempt := execution.teardownAttempt.Load(); attempt != nil {
+		if attempt.IdleSuspension == nil {
+			return nil, ErrExecutionTeardownClosing
+		}
+	} else {
+		releaseAdmission, err := m.acquireIdleSuspensionClaim(ctx, execution, identity, stage)
+		if err != nil {
+			return nil, err
+		}
+		defer releaseAdmission()
 	}
 	*stage = "running_inventory"
 	running, err := store.GetExecutorRunningBySessionID(ctx, identity.SessionID)
@@ -190,6 +188,25 @@ func (m *Manager) claimIdleSuspension(
 		return nil, fmt.Errorf("idle suspension state %q is not resumable: %w", running.IdleSuspensionState, ErrIdleSuspensionRejected)
 	}
 	return running, nil
+}
+
+func (m *Manager) acquireIdleSuspensionClaim(
+	ctx context.Context, execution *AgentExecution, identity IdleSuspensionIdentity, stage *string,
+) (func(), error) {
+	release, err := execution.acquireContextResetExclusive(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if *stage, err = validateIdleSuspensionCandidate(execution, identity); err != nil {
+		release()
+		return nil, err
+	}
+	if m.hasTrackedExecutionActivity(execution.ID) {
+		*stage = "active_execution_work"
+		release()
+		return nil, fmt.Errorf("known execution activity is active: %w", ErrIdleSuspensionRejected)
+	}
+	return release, nil
 }
 
 func (m *Manager) claimIdleSuspensionInventory(
@@ -230,7 +247,12 @@ func (m *Manager) stopAndPersistIdleSuspension(
 		}
 	}
 	*stage = "runtime_stop"
-	if err := m.stopAgentViaBackend(ctx, execution.ID, execution, StopReasonIdleSuspension, false, false); err != nil {
+	attempt := execution.teardownAttempt.Load()
+	agentStopFailed := attempt != nil && attempt.AgentStopFailed
+	if err := m.stopAgentViaBackend(ctx, execution.ID, execution, StopReasonIdleSuspension, false, agentStopFailed); err != nil {
+		if attempt != nil {
+			m.armExecutionTeardownWaiter(execution)
+		}
 		return fmt.Errorf("stop ACP runtime for idle suspension: %w", err)
 	}
 	execution.agentctlLifecycleMu.Lock()
@@ -241,6 +263,9 @@ func (m *Manager) stopAndPersistIdleSuspension(
 		ctx, identity.SessionID, identity.ExecutionID, time.Time{},
 		models.ExecutorIdleSuspensionAgentStopped, models.ExecutorIdleSuspensionSuspended,
 	); err != nil {
+		if attempt != nil {
+			m.armExecutionTeardownWaiter(execution)
+		}
 		return fmt.Errorf("persist idle suspension result: %w", err)
 	}
 	_ = m.executionStore.WithLock(execution.ID, func(exec *AgentExecution) {
@@ -268,11 +293,17 @@ func (m *Manager) stopIdleACPProcess(
 	stage *string,
 ) error {
 	if !execution.idleSuspensionAgentStopped.Load() {
-		if err := m.validateLiveIdleSuspensionPolicy(ctx, store, identity, running, stage); err != nil {
-			return err
+		if execution.teardownAttempt.Load() == nil {
+			if err := m.validateLiveIdleSuspensionPolicy(ctx, store, identity, running, stage); err != nil {
+				return err
+			}
 		}
 		*stage = "agentctl_stop"
-		if m.stopExecutionAgentctl(ctx, execution.ID, execution, false) {
+		agentStopFailed, err := m.stopAgentctlBeforeRuntime(ctx, execution, StopReasonIdleSuspension, false, false, &identity)
+		if err != nil {
+			return fmt.Errorf("stop ACP process for idle suspension: %w", err)
+		}
+		if agentStopFailed && execution.teardownAttempt.Load() == nil {
 			resetErr := store.CompareAndSetExecutorRunningIdleSuspension(
 				ctx, identity.SessionID, identity.ExecutionID, time.Time{},
 				models.ExecutorIdleSuspensionInProgress, models.ExecutorIdleSuspensionNone,
@@ -292,6 +323,9 @@ func (m *Manager) stopIdleACPProcess(
 		ctx, identity.SessionID, identity.ExecutionID, time.Time{},
 		models.ExecutorIdleSuspensionInProgress, models.ExecutorIdleSuspensionAgentStopped,
 	); err != nil {
+		if execution.teardownAttempt.Load() != nil {
+			m.armExecutionTeardownWaiter(execution)
+		}
 		return fmt.Errorf("persist ACP stop for idle suspension: %w", err)
 	}
 	return nil

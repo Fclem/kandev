@@ -47,6 +47,10 @@ func (e *AgentExecution) acquireContextResetOperation(ctx context.Context) (func
 	if err := waitForContextResetLease(ctx, e.contextResetAdmissionMu.TryRLock); err != nil {
 		return nil, err
 	}
+	if e.teardownAttempt.Load() != nil {
+		e.contextResetAdmissionMu.RUnlock()
+		return nil, ErrExecutionTeardownClosing
+	}
 	if e.idleSuspensionInProgress.Load() {
 		e.contextResetAdmissionMu.RUnlock()
 		return nil, ErrIdleSuspensionInProgress
@@ -61,6 +65,10 @@ func (e *AgentExecution) acquireContextResetOperation(ctx context.Context) (func
 func (e *AgentExecution) acquireContextResetExclusive(ctx context.Context) (func(), error) {
 	if err := waitForContextResetLease(ctx, e.contextResetAdmissionMu.TryLock); err != nil {
 		return nil, err
+	}
+	if e.teardownAttempt.Load() != nil {
+		e.contextResetAdmissionMu.Unlock()
+		return nil, ErrExecutionTeardownClosing
 	}
 	return e.contextResetAdmissionMu.Unlock, nil
 }

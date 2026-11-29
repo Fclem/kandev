@@ -274,6 +274,14 @@ func TestStopInstanceReturnsSuccessForCompletedDuplicateStop(t *testing.T) {
 		stopStarted: stopStarted,
 		stopRelease: releaseStop,
 	}
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	server := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	})}
+	t.Cleanup(func() { _ = server.Close() })
+	serverDone := make(chan error, 1)
+	go func() { serverDone <- server.Serve(listener) }()
 	inst := &Instance{
 		ID:        "duplicate-stop",
 		Port:      lease.Port,
@@ -281,6 +289,7 @@ func TestStopInstanceReturnsSuccessForCompletedDuplicateStop(t *testing.T) {
 		Status:    "running",
 		CreatedAt: time.Now(),
 		manager:   procMgr,
+		server:    server,
 	}
 	mgr.mu.Lock()
 	mgr.instances[inst.ID] = inst
@@ -294,12 +303,22 @@ func TestStopInstanceReturnsSuccessForCompletedDuplicateStop(t *testing.T) {
 		t.Fatal("first stop did not reach process teardown")
 	}
 
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://"+listener.Addr().String()+"/agent/delivery/stream/ack", nil)
+	require.NoError(t, err)
+	response, err := http.DefaultClient.Do(req)
+	require.NoError(t, err, "teardown must keep the ACK listener open while process teardown drains the journal")
+	require.NoError(t, response.Body.Close())
+	require.Equal(t, http.StatusNoContent, response.StatusCode)
+
 	secondDone := make(chan error, 1)
 	go func() { secondDone <- mgr.stopInstance(context.Background(), inst.ID, inst) }()
 	releaseStopFn()
 
 	require.NoError(t, <-firstDone)
 	require.NoError(t, <-secondDone)
+	require.ErrorIs(t, <-serverDone, http.ErrServerClosed)
 	_, ok := mgr.GetInstance(inst.ID)
 	require.False(t, ok, "duplicate stop must leave the instance removed")
 	reusedPort, err := mgr.portAlloc.Allocate("replacement-instance")

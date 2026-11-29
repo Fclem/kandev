@@ -74,7 +74,9 @@ type Instance struct {
 	TaskID string
 
 	// manager is the process manager handling the agent subprocess (unexported)
-	manager processManager
+	producerID  string
+	journalPath string
+	manager     processManager
 
 	// server is the HTTP server for this instance's API (unexported)
 	server instanceHTTPServer
@@ -92,9 +94,12 @@ type Instance struct {
 	// instance with an open WS as active even when no new HTTP request
 	// arrives. Maintained by the activity middleware.
 	inflightRequests atomic.Int32
+	requestMu        sync.Mutex
+	requestClosed    bool
 	stopMu           sync.Mutex
 	statusMu         sync.RWMutex
 	portReleased     bool
+	disposal         *guardedDisposal // guarded by Manager.mu
 
 	// turnOutcome holds this instance's single retained last-terminal-turn
 	// slot (AC-EXECUTORS-SURVIVAL-004.1/.6). Zero value is ready to use --
@@ -289,12 +294,16 @@ type CreateResponse struct {
 	Port int `json:"port"`
 
 	// ScopedMCPRoutes is the effective mode accepted by this helper.
-	ScopedMCPRoutes bool `json:"scoped_mcp_routes"`
+	ScopedMCPRoutes bool   `json:"scoped_mcp_routes"`
+	ProducerID      string `json:"producer_id"`
+	GuardedDispose  bool   `json:"guarded_dispose"`
 }
 
 // InstanceInfo contains serializable information about an instance for API responses.
 // It mirrors the exported fields from Instance and is safe for JSON serialization.
 type InstanceInfo struct {
+	agentctltypes.TeardownInventory
+	JournalHeldPath    string `json:"journal_held_path,omitempty"`
 	ACPProtocolVersion uint16 `json:"acp_protocol_version,omitempty"`
 	// ID is the unique identifier for this instance
 	ID string `json:"id"`
@@ -373,6 +382,7 @@ func (i *Instance) Info() *InstanceInfo {
 	var providerSessionID string
 	var copilotNativeSessionEvents bool
 	var acpProtocolVersion uint16
+	var teardown agentctltypes.TeardownInventory
 	if i.manager != nil {
 		sourceRoots = i.manager.WorkspaceSourceRoots()
 		providerSessionID = i.manager.GetSessionID()
@@ -380,9 +390,21 @@ func (i *Instance) Info() *InstanceInfo {
 		if reporter, ok := i.manager.(interface{ ACPProtocolVersion() uint16 }); ok {
 			acpProtocolVersion = reporter.ACPProtocolVersion()
 		}
+		if reporter, ok := i.manager.(interface {
+			TeardownInventory() agentctltypes.TeardownInventory
+		}); ok {
+			teardown = reporter.TeardownInventory()
+		}
+	}
+
+	var journalHeldPath string
+	if i.Status == string(agentctltypes.TeardownAbandoned) {
+		journalHeldPath = i.journalPath
 	}
 
 	return &InstanceInfo{
+		TeardownInventory:          teardown,
+		JournalHeldPath:            journalHeldPath,
 		ID:                         i.ID,
 		ScopedMCPRoutes:            i.ScopedMCPRoutes,
 		Port:                       i.Port,

@@ -148,6 +148,9 @@ func (s *Server) setupRoutes() {
 		api.POST("/agent/background-work/action", s.handleBackgroundWorkAction)
 		api.POST("/start", s.handleStart)
 		api.POST("/stop", s.handleStop)
+		api.GET("/agent/teardown", s.handleTeardownInventory)
+		api.POST("/agent/teardown/stop", s.handleGuardedStop)
+		api.POST("/agent/teardown/seal", s.handleGuardedStopSeal)
 
 		// Agent stream: bidirectional WebSocket for agent events, MCP, and agent operations
 		// (initialize, session/new, session/load, prompt, cancel, stderr, permissions/respond)

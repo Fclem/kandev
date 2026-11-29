@@ -42,8 +42,8 @@ func (e *recoveryStoppingExecutor) GetInteractiveRunner() *process.InteractiveRu
 func (e *recoveryStoppingExecutor) RequiresCloneURL() bool                           { return false }
 func (e *recoveryStoppingExecutor) ShouldApplyPreferredShell() bool                  { return false }
 func (e *recoveryStoppingExecutor) IsAlwaysResumable() bool                          { return false }
-func (e *recoveryStoppingExecutor) stopWithRetry(_ context.Context, instanceID string) error {
-	e.stopWithRetryCalls = append(e.stopWithRetryCalls, instanceID)
+func (e *recoveryStoppingExecutor) stopRecoveredInstance(_ context.Context, instance *ExecutorInstance) error {
+	e.stopWithRetryCalls = append(e.stopWithRetryCalls, instance.StandaloneInstanceID)
 	return e.stopWithRetryErr
 }
 
@@ -256,8 +256,8 @@ func (e *blockingUnreconstructableStopper) GetInteractiveRunner() *process.Inter
 func (e *blockingUnreconstructableStopper) RequiresCloneURL() bool          { return false }
 func (e *blockingUnreconstructableStopper) ShouldApplyPreferredShell() bool { return false }
 func (e *blockingUnreconstructableStopper) IsAlwaysResumable() bool         { return false }
-func (e *blockingUnreconstructableStopper) stopWithRetry(_ context.Context, instanceID string) error {
-	if instanceID == e.blockedInst {
+func (e *blockingUnreconstructableStopper) stopRecoveredInstance(_ context.Context, instance *ExecutorInstance) error {
+	if instance.StandaloneInstanceID == e.blockedInst {
 		close(e.started)
 		<-e.unblock
 	}

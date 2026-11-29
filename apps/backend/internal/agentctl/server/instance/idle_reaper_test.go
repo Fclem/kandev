@@ -134,6 +134,26 @@ func TestManager_IdleReaper_StopsIdleInstance(t *testing.T) {
 		"idle reaper should have stopped the instance and removed it from the map")
 }
 
+func TestIdleReaperRevalidatesActivityAfterSnapshot(t *testing.T) {
+	mgr := NewManager(&config.Config{}, newTestLogger(t))
+	t.Cleanup(func() { _ = mgr.Shutdown(context.Background()) })
+	inst := &Instance{ID: "idle-then-active", CreatedAt: time.Now().Add(-time.Hour)}
+	mgr.instances[inst.ID] = inst
+	idle := mgr.snapshotIdleInstances(time.Now(), time.Minute)
+	require.Len(t, idle, 1)
+
+	handler := activityMiddleware(inst)(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		mgr.reapSingleIdleInstance(idle[0], time.Minute)
+		if got, ok := mgr.GetInstance(inst.ID); !ok || got != inst {
+			t.Fatal("the idle snapshot destroyed an instance whose request won admission")
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, httptest.NewRequest(http.MethodPost, "/api/v1/start", nil))
+	require.Equal(t, http.StatusNoContent, response.Code)
+}
+
 // TestManager_IdleReaper_DisabledByZeroTimeout verifies that setting
 // IdleTimeout = 0 disables the reaper entirely — no goroutine should fire,
 // no instance should be touched, regardless of how old it is.

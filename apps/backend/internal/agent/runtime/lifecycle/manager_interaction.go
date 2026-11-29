@@ -1531,12 +1531,12 @@ func (m *Manager) StopAgentWithReason(ctx context.Context, executionID string, r
 		}
 		return fmt.Errorf("execution %q not found: %w", executionID, ErrExecutionNotFound)
 	}
+	if attempt := execution.teardownAttempt.Load(); attempt != nil {
+		reason, force = attempt.Reason, attempt.Force
+	}
 	execution.cancelStartupRecovery()
 	stopCtx := ctx
-	preserveRuntime := shouldPreserveRecoverableRuntime(execution, reason)
-	preserveAdoptedPeer := adoptionPreservesPeer(nil, execution) && !execution.isSessionInitialized() &&
-		(reason == StopReasonRecoverableAgentFailure || reason == StopReasonAgentBootstrapFailed)
-	if force || preserveRuntime {
+	if force || shouldPreserveRecoverableRuntime(execution, reason) {
 		var cancelStop context.CancelFunc
 		stopCtx, cancelStop = kubernetesDurableContext(ctx)
 		defer cancelStop()
@@ -1552,6 +1552,15 @@ func (m *Manager) StopAgentWithReason(ctx context.Context, executionID string, r
 	if pendingRecovery != nil && pendingRecovery.record.SessionID != execution.SessionID {
 		return fmt.Errorf("execution %q no longer owns the pending remote recovery", executionID)
 	}
+	if attempt := execution.teardownAttempt.Load(); attempt != nil {
+		if attempt.IdleSuspension != nil {
+			return ErrExecutionTeardownClosing
+		}
+		reason, force = attempt.Reason, attempt.Force
+	}
+	preserveRuntime := shouldPreserveRecoverableRuntime(execution, reason)
+	preserveAdoptedPeer := adoptionPreservesPeer(nil, execution) && !execution.isSessionInitialized() &&
+		(reason == StopReasonRecoverableAgentFailure || reason == StopReasonAgentBootstrapFailed)
 	if m.streamManager != nil {
 		m.streamManager.cancelDeliveryReconciliation(executionID)
 	}
@@ -1610,7 +1619,7 @@ func (m *Manager) StopAgentWithReason(ctx context.Context, executionID string, r
 	// Try to gracefully stop via agentctl first, then always close connections.
 	// A retained runtime gets a bounded non-cancelled opportunity to
 	// stop the failed process before its environment is preserved for another retry.
-	if reason != StopReasonBackendShutdown {
+	if reason != StopReasonBackendShutdown && execution.teardownAttempt.Load() == nil {
 		stopWatch.advance(stopWaitCheckpoint)
 		if err := m.preserveTurnChangesBeforeStop(stopCtx, execution, reason); err != nil {
 			if m.streamManager != nil {
@@ -1632,7 +1641,10 @@ func (m *Manager) StopAgentWithReason(ctx context.Context, executionID string, r
 		defer cancelAgentctlStop()
 		stopAgentctlForce = false
 	}
-	agentStopFailed := m.stopExecutionAgentctl(agentctlStopCtx, executionID, execution, stopAgentctlForce)
+	agentStopFailed, teardownErr := m.stopAgentctlBeforeRuntime(agentctlStopCtx, execution, reason, backendForce, stopAgentctlForce, nil)
+	if teardownErr != nil {
+		return teardownErr
+	}
 	// A preserved runtime must not fall through to the executor's
 	// AgentStopFailed cleanup, which stops the container and can turn a
 	// recoverable failure into loss of the workspace. Keep the execution and
@@ -1663,11 +1675,16 @@ func (m *Manager) StopAgentWithReason(ctx context.Context, executionID string, r
 	// A failed release keeps the execution and client retryable rather than
 	// orphaning the files behind a torn-down runtime.
 	stopWatch.advance(stopWaitFileCleanup)
-	client, releaseClient := execution.AcquireAgentCtlClient()
-	cleanupErr := m.cleanupProjectMCPFiles(ctx, execution, client)
-	releaseClient()
-	if cleanupErr != nil {
-		return fmt.Errorf("release project MCP files for execution %q: %w", executionID, cleanupErr)
+	if attempt := execution.teardownAttempt.Load(); attempt == nil || !attempt.Disposed {
+		client, releaseClient := execution.AcquireAgentCtlClient()
+		cleanupErr := m.cleanupProjectMCPFiles(ctx, execution, client)
+		releaseClient()
+		if cleanupErr != nil {
+			if attempt != nil {
+				m.armExecutionTeardownWaiter(execution)
+			}
+			return fmt.Errorf("release project MCP files for execution %q: %w", executionID, cleanupErr)
+		}
 	}
 
 	// Stop the agent execution via the runtime that created it. A failed stop
@@ -1675,6 +1692,9 @@ func (m *Manager) StopAgentWithReason(ctx context.Context, executionID string, r
 	// an unobservable orphan process.
 	stopWatch.advance(stopWaitRuntime)
 	if err := m.stopAgentViaBackend(stopCtx, executionID, execution, reason, backendForce, agentStopFailed); err != nil {
+		if execution.teardownAttempt.Load() != nil {
+			m.armExecutionTeardownWaiter(execution)
+		}
 		return fmt.Errorf("stop runtime for execution %q: %w", executionID, err)
 	}
 	stopWatch.advance(stopWaitRuntimeCleanup)
@@ -3549,6 +3569,10 @@ func (m *Manager) ProbeBackgroundWorkloadsBySessionID(ctx context.Context, sessi
 
 // stopAgentViaBackend stops the agent execution via the runtime that created it.
 func (m *Manager) stopAgentViaBackend(ctx context.Context, executionID string, execution *AgentExecution, reason string, force bool, agentStopFailed bool) error {
+	attempt := execution.teardownAttempt.Load()
+	if attempt != nil && attempt.Disposed {
+		return nil
+	}
 	if execution.RuntimeName == "" || m.executorRegistry == nil {
 		return nil
 	}
@@ -3571,6 +3595,15 @@ func (m *Manager) stopAgentViaBackend(ctx context.Context, executionID string, e
 		Metadata:             execution.MetadataSnapshot(),
 		StopReason:           reason,
 		AgentStopFailed:      agentStopFailed,
+	}
+	client, releaseClient := execution.AcquireAgentCtlClient()
+	runtimeInstance.Client = client
+	releaseClient()
+	if attempt != nil {
+		runtimeInstance.teardownRequest = attempt.disposalRequest()
+		runtimeInstance.producerDisposed = func(ctx context.Context, sessionID string, result agentctltypes.TeardownResult) error {
+			return m.recordExecutionTeardownDisposal(ctx, execution, sessionID, result)
+		}
 	}
 	if execution.RuntimeName == executor.NameKubernetes {
 		metadata, resolveErr := m.currentKubernetesConnectionMetadata(ctx, runtimeInstance.Metadata)

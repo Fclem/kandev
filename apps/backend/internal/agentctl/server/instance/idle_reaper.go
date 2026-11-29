@@ -23,14 +23,34 @@ const idleReaperShutdownTimeout = 15 * time.Second
 func activityMiddleware(inst *Instance) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			inst.requestMu.Lock()
+			if inst.requestClosed && !deliveryTeardownRequest(r) {
+				inst.requestMu.Unlock()
+				http.Error(w, "instance is closing", http.StatusServiceUnavailable)
+				return
+			}
 			inst.inflightRequests.Add(1)
 			inst.MarkActivity()
+			inst.requestMu.Unlock()
 			defer func() {
-				inst.inflightRequests.Add(-1)
+				inst.requestMu.Lock()
 				inst.MarkActivity()
+				inst.inflightRequests.Add(-1)
+				inst.requestMu.Unlock()
 			}()
 			next.ServeHTTP(w, r)
 		})
+	}
+}
+
+func deliveryTeardownRequest(r *http.Request) bool {
+	switch r.URL.Path {
+	case "/api/v1/agent/delivery/stream/ack", "/api/v1/agent/teardown/stop", "/api/v1/agent/teardown/seal":
+		return r.Method == http.MethodPost
+	case "/api/v1/agent/delivery", "/api/v1/agent/delivery/stream", "/api/v1/agent/teardown", "/api/v1/status":
+		return r.Method == http.MethodGet
+	default:
+		return false
 	}
 }
 
@@ -72,16 +92,13 @@ func (m *Manager) runIdleReaper(timeout, interval time.Duration) {
 func (m *Manager) reapIdleInstances(timeout time.Duration) {
 	now := time.Now()
 	idle := m.snapshotIdleInstances(now, timeout)
-	for _, id := range idle {
+	for _, candidate := range idle {
 		select {
 		case <-m.reaperStop:
 			return
 		default:
 		}
-		m.logger.Info("reaping idle agent instance",
-			zap.String("instance_id", id),
-			zap.Duration("idle_timeout", timeout))
-		m.reapSingleIdleInstance(id)
+		m.reapSingleIdleInstance(candidate, timeout)
 	}
 }
 
@@ -89,26 +106,46 @@ func (m *Manager) reapIdleInstances(timeout time.Duration) {
 // guarantees cancel() runs even on panic. Kept separate so the timeout
 // scope is obvious and `defer cancel()` doesn't pin context lifetimes to
 // the whole sweep.
-func (m *Manager) reapSingleIdleInstance(id string) {
+func (m *Manager) reapSingleIdleInstance(inst *Instance, timeout time.Duration) {
+	if !m.claimIdleInstance(inst, timeout) {
+		return
+	}
+	m.logger.Info("reaping idle agent instance",
+		zap.String("instance_id", inst.ID),
+		zap.Duration("idle_timeout", timeout))
 	ctx, cancel := context.WithTimeout(context.Background(), idleReaperShutdownTimeout)
 	defer cancel()
-	if err := m.StopInstance(ctx, id); err != nil {
+	if err := m.stopInstance(ctx, inst.ID, inst); err != nil {
 		m.logger.Warn("idle reaper: failed to stop instance",
-			zap.String("instance_id", id),
+			zap.String("instance_id", inst.ID),
 			zap.Error(err))
 	}
 }
 
-// snapshotIdleInstances returns the IDs of instances whose IsIdle returns true.
-// Holding the read lock during the scan keeps StopInstance / CreateInstance
-// concurrency intact; iteration happens after the lock is released.
-func (m *Manager) snapshotIdleInstances(now time.Time, timeout time.Duration) []string {
+func (m *Manager) claimIdleInstance(inst *Instance, timeout time.Duration) bool {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	out := make([]string, 0)
-	for id, inst := range m.instances {
+	if m.instances[inst.ID] != inst || inst.disposal != nil {
+		return false
+	}
+	inst.requestMu.Lock()
+	defer inst.requestMu.Unlock()
+	if inst.requestClosed || !inst.IsIdle(time.Now(), timeout) {
+		return false
+	}
+	inst.requestClosed = true
+	return true
+}
+
+// snapshotIdleInstances captures exact instance identities for a final
+// admission check against requests that arrive after the scan.
+func (m *Manager) snapshotIdleInstances(now time.Time, timeout time.Duration) []*Instance {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	out := make([]*Instance, 0)
+	for _, inst := range m.instances {
 		if inst != nil && inst.IsIdle(now, timeout) {
-			out = append(out, id)
+			out = append(out, inst)
 		}
 	}
 	return out

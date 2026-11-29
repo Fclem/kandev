@@ -2056,6 +2056,9 @@ func (m *Manager) Launch(ctx context.Context, req *LaunchRequest) (*AgentExecuti
 	// first, before any activity lease or singleflight coalescing, so a
 	// guarded session can never partially acquire launch-path state.
 	if req.SessionID != "" {
+		if execution, ok := m.executionStore.GetBySessionID(req.SessionID); ok && execution.teardownAttempt.Load() != nil {
+			return nil, ErrExecutionTeardownClosing
+		}
 		if err := m.recoveryGuard.CheckLaunchAllowed(req.SessionID); err != nil {
 			return nil, err
 		}
@@ -2085,6 +2088,9 @@ func (m *Manager) Launch(ctx context.Context, req *LaunchRequest) (*AgentExecuti
 		return nil, err
 	}
 	execution := value.(*AgentExecution)
+	if execution.teardownAttempt.Load() != nil {
+		return nil, ErrExecutionTeardownClosing
+	}
 	// Both owners and waiters of the coalesced ensure/launch operation compare
 	// the returned execution with the admitted selection before any promotion
 	// or agent start.
@@ -2393,6 +2399,9 @@ func (m *Manager) launchInternal(ctx context.Context, req *LaunchRequest) (*Agen
 	// can promote it instead of erroring as if a real agent were running.
 	if req.SessionID != "" {
 		if existingExecution, exists := m.executionStore.GetBySessionID(req.SessionID); exists {
+			if existingExecution.teardownAttempt.Load() != nil {
+				return nil, ErrExecutionTeardownClosing
+			}
 			switch {
 			case req.startsSuccessorGeneration() && existingExecution.DeliveryHarnessGeneration < req.DeliveryHarnessGeneration:
 				// The retained agentctl instance owns the old generation. Replace it

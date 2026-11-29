@@ -88,6 +88,13 @@ func (m *Manager) stopPersistedStandaloneRecord(
 	if err != nil {
 		return fmt.Errorf("get standalone runtime: %w", err)
 	}
+	attempt, err := loadExecutionTeardown(row)
+	if err != nil {
+		return fmt.Errorf("read persisted standalone teardown: %w", err)
+	}
+	if attempt != nil && attempt.Disposed {
+		return m.repairPersistedStandaloneRow(ctx, row)
+	}
 	instance := &ExecutorInstance{
 		InstanceID:           row.AgentExecutionID,
 		TaskID:               row.TaskID,
@@ -97,6 +104,9 @@ func (m *Manager) stopPersistedStandaloneRecord(
 		StandalonePort:       row.AgentctlPort,
 		Metadata:             row.Metadata,
 		StopReason:           reason,
+	}
+	if attempt != nil {
+		instance.teardownRequest = attempt.disposalRequest()
 	}
 	stopWatch.advance(stopWaitRuntime)
 	if err := m.stopWorkspaceRuntime(ctx, backend, instance, force); err != nil {

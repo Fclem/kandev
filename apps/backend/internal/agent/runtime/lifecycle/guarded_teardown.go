@@ -1,0 +1,316 @@
+package lifecycle
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/kandev/kandev/internal/agent/executor"
+	agentctl "github.com/kandev/kandev/internal/agent/runtime/agentctl"
+	"github.com/kandev/kandev/internal/agentctl/types"
+	"github.com/kandev/kandev/internal/task/models"
+)
+
+const executionTeardownMetadataKey = "guarded_teardown"
+
+var (
+	ErrExecutionTeardownClosing = errors.New("execution teardown is still closing")
+	ErrRetainedStorageBusy      = errors.New("retained agentctl journal is busy")
+	ErrRetainedJournalHeld      = errors.New("previous agentctl still owns the retained delivery journal")
+	errTeardownPeerChanged      = errors.New("authenticated teardown peer changed producer")
+)
+
+type executionTeardownAttempt struct {
+	Request         types.TeardownRequest   `json:"request"`
+	Reason          string                  `json:"reason"`
+	Force           bool                    `json:"force"`
+	HardDeadline    time.Time               `json:"hard_deadline"`
+	Confirmed       bool                    `json:"confirmed,omitempty"`
+	AgentStopFailed bool                    `json:"agent_stop_failed,omitempty"`
+	Disposed        bool                    `json:"disposed,omitempty"`
+	IdleSuspension  *IdleSuspensionIdentity `json:"idle_suspension,omitempty"`
+}
+
+func (a *executionTeardownAttempt) disposalRequest() types.TeardownRequest {
+	return types.TeardownRequest{
+		AttemptID: a.Request.AttemptID, ProducerID: a.Request.ProducerID, Intent: types.TeardownDrain,
+	}
+}
+
+func loadExecutionTeardown(row *models.ExecutorRunning) (*executionTeardownAttempt, error) {
+	if row == nil || row.Metadata[executionTeardownMetadataKey] == nil {
+		return nil, nil
+	}
+	body, err := json.Marshal(row.Metadata[executionTeardownMetadataKey])
+	if err != nil {
+		return nil, err
+	}
+	var attempt executionTeardownAttempt
+	if err := json.Unmarshal(body, &attempt); err != nil {
+		return nil, err
+	}
+	if attempt.Request.AttemptID == "" || attempt.Request.ProducerID == "" || attempt.HardDeadline.IsZero() {
+		return nil, errors.New("invalid persisted guarded teardown attempt")
+	}
+	return &attempt, nil
+}
+
+func (m *Manager) stopAgentctlBeforeRuntime(
+	ctx context.Context, execution *AgentExecution, reason string, force, legacyForce bool, idle *IdleSuspensionIdentity,
+) (bool, error) {
+	attempt := execution.teardownAttempt.Load()
+	producer := execution.inspectionProducerSnapshot()
+	if producer == "" {
+		producer = execution.metadataString(metadataAgentctlProducerID)
+	}
+	if attempt == nil && producer == "" {
+		return m.stopExecutionAgentctl(ctx, execution.ID, execution, legacyForce), nil
+	}
+	if attempt != nil && attempt.Confirmed {
+		return attempt.AgentStopFailed, nil
+	}
+	// The runtime claim prevents a replacement. Only the short capture and
+	// close phases need the agentctl write lock; replay and ACK take readers.
+	execution.agentctlLifecycleMu.Lock()
+	client := execution.currentAgentCtlClient()
+	execution.agentctlLifecycleMu.Unlock()
+	if client == nil {
+		return false, ErrExecutionTeardownClosing
+	}
+	callCtx, cancel := context.WithTimeout(ctx, types.TeardownDrainBudget)
+	defer cancel()
+	fresh := attempt == nil
+	if fresh {
+		var err error
+		attempt, err = m.beginExecutionTeardown(callCtx, execution, client, producer, reason, force, idle)
+		if err != nil {
+			return false, err
+		}
+	}
+	result, err := m.resolveExecutionTeardown(callCtx, client, attempt, fresh)
+	if err == nil && result.State == types.TeardownSealed {
+		return m.stopAfterSealedAttempt(ctx, execution, client, attempt)
+	}
+	return m.completeExecutionTeardown(ctx, execution, client, attempt, result, err)
+}
+
+func (m *Manager) beginExecutionTeardown(
+	ctx context.Context, execution *AgentExecution, client *agentctl.Client, producer, reason string, force bool,
+	idle *IdleSuspensionIdentity,
+) (*executionTeardownAttempt, error) {
+	if m.runningWriter == nil {
+		return nil, errors.New("cannot admit guarded teardown without durable runtime inventory")
+	}
+	request := types.TeardownRequest{ProducerID: producer, AttemptID: uuid.NewString(), Intent: types.TeardownTerminal}
+	if executionTeardownRetainsHelper(execution, reason, force) {
+		inventory, err := client.GetTeardownInventory(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if inventory.ProducerID != producer {
+			return nil, errTeardownPeerChanged
+		}
+		request.Intent = types.TeardownRetained
+		request.ChildGeneration = inventory.ChildGeneration
+	}
+	attempt := &executionTeardownAttempt{
+		Request: request, Reason: reason, Force: force, HardDeadline: time.Now().Add(types.TeardownHardLimit),
+		IdleSuspension: idle,
+	}
+	releaseAdmission, err := execution.acquireContextResetExclusive(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer releaseAdmission()
+	if err := m.persistExecutionTeardown(ctx, execution, attempt); err != nil {
+		return nil, err
+	}
+	return attempt, nil
+}
+
+func executionTeardownRetainsHelper(execution *AgentExecution, reason string, force bool) bool {
+	switch execution.RuntimeName {
+	case executor.NameDocker, executor.NameRemoteDocker:
+		return shouldPreserveRecoverableRuntime(execution, reason) || (!force && !shouldTeardownDockerContainer(reason))
+	case executor.NameKubernetes:
+		return !execution.metadataBool(metadataKubernetesTaskOwned) && !force && !shouldRunExecutorCleanup(reason)
+	case executor.NameSprites, executor.NamePluginRemote:
+		return !shouldRunExecutorCleanup(reason)
+	default:
+		return false
+	}
+}
+
+func (m *Manager) persistExecutionTeardown(ctx context.Context, execution *AgentExecution, next *executionTeardownAttempt) error {
+	execution.agentctlLifecycleMu.Lock()
+	prior := execution.teardownAttempt.Swap(next)
+	execution.agentctlLifecycleMu.Unlock()
+	if err := m.persistExecutorRunningResult(ctx, execution); err != nil {
+		execution.teardownAttempt.CompareAndSwap(next, prior)
+		return fmt.Errorf("persist exact teardown attempt: %w", err)
+	}
+	return nil
+}
+
+func (m *Manager) resolveExecutionTeardown(
+	ctx context.Context, client *agentctl.Client, attempt *executionTeardownAttempt, fresh bool,
+) (types.TeardownResult, error) {
+	var result types.TeardownResult
+	var err error
+	if fresh {
+		result, err = client.StopGuarded(ctx, attempt.Request)
+	} else {
+		result, err = readOrSealExecutionTeardown(ctx, client, attempt.Request)
+	}
+	if err != nil {
+		return result, err
+	}
+	for result.State == types.TeardownRunning {
+		timer := time.NewTimer(50 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return result, ctx.Err()
+		case <-timer.C:
+		}
+		result, err = readOrSealExecutionTeardown(ctx, client, attempt.Request)
+		if err != nil {
+			return result, err
+		}
+	}
+	return result, nil
+}
+
+func readOrSealExecutionTeardown(ctx context.Context, client *agentctl.Client, request types.TeardownRequest) (types.TeardownResult, error) {
+	inventory, err := client.GetTeardownInventory(ctx)
+	if err != nil {
+		return types.TeardownResult{}, err
+	}
+	if inventory.ProducerID != request.ProducerID {
+		return types.TeardownResult{}, errTeardownPeerChanged
+	}
+	for _, attempt := range inventory.TeardownAttempts {
+		if attempt.TeardownRequest == request {
+			return attempt, nil
+		}
+	}
+	return client.SealGuardedStop(ctx, request)
+}
+
+func (m *Manager) stopAfterSealedAttempt(
+	ctx context.Context, execution *AgentExecution, client *agentctl.Client, prior *executionTeardownAttempt,
+) (bool, error) {
+	attempt := *prior
+	attempt.Request.AttemptID = uuid.NewString()
+	if err := m.persistExecutionTeardown(ctx, execution, &attempt); err != nil {
+		m.armExecutionTeardownWaiter(execution)
+		return false, err
+	}
+	callCtx, cancel := context.WithTimeout(ctx, types.TeardownDrainBudget)
+	defer cancel()
+	result, err := m.resolveExecutionTeardown(callCtx, client, &attempt, true)
+	return m.completeExecutionTeardown(ctx, execution, client, &attempt, result, err)
+}
+
+func (m *Manager) completeExecutionTeardown(
+	ctx context.Context, execution *AgentExecution, client *agentctl.Client, attempt *executionTeardownAttempt,
+	result types.TeardownResult, stopErr error,
+) (bool, error) {
+	confirmed := stopErr == nil && result.State == types.TeardownRetainedState && result.Reaped
+	fallback := !confirmed && executionTeardownCanForceContainer(execution, attempt, stopErr)
+	if !confirmed && !fallback {
+		m.armExecutionTeardownWaiter(execution)
+		return false, errors.Join(ErrExecutionTeardownClosing, stopErr)
+	}
+	if confirmed && result.CleanupError != "" && attempt.Request.Intent == types.TeardownRetained {
+		drainOnly := *attempt
+		drainOnly.Request.AttemptID = uuid.NewString()
+		drainOnly.Request.Intent = types.TeardownDrainOnly
+		if err := m.persistExecutionTeardown(ctx, execution, &drainOnly); err != nil {
+			m.armExecutionTeardownWaiter(execution)
+			return false, err
+		}
+		callCtx, cancel := context.WithTimeout(ctx, types.TeardownDrainBudget)
+		defer cancel()
+		result, err := m.resolveExecutionTeardown(callCtx, client, &drainOnly, true)
+		return m.completeExecutionTeardown(ctx, execution, client, &drainOnly, result, err)
+	}
+	next := *attempt
+	next.Confirmed = true
+	next.AgentStopFailed = fallback || attempt.Request.Intent == types.TeardownDrainOnly
+	if err := m.persistExecutionTeardown(ctx, execution, &next); err != nil {
+		m.armExecutionTeardownWaiter(execution)
+		return false, err
+	}
+	execution.agentctlLifecycleMu.Lock()
+	if execution.currentAgentCtlClient() == client {
+		client.Close()
+	}
+	execution.agentctlLifecycleMu.Unlock()
+	return next.AgentStopFailed, nil
+}
+
+func executionTeardownCanForceContainer(execution *AgentExecution, attempt *executionTeardownAttempt, stopErr error) bool {
+	// A container ID is an exact destructive target, unlike a reusable
+	// listener address or standalone instance ID.
+	return execution.ContainerID != "" && attempt.Request.Intent != types.TeardownRetained &&
+		(execution.RuntimeName == executor.NameDocker || execution.RuntimeName == executor.NameRemoteDocker) &&
+		!time.Now().Before(attempt.HardDeadline) && !errors.Is(stopErr, errTeardownPeerChanged)
+}
+
+func (m *Manager) armExecutionTeardownWaiter(execution *AgentExecution) {
+	if m.IsShuttingDown() || !execution.teardownWaiter.CompareAndSwap(false, true) {
+		return
+	}
+	m.wg.Add(1)
+	go func() {
+		defer m.wg.Done()
+		defer execution.teardownWaiter.Store(false)
+		ticker := time.NewTicker(time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-m.stopCh:
+				return
+			case <-ticker.C:
+			}
+			attempt := execution.teardownAttempt.Load()
+			if attempt == nil {
+				return
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), types.TeardownDrainBudget)
+			err := m.retryExecutionTeardown(ctx, execution, attempt)
+			cancel()
+			if err == nil || errors.Is(err, ErrExecutionNotFound) {
+				return
+			}
+		}
+	}()
+}
+
+func (m *Manager) retryExecutionTeardown(ctx context.Context, execution *AgentExecution, attempt *executionTeardownAttempt) error {
+	if attempt.IdleSuspension != nil {
+		return m.SuspendIdle(ctx, *attempt.IdleSuspension)
+	}
+	return m.StopAgentWithReason(ctx, execution.ID, attempt.Reason, attempt.Force)
+}
+
+func (m *Manager) recordExecutionTeardownDisposal(
+	ctx context.Context, execution *AgentExecution, sessionID string, result types.TeardownResult,
+) error {
+	if m.backgroundWorkProducerDisposed != nil && execution.Owner.Kind != ExecutionOwnerRun {
+		if err := m.backgroundWorkProducerDisposed(ctx, sessionID, result.ProducerID); err != nil {
+			return err
+		}
+	}
+	attempt := execution.teardownAttempt.Load()
+	if attempt == nil || result.State != types.TeardownDisposed {
+		return nil
+	}
+	next := *attempt
+	next.Disposed = true
+	return m.persistExecutionTeardown(ctx, execution, &next)
+}

@@ -371,6 +371,7 @@ const (
 // (e.g., task_description, session_id) are treated as launch-time-only and
 // are NOT copied on resume.
 var persistentMetadataKeys = map[string]bool{
+	metadataAgentctlProducerID:           true,
 	MetadataKeyResourceCircuitIdentity:   true,
 	"kandev.builtin_mcp_binding":         true,
 	idleActivityMetadataKey:              true,
@@ -857,10 +858,12 @@ type ExecutorInstance struct {
 	StandalonePort       int    // Standalone
 
 	// Common fields
-	WorkspacePath   string
-	Metadata        map[string]interface{}
-	StopReason      string
-	AgentStopFailed bool
+	WorkspacePath    string
+	Metadata         map[string]interface{}
+	StopReason       string
+	AgentStopFailed  bool
+	teardownRequest  agentctltypes.TeardownRequest
+	producerDisposed producerDisposalNotifier
 
 	// Env is the adopted instance's own runtime environment, read back rather
 	// than pushed (AC-EXECUTORS-SURVIVAL-002.14's "runtime environment" row:

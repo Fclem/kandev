@@ -2,9 +2,12 @@ package lifecycle
 
 import (
 	"context"
+	"encoding/json"
+	"net/http"
 	"testing"
 
 	"github.com/kandev/kandev/internal/agent/executor"
+	"github.com/kandev/kandev/internal/agentctl/types"
 	"github.com/kandev/kandev/internal/events"
 	"github.com/kandev/kandev/internal/task/models"
 	v1 "github.com/kandev/kandev/pkg/api/v1"
@@ -60,11 +63,31 @@ func TestSuspendIdlePreservesRuntimeOwnershipWithoutAgentStopped(t *testing.T) {
 	backend := &runOwnerRecoveryExecutor{MockExecutor: MockExecutor{name: executor.NameStandalone}}
 	mgr.executorRegistry = NewExecutorRegistry(mgr.logger)
 	mgr.executorRegistry.Register(backend)
+	requests := make(chan types.TeardownRequest, 1)
+	client := ackTestClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/stop" {
+			_, _ = w.Write([]byte(`{"success":true}`))
+			return
+		}
+		if r.URL.Path != "/api/v1/agent/teardown/stop" {
+			http.NotFound(w, r)
+			return
+		}
+		var request types.TeardownRequest
+		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		requests <- request
+		_ = json.NewEncoder(w).Encode(types.TeardownResult{TeardownRequest: request, Reaped: true, State: types.TeardownRetainedState})
+	}))
 	execution := &AgentExecution{
 		ID: "execution-idle-suspension", TaskID: "task-idle-suspension", SessionID: "session-idle-suspension",
 		Status: v1.AgentStatusReady, RuntimeName: executor.NameStandalone,
+		agentctl:         client,
 		promptGeneration: 3, promptActivityEpoch: 5,
 	}
+	execution.setInspectionProducer("idle-producer", 1)
 	require.NoError(t, mgr.executionStore.Add(execution))
 	require.NoError(t, mgr.persistExecutorRunningResult(ctx, execution))
 	running, err := repo.GetExecutorRunningBySessionID(ctx, execution.SessionID)
@@ -78,6 +101,13 @@ func TestSuspendIdlePreservesRuntimeOwnershipWithoutAgentStopped(t *testing.T) {
 		WorkspaceID: workspace.ID, PolicyUpdatedAt: workspace.UpdatedAt,
 		PromptGeneration: 3, ActivityEpoch: 5,
 	}))
+	select {
+	case request := <-requests:
+		require.Equal(t, "idle-producer", request.ProducerID)
+		require.Equal(t, types.TeardownTerminal, request.Intent)
+	default:
+		t.Fatal("idle suspension bypassed producer-qualified terminal drain")
+	}
 
 	running, err = repo.GetExecutorRunningBySessionID(ctx, execution.SessionID)
 	require.NoError(t, err, "idle suspension must retain its recovery inventory")

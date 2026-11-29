@@ -195,6 +195,28 @@ func (s *Service) BackgroundWorkProducerInstanceResolved(sessionID, instanceID s
 	s.startBackgroundWorkProducerDecisions(sessionID)
 }
 
+// BackgroundWorkProducerDisposed fences the exact producer named by an
+// authenticated disposal result, not other processes that reused its ID.
+func (s *Service) BackgroundWorkProducerDisposed(ctx context.Context, sessionID, producerID string) error {
+	settler, ok := s.backgroundWorkProducerSettler()
+	if !ok || sessionID == "" || producerID == "" {
+		return nil
+	}
+	ref := models.BackgroundWorkProducerRef{SessionID: sessionID, ProducerID: producerID}
+	s.producerGates.gate(ref, true)
+	if err := settler.InstallBackgroundWorkOwnerFence(ctx, sessionID, producerID); err != nil {
+		return err
+	}
+	s.producerGates.liftFenced(ref)
+	s.armBackgroundWorkSweeper()
+	s.launchBackgroundWorkSettleWorker(func(ctx context.Context) {
+		if s.settleBackgroundWorkProducerPages(ctx, ref, settler.SettleBackgroundWorkProducerEffects) {
+			s.settleBackgroundWorkProducerPages(ctx, ref, settler.SettleBackgroundWorkProducerPage)
+		}
+	})
+	return nil
+}
+
 // decideBackgroundWorkProducersForSession classifies every producer of a
 // session after a stop or teardown event.
 func (s *Service) decideBackgroundWorkProducersForSession(ctx context.Context, sessionID string) {

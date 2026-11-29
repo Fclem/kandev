@@ -18,6 +18,9 @@ func (m *Manager) reconnectSSHDelivery(ctx context.Context, execution *AgentExec
 	if current, ok := m.executionStore.Get(execution.ID); !ok || current != execution {
 		return ErrDeliveryOwnerMismatch
 	}
+	if execution.teardownAttempt.Load() != nil {
+		return ErrExecutionTeardownClosing
+	}
 	backend, err := m.executorRegistry.GetBackend(execution.RuntimeName)
 	if err != nil {
 		return err

@@ -856,6 +856,7 @@ func startAgentInfrastructure(
 	orchestratorSvc.SetRetrackedSessionChecker(lifecycleMgr.WasSessionRetracked)
 	orchestratorSvc.SetPendingRemoteRecoveryChecker(lifecycleMgr.HasPendingRemoteRecovery)
 	lifecycleMgr.SetBackgroundWorkProducerInstanceResolved(orchestratorSvc.BackgroundWorkProducerInstanceResolved)
+	lifecycleMgr.SetBackgroundWorkProducerDisposed(orchestratorSvc.BackgroundWorkProducerDisposed)
 	orchestratorSvc.SetRouteActionHandler(dynamicRouteActionHandler(
 		repos.Task,
 		repos.AgentSettings,

@@ -1,0 +1,273 @@
+package process
+
+import (
+	"context"
+	"errors"
+	"sync"
+	"time"
+
+	"github.com/kandev/kandev/internal/agentctl/server/adapter"
+	"github.com/kandev/kandev/internal/agentctl/types"
+)
+
+var (
+	ErrTeardownTargetMismatch = errors.New("teardown target no longer owns the instance")
+	ErrTeardownSealed         = errors.New("teardown attempt was sealed before admission")
+	ErrTeardownInvalid        = errors.New("invalid guarded teardown request")
+)
+
+// guardedStopLedger is indexed under startMu, which also protects the claim
+// against a child generation changing before the guarded stop captures it.
+type guardedStopLedger struct {
+	attempts map[string]*guardedStop
+	active   *guardedStop
+	terminal *guardedStop
+	legacy   int
+}
+
+type guardedStop struct {
+	request  types.TeardownRequest
+	deadline time.Time
+	flushed  chan struct{}
+	done     chan struct{}
+
+	mu     sync.Mutex
+	result types.TeardownResult
+}
+
+// GuardedStop admits exactly one producer/generation-qualified stop. The
+// caller may leave once the flush target is known; the attempt lives until
+// it either sees that ACK or runs out of drain budget.
+func (m *Manager) GuardedStop(ctx context.Context, request types.TeardownRequest) (types.TeardownResult, error) {
+	attempt, err := m.claimGuardedStop(ctx, request, false)
+	if err != nil {
+		if attempt != nil {
+			return attempt.snapshot(), err
+		}
+		return types.TeardownResult{}, err
+	}
+	waitCtx, cancel := context.WithDeadline(ctx, attempt.deadline)
+	defer cancel()
+	select {
+	case <-attempt.flushed:
+	case <-waitCtx.Done():
+	}
+	return attempt.snapshot(), nil
+}
+
+// SealGuardedStop proves a not-yet-admitted stop cannot execute later, or
+// returns the admitted attempt's current state instead.
+func (m *Manager) SealGuardedStop(ctx context.Context, request types.TeardownRequest) (types.TeardownResult, error) {
+	attempt, err := m.claimGuardedStop(ctx, request, true)
+	if err != nil {
+		return types.TeardownResult{}, err
+	}
+	return attempt.snapshot(), nil
+}
+
+func (m *Manager) claimGuardedStop(ctx context.Context, request types.TeardownRequest, seal bool) (*guardedStop, error) {
+	if !validGuardedStop(request) {
+		return nil, ErrTeardownInvalid
+	}
+	m.startMu.Lock()
+	defer m.startMu.Unlock()
+	if request.ProducerID != m.ProcessManagerID() {
+		return nil, ErrTeardownTargetMismatch
+	}
+	ledger := &m.guardedStops
+	if existing := ledger.attempts[request.AttemptID]; existing != nil {
+		if existing.request != request {
+			return nil, ErrTeardownTargetMismatch
+		}
+		if !seal && existing.snapshot().State == types.TeardownSealed {
+			return existing, ErrTeardownSealed
+		}
+		return existing, nil
+	}
+	if (request.Intent == types.TeardownRetained || request.ChildGeneration != 0) &&
+		request.ChildGeneration != m.ProcessGeneration() {
+		return nil, ErrTeardownTargetMismatch
+	}
+	if !seal && m.guardedStopAdmissionClosed(ledger) {
+		return nil, ErrManagerStopping
+	}
+	if ledger.attempts == nil {
+		ledger.attempts = make(map[string]*guardedStop)
+	}
+	attempt := &guardedStop{
+		request: request, deadline: time.Now().Add(types.TeardownDrainBudget),
+		flushed: make(chan struct{}), done: make(chan struct{}),
+		result: types.TeardownResult{TeardownRequest: request, State: types.TeardownRunning},
+	}
+	ledger.attempts[request.AttemptID] = attempt
+	if seal {
+		attempt.result.State = types.TeardownSealed
+		close(attempt.flushed)
+		close(attempt.done)
+		return attempt, nil
+	}
+	ledger.active = attempt
+	go m.runGuardedStop(context.WithoutCancel(ctx), attempt)
+	return attempt, nil
+}
+
+func (m *Manager) guardedStopAdmissionClosed(ledger *guardedStopLedger) bool {
+	m.admissionMu.Lock()
+	closed := m.stopping
+	m.admissionMu.Unlock()
+	return closed || ledger.active != nil || ledger.legacy != 0 || ledger.terminal != nil
+}
+
+func validGuardedStop(request types.TeardownRequest) bool {
+	if request.AttemptID == "" || len(request.AttemptID) > 128 || request.ProducerID == "" {
+		return false
+	}
+	switch request.Intent {
+	case types.TeardownTerminal, types.TeardownDrainOnly, types.TeardownRetained:
+		return true
+	default:
+		return false
+	}
+}
+
+func (m *Manager) runGuardedStop(parent context.Context, attempt *guardedStop) {
+	ctx, cancel := context.WithDeadline(parent, attempt.deadline)
+	defer cancel()
+	terminal := attempt.request.Intent != types.TeardownRetained
+	if terminal && attempt.request.Intent == types.TeardownTerminal {
+		m.CloseAdmission()
+		_ = m.WaitForAdmission(context.WithoutCancel(ctx))
+	}
+	var source *inspectionSourceEntry
+	if inspection, ok := m.GetAdapter().(adapter.InspectionSource); ok {
+		source = m.inspectionEntry(inspection)
+	}
+	var cleanupErr error
+	if attempt.request.Intent == types.TeardownDrainOnly {
+		if !m.nativeTeardownReaped() {
+			cleanupErr = errors.New("terminal drain requires verified native reap")
+		} else {
+			m.CloseAdmission()
+		}
+	} else {
+		cleanupErr = m.stop(ctx)
+	}
+	reaped := m.nativeTeardownReaped()
+	attempt.recordReap(reaped, cleanupErr)
+	ready := func(target inspectionCheckpoint) {
+		attempt.publishFlushTarget(target)
+	}
+	if reaped {
+		if !terminal {
+			hardLimit := time.AfterFunc(types.TeardownHardLimit, attempt.markRetainedStorageBusy)
+			defer hardLimit.Stop()
+		}
+		m.drainInspection(ctx, terminal, source, ready)
+		// The append arbiter may still be owned after the bounded slot pass.
+		release := m.acquireForegroundAppend()
+		release()
+	} else {
+		ready(inspectionCheckpoint{})
+	}
+	m.finishGuardedStop(attempt, terminal && reaped)
+}
+
+func (m *Manager) nativeTeardownReaped() bool {
+	return m.Status() == StatusStopped && !m.mainReapPending.Load()
+}
+
+func (m *Manager) finishGuardedStop(attempt *guardedStop, terminal bool) {
+	m.startMu.Lock()
+	defer m.startMu.Unlock()
+	attempt.mu.Lock()
+	attempt.result.State = types.TeardownRetainedState
+	attempt.result.JournalIOStalled = false
+	attempt.mu.Unlock()
+	if terminal {
+		m.guardedStops.terminal = attempt
+	}
+	m.guardedStops.active = nil
+	close(attempt.done)
+}
+
+func (a *guardedStop) recordReap(reaped bool, err error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.result.Reaped = reaped
+	if err != nil {
+		a.result.CleanupError = err.Error()
+	}
+}
+
+func (a *guardedStop) publishFlushTarget(target inspectionCheckpoint) {
+	a.mu.Lock()
+	a.result.StreamID = target.streamID
+	a.result.FlushTarget = target.sequence
+	a.mu.Unlock()
+	close(a.flushed)
+}
+
+func (a *guardedStop) markRetainedStorageBusy() {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.result.State == types.TeardownRunning && a.result.Reaped {
+		a.result.State = types.TeardownRetainedState
+		a.result.JournalIOStalled = true
+	}
+}
+
+func (a *guardedStop) snapshot() types.TeardownResult {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	result := a.result
+	if result.State == types.TeardownRunning {
+		result.Deadline = a.deadline
+		if !time.Now().Before(a.deadline) {
+			result.State = types.TeardownClosing
+		}
+	}
+	return result
+}
+
+// TeardownInventory is process-only; it never reads the journal or waits
+// for its writer lock, including while an attempt is closing.
+func (m *Manager) TeardownInventory() types.TeardownInventory {
+	m.startMu.Lock()
+	defer m.startMu.Unlock()
+	result := types.TeardownInventory{
+		ProducerID: m.ProcessManagerID(), GuardedDispose: true,
+		ChildGeneration:  m.ProcessGeneration(),
+		TeardownAttempts: make([]types.TeardownResult, 0, len(m.guardedStops.attempts)),
+	}
+	for _, attempt := range m.guardedStops.attempts {
+		snapshot := attempt.snapshot()
+		result.TeardownAttempts = append(result.TeardownAttempts, snapshot)
+		result.JournalIOStalled = result.JournalIOStalled || snapshot.JournalIOStalled
+	}
+	return result
+}
+
+func (m *Manager) hasGuardedStop() bool {
+	m.startMu.Lock()
+	defer m.startMu.Unlock()
+	return m.guardedStops.active != nil || m.guardedStops.terminal != nil
+}
+
+// Terminal stop and instance disposal share one flush. A retained stop is
+// joined before permanent teardown claims the native subprocess.
+func (m *Manager) joinPriorGuardedStop() (flushed bool, cleanupFailed bool) {
+	m.startMu.Lock()
+	active := m.guardedStops.active
+	prior := m.guardedStops.terminal
+	m.startMu.Unlock()
+	if active != nil {
+		<-active.done
+		m.startMu.Lock()
+		prior = m.guardedStops.terminal
+		m.startMu.Unlock()
+	}
+	if prior == nil {
+		return false, false
+	}
+	return true, prior.snapshot().CleanupError != ""
+}

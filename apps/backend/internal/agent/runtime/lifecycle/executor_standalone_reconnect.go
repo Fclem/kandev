@@ -10,6 +10,7 @@ import (
 	"go.uber.org/zap"
 
 	agentctl "github.com/kandev/kandev/internal/agent/runtime/agentctl"
+	agentctltypes "github.com/kandev/kandev/internal/agentctl/types"
 	mcpprofile "github.com/kandev/kandev/internal/mcp/profile"
 )
 
@@ -67,7 +68,7 @@ func (r *StandaloneExecutor) reconcileRetainedStandaloneOwner(
 		return r.buildAdoptedStandaloneInstance(lease, req, live[0].info)
 	}
 	for _, candidate := range stopped {
-		if err := r.disposeStoppedStandaloneOwner(ctx, control, lease, candidate.info.ID); err != nil {
+		if err := r.disposeStoppedStandaloneOwner(ctx, control, lease, candidate.info); err != nil {
 			return nil, err
 		}
 	}
@@ -101,6 +102,9 @@ func (r *StandaloneExecutor) classifyStandaloneJournalOwners(
 		}
 		if !relevant {
 			continue
+		}
+		if err := checkRetainedTeardownCandidate(info); err != nil {
+			return nil, standaloneOwnerBlocked(err)
 		}
 		if len(candidates) >= maxReconnectOwnerCandidates {
 			return nil, standaloneOwnerBlocked(fmt.Errorf("more than %d agent instances claim session %q", maxReconnectOwnerCandidates, req.SessionID))
@@ -242,7 +246,7 @@ func (r *StandaloneExecutor) buildAdoptedStandaloneInstance(
 		return nil, standaloneOwnerBlocked(fmt.Errorf("agent instance %q has no authenticated client", info.ID))
 	}
 	client.SetACPProtocolVersion(info.ACPProtocolVersion)
-	metadata := buildStandaloneInstanceMetadata(req, info.Port)
+	metadata := capturedAgentctlProducer(buildStandaloneInstanceMetadata(req, info.Port), info.GuardedDispose, info.ProducerID)
 	metadata[MetadataKeyReuseExistingProcess] = true
 	if req.RetainedBuiltinBinding != nil {
 		// The persisted binding is the retained helper's authority. Restore it
@@ -312,21 +316,25 @@ func (r *StandaloneExecutor) disposeStoppedStandaloneOwner(
 	ctx context.Context,
 	control *agentctl.ControlClient,
 	lease *agentctl.RuntimeLease,
-	instanceID string,
+	info *agentctl.InstanceInfo,
 ) error {
 	if err := checkStandaloneOwnerLease(lease); err != nil {
 		return err
 	}
+	if info.GuardedDispose || info.ProducerID != "" {
+		return disposeCapturedAgentctl(ctx, control, info, agentctltypes.TeardownNoDrain, r.producerDisposed)
+	}
+	instanceID := info.ID
 	deleteErr := control.DeleteInstance(ctx, instanceID)
 	if err := checkStandaloneOwnerLease(lease); err != nil {
 		return err
 	}
-	info, verifyErr := control.GetInstance(ctx, instanceID)
+	current, verifyErr := control.GetInstance(ctx, instanceID)
 	if err := checkStandaloneOwnerLease(lease); err != nil {
 		return err
 	}
 	switch {
-	case verifyErr == nil && info != nil:
+	case verifyErr == nil && current != nil:
 		if deleteErr != nil {
 			return standaloneOwnerBlocked(fmt.Errorf("dispose stopped agent instance %q before journal reopen: %w", instanceID, deleteErr))
 		}

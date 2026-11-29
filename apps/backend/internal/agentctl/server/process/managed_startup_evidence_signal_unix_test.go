@@ -18,7 +18,7 @@ func TestManagedStartupEvidenceSignalExit(t *testing.T) {
 	mgr.wg.Add(2)
 	go mgr.readStderr(stderrDone)
 	go func() {
-		mgr.waitForExitGeneration(stderrDone, generation)
+		mgr.waitForExitGeneration(stderrDone, generation, nil)
 		close(waitDone)
 	}()
 

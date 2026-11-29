@@ -1255,12 +1255,41 @@ Done:
     no replay or producer fence, and uses session-wide process-end
     settlement.
 
+- Teardown checkpoint:
+  - Inspection writers retain the process-manager lifetime across verified
+    native reap. The terminal cutoff freezes sources and may exceed the
+    inspection budget, not journal capacity or disk headroom. The owned
+    five-second drain waits for the stream-qualified ACK. During terminal
+    disposal, an in-flight append or close is `closing`, not disposal.
+  - Guarded stop and seal compare the producer and the exact retained
+    child generation under the start claim. Backend lifecycle records the
+    attempt, stop intent, and deadline, keeps ACK admission during the RPC,
+    and refuses new prompt, reset, launch, and tracked transport replacement
+    work while the attempt owns the execution. A waiter resumes an accepted
+    stop; live idle suspension uses the same drain without deleting its
+    resumable inventory.
+  - Guarded control disposal keeps an exact receipt across instance-ID
+    reuse, with no legacy fallback from a guarded 404. It includes a
+    terminal tombstone for a reaped and frozen producer whose journal still
+    has in-flight I/O. A tombstone can fence the producer but is not proof
+    that the journal lock has been released.
+  - Standalone startup cleanup and replacement use the enumerated
+    producer. Docker and standalone replacement request `no-drain`.
+    Shared Kubernetes stop and attach rollback carry a captured producer.
+    The agentctl idle reaper revalidates both the instance object and idle
+    activity under the admission lock. Public docs record the cutoff loss.
+
 Not done:
 
-- Teardown: the drain, `closing`, attempts, seal and guarded routes,
-  guarded dispose with receipts and capability, tombstones, the deletion
-  token, idle reaper and idle suspension changes, force stop, and the
-  manager-lifetime reap writer that consumes the inspection cutoff.
+- Teardown: the incarnation-qualified `DeleteSession` token and lock
+  split (including passing the claimed row to SQL instead of reloading by
+  textual ID); reload and resolution of unresolved attempts before backend
+  startup adoption and Resume; the sealed terminal and exact hard-limit
+  fallback matrix; and restart settlement of persisted idle suspension.
+- Teardown validation: deterministic blocked-bbolt hard-limit and
+  forced-retry cases, token-bound retained-owner deletion, and the real
+  transport acceptance matrix. Focused checks below cover only the
+  checkpoint, not all of REQ-AGENTS-BACKGROUND-WORK-012.
 - Gateway fan-out by incarnation, the revocation fence and send admission,
   qualified eviction, ordered focus membership, incarnation-bound list and
   detail reads, and the web store, handler, hook, and membership refresh.
@@ -1432,3 +1461,34 @@ Fifth session (PostgreSQL baseline classification):
   base (15.56 s) and branch (19.41 s); the branch recovered from one
   worker-deadline retry. The broad-only failure has no confirmed cause.
   No retention change was justified by these runs.
+
+Fifth session (teardown checkpoint):
+
+- Focused `go test -trimpath -race` passed in lifecycle, process, API, and
+  instance. The connected-stop regression required real HTTP ACK admission
+  before allowing the guarded stop to answer. The process drain test kept
+  the journal open until a held terminal observation was acknowledged;
+  the instance test verified the actual delivery ACK route stayed up while
+  stopping.
+- The guarded API tests refused a foreign producer, the wrong child
+  generation, and a delayed sealed attempt. The control test resolved the
+  original disposal receipt after instance-ID reuse without stopping the new
+  instance. The lifecycle test refused to convert unknown ownership or an
+  inventory 404 into a legacy DELETE. Idle tests verified that an active
+  request invalidates a stale idle snapshot and that live suspension keeps
+  its resumable SQL row while issuing a producer-qualified terminal request.
+- The broader lifecycle replay run exposed a fixture that constructed a
+  stream processor with SQL but did not wire the stream manager's
+  projected-cursor reader. Wiring the same SQL repository retained the
+  fail-closed ACK gate and made `TestFreshStartBootstrapRegisteredJournalRecovery`
+  pass. The broad multi-package wrapper did not finish; it emitted green
+  lifecycle, runtime client, process, API, and instance results before
+  the outer deadline, but no orchestrator or backendapp verdict.
+  A separate non-race invocation of `TestProducerDeathFencesThenSettlesPages`
+  hit its outer deadline before it reported a test result.
+- Public docs: 63 validator tests passed; the validator accepted all 56
+  published pages.
+- `golangci-lint run --new-from-rev=8e0d003da8` on all changed Go
+  packages: 0 issues. Package loading alone took 7m12s, exceeding the
+  checked-in pre-commit deadline of five minutes. The retry uses a
+  worktree-local deadline extension; the hook and its checks are unchanged.

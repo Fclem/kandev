@@ -94,6 +94,7 @@ type Manager struct {
 	runtimeOwner   *agentctl.RuntimeOwner // Owns the local standalone agentctl binding
 
 	backgroundWorkProducerInstanceResolved func(sessionID, instanceID string, absent bool)
+	backgroundWorkProducerDisposed         func(context.Context, string, string) error
 
 	runtimeAvailabilityMu           sync.Mutex
 	runtimeAvailabilitySubscription bus.Subscription

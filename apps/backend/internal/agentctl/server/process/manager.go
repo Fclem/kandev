@@ -390,6 +390,9 @@ type Manager struct {
 	instanceCleanupHooks     []func() error
 	lifetimeCtx              context.Context
 	lifetimeCancel           context.CancelFunc
+	deliveryCtx              context.Context
+	deliveryCancel           context.CancelFunc
+	guardedStops             guardedStopLedger
 	mainReapPending          atomic.Bool
 	startupEvidenceMu        sync.Mutex
 	startupGeneration        uint64
@@ -547,6 +550,7 @@ func NewManager(cfg *config.InstanceConfig, log *logger.Logger) *Manager {
 		updatesChannelCapacity = defaultUpdatesChannelCapacity
 	}
 	lifetimeCtx, lifetimeCancel := context.WithCancel(context.Background())
+	deliveryCtx, deliveryCancel := context.WithCancel(context.Background())
 	m := &Manager{
 		processManagerID:           uuid.NewString(),
 		questionImageWorkDir:       imageWorkDir,
@@ -558,6 +562,8 @@ func NewManager(cfg *config.InstanceConfig, log *logger.Logger) *Manager {
 		pendingPermissions:         make(map[string]*PendingPermission),
 		lifetimeCtx:                lifetimeCtx,
 		lifetimeCancel:             lifetimeCancel,
+		deliveryCtx:                deliveryCtx,
+		deliveryCancel:             deliveryCancel,
 		deliveryPromptByGeneration: make(map[uint64]string),
 		deliverySubmissionHistory:  make(map[uint64]string),
 		workspaceSourceRoots:       canonicalWorkspaceSourceRoots(cfg.WorkspaceSourceRoots),
@@ -1126,7 +1132,7 @@ func (m *Manager) CancelDeliverySubmission(ctx context.Context, id string) error
 		return err
 	}
 	// The cancel's reads, transition, and terminal are one foreground append.
-	release := m.inspection.arbiter.foreground()
+	release := m.acquireForegroundAppend()
 	defer release()
 	submission, err := deliveryJournal.GetSubmission(ctx, id)
 	if err != nil {
@@ -2343,6 +2349,9 @@ func (m *Manager) startWithGeneration(
 ) (uint64, error) {
 	m.startMu.Lock()
 	defer m.startMu.Unlock()
+	if m.guardedStops.active != nil || m.guardedStops.legacy != 0 {
+		return 0, ErrManagerStopping
+	}
 	if m.credentialImport {
 		return 0, errors.New("OpenCode credential import is in progress")
 	}
@@ -2565,13 +2574,7 @@ func (m *Manager) startManagedProcess() (uint64, error) {
 	stderrDone := make(chan stderrReadResult, 1)
 	m.wg.Add(2)
 	go m.readStderr(stderrDone)
-	// Verified exit of this generation reaps its inspection tracker: final
-	// projections go out through the manager-lifetime writer whether or not a
-	// successor starts.
-	go func(agent adapter.AgentAdapter) {
-		m.waitForExitGeneration(stderrDone, processGeneration)
-		m.reapInspectionSource(agent)
-	}(m.adapter)
+	go m.waitForExitGeneration(stderrDone, processGeneration, m.adapter)
 
 	// Forward adapter updates to our channel
 	m.wg.Add(1)
@@ -3466,7 +3469,7 @@ func (m *Manager) persistDeliveryEventContext(ctx context.Context, update adapte
 		}
 		return persisted, err
 	}
-	release := m.inspection.arbiter.foreground()
+	release := m.acquireForegroundAppend()
 	committed, err := m.persistDeliveryBatch(ctx, []adapter.AgentEvent{update})
 	release()
 	if err != nil {
@@ -3553,7 +3556,15 @@ func (m *Manager) persistDeliveryBatchRaw(ctx context.Context, updates []adapter
 			Terminal:          update.Type == adapter.EventTypeComplete || update.Type == adapter.EventTypeError,
 		}
 	}
-	committed, err := m.appendDeliveryWithRecovery(ctx, deliveryJournal, events)
+	var committed []journal.Event
+	var err error
+	if len(updates) == 1 && updates[0].BackgroundWork != nil && updates[0].BackgroundWork.InspectionOnly {
+		// An inspection refusal parks the slot; it must not hold the
+		// foreground append lock or change foreground delivery pressure.
+		committed, err = deliveryJournal.AppendBatch(ctx, events)
+	} else {
+		committed, err = m.appendDeliveryWithRecovery(ctx, deliveryJournal, events)
+	}
 	if err != nil {
 		return updates, err
 	}
@@ -3744,12 +3755,31 @@ func (m *Manager) CopilotNativeSessionEventsActive() bool {
 
 // Stop stops the agent process
 func (m *Manager) Stop(ctx context.Context) error {
+	m.startMu.Lock()
+	if m.guardedStops.active != nil || m.guardedStops.terminal != nil {
+		m.startMu.Unlock()
+		return ErrManagerStopping
+	}
+	m.guardedStops.legacy++
+	m.startMu.Unlock()
+	defer func() {
+		m.startMu.Lock()
+		m.guardedStops.legacy--
+		m.startMu.Unlock()
+	}()
 	return m.stop(ctx)
 }
 
 // StopForTeardown permanently closes process admission and drains prior owners
 // before stopping every process owned by the manager.
 func (m *Manager) StopForTeardown(ctx context.Context) error {
+	if m.inspection.started.Load() || m.hasGuardedStop() {
+		return m.stopWithInspectionDrain(ctx, false)
+	}
+	return m.stopForTeardown(ctx, true)
+}
+
+func (m *Manager) stopForTeardown(ctx context.Context, drain bool) error {
 	m.StopOfflineBudget()
 	m.CloseAdmission()
 	passthroughErr := m.passthrough.StopAll(ctx)
@@ -3761,7 +3791,17 @@ func (m *Manager) StopForTeardown(ctx context.Context) error {
 		// mistake shutdown for an empty successful replay.
 		return errors.Join(previewErr, fmt.Errorf("wait for process admission to drain: %w", err), m.closeDeliveryJournal())
 	}
-	stopErr := m.stop(ctx)
+	flushed, cleanupFailed := m.joinPriorGuardedStop()
+	var stopErr error
+	if !flushed || cleanupFailed {
+		stopErr = m.stop(ctx)
+	}
+	if stopErr != nil && !m.nativeTeardownReaped() && (m.inspection.started.Load() || m.hasGuardedStop()) {
+		return errors.Join(passthroughErr, previewErr, stopErr)
+	}
+	if drain && !flushed && m.nativeTeardownReaped() {
+		m.drainTerminalInspection(ctx)
+	}
 	preparedErr := m.closePreparedRuntimeOwnersAfterTeardown()
 	instanceCleanupErr := m.closeInstanceCleanupHooks()
 	return errors.Join(passthroughErr, previewErr, stopErr, preparedErr, instanceCleanupErr, m.closeDeliveryJournal())
@@ -3839,6 +3879,9 @@ func (m *Manager) closeDeliveryJournal() error {
 	if m == nil {
 		return nil
 	}
+	if m.deliveryCancel != nil {
+		m.deliveryCancel()
+	}
 	m.deliveryJournalClose.Do(func() {
 		m.deliveryJournalMu.Lock()
 		m.deliveryJournalErr = journal.ErrJournalClosed
@@ -3898,19 +3941,18 @@ func (m *Manager) stop(ctx context.Context) error {
 			// stay alive for the lifetime of the manager. The call is a no-op
 			// after a normal stop, in which case behaviour is unchanged.
 			tornDown := m.closeAdapterAndStdin()
-			if err := m.stopShellAndProcesses(ctx); err != nil {
-				return errors.Join(comparisonStopErr, err)
-			}
+			auxiliaryStopErr := errors.Join(comparisonStopErr, m.stopShellAndProcesses(ctx))
 			switch {
 			case m.mainReapPending.Load():
 				if err := m.waitForProcessExit(ctx); err != nil {
-					return errors.Join(comparisonStopErr, err)
+					return errors.Join(auxiliaryStopErr, err)
 				}
 				m.mainReapPending.Store(false)
+				m.reapInspectionSource(m.adapter)
 			case tornDown:
 				m.drainAfterLateTeardown(ctx)
 			}
-			return comparisonStopErr
+			return auxiliaryStopErr
 		}
 		return nil
 	}
@@ -3930,15 +3972,14 @@ func (m *Manager) stop(ctx context.Context) error {
 	m.closeAdapterAndStdin()
 	m.killProcessGroupIfRequired()
 	mainStopErr := m.waitForProcessExit(ctx)
+	m.mainReapPending.Store(mainStopErr != nil)
+	if mainStopErr == nil {
+		m.reapInspectionSource(m.adapter)
+	}
 
 	m.status.Store(StatusStopped)
 	m.logger.Info("stopping agent process - COMPLETE")
-	if stopErr := errors.Join(auxiliaryStopErr, mainStopErr); stopErr != nil {
-		m.mainReapPending.Store(mainStopErr != nil)
-		return stopErr
-	}
-	m.mainReapPending.Store(false)
-	return nil
+	return errors.Join(auxiliaryStopErr, mainStopErr)
 }
 
 func (m *Manager) agentPID() int {
@@ -4522,10 +4563,10 @@ func (m *Manager) ClearStderrBuffer() {
 
 // waitForExit waits for the process to exit
 func (m *Manager) waitForExit(stderrDone <-chan stderrReadResult) {
-	m.waitForExitGeneration(stderrDone, m.ProcessGeneration())
+	m.waitForExitGeneration(stderrDone, m.ProcessGeneration(), nil)
 }
 
-func (m *Manager) waitForExitGeneration(stderrDone <-chan stderrReadResult, generation uint64) {
+func (m *Manager) waitForExitGeneration(stderrDone <-chan stderrReadResult, generation uint64, agent adapter.AgentAdapter) {
 	defer m.wg.Done()
 	defer close(m.doneCh)
 
@@ -4544,6 +4585,15 @@ func (m *Manager) waitForExitGeneration(stderrDone <-chan stderrReadResult, gene
 	evidence := newManagedStartupEvidence(generation, err, intentionalStop, stderrComplete, stderrRetainedComplete, stderrPresent, recentStderr, diagnosticReason, diagnosticRetained)
 	evidence.CacheEvidence = m.managedRuntimeCacheEvidence(generation, evidence)
 	m.recordManagedStartupEvidence(evidence)
+
+	// A blocked foreground exit notice must not prevent verified OMP reap
+	// from finalizing its inspection slots.
+	inspection, hasInspection := agent.(adapter.InspectionSource)
+	inspectionExit := !intentionalStop && hasInspection && m.inspectionEntry(inspection) != nil
+	if inspectionExit {
+		inspection.FreezeInspection()
+		m.finishSpontaneousReap(pid, agent)
+	}
 
 	switch {
 	case intentionalStop:
@@ -4600,16 +4650,21 @@ func (m *Manager) waitForExitGeneration(stderrDone <-chan stderrReadResult, gene
 			zap.String("process_reason", evidence.DiagnosticReason))
 	}
 
-	if !intentionalStop {
-		if err := m.reapRemainingProcessGroup(context.Background(), pid); err != nil {
-			m.mainReapPending.Store(true)
-			m.logger.Warn("agent process group reap remains pending", zap.Error(err))
-		} else {
-			m.mainReapPending.Store(false)
-		}
+	if !intentionalStop && !inspectionExit {
+		m.finishSpontaneousReap(pid, nil)
 	}
 	m.status.Store(StatusStopped)
 	m.closeOpenCodePlugin(context.Background())
+}
+
+func (m *Manager) finishSpontaneousReap(pid int, agent adapter.AgentAdapter) {
+	if err := m.reapRemainingProcessGroup(context.Background(), pid); err != nil {
+		m.mainReapPending.Store(true)
+		m.logger.Warn("agent process group reap remains pending", zap.Error(err))
+		return
+	}
+	m.mainReapPending.Store(false)
+	m.reapInspectionSource(agent)
 }
 
 // GetFinalCommand returns the full command string that was used to start the agent process,

@@ -306,6 +306,7 @@ func TestFreshStartBootstrapRegisteredJournalRecovery(t *testing.T) {
 			callbacks <- event
 		},
 	}, nil, nil)
+	sm.setAgentDeliveryRepository(f.repo)
 	t.Cleanup(sm.Wait)
 	reader := &freshStartRecoveryRepository{Repository: f.repo, admissionRead: make(chan struct{})}
 	processor := newStreamEventProcessor(sm, ctx, execution, server.client, reader, execution.startupAttemptSnapshot(), nil)

@@ -418,7 +418,7 @@ func (r *PluginRemoteExecutor) StopInstance(ctx context.Context, instance *Execu
 		return nil
 	}
 	var stopErr error
-	if instance.Client != nil {
+	if instance.Client != nil && instance.teardownRequest.AttemptID == "" {
 		stopErr = instance.Client.Stop(ctx)
 		instance.Client.Close()
 	}

@@ -1,6 +1,10 @@
 package lifecycle
 
-import "context"
+import (
+	"context"
+
+	agentctltypes "github.com/kandev/kandev/internal/agentctl/types"
+)
 
 // SetBackgroundWorkProducerInstanceResolved wires exact runtime evidence
 // before recovery and lifecycle workers start.
@@ -11,6 +15,35 @@ func (m *Manager) SetBackgroundWorkProducerInstanceResolved(notify func(sessionI
 func (m *Manager) notifyBackgroundWorkProducerInstanceResolved(sessionID, instanceID string, absent bool) {
 	if notify := m.backgroundWorkProducerInstanceResolved; notify != nil {
 		notify(sessionID, instanceID, absent)
+	}
+}
+
+// SetBackgroundWorkProducerDisposed installs the durable exact-producer
+// fence writer used before acknowledging disposal receipts.
+func (m *Manager) SetBackgroundWorkProducerDisposed(notify func(context.Context, string, string) error) {
+	m.backgroundWorkProducerDisposed = notify
+	if m.executorRegistry == nil {
+		return
+	}
+	callback := func(ctx context.Context, sessionID string, result agentctltypes.TeardownResult) error {
+		if notify == nil {
+			return nil
+		}
+		return notify(ctx, sessionID, result.ProducerID)
+	}
+	for _, runtime := range m.executorRegistry.List() {
+		backend, err := m.executorRegistry.GetBackend(runtime)
+		if err != nil {
+			continue
+		}
+		switch b := backend.(type) {
+		case *DockerExecutor:
+			b.producerDisposed = callback
+		case *StandaloneExecutor:
+			b.producerDisposed = callback
+		case *KubernetesExecutor:
+			b.producerDisposed = callback
+		}
 	}
 }
 

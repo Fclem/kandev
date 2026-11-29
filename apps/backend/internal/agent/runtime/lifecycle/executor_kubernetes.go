@@ -56,6 +56,7 @@ type KubernetesExecutor struct {
 	resolveBinary     kubernetesAgentctlBinaryResolver
 	healthRetryDelay  time.Duration
 	launchTimingClock func() time.Time
+	producerDisposed  producerDisposalNotifier
 
 	mu                   sync.Mutex
 	sessions             map[string]*kubernetesSession

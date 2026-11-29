@@ -108,6 +108,14 @@ Provider support differs, and Kandev shows only what the connected runtime verif
 
 A bounded probe or reconnect can also leave a job unknown. Unknown activity is neither a successful completion nor a verified running job, and retained history stays reachable after the active count reaches zero.
 
+When an OMP agent stops, Kandev tries to save its final job observations before
+disconnecting. Results can be lost if the executor exits abruptly, the backend
+is disconnected, or the drain runs out of time. Replacing a stopped instance
+does not give its old journal another drain. Once Kandev verifies the producer
+has stopped, a previously recorded job without a recoverable outcome moves
+to History as **Ended**, not **Completed**. A job that was never recorded does
+not appear.
+
 #### OpenCode terminal outcomes
 
 Kandev can supply a small integration plugin to supported OpenCode v2 task

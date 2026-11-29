@@ -37,6 +37,9 @@ func (m *Manager) refreshTrackedRemoteInstanceOnce(
 	if !exists || current != execution {
 		return nil
 	}
+	if execution.teardownAttempt.Load() != nil {
+		return ErrExecutionTeardownClosing
+	}
 	instance, err := m.kubernetesRefreshStatusInstance(ctx, execution)
 	if err != nil {
 		return err

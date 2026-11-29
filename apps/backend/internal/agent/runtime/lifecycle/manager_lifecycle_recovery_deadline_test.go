@@ -41,8 +41,8 @@ func (e *deadlineRecoveringExecutor) GetInteractiveRunner() *process.Interactive
 func (e *deadlineRecoveringExecutor) RequiresCloneURL() bool                           { return false }
 func (e *deadlineRecoveringExecutor) ShouldApplyPreferredShell() bool                  { return false }
 func (e *deadlineRecoveringExecutor) IsAlwaysResumable() bool                          { return false }
-func (e *deadlineRecoveringExecutor) stopWithRetry(_ context.Context, instanceID string) error {
-	e.stopWithRetryCalls = append(e.stopWithRetryCalls, instanceID)
+func (e *deadlineRecoveringExecutor) stopRecoveredInstance(_ context.Context, instance *ExecutorInstance) error {
+	e.stopWithRetryCalls = append(e.stopWithRetryCalls, instance.StandaloneInstanceID)
 	if e.stopStarted != nil {
 		e.stopStartOnce.Do(func() { close(e.stopStarted) })
 		<-e.allowStop

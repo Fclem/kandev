@@ -174,6 +174,14 @@ func buildRunningFromExecution(execution *AgentExecution, prior *models.Executor
 			}
 		}
 	}
+	if attempt := execution.teardownAttempt.Load(); attempt != nil {
+		if running.Metadata == nil {
+			running.Metadata = make(map[string]interface{})
+		}
+		running.Metadata[executionTeardownMetadataKey] = attempt
+	} else {
+		delete(running.Metadata, executionTeardownMetadataKey)
+	}
 	return running
 }
 

@@ -39,15 +39,9 @@ func (m *Manager) stopWorkspaceRuntime(ctx context.Context, backend ExecutorBack
 	if err := backend.StopInstance(ctx, instance, force); err != nil {
 		return err
 	}
-	switch backend.Name() {
-	case executor.NameStandalone:
-		if instance.StandaloneInstanceID != "" {
-			m.notifyBackgroundWorkProducerInstanceResolved(instance.SessionID, instance.InstanceID, true)
-		}
-	case executor.NameDocker:
-		if instance.ContainerID != "" && (force || instance.AgentStopFailed || shouldTeardownDockerContainer(instance.StopReason)) {
-			m.notifyBackgroundWorkProducerInstanceResolved(instance.SessionID, instance.InstanceID, true)
-		}
+	if backend.Name() == executor.NameDocker && instance.ContainerID != "" &&
+		(force || instance.AgentStopFailed || shouldTeardownDockerContainer(instance.StopReason)) {
+		m.notifyBackgroundWorkProducerInstanceResolved(instance.SessionID, instance.InstanceID, true)
 	}
 	return nil
 }

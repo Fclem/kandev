@@ -18,6 +18,7 @@ import (
 	"github.com/kandev/kandev/internal/agent/runtime/activity"
 	agentctl "github.com/kandev/kandev/internal/agent/runtime/agentctl"
 	"github.com/kandev/kandev/internal/agentctl/server/process"
+	agentctltypes "github.com/kandev/kandev/internal/agentctl/types"
 	"github.com/kandev/kandev/internal/common/config"
 	"github.com/kandev/kandev/internal/common/logger"
 	"github.com/kandev/kandev/internal/task/models"
@@ -78,6 +79,7 @@ type DockerExecutor struct {
 	kandevHomeDir    string
 	logger           *logger.Logger
 	agentctlResolver *AgentctlResolver
+	producerDisposed producerDisposalNotifier
 
 	// newClientFunc creates the Docker client. Defaults to docker.NewClient.
 	// Override in tests to simulate failures.
@@ -599,6 +601,9 @@ func (r *DockerExecutor) findExistingInstance(
 	// Try to get the existing instance by its ID
 	instance, err := ctl.GetInstance(ctx, requestedInstanceID)
 	if err == nil && instance != nil && instance.Port > 0 {
+		if err := checkRetainedTeardownCandidate(instance); err != nil {
+			return 0, false, "", false, errors.Join(errReconnectOwnerBlocked, err)
+		}
 		if hasManagedGitHubBrokerEnv(req.Env) {
 			instanceHost, instancePort, resolveErr := r.resolveEndpoint(
 				ctx, dockerClient, containerID, instance.Port, containerIP)
@@ -611,7 +616,7 @@ func (r *DockerExecutor) findExistingInstance(
 			if preflightErr := r.brokerPreflight(ctx, client, req.SessionID, req.Env); preflightErr != nil {
 				return 0, false, "", false, fmt.Errorf("%w: broker preflight for retained container: %w", errReconnectOwnerBlocked, preflightErr)
 			}
-			if deleteErr := ctl.DeleteInstance(ctx, requestedInstanceID); deleteErr != nil {
+			if deleteErr := disposeCapturedAgentctl(ctx, ctl, instance, agentctltypes.TeardownNoDrain, r.producerDisposed); deleteErr != nil {
 				return 0, false, "", false, fmt.Errorf("%w: delete stale broker-backed instance: %w", errReconnectOwnerBlocked, deleteErr)
 			}
 			createdPort, createdReusing, createdID, createdScoped, createErr := createReconnectInstance(ctx, ctl, req, requestedInstanceID)
@@ -629,6 +634,7 @@ func (r *DockerExecutor) findExistingInstance(
 			agentctl.WithAuthToken(authToken))
 		status, statusErr := client.GetStatus(ctx)
 		processRunning := statusErr == nil && status != nil && status.IsAgentRunning()
+		req.Metadata = capturedAgentctlProducer(req.Metadata, instance.GuardedDispose, instance.ProducerID)
 		return instance.Port, processRunning, instance.ID, instance.ScopedMCPRoutes, nil
 	}
 	if err != nil && isAgentctlAuthError(err) {
@@ -676,6 +682,7 @@ func createReconnectInstance(
 	if createErr != nil {
 		return 0, false, "", false, fmt.Errorf("failed to create new instance: %w", createErr)
 	}
+	req.Metadata = capturedAgentctlProducer(req.Metadata, resp.GuardedDispose, resp.ProducerID)
 	return resp.Port, false, resp.ID, resp.ScopedMCPRoutes, nil
 }
 

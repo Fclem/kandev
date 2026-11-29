@@ -199,7 +199,7 @@ func TestInspectionAppendWaitsForPhysicalHeadroom(t *testing.T) {
 	})
 	available.Store(uint64(journal.InspectionHeadroomMargin))
 	manager.recheckInspectionHeadroom()
-	if manager.appendInspection(inspectionObservation("omp:a", 1)) {
+	if manager.appendInspection(t.Context(), inspectionObservation("omp:a", 1), false) {
 		t.Fatal("an inspection append was admitted inside the physical margin")
 	}
 	if events, _, _ := store.Replay(context.Background(), "stream-1", 0, 10); len(events) != 0 {
@@ -207,7 +207,7 @@ func TestInspectionAppendWaitsForPhysicalHeadroom(t *testing.T) {
 	}
 	available.Store(1 << 39)
 	manager.recheckInspectionHeadroom()
-	if !manager.appendInspection(inspectionObservation("omp:a", 1)) {
+	if !manager.appendInspection(t.Context(), inspectionObservation("omp:a", 1), false) {
 		t.Fatal("headroom returned but the append was still held")
 	}
 }
@@ -221,7 +221,6 @@ func TestInspectionACKBetweenRefusalAndParkingReoffersSlot(t *testing.T) {
 	state.startOnce.Do(func() {
 		// Drive the writer's passes by hand instead of starting its loop.
 		state.wake = make(chan struct{}, 1)
-		state.arbiter.onRelease = state.signal
 		state.headroomOK.Store(true)
 	})
 	source := newFakeInspectionSource(inspectionObservation("omp:a", 1))
@@ -229,7 +228,7 @@ func TestInspectionACKBetweenRefusalAndParkingReoffersSlot(t *testing.T) {
 	if !manager.reserveInspectionOccupancy(journal.InspectionBudgetUnlimited, inspectionOccupancyNoLimit) {
 		t.Fatal("could not fill inspection occupancy")
 	}
-	manager.recordInspectionOccupancy(7, inspectionOccupancyNoLimit)
+	manager.recordInspectionOccupancy("stream-1", 7, inspectionOccupancyNoLimit)
 
 	manager.flushInspection()
 	if events, _, _ := store.Replay(context.Background(), "stream-1", 0, 10); len(events) != 0 {
@@ -240,7 +239,7 @@ func TestInspectionACKBetweenRefusalAndParkingReoffersSlot(t *testing.T) {
 	default:
 	}
 
-	manager.DeliveryAcknowledged(7)
+	manager.DeliveryAcknowledged("stream-1", 7)
 
 	select {
 	case <-state.wake:

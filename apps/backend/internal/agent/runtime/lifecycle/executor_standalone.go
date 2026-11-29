@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"os"
 	"sync"
@@ -17,6 +18,7 @@ import (
 	"github.com/kandev/kandev/internal/agentctl/acpcompat"
 	"github.com/kandev/kandev/internal/agentctl/journal"
 	"github.com/kandev/kandev/internal/agentctl/server/process"
+	agentctltypes "github.com/kandev/kandev/internal/agentctl/types"
 	"github.com/kandev/kandev/internal/common/logger"
 	"github.com/kandev/kandev/internal/common/subproc"
 	"github.com/kandev/kandev/internal/task/models"
@@ -65,6 +67,7 @@ type StandaloneExecutor struct {
 	unstoppableRecorder UnstoppableSessionRecorder
 	peerCapabilities    []string
 	peerCapabilitiesSet bool
+	producerDisposed    producerDisposalNotifier
 }
 
 // NewStandaloneExecutor creates a new standalone runtime.
@@ -138,20 +141,25 @@ func (r *StandaloneExecutor) SetUnstoppableSessionRecorder(recorder UnstoppableS
 	r.unstoppableRecorder = recorder
 }
 
-// stopWithRetry stops instanceID within the bounded per-attempt timeout and
-// retry count of AC-EXECUTORS-SURVIVAL-002.13/002.15, with no delay between
-// attempts. DeleteInstance itself already treats an already-absent instance
-// (404) as success.
-func (r *StandaloneExecutor) stopWithRetry(ctx context.Context, instanceID string) error {
+func (r *StandaloneExecutor) stopRecoveredInstance(ctx context.Context, instance *ExecutorInstance) error {
+	producer := getMetadataString(instance.Metadata, metadataAgentctlProducerID)
+	return r.stopWithRetry(ctx, &agentctl.InstanceInfo{
+		ID: instance.StandaloneInstanceID, SessionID: instance.SessionID,
+		TeardownInventory: agentctltypes.TeardownInventory{ProducerID: producer, GuardedDispose: producer != ""},
+	})
+}
+
+// stopWithRetry keeps the same instance and producer across bounded attempts.
+func (r *StandaloneExecutor) stopWithRetry(ctx context.Context, info *agentctl.InstanceInfo) error {
 	control, controlCtx, release, _, err := r.acquireControl(ctx)
 	if err != nil {
 		return err
 	}
 	defer release()
-	return r.stopWithRetryClient(controlCtx, control, instanceID)
+	return r.stopWithRetryClient(controlCtx, control, info)
 }
 
-func (r *StandaloneExecutor) stopWithRetryClient(ctx context.Context, control *agentctl.ControlClient, instanceID string) error {
+func (r *StandaloneExecutor) stopWithRetryClient(ctx context.Context, control *agentctl.ControlClient, info *agentctl.InstanceInfo) error {
 	timeout := r.recoveryReadTimeout
 	if timeout <= 0 {
 		timeout = defaultRecoveryReadTimeout
@@ -164,7 +172,7 @@ func (r *StandaloneExecutor) stopWithRetryClient(ctx context.Context, control *a
 	var lastErr error
 	for attempt := 0; attempt <= retries; attempt++ {
 		attemptCtx, cancel := context.WithTimeout(ctx, timeout)
-		lastErr = control.DeleteInstance(attemptCtx, instanceID)
+		lastErr = disposeCapturedAgentctl(attemptCtx, control, info, agentctltypes.TeardownDrain, r.producerDisposed)
 		cancel()
 		if lastErr == nil {
 			return nil
@@ -450,7 +458,7 @@ func (r *StandaloneExecutor) CreateInstance(ctx context.Context, req *ExecutorCr
 	}
 
 	// Build metadata
-	metadata := buildStandaloneInstanceMetadata(req, resp.Port)
+	metadata := capturedAgentctlProducer(buildStandaloneInstanceMetadata(req, resp.Port), resp.GuardedDispose, resp.ProducerID)
 
 	r.logger.Debug("standalone instance created",
 		zap.String("instance_id", req.InstanceID),
@@ -484,7 +492,10 @@ func (r *StandaloneExecutor) StopInstance(ctx context.Context, instance *Executo
 		!r.runtimeOwner.IsEpochCurrent(instance.Client.RuntimeEpoch()) {
 		return errors.Join(agentctl.ErrRuntimeStopUnconfirmed, agentctl.ErrRuntimeLeaseRetired)
 	}
-	if err := control.DeleteInstance(controlCtx, instance.StandaloneInstanceID); err != nil {
+	if instance.producerDisposed == nil {
+		instance.producerDisposed = r.producerDisposed
+	}
+	if err := instance.disposeAgentctl(controlCtx, control, instance.StandaloneInstanceID); err != nil {
 		return fmt.Errorf("failed to stop standalone instance: %w", err)
 	}
 
@@ -542,6 +553,11 @@ func (r *StandaloneExecutor) RecoverInstancesDetailed(ctx context.Context, recor
 	}
 
 	correlation := CorrelateRecoveryInstances(records, instances)
+	for sessionID, candidate := range correlation.Winners {
+		if checkRetainedTeardownCandidate(candidate) != nil {
+			delete(correlation.Winners, sessionID)
+		}
+	}
 
 	// winnersBySession is a stable snapshot of every session's recovered
 	// winner, independent of correlation.Winners (which this call mutates
@@ -648,7 +664,7 @@ func (r *StandaloneExecutor) dispatchRecoveryStops(toStop []*agentctl.InstanceIn
 		wg.Add(1)
 		go func(inst *agentctl.InstanceInfo) {
 			defer wg.Done()
-			results <- recoveryStopOutcome{inst: inst, err: r.stopWithRetry(context.Background(), inst.ID)}
+			results <- recoveryStopOutcome{inst: inst, err: r.stopWithRetry(context.Background(), inst)}
 		}(inst)
 	}
 	go func() {
@@ -665,7 +681,7 @@ func (r *StandaloneExecutor) dispatchRecoveryStopsWithClient(toStop []*agentctl.
 		wg.Add(1)
 		go func(inst *agentctl.InstanceInfo) {
 			defer wg.Done()
-			results <- recoveryStopOutcome{inst: inst, err: r.stopWithRetryClient(context.Background(), control, inst.ID)}
+			results <- recoveryStopOutcome{inst: inst, err: r.stopWithRetryClient(context.Background(), control, inst)}
 		}(inst)
 	}
 	go func() {
@@ -819,7 +835,7 @@ func (t *jointFailureTracker) onLoserStopFailed(sessionID string) {
 			t.exec.stopWinnerAfterLoserFailure(sessionID, winner)
 			return
 		}
-		if err := t.exec.stopWithRetryClient(context.Background(), t.control, winner.ID); err != nil {
+		if err := t.exec.stopWithRetryClient(context.Background(), t.control, winner); err != nil {
 			t.exec.logger.Warn("failed to stop the winning instance after its losing duplicate could not be stopped; retaining session as unstoppable",
 				zap.String("instance_id", winner.ID), zap.String("session_id", sessionID), zap.Error(err))
 			return
@@ -836,7 +852,7 @@ func (t *jointFailureTracker) onLoserStopFailed(sessionID string) {
 // SURVIVAL-002.16). Always runs to completion once started, even past the
 // recovery deadline (AC-EXECUTORS-SURVIVAL-003.7).
 func (r *StandaloneExecutor) stopWinnerAfterLoserFailure(sessionID string, winner *agentctl.InstanceInfo) {
-	if err := r.stopWithRetry(context.Background(), winner.ID); err != nil {
+	if err := r.stopWithRetry(context.Background(), winner); err != nil {
 		r.logger.Warn("failed to stop the winning instance after its losing duplicate could not be stopped; retaining session as unstoppable",
 			zap.String("instance_id", winner.ID), zap.String("session_id", sessionID), zap.Error(err))
 		return
@@ -908,12 +924,13 @@ func (r *StandaloneExecutor) buildRecoveredInstancesWithLease(
 		if record != nil {
 			taskID = record.TaskID
 			workspacePath = record.WorktreePath
-			metadata = record.Metadata
+			metadata = maps.Clone(record.Metadata)
 			// AC-EXECUTORS-SURVIVAL-002.14: agent profile identity's declared
 			// source is the recovery-inventory record's execution-profile
 			// column -- never the adopted instance.
 			agentProfileID = record.ExecutionProfileID
 		}
+		metadata = capturedAgentctlProducer(metadata, inst.GuardedDispose, inst.ProducerID)
 
 		recovered = append(recovered, &ExecutorInstance{
 			InstanceID:                 inst.ID,

@@ -1,0 +1,61 @@
+package types
+
+import "time"
+
+// TeardownIntent describes what can happen to the captured producer. A
+// retained stop names one child; it cannot close the producer's journal.
+type TeardownIntent string
+
+const (
+	TeardownRetained  TeardownIntent = "retain"
+	TeardownTerminal  TeardownIntent = "terminal"
+	TeardownDrain     TeardownIntent = "drain"
+	TeardownDrainOnly TeardownIntent = "drain-only"
+	TeardownNoDrain   TeardownIntent = "no-drain"
+)
+
+type TeardownRequest struct {
+	AttemptID       string         `json:"attempt_id"`
+	ProducerID      string         `json:"producer_id"`
+	ChildGeneration uint64         `json:"child_generation,omitempty"`
+	Intent          TeardownIntent `json:"intent"`
+}
+
+type TeardownState string
+
+const (
+	TeardownRunning       TeardownState = "running"
+	TeardownClosing       TeardownState = "closing"
+	TeardownRetainedState TeardownState = "retained"
+	TeardownDisposed      TeardownState = "disposed"
+	TeardownAbandoned     TeardownState = "abandoned"
+	TeardownSealed        TeardownState = "sealed"
+)
+
+const TeardownDrainBudget = 5 * time.Second
+const TeardownHardLimit = 60 * time.Second
+
+// TeardownResult reports the exact attempt, independently of HTTP status or
+// the request's lifetime. Reaped describes only the native process tree;
+// CleanupError reports a separate failure disposing of other resources.
+type TeardownResult struct {
+	TeardownRequest
+	InstanceID       string        `json:"instance_id,omitempty"`
+	State            TeardownState `json:"state"`
+	Reaped           bool          `json:"reaped"`
+	CleanupError     string        `json:"cleanup_error,omitempty"`
+	StreamID         string        `json:"stream_id,omitempty"`
+	FlushTarget      uint64        `json:"flush_target,omitempty"`
+	Deadline         time.Time     `json:"deadline,omitempty"`
+	JournalIOStalled bool          `json:"journal_io_stalled,omitempty"`
+}
+
+// TeardownInventory carries producer-qualified evidence that can be read
+// without touching the instance's journal.
+type TeardownInventory struct {
+	ProducerID       string           `json:"producer_id,omitempty"`
+	GuardedDispose   bool             `json:"guarded_dispose,omitempty"`
+	ChildGeneration  uint64           `json:"child_generation,omitempty"`
+	JournalIOStalled bool             `json:"journal_io_stalled,omitempty"`
+	TeardownAttempts []TeardownResult `json:"teardown_attempts,omitempty"`
+}

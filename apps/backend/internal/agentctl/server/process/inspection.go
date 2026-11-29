@@ -34,9 +34,8 @@ const (
 // Foreground appends wait for at most one inspection append already in
 // flight; an inspection append starts only when no foreground append waits.
 type appendArbiter struct {
-	mu        sync.Mutex
-	waiting   atomic.Int32
-	onRelease func()
+	mu      sync.Mutex
+	waiting atomic.Int32
 }
 
 // foreground takes the append lock for foreground work.
@@ -62,9 +61,6 @@ func (a *appendArbiter) tryInspection() (func(), bool) {
 
 func (a *appendArbiter) release() {
 	a.mu.Unlock()
-	if a.onRelease != nil {
-		a.onRelease()
-	}
 }
 
 // inspectionState is the manager-lifetime inspection transport.
@@ -81,23 +77,67 @@ type inspectionState struct {
 
 	startOnce sync.Once
 	wake      chan struct{}
+	started   atomic.Bool
+
+	// passMu serializes automatic offers with the terminal flush without
+	// holding the state lock across storage I/O.
+	passMu   sync.Mutex
+	frozen   atomic.Bool
+	terminal atomic.Bool
 
 	mu        sync.Mutex
 	sources   []*inspectionSourceEntry
-	occupancy map[uint64]int
+	occupancy map[inspectionCheckpoint]int
 	occupied  int
+	lastACK   inspectionCheckpoint
+	changed   chan struct{}
+
+	stopMu sync.Mutex
+	stop   *inspectionTeardown
 }
 
 type inspectionSourceEntry struct {
-	source  adapter.InspectionSource
-	retired bool
-	stop    chan struct{}
+	source   adapter.InspectionSource
+	retired  bool
+	reapOnce sync.Once
+	stop     chan struct{}
 }
 
-func (s *inspectionState) signal() {
+type inspectionCheckpoint struct {
+	streamID string
+	sequence uint64
+}
+
+func (s *inspectionState) signalProgress() {
+	s.mu.Lock()
+	wake := s.wake
+	if s.changed != nil {
+		close(s.changed)
+		s.changed = nil
+	}
+	s.mu.Unlock()
 	select {
-	case s.wake <- struct{}{}:
+	case wake <- struct{}{}:
 	default:
+	}
+}
+
+func (s *inspectionState) watchProgress() <-chan struct{} {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.changed == nil {
+		s.changed = make(chan struct{})
+	}
+	return s.changed
+}
+
+func (m *Manager) acquireForegroundAppend() func() {
+	release := m.inspection.arbiter.foreground()
+	return func() {
+		release()
+		if m.inspection.started.Load() {
+			m.inspection.signalProgress()
+		}
 	}
 }
 
@@ -141,11 +181,17 @@ func (m *Manager) AttachEpoch() uint64 {
 
 // registerInspectionSource starts delivering an adapter's inspection slots.
 func (m *Manager) registerInspectionSource(source adapter.InspectionSource) {
+	wake := source.InspectionWake()
+	if wake == nil {
+		return
+	}
 	state := &m.inspection
 	state.startOnce.Do(func() {
+		state.mu.Lock()
 		state.wake = make(chan struct{}, 1)
-		state.arbiter.onRelease = state.signal
+		state.mu.Unlock()
 		state.headroomOK.Store(true)
+		state.started.Store(true)
 		go m.runInspectionWriter()
 	})
 	source.SetInspectionHost(m)
@@ -156,16 +202,16 @@ func (m *Manager) registerInspectionSource(source adapter.InspectionSource) {
 	go func() {
 		for {
 			select {
-			case <-source.InspectionWake():
-				state.signal()
+			case <-wake:
+				state.signalProgress()
 			case <-entry.stop:
 				return
-			case <-m.lifetimeContext().Done():
+			case <-m.deliveryLifetimeContext().Done():
 				return
 			}
 		}
 	}()
-	state.signal()
+	state.signalProgress()
 }
 
 // reapInspectionSource runs after a verified process exit: it places the
@@ -176,33 +222,50 @@ func (m *Manager) reapInspectionSource(agent adapter.AgentAdapter) {
 	if !ok {
 		return
 	}
-	source.ReapInspection()
+	entry := m.inspectionEntry(source)
+	if entry == nil {
+		return
+	}
+	entry.reapOnce.Do(func() {
+		entry.source.ReapInspection()
+		m.inspection.mu.Lock()
+		entry.retired = true
+		m.inspection.mu.Unlock()
+		m.inspection.signalProgress()
+	})
+}
+
+func (m *Manager) inspectionEntry(source adapter.InspectionSource) *inspectionSourceEntry {
 	state := &m.inspection
 	state.mu.Lock()
+	defer state.mu.Unlock()
 	for _, entry := range state.sources {
 		if entry.source == source {
-			entry.retired = true
+			return entry
 		}
 	}
-	state.mu.Unlock()
-	state.signal()
+	return nil
 }
 
 // DeliveryAcknowledged releases inspection occupancy at or below an
 // acknowledged sequence and re-offers held slots.
-func (m *Manager) DeliveryAcknowledged(sequence uint64) {
+func (m *Manager) DeliveryAcknowledged(streamID string, sequence uint64) {
+	if streamID != m.DeliveryStreamID() {
+		return
+	}
 	state := &m.inspection
 	state.mu.Lock()
-	for seq, size := range state.occupancy {
-		if seq <= sequence {
+	if state.lastACK.streamID != streamID || state.lastACK.sequence < sequence {
+		state.lastACK = inspectionCheckpoint{streamID: streamID, sequence: sequence}
+	}
+	for checkpoint, size := range state.occupancy {
+		if checkpoint.streamID == streamID && checkpoint.sequence <= sequence {
 			state.occupied -= size
-			delete(state.occupancy, seq)
+			delete(state.occupancy, checkpoint)
 		}
 	}
 	state.mu.Unlock()
-	if state.wake != nil {
-		state.signal()
-	}
+	state.signalProgress()
 }
 
 func (m *Manager) lifetimeContext() context.Context {
@@ -223,7 +286,8 @@ func (m *Manager) runInspectionWriter() {
 		case <-state.wake:
 		case <-ticker.C:
 			m.recheckInspectionHeadroom()
-		case <-m.lifetimeContext().Done():
+			state.signalProgress()
+		case <-m.deliveryLifetimeContext().Done():
 			return
 		}
 	}
@@ -237,7 +301,7 @@ func (m *Manager) recheckInspectionHeadroom() {
 	if !configured || deliveryJournal == nil {
 		return
 	}
-	ok, err := deliveryJournal.SampleInspectionHeadroom(m.lifetimeContext())
+	ok, err := deliveryJournal.SampleInspectionHeadroom(m.deliveryLifetimeContext())
 	if err != nil {
 		return
 	}
@@ -248,20 +312,41 @@ func (m *Manager) recheckInspectionHeadroom() {
 // stays in its slot and ends the pass; the next wake re-offers it.
 func (m *Manager) flushInspection() {
 	state := &m.inspection
-	state.mu.Lock()
-	sources := append([]*inspectionSourceEntry(nil), state.sources...)
-	state.mu.Unlock()
+	if state.terminal.Load() {
+		return
+	}
+	state.passMu.Lock()
+	defer state.passMu.Unlock()
+	if !state.terminal.Load() {
+		m.flushInspectionSlots(m.deliveryLifetimeContext(), false, nil)
+	}
+}
+
+func (m *Manager) flushInspectionSlots(ctx context.Context, terminal bool, only *inspectionSourceEntry) bool {
+	state := &m.inspection
+	var sources []*inspectionSourceEntry
+	if only != nil {
+		sources = []*inspectionSourceEntry{only}
+	} else {
+		state.mu.Lock()
+		sources = append(sources, state.sources...)
+		state.mu.Unlock()
+	}
 	for _, entry := range sources {
 		for _, offer := range entry.source.InspectionOffers() {
-			if !m.appendInspection(offer) {
-				return
+			if ctx.Err() != nil || (!terminal && state.terminal.Load()) || !m.appendInspection(ctx, offer, terminal) {
+				return false
 			}
 			entry.source.InspectionCommitted(offer.WorkID, offer.Revision)
 		}
-		if entry.retired && len(entry.source.InspectionOffers()) == 0 {
+		state.mu.Lock()
+		retired := entry.retired
+		state.mu.Unlock()
+		if retired && len(entry.source.InspectionOffers()) == 0 {
 			m.removeInspectionSource(entry)
 		}
 	}
+	return true
 }
 
 func (m *Manager) removeInspectionSource(entry *inspectionSourceEntry) {
@@ -280,7 +365,7 @@ func (m *Manager) removeInspectionSource(entry *inspectionSourceEntry) {
 // appendInspection appends one observation in its own batch. Durable
 // delivery admits it only through the arbiter and the inspection occupancy
 // cap; legacy delivery forwards it unsequenced without blocking.
-func (m *Manager) appendInspection(obs streams.WorkloadRunObservation) bool {
+func (m *Manager) appendInspection(ctx context.Context, obs streams.WorkloadRunObservation, terminal bool) bool {
 	obs.ProducerID = m.ProcessManagerID()
 	event := adapter.AgentEvent{Type: streams.EventTypeBackgroundWorkUpdated, SessionID: obs.NativeSessionID, BackgroundWork: &obs}
 	deliveryJournal, eventLimit, configured, _ := m.deliveryWriteState()
@@ -313,16 +398,20 @@ func (m *Manager) appendInspection(obs streams.WorkloadRunObservation) bool {
 		return false
 	}
 	defer release()
-	if !m.reserveInspectionOccupancy(deliveryJournal.InspectionBudget(deliveryWriterBatchBytes), size) {
+	if !terminal && !m.reserveInspectionOccupancy(deliveryJournal.InspectionBudget(deliveryWriterBatchBytes), size) {
 		return false
 	}
-	committed, err := m.persistDeliveryBatchRaw(m.lifetimeContext(), []adapter.AgentEvent{event})
+	committed, err := m.persistDeliveryBatchRaw(ctx, []adapter.AgentEvent{event})
 	if err != nil {
-		m.releaseInspectionReservation(size)
+		if !terminal {
+			m.releaseInspectionReservation(size)
+		}
 		m.logger.Debug("inspection append held", zap.String("work_id", obs.WorkID), zap.Error(err))
 		return false
 	}
-	m.recordInspectionOccupancy(committed[0].DeliverySequence, size)
+	if !terminal {
+		m.recordInspectionOccupancy(committed[0].DeliveryStreamID, committed[0].DeliverySequence, size)
+	}
 	return true
 }
 
@@ -367,14 +456,18 @@ func (m *Manager) inspectionOccupiedBytes() int64 {
 	return total
 }
 
-func (m *Manager) recordInspectionOccupancy(sequence uint64, size int) {
+func (m *Manager) recordInspectionOccupancy(streamID string, sequence uint64, size int) {
 	state := &m.inspection
 	state.mu.Lock()
 	defer state.mu.Unlock()
-	if state.occupancy == nil {
-		state.occupancy = make(map[uint64]int)
+	if streamID == state.lastACK.streamID && sequence <= state.lastACK.sequence {
+		state.occupied -= size
+		return
 	}
-	state.occupancy[sequence] = size
+	if state.occupancy == nil {
+		state.occupancy = make(map[inspectionCheckpoint]int)
+	}
+	state.occupancy[inspectionCheckpoint{streamID: streamID, sequence: sequence}] = size
 }
 
 // fitInspectionEvent applies the size fallback: drop the output and mark it

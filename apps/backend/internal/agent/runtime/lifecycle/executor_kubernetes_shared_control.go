@@ -7,6 +7,7 @@ import (
 
 	kubeexecutor "github.com/kandev/kandev/internal/agent/kubernetes"
 	agentctl "github.com/kandev/kandev/internal/agent/runtime/agentctl"
+	agentctltypes "github.com/kandev/kandev/internal/agentctl/types"
 	"github.com/kandev/kandev/internal/secrets"
 	corev1 "k8s.io/api/core/v1"
 )
@@ -30,10 +31,14 @@ func (r *KubernetesExecutor) connectSharedKubernetesAgentctl(ctx context.Context
 	control.SetAuthToken(token)
 	response, created, err := getOrCreateSharedKubernetesInstance(ctx, control, req, remoteID)
 	defer func() {
-		if returnedErr != nil && created {
+		if returnedErr != nil && created && response != nil {
 			rollbackCtx, cancel := kubernetesDurableContext(ctx)
 			defer cancel()
-			returnedErr = errors.Join(returnedErr, control.DeleteInstance(rollbackCtx, remoteID))
+			target := &agentctl.InstanceInfo{
+				ID: response.ID, SessionID: req.SessionID,
+				TeardownInventory: agentctltypes.TeardownInventory{ProducerID: response.ProducerID, GuardedDispose: response.GuardedDispose},
+			}
+			returnedErr = errors.Join(returnedErr, disposeCapturedAgentctl(rollbackCtx, control, target, agentctltypes.TeardownNoDrain, r.producerDisposed))
 		}
 	}()
 	if isAgentctlAuthError(err) && req.BootstrapNonce != "" {
@@ -48,6 +53,7 @@ func (r *KubernetesExecutor) connectSharedKubernetesAgentctl(ctx context.Context
 	if err != nil {
 		return nil, nil, "", 0, err
 	}
+	req.Metadata = capturedAgentctlProducer(req.Metadata, response.GuardedDispose, response.ProducerID)
 	instanceForward, err := startKubernetesForward(ctx, runtime.streams, pod, uint16(response.Port))
 	if err != nil {
 		return nil, nil, "", 0, err
@@ -66,7 +72,13 @@ func getOrCreateSharedKubernetesInstance(ctx context.Context, control kubernetes
 	applyKubernetesDurableJournalPath(request, req)
 	info, err := control.GetInstance(ctx, remoteID)
 	if err == nil {
-		response := &agentctl.CreateInstanceResponse{ID: info.ID, Port: info.Port, ScopedMCPRoutes: info.ScopedMCPRoutes}
+		if err := checkRetainedTeardownCandidate(info); err != nil {
+			return nil, false, err
+		}
+		response := &agentctl.CreateInstanceResponse{
+			ID: info.ID, Port: info.Port, ScopedMCPRoutes: info.ScopedMCPRoutes,
+			ProducerID: info.ProducerID, GuardedDispose: info.GuardedDispose,
+		}
 		if err := validateKubernetesAgentctlInstanceResponse(response, request); err != nil {
 			return nil, false, err
 		}

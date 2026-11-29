@@ -280,6 +280,8 @@ type AgentExecution struct {
 	// reports an empty endpoint for an execution that still has one.
 	agentctlURLFallback       atomic.Pointer[string]
 	agentctlLifecycleMu       sync.RWMutex
+	teardownAttempt           atomic.Pointer[executionTeardownAttempt]
+	teardownWaiter            atomic.Bool
 	agentctlSourceMu          sync.RWMutex
 	remoteInstanceLifecycleMu ctxmutex.Mutex
 	// contextResetMu owns the reset attempt boundary. While a session reset is

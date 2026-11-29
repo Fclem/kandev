@@ -62,7 +62,10 @@ func (r *KubernetesExecutor) stopSharedKubernetesInstance(ctx context.Context, i
 	}
 	defer func() { _ = forward.Close() }()
 	control.SetAuthToken(token)
-	return control.DeleteInstance(ctx, getMetadataString(instance.Metadata, MetadataKeyKubernetesAgentctlInstanceID))
+	if instance.producerDisposed == nil {
+		instance.producerDisposed = r.producerDisposed
+	}
+	return instance.disposeAgentctl(ctx, control, getMetadataString(instance.Metadata, MetadataKeyKubernetesAgentctlInstanceID))
 }
 
 // Rollback owns only the newly attached agent, even if credential persistence failed.
@@ -92,7 +95,10 @@ func (r *KubernetesExecutor) rollbackTaskKubernetesAttachment(ctx context.Contex
 	}
 	defer func() { _ = forward.Close() }()
 	control.SetAuthToken(instance.AuthToken)
-	return control.DeleteInstance(ctx, getMetadataString(instance.Metadata, MetadataKeyKubernetesAgentctlInstanceID))
+	if instance.producerDisposed == nil {
+		instance.producerDisposed = r.producerDisposed
+	}
+	return instance.disposeAgentctl(ctx, control, getMetadataString(instance.Metadata, MetadataKeyKubernetesAgentctlInstanceID))
 }
 
 func (r *KubernetesExecutor) resolveTaskKubernetesStopOwnership(ctx context.Context, instance *ExecutorInstance) error {

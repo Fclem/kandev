@@ -166,6 +166,15 @@ func newStandaloneControlServer(t *testing.T, healthy bool) *standaloneControlSe
 			_ = json.NewDecoder(r.Body).Decode(&body)
 			s.ackedTurnOutcomes = append(s.ackedTurnOutcomes, ackedTurnOutcome{instanceID: id, turnID: body.TurnID})
 			w.WriteHeader(http.StatusOK)
+		case strings.HasPrefix(r.URL.Path, "/api/v1/instances/") && r.Method == http.MethodGet:
+			id := strings.TrimPrefix(r.URL.Path, "/api/v1/instances/")
+			for _, info := range s.listInstances {
+				if info.ID == id {
+					_ = json.NewEncoder(w).Encode(info)
+					return
+				}
+			}
+			w.WriteHeader(http.StatusNotFound)
 		default:
 			w.WriteHeader(http.StatusNotFound)
 		}
@@ -382,8 +391,11 @@ func TestStandaloneExecutorStopInstance(t *testing.T) {
 	})
 
 	t.Run("deletes the tracked instance", func(t *testing.T) {
+		control.mu.Lock()
+		control.listInstances = []*agentctlclient.InstanceInfo{{ID: "std-1", SessionID: "session-1"}}
+		control.mu.Unlock()
 		err := exec.StopInstance(context.Background(),
-			&ExecutorInstance{StandaloneInstanceID: "std-1"}, false)
+			&ExecutorInstance{StandaloneInstanceID: "std-1", SessionID: "session-1"}, false)
 		if err != nil {
 			t.Fatalf("StopInstance: %v", err)
 		}

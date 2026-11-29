@@ -218,7 +218,7 @@ func (w *deliveryEventWriter) commit(batch []deliveryWriteRequest) {
 	for i, request := range batch {
 		updates[i] = request.update
 	}
-	release := w.manager.inspection.arbiter.foreground()
+	release := w.manager.acquireForegroundAppend()
 	committed, err := w.manager.persistDeliveryBatch(w.ctx, updates)
 	release()
 	for i, request := range batch {

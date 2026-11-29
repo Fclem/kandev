@@ -812,7 +812,7 @@ func (m *Manager) reDeriveRecoveredAgentIdentity(ctx context.Context, execution 
 // retry contract covers the WORKTREE and LOCAL executor types only, both
 // standalone-runtime.
 type recoveryStopper interface {
-	stopWithRetry(ctx context.Context, instanceID string) error
+	stopRecoveredInstance(context.Context, *ExecutorInstance) error
 }
 
 // dispatchUnreconstructableStop starts stopUnreconstructableRecoveredInstance
@@ -862,7 +862,7 @@ func (m *Manager) stopUnreconstructableRecoveredInstance(ctx context.Context, ri
 		return
 	}
 	if stopper, ok := backend.(recoveryStopper); ok {
-		if err := stopper.stopWithRetry(context.Background(), ri.StandaloneInstanceID); err != nil {
+		if err := stopper.stopRecoveredInstance(ctx, ri); err != nil {
 			m.logger.Warn("failed to stop unreconstructable recovered instance after exhausting retries",
 				zap.String("instance_id", ri.InstanceID),
 				zap.String("session_id", ri.SessionID),

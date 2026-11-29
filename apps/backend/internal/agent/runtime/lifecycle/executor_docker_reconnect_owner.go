@@ -6,6 +6,7 @@ import (
 	"fmt"
 
 	agentctl "github.com/kandev/kandev/internal/agent/runtime/agentctl"
+	agentctltypes "github.com/kandev/kandev/internal/agentctl/types"
 )
 
 // errReconnectOwnerBlocked reports that a retained container has an
@@ -81,11 +82,12 @@ func (r *DockerExecutor) reconcilePreviousJournalOwner(
 		return 0, false, "", false, false, fmt.Errorf("multiple live agent instances (%d) claim the same session journal", len(live))
 	}
 	for _, candidate := range stopped {
-		if disposeErr := ctl.DeleteInstance(ctx, candidate.info.ID); disposeErr != nil {
+		if disposeErr := disposeCapturedAgentctl(ctx, ctl, candidate.info, agentctltypes.TeardownNoDrain, r.producerDisposed); disposeErr != nil {
 			return 0, false, "", false, false, fmt.Errorf("dispose stopped agent instance %q before journal reopen: %w", candidate.info.ID, disposeErr)
 		}
 	}
 	if len(live) == 1 {
+		req.Metadata = capturedAgentctlProducer(req.Metadata, live[0].info.GuardedDispose, live[0].info.ProducerID)
 		return live[0].info.Port, true, live[0].info.ID, live[0].info.ScopedMCPRoutes, true, nil
 	}
 	return 0, false, "", false, false, nil
@@ -114,6 +116,9 @@ func (r *DockerExecutor) classifyReconnectOwners(
 		}
 		if !relevant {
 			continue
+		}
+		if err := checkRetainedTeardownCandidate(info); err != nil {
+			return nil, err
 		}
 		if len(candidates) >= maxReconnectOwnerCandidates {
 			return nil, fmt.Errorf("more than %d agent instances claim session %q", maxReconnectOwnerCandidates, req.SessionID)

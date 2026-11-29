@@ -44,6 +44,7 @@ type Manager struct {
 	logger        *logger.Logger
 	instances     map[string]*Instance
 	provisional   map[string]*provisionalInstance
+	disposals     map[disposalKey]*guardedDisposal
 	portAlloc     *PortAllocator
 	serverFactory ServerFactory
 	mu            sync.RWMutex
@@ -218,6 +219,8 @@ func (m *Manager) CreateInstance(ctx context.Context, req *CreateRequest) (*Crea
 		ID:              inst.ID,
 		Port:            inst.Port,
 		ScopedMCPRoutes: inst.ScopedMCPRoutes,
+		ProducerID:      inst.producerID,
+		GuardedDispose:  true,
 	}, nil
 }
 
@@ -362,6 +365,8 @@ func (m *Manager) startInstance(ctx context.Context, admission *createAdmission,
 		SessionID:       req.SessionID,
 		TaskID:          req.TaskID,
 		manager:         procMgr,
+		producerID:      procMgr.ProcessManagerID(),
+		journalPath:     instanceCfg.DurableJournalPath,
 		listenerDone:    make(chan struct{}),
 	}
 	inst.MarkActivity()
@@ -674,6 +679,13 @@ func (m *Manager) StopInstance(ctx context.Context, id string) error {
 }
 
 func (m *Manager) stopInstance(ctx context.Context, id string, inst *Instance) error {
+	if inst.producerID == "" {
+		return m.performInstanceStop(ctx, id, inst, false)
+	}
+	return m.stopCapturedInstance(ctx, id, inst)
+}
+
+func (m *Manager) performInstanceStop(ctx context.Context, id string, inst *Instance, discard bool) error {
 	inst.stopMu.Lock()
 	defer inst.stopMu.Unlock()
 
@@ -698,25 +710,39 @@ func (m *Manager) stopInstance(ctx context.Context, id string, inst *Instance) e
 	m.mu.Unlock()
 
 	m.logger.Debug("stopping instance", zap.String("instance_id", id))
+	inst.requestMu.Lock()
+	inst.requestClosed = true
+	inst.requestMu.Unlock()
 	if inst.manager != nil {
 		inst.manager.CloseAdmission()
 	}
 
-	// Quiesce HTTP before process teardown. CloseAdmission has already closed every
-	// process-start admission path, including handlers already in flight.
-	var httpStopErr error
-	if inst.server != nil {
-		httpStopErr = m.stopHTTPServer(ctx, id, inst.Port, inst.server)
-	}
 	// Stop the process manager (potentially slow, done without lock)
 	var processStopErr error
 	if inst.manager != nil {
-		if err := inst.manager.StopForTeardown(ctx); err != nil {
+		var err error
+		if discard {
+			err = inst.manager.(*process.Manager).StopForReplacement(ctx)
+		} else {
+			err = inst.manager.StopForTeardown(ctx)
+		}
+		if err != nil {
 			processStopErr = fmt.Errorf("stop process manager for instance %s: %w", id, err)
+			if errors.Is(err, process.ErrInspectionTeardownClosing) {
+				inst.setStatus("closing")
+				return err
+			}
 			m.logger.Warn("error stopping process manager",
 				zap.String("instance_id", id),
 				zap.Error(err))
 		}
+	}
+
+	// The instance still serves replay and ACKs while the process manager
+	// owns teardown. A closing journal does not authorize listener teardown.
+	var httpStopErr error
+	if inst.server != nil {
+		httpStopErr = m.stopHTTPServer(ctx, id, inst.Port, inst.server)
 	}
 
 	stopErr := errors.Join(httpStopErr, processStopErr)

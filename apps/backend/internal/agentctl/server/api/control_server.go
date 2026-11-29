@@ -3,6 +3,7 @@ package api
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"sync"
 	"time"
@@ -10,6 +11,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/kandev/kandev/internal/agentctl/server/config"
 	"github.com/kandev/kandev/internal/agentctl/server/instance"
+	"github.com/kandev/kandev/internal/agentctl/server/process"
 	commonconfig "github.com/kandev/kandev/internal/common/config"
 	"github.com/kandev/kandev/internal/common/httpmw"
 	"github.com/kandev/kandev/internal/common/logger"
@@ -141,6 +143,8 @@ func (m *ControlServer) setupRoutes() {
 	api.POST("/delivery/retained/submission", m.handleRetainedReconstructionSubmission)
 	api.GET("/instances/:id", m.handleGetInstance)
 	api.DELETE("/instances/:id", m.handleDeleteInstance)
+	api.POST("/instances/:id/dispose", m.handleGuardedDispose)
+	api.POST("/instances/:id/dispose/ack", m.handleGuardedDisposeAck)
 	api.GET("/instances/:id/turn-outcome", m.handleGetTurnOutcome)
 	api.POST("/instances/:id/turn-outcome/ack", m.handleAckTurnOutcome)
 	api.GET("/debug/subprocess-admission", m.handleSubprocessAdmission)
@@ -254,7 +258,7 @@ func (m *ControlServer) handleCreateInstance(c *gin.Context) {
 
 func (m *ControlServer) handleListInstances(c *gin.Context) {
 	instances := m.instMgr.ListInstances()
-	c.JSON(http.StatusOK, gin.H{"instances": instances})
+	c.JSON(http.StatusOK, gin.H{"instances": instances, "teardown_receipts": m.instMgr.DisposalReceipts(), "guarded_dispose": true})
 }
 
 func (m *ControlServer) handleGetInstance(c *gin.Context) {
@@ -289,6 +293,10 @@ func (m *ControlServer) handleDeleteInstance(c *gin.Context) {
 	defer cancel()
 
 	err := m.instMgr.StopInstance(stopCtx, id)
+	if errors.Is(err, process.ErrInspectionTeardownClosing) {
+		c.Status(http.StatusAccepted)
+		return
+	}
 	if err != nil {
 		m.logger.Error("failed to stop instance", zap.String("id", id), zap.Error(err))
 		c.JSON(http.StatusInternalServerError, gin.H{

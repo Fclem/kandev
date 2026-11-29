@@ -187,6 +187,10 @@ func (r *RemoteDockerExecutor) authenticateRemoteDockerInstance(
 	info *agentctl.InstanceInfo,
 	token string,
 ) (*agentctl.Client, *agentctl.InstanceInfo, string, RecoveryCandidateOutcome) {
+	if err := checkRetainedTeardownCandidate(info); err != nil {
+		r.logger.Debug("remote Docker agentctl retained candidate cannot resume", zap.Error(err))
+		return nil, nil, "", RecoveryOutcomeUnknown
+	}
 	host, port, err := endpoints.Resolve(ctx, getMetadataString(req.Metadata, MetadataKeyContainerID), info.Port, "")
 	if err != nil {
 		return nil, nil, "", RecoveryOutcomeUnknown
@@ -238,6 +242,9 @@ func refreshRemoteDockerRecoveryIdentity(
 ) (string, *agentctl.InstanceInfo, RecoveryCandidateOutcome) {
 	token, refreshed, err := refreshRemoteDockerRecoveryToken(ctx, control, req, record)
 	if err != nil || !validRemoteDockerInstance(refreshed, req, record) || refreshed.Port != current.Port {
+		return "", nil, RecoveryOutcomeUnknown
+	}
+	if checkRetainedTeardownCandidate(refreshed) != nil || (current.ProducerID != "" && current.ProducerID != refreshed.ProducerID) {
 		return "", nil, RecoveryOutcomeUnknown
 	}
 	return token, refreshed, ""

@@ -22,6 +22,7 @@ func TestSessionCatalogTaskDiscoveryCapabilityTable(t *testing.T) {
 	}{
 		{name: "qualified native app-server 0.169.0", launch: &catalogLaunch{protocol: codex, agentType: "codex-app-server", logical: native("0.169.0")}, want: "codex_app_server_model_list_v1@0.169.0"},
 		{name: "qualified native app-server 0.171.0", launch: &catalogLaunch{protocol: codex, agentType: "codex-app-server", logical: native("0.171.0")}, want: "codex_app_server_model_list_v1@0.171.0"},
+		{name: "qualified native app-server 0.172.0", launch: &catalogLaunch{protocol: codex, agentType: "codex-app-server", logical: native("0.172.0")}, want: "codex_app_server_model_list_v1@0.172.0"},
 		{name: "other native version", launch: &catalogLaunch{protocol: codex, agentType: "codex-app-server", logical: native("0.166.0")}},
 		{name: "unlisted neighbouring version", launch: &catalogLaunch{protocol: codex, agentType: "codex-app-server", logical: native("0.170.0")}},
 		{name: "profile CLI flags", launch: &catalogLaunch{protocol: codex, agentType: "codex-app-server", logical: native("0.169.0", "--config", "x=1")}},

@@ -36,6 +36,11 @@ var codexQualifications = []codexQualification{
 		packageSpec:     "@openai/codex@0.171.0",
 		userAgentPrefix: codexProbeClientName + "/0.171.0 ",
 	},
+	{
+		capabilityID:    "codex_app_server_model_list_v1@0.172.0",
+		packageSpec:     "@openai/codex@0.172.0",
+		userAgentPrefix: codexProbeClientName + "/0.172.0 ",
+	},
 }
 
 func codexQualificationFor(packageSpec string) (codexQualification, bool) {

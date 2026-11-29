@@ -19,14 +19,6 @@ func (failingMemberLookup) GetWorkspaceMember(context.Context, string, string) (
 	return nil, errors.New("member table unavailable")
 }
 
-type failingUnitReach struct {
-	UnitReachResolver
-}
-
-func (failingUnitReach) InheritedRole(context.Context, string, string) (string, error) {
-	return "", errors.New("unit tree unavailable")
-}
-
 // A storage failure while resolving member or unit reach still denies the
 // task read with the not-found mapping and text, but stays distinguishable
 // from a genuine denial for callers that must not treat it as one.
@@ -39,7 +31,7 @@ func TestAuthorizeTaskAccessReportsAccessLookupFailure(t *testing.T) {
 			s.workspaces = failingMemberLookup{WorkspaceRepository: s.workspaces}
 		}},
 		{name: "unit reach lookup", inject: func(s *Service) {
-			s.SetUnitReach(failingUnitReach{UnitReachResolver: s.unitReach})
+			s.SetUnitReach(&failingUnitReach{failOn: 1})
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

@@ -1286,3 +1286,23 @@ Starting HEAD `4c1548a4d0`.
   -tags fts5 -race ./internal/orchestrator -run Catalog` passed; `gofmt -l`
   was clean and `scripts/list-docs.py validate` passed. The commit hooks ran
   the repository lint.
+
+### Upstream rebase: qualify Codex 0.172.0
+
+Rebasing onto `846befa760` picked up the `0.172.0` managed Codex pin from
+#5552. The default-pin regression failed before qualification and passed after
+adding the exact version to the capability table.
+
+- The production helper against the real managed binary completed
+  `model/list`, verified the `kandev/0.172.0 ` user-agent prefix and sent only
+  `initialize`, `initialized`, and `model/list`. It created no rollout.
+- Real Kandev and agentctl with the default pin and a loopback Responses fixture
+  published distinct `task_probe_v1` candidates to Local and Worktree sessions.
+  The settings result and both live sessions kept the original choices and
+  execution IDs. Rollouts and provider requests both stayed at two.
+- After explicit Stop/Resume, each session retained its native thread,
+  advertised its new task catalog, and settled its notice as
+  `discovery_complete`. Both rollouts recorded `cli_version=0.172.0`.
+- Focused catalog tests in orchestrator, lifecycle, and agentctl process passed.
+  The task-access and task-transfer tests also passed with the shared upstream
+  lookup-denial implementation. The pin-updater contract and docs checks passed.

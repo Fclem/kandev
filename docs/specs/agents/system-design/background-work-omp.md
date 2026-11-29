@@ -51,9 +51,14 @@ Source references point to that release's `packages/coding-agent/src/`.
    becomes `completed`, and `failed` or `cancelled` becomes `failed`. An
    async-progress frame and the tool result cannot always be told apart.
 3. OMP keeps `session/prompt` open while any job owned by the session runs. It
-   sends no frame when the agent yields. When a job ends, OMP sends updates for
-   the launch `toolCallId` with the terminal `async.state`, wakes the agent
-   inside the same prompt, and then returns `end_turn`.
+   sends no frame when the agent yields. When a job ends, OMP usually sends
+   updates for the launch `toolCallId` with the terminal `async.state`, wakes
+   the agent inside the same prompt, and then returns `end_turn`. Not always:
+   a registered task child aborted before it obtains its permit settles the
+   aggregate without publishing progress (`task/index.ts`), and the job
+   manager skips delivery for a job already marked cancelled
+   (`async/job-manager.ts`). Such a job gets no terminal frame and no wake
+   even with the prompt open; its row goes `unknown` through grace.
 4. During that wait, a second `session/prompt` blocks until the jobs end.
    `_session/steering` returns `{ outcome: "promptRequired" }`. It also
    returns that outcome whenever no run is active, including during an abort.
@@ -360,6 +365,15 @@ Workload identity:
       (`task/models/agent_delivery.go`) is positive evidence. If no such
       record exists, only the same-epoch generation path resolves origins,
       and the origin otherwise stays unset.
+    - Origin is captured only inside a proven prompt-ownership window. After
+      a cancel whose `session/prompt` response was not observed, the adapter
+      releases its prompt gate (`adapter_prompt_cancel.go`) and installs the
+      next prompt as current before that prompt's RPC is sent. A
+      `tool_call` from the cancelled prompt can still arrive then, stamped
+      with the new prompt's generation (`adapter_updates.go`). Until the
+      cancelled prompt's response is observed, a live `tool_call` records no
+      launch reference: the invocation may still bind, and its origin stays
+      unset. Known bindings and prompt admission do not change.
 
     None of these travels in `AgentEvent.PromptGeneration`.
   - Lifecycle resolves `OriginTurnID` only while the row has none. It tries

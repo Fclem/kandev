@@ -53,19 +53,29 @@ additive `InspectionOnly` flag and never take part in foreground ownership.
   appends each inspection event in its own `AppendBatch`, never combined
   with foreground events (`delivery_batch.go`), so a refused inspection
   append cannot roll back or delay a foreground member. It admits the event
-  only while the stream's and the journal's unacknowledged bytes, plus the
-  event, stay within the inspection budget. The budget is half of each
-  logical limit when one is set, otherwise a fixed 4 MiB; the production
-  journal sets no logical limit (`process/manager.go`). Otherwise, or on
-  `ErrStreamFull` or `ErrJournalFull`, the writer hands the observation back
-  to its binding's pending slot and moves on. Foreground text and completion
-  therefore never wait behind it in agentctl.
+  only while two checks pass:
+  - **Logical:** the stream's and the journal's unacknowledged bytes, plus
+    the event, stay within the inspection budget. The budget is half of each
+    logical limit when one is set, otherwise a fixed 4 MiB; the production
+    journal sets no logical limit (`process/manager.go`).
+  - **Physical:** after the event's estimated bytes are reserved
+    (`journal/disk_capacity.go`), the journal still has the headroom that
+    the existing foreground guard requires for a maximum-sized foreground
+    event. That guard is the one `AdmitDeliverySubmission` and
+    `DispatchDeliverySubmission` refresh, so an inspection append never
+    causes the next foreground admission to be refused.
+
+  Otherwise, or on `ErrStreamFull` or `ErrJournalFull`, the writer hands the
+  observation back to its binding's pending slot and moves on. Foreground
+  text and completion therefore never wait behind it in agentctl.
 - A capacity generation counter increments on each successful
   `Journal.Acknowledge` in the delivery ACK handler and whenever
   `applyDeliveryCapacityLocked` frees capacity. Each increment re-offers held
   slots. The writer reads the generation before an attempt and re-offers
   once more after parking if it changed, so an ACK that lands between
-  refusal and parking is not lost.
+  refusal and parking is not lost. Disk pressure is not released by an ACK,
+  so while any slot is held for the physical check, the writer also
+  re-checks disk capacity every 5 s without needing an ACK or new traffic.
 - **Size:** output is capped at 64 KiB, UTF-8 safe. The title carries the
   full command, as the shared details view requires. Before appending, the
   writer measures the event with the journal's own encoders and requires
@@ -136,8 +146,8 @@ reset buffer:
   succeeded or failed; and after any refused write, with exponential
   backoff capped at 30 s. A refused write can come from the live path, an
   origin fill, or a sweep pass. A trigger that arrives during a pass causes
-  another pass. It needs no live execution or agentctl. It skips sessions
-  whose verified-death settlement has not yet committed (see Liveness and
+  another pass. It needs no live execution or agentctl. Like the live path,
+  it honors the verified-death barrier at mutation time (see Liveness and
   settlement).
 - Applying is order-independent. The store's revision rules make the
   highest adapter revision win, and a binding's retirement outranks every
@@ -159,8 +169,11 @@ reset buffer:
 - Terminal precedence: a nonterminal observation never replaces a terminal
   row. A real outcome (`completed`, `failed`, `interrupted`) may replace
   `ended`, as the shared design allows for late terminal evidence; nothing
-  replaces a real outcome. Observations without an adapter revision keep
-  today's `background_work.go` behavior.
+  replaces a real outcome. When an observation sets `OutputTruncated` and
+  carries no output, because the size fallback omitted it, the write stores
+  the flag as set; the current reducer (`task/service/background_work.go`)
+  records the flag only with nonempty output. Observations without an
+  adapter revision keep today's `background_work.go` behavior.
 - On SQLite these transactions share the single writer with transcript
   writes (`BEGIN IMMEDIATE` in `internal/db/sqlite.go`), so a stalled store
   delays both, as it does for every adapter today. A refusal never blocks
@@ -261,20 +274,26 @@ tracker design).
     agentctl, works while no subprocess runs, and follows the inspection
     capacity rule, retrying held projections on the capacity generation
     counter. A replacement that fails before starting therefore still
-    delivers them.
+    delivers them. In legacy delivery the manager emits them instead as
+    unsequenced events through the agent stream's legacy forwarding path,
+    which also works while no subprocess runs.
   - The incarnation is part of every work ID, so successor rows are never
     touched. A delayed predecessor observation loses to the higher
     retirement revision. If the reap never verifies, the rows stay until
     agentctl ends and the shared settlement runs.
-- **Agentctl teardown:** before graceful instance teardown closes the
-  journal (`process/manager.go`, `instance/manager.go`), the process manager
-  appends every held inspection projection, exempt from the inspection
-  budget but within the per-event and replay limits, ahead of the existing
-  stream drain. What the backend has not received when the instance stops,
-  and any unjournaled evidence lost to an abrupt agentctl death, is not
-  recovered. Shared settlement then marks existing rows `ended` with an
-  unknown outcome, and a job that never produced a row stays absent. Public
-  docs record this limit.
+- **Agentctl teardown:** graceful instance teardown gets a bounded flush
+  boundary. Before the instance manager quiesces HTTP and calls
+  `StopForTeardown` (`instance/manager.go`), the process manager appends
+  every held inspection projection, exempt from the inspection budget but
+  within the per-event and replay limits. It then wakes the durable stream
+  writer (`api/agent.go`) and waits until the backend acknowledges the last
+  appended sequence, for at most 5 s. Only then are transport and journal
+  closed (`process/manager.go`).
+  - The loss limit applies only when that wait expires or the backend is
+    not connected, and to unjournaled evidence lost to an abrupt agentctl
+    death. That evidence is not recovered. Shared settlement then marks
+    existing rows `ended` with an unknown outcome, and a job that never
+    produced a row stays absent. Public docs record this limit.
 - Verified agentctl death and idle reclaim use the shared process-end
   settlement. Rows become `ended` with an unknown outcome, never `unknown`.
   - Settlement runs only after its negative runtime probe
@@ -284,12 +303,18 @@ tracker design).
     `background_work.observation` effect of the session and completes it. A
     nonterminal observation is stored as `ended` with an unknown outcome,
     and a real outcome is kept.
-  - From a verified-death decision until its settlement commits, the
-    sweeper skips that session's pending effects. A settlement transaction
-    that fails is retried with exponential backoff capped at 30 s, and each
-    retry re-checks ownership and liveness first; a live probe cancels it.
-    The skip lives in memory; after a backend restart, startup settlement
-    makes the decision again before the sweeper's start pass.
+  - A verified-death decision installs an in-memory barrier for that
+    stream owner before settlement starts. Every applicator checks it at
+    mutation time, inside its own `beginBackgroundWorkTx`: the live
+    callback, the sweeper, and a sweep already in flight. While the barrier
+    stands, a nonterminal observation is stored as `ended` with an unknown
+    outcome, and a real outcome is kept, as settlement would store it. A
+    settlement transaction that fails is retried with exponential backoff
+    capped at 30 s, and each retry re-checks ownership and liveness first; a
+    live probe cancels the retry and lifts the barrier. After a backend
+    restart, startup settlement makes the decision again before the
+    sweeper's start pass, and the durable stream fence below takes over once
+    settlement commits.
   - Settlement also writes a completed `background_work.stream_settled`
     effect for each settled delivery stream, at sequence 0, while holding
     that stream's delivery-write lock (`lockAgentDeliveryWrites`). Lock

@@ -257,6 +257,9 @@ installer-sharing digest itself is unchanged.
   delivery descriptor. A host launch records an in-memory saved-source digest of
   profile environment bindings, flags, prefix, plugins, provider binding and
   runtime selection (Task 02 review round 23); edited sources are not current.
+  A context-reset process restart keeps the digest only while the current
+  inputs resolve to it and completes as an initialized session (Task 02 review
+  round 24).
   The publisher authorizes before probing, admits two sessions, bounds fan-out
   to 60 seconds and probes to 15 seconds, then rechecks under the existing CAS.
   Records carry `source: task_probe_v1` and the per-surface `probe`;

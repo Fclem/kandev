@@ -67,6 +67,11 @@ save/delete/disable, launch-input mutation, secret rebind/runtime activation or
 newer refresh invalidates remaining work. A task launched under a different or
 unavailable saved-source revision gets notice-only; never apply the current
 profile's environment or CLI to an older execution to make it match.
+A context-reset process restart takes flags, wrapper and runtime selection from
+the current profile but reuses the launch environment snapshot. It keeps the
+recorded revision only when the current saved inputs resolve to that revision;
+otherwise the replacement and its later restarts are notice-only. A completed
+restart is initialized like a launch, so an unchanged Reset epoch stays eligible.
 
 Use one active helper per target instance and at most two per saved-refresh
 request, with paginated admission and no detached worker. Saved probing retains
@@ -216,7 +221,8 @@ settles the replacement notice under the parent design.
   `client.ProxyTransport` refuses the action for every browser proxy.
 - The backend client records handshake epochs from New/Load/Resume/Reset replies
   and reads the manager from the authenticated delivery descriptor. Lifecycle
-  compares an in-memory saved-source digest recorded at host launch.
+  compares an in-memory saved-source digest recorded at host launch and carried
+  across a context-reset process restart only while current inputs resolve to it.
 - `PublishProfileCatalog` stores `source: task_probe_v1` with the per-surface
   `probe`; failures use `task_discovery_unsupported` or `task_discovery_failed`.
   The browser schema demotes legacy candidates to notices when it reads them.

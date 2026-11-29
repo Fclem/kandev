@@ -1263,6 +1263,49 @@ Review round 23 raised one blocker and two suggestions; all are fixed.
   `mobile-session-mode-mismatch` passed 18. The cache drive was at 90%, so the
   phone run reused the fresh build (`--no-build`) instead of rebuilding.
 
+### Review round 24 fixes (2026-11-29)
+
+Review round 24 raised one blocker and one suggestion; both are fixed.
+
+- **A context-reset process restart keeps an unchanged saved source.** Native
+  Codex app-server has no in-process session reset, so `ResetAgentContext`
+  restarts its process. That restart built its command without a saved-source
+  token, and it also left the fresh session uninitialized, so a reset Local or
+  Worktree session was skipped by every later saved refresh. The restart takes
+  flags, wrapper and runtime selection from the current profile but reuses the
+  launch environment snapshot. It therefore keeps the recorded token only when
+  the current saved inputs resolve to that token. A mixed process gets no
+  token, and a process without one never gains one. A completed restart now
+  marks its configured session initialized, as a launch does; the in-process
+  reset never cleared the flag. Prompt readiness and live session settings
+  read the same flag, so they also treat a restarted session as live again.
+  - RED/GREEN: `session_catalog_restart_test.go` launches a Codex app-server
+    host session and resets it through `RestartAgentProcess` against the
+    restart agentctl fixture, which can now advertise the launch-wrapper
+    capability. Before the fix every case failed because the restarted session
+    was uninitialized. With only the initialization fix, the unchanged profile
+    was still not current. After both fixes the unchanged profile is current,
+    and edited CLI flags, wrapper and runtime selection are not. An edited
+    environment binding stays not current across two restarts while the
+    configured environment keeps the launch value. Two mutations were caught:
+    returning the fresh token failed every edited case, and adopting it when
+    none was recorded failed the second drifted restart.
+- **Mode projection returns its own state.** `projectSessionModeChoices` copied
+  `requestedModeId` from an input state that never carries it;
+  `withRequestedMode` applies it afterwards. The copy is removed.
+- **Checks.** `go build ./...`; `scripts/lint-go-changed` on the four changed
+  lifecycle files with a fresh cache (0 issues). `go test -tags fts5 -count=1`
+  passed for orchestrator `-run Catalog`. The full lifecycle package passed
+  except the seven known `TestLaunchRepositoryReconciliation*`/
+  `TestVerifyRetainedLaunchWorkspace*` cases and
+  `TestRetainedProbeSurvivesRealProcessResultExpiry`, all failing with
+  `get process failed with status 404`; the last also fails on a detached
+  worktree of the parent commit `a0a8518752`. Vitest on the mode-selector and
+  model-selector-catalog suites (4 files, 44 tests); `tsrs --noEmit --fast`;
+  `oxlint --deny-warnings` (main and i18n) and `prettier --check` on the
+  changed web file; `list-docs.py validate`, `lint-spec-files.py --all` and
+  `git diff --check`.
+
 ### Historical generic-candidate evidence
 
 In progress. Root formatting/typecheck, earlier scoped backend/PostgreSQL/race

@@ -18,6 +18,19 @@ func sessionCatalogDiscovery(agentAdapter adapter.AgentAdapter) *sessioncatalog.
 	return provider.GetSessionCatalogDiscovery()
 }
 
+// loadSessionResponse reports a completed load with the handshake's terminal
+// catalog evidence and source epoch.
+func loadSessionResponse(sessionID string, agentAdapter adapter.AgentAdapter, attachmentAttemptID string) LoadSessionResponse {
+	return LoadSessionResponse{
+		Success:             true,
+		SessionID:           sessionID,
+		ModelState:          sessionModelState(agentAdapter),
+		CatalogDiscovery:    sessionCatalogDiscovery(agentAdapter),
+		SessionSource:       process.SessionCatalogSource(agentAdapter),
+		AttachmentAttemptID: attachmentAttemptID,
+	}
+}
+
 func (s *Server) handleWSSessionCatalogDiscovery(_ context.Context, msg *ws.Message) *ws.Message {
 	var request struct {
 		SessionID         string `json:"session_id"`

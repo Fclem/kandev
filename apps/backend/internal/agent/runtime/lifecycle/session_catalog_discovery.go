@@ -3,7 +3,9 @@ package lifecycle
 import (
 	"context"
 	"errors"
+	"github.com/kandev/kandev/internal/agent/agents"
 	agentctl "github.com/kandev/kandev/internal/agent/runtime/agentctl"
+	agentctltypes "github.com/kandev/kandev/internal/agentctl/types"
 	"github.com/kandev/kandev/internal/agentctl/types/streams"
 	"github.com/kandev/kandev/internal/common/sessioncatalog"
 )
@@ -77,4 +79,64 @@ func (sm *SessionManager) publishSessionCatalogDiscovery(execution *AgentExecuti
 			SessionSettingsSourceGeneration: source, SessionSettingsGeneration: discovery.Generation, CatalogDiscovery: discovery,
 		}, attemptID)
 	})
+}
+
+// startupCatalogDiscovery carries one startup attempt's catalog owner from
+// reservation to its single terminal publication.
+type startupCatalogDiscovery struct {
+	execution *AgentExecution
+	source    uint64
+	attemptID string
+	nativeID  string
+	initial   *sessioncatalog.Discovery
+	settled   bool
+}
+
+func newStartupCatalogDiscovery(execution *AgentExecution) *startupCatalogDiscovery {
+	return &startupCatalogDiscovery{
+		execution: execution,
+		source:    execution.startupAttemptSnapshot(),
+		attemptID: execution.currentStartupAttemptID(),
+		nativeID:  execution.ACPSessionID,
+	}
+}
+
+func (d *startupCatalogDiscovery) accept(result *InitializeResult) {
+	d.nativeID = result.SessionID
+	d.initial = result.CatalogDiscovery
+}
+
+// initializeCatalogOwnedACPConnection reserves the attempt's catalog owner
+// before the handshake and records the handshake's discovery result.
+func (sm *SessionManager) initializeCatalogOwnedACPConnection(
+	ctx context.Context,
+	execution *AgentExecution,
+	catalog *startupCatalogDiscovery,
+	agentConfig agents.Agent,
+	mcpServers []agentctltypes.McpServer,
+	attempt *deliveryStartupAttempt,
+) (context.Context, *InitializeResult, error) {
+	if err := sm.reserveSessionCatalogDiscovery(ctx, execution, catalog.source, catalog.attemptID); err != nil {
+		return ctx, nil, err
+	}
+	ctx, result, err := sm.initializeACPConnection(ctx, execution, agentConfig, mcpServers, attempt)
+	if err != nil {
+		return ctx, nil, err
+	}
+	catalog.accept(result)
+	return ctx, result, nil
+}
+
+// settleStartupCatalogDiscovery publishes the attempt's terminal result once.
+// A startup that failed before the handshake reported discovery is failed.
+func (sm *SessionManager) settleStartupCatalogDiscovery(ctx context.Context, d *startupCatalogDiscovery, succeeded bool) {
+	if d.settled {
+		return
+	}
+	d.settled = true
+	terminal := &sessioncatalog.Discovery{Outcome: sessioncatalog.OutcomeFailed}
+	if succeeded || d.initial != nil {
+		terminal = sm.finalSessionCatalogDiscovery(ctx, d.execution, d.nativeID, d.initial)
+	}
+	sm.publishSessionCatalogDiscovery(d.execution, d.nativeID, d.source, d.attemptID, terminal)
 }

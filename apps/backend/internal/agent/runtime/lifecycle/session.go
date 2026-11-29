@@ -612,22 +612,8 @@ func (sm *SessionManager) InitializeAndPromptWithLayers(
 	startModelPolicy StartModelPolicy,
 	setupAccepted ...func(string),
 ) error {
-	catalogSource := execution.startupAttemptSnapshot()
-	catalogAttemptID := execution.currentStartupAttemptID()
-	catalogNativeID := execution.ACPSessionID
-	var catalogInitial *sessioncatalog.Discovery
-	catalogSettled := false
-	defer func() {
-		if !catalogSettled {
-			var terminal *sessioncatalog.Discovery
-			if catalogInitial != nil {
-				terminal = sm.finalSessionCatalogDiscovery(ctx, execution, catalogNativeID, catalogInitial)
-			} else {
-				terminal = &sessioncatalog.Discovery{Outcome: sessioncatalog.OutcomeFailed}
-			}
-			sm.publishSessionCatalogDiscovery(execution, catalogNativeID, catalogSource, catalogAttemptID, terminal)
-		}
-	}()
+	catalog := newStartupCatalogDiscovery(execution)
+	defer func() { sm.settleStartupCatalogDiscovery(ctx, catalog, false) }()
 	attempt := execution.beginDeliveryStartupAttempt(ctx)
 	defer execution.releaseDeliveryStartupAttempt(attempt)
 	// Every exit before native success releases pending setup-event work with
@@ -641,11 +627,7 @@ func (sm *SessionManager) InitializeAndPromptWithLayers(
 			execution.clearDeliveryBootstrapForAttempt(attempt)
 		}
 	}()
-	if err := sm.reserveSessionCatalogDiscovery(ctx, execution, catalogSource, catalogAttemptID); err != nil {
-		attempt.fail(err)
-		return err
-	}
-	ctx, result, err := sm.initializeACPConnection(ctx, execution, agentConfig, mcpServers, attempt)
+	ctx, result, err := sm.initializeCatalogOwnedACPConnection(ctx, execution, catalog, agentConfig, mcpServers, attempt)
 	if err != nil {
 		attempt.fail(err)
 		return err
@@ -653,8 +635,6 @@ func (sm *SessionManager) InitializeAndPromptWithLayers(
 	startModelPolicy = strictAuggieTaskStartModelPolicy(startModelPolicy, execution, agentConfig)
 
 	execution.ACPSessionID = result.SessionID
-	catalogNativeID = result.SessionID
-	catalogInitial = result.CatalogDiscovery
 	for _, accepted := range setupAccepted {
 		accepted(result.AttachmentAttemptID)
 	}
@@ -745,9 +725,7 @@ func (sm *SessionManager) InitializeAndPromptWithLayers(
 	sm.publishSettledConfigOptions(execution, result.SessionID, finalConfigID, providerDefaultConfig)
 	execution.setSessionInitialized(true)
 	sm.publishWorkflowSessionConfigFailures(execution, result.SessionID, runtimeFailures)
-	finalCatalog := sm.finalSessionCatalogDiscovery(ctx, execution, result.SessionID, result.CatalogDiscovery)
-	sm.publishSessionCatalogDiscovery(execution, result.SessionID, catalogSource, catalogAttemptID, finalCatalog)
-	catalogSettled = true
+	sm.settleStartupCatalogDiscovery(ctx, catalog, true)
 
 	// Send the task prompt if provided, or mark the execution as ready.
 	sm.dispatchInitialPrompt(ctx, execution, agentConfig, taskDescription, attachments, markReady)

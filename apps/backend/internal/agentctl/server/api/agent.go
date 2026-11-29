@@ -1311,14 +1311,7 @@ func (s *Server) handleWSLoadSession(ctx context.Context, msg *ws.Message) *ws.M
 	}
 	s.finishMCPAttachmentAttempt(ctx, adapter, attachmentContext.Attempt.AttemptID, mcpServers, nil)
 
-	resp, _ := ws.NewResponse(msg.ID, msg.Action, LoadSessionResponse{
-		Success:             true,
-		SessionID:           req.SessionID,
-		ModelState:          sessionModelState(adapter),
-		CatalogDiscovery:    sessionCatalogDiscovery(adapter),
-		SessionSource:       process.SessionCatalogSource(adapter),
-		AttachmentAttemptID: attachmentContext.Attempt.AttemptID,
-	})
+	resp, _ := ws.NewResponse(msg.ID, msg.Action, loadSessionResponse(req.SessionID, adapter, attachmentContext.Attempt.AttemptID))
 	return resp
 }
 

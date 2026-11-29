@@ -690,6 +690,18 @@ func newAgentCommands(args, continueArgs []string) agentCommands {
 	}
 }
 
+// applyAgentCommands installs the built launch commands and the saved catalog
+// source they were derived from.
+func (e *AgentExecution) applyAgentCommands(cmds agentCommands) {
+	e.AgentCommand = cmds.initial
+	e.ContinueCommand = cmds.continue_
+	e.AgentArgs = cmds.args
+	e.ContinueArgs = cmds.continueArgs
+	e.LaunchWrapper = cmds.wrapper
+	e.OpenCodeRuntime = cmds.openCodeRuntime
+	e.catalogSavedSource.Store(&cmds.catalogSavedSource)
+}
+
 // resolveProfileLaunchTokens resolves the user-configured cli_flags argv tokens
 // and the launcher command_prefix tokens for a profile. Both must be applied on
 // every command build — the initial launch AND fresh restarts (context reset) —
@@ -2225,12 +2237,7 @@ func (m *Manager) promoteWorkspaceExecution(ctx context.Context, execution *Agen
 		if err := m.ensureLaunchSessionStillActive(sharedCtx, req.SessionID, executionAdmissionAgent); err != nil {
 			return nil, err
 		}
-		execution.AgentCommand = cmds.initial
-		execution.ContinueCommand = cmds.continue_
-		execution.AgentArgs = cmds.args
-		execution.ContinueArgs = cmds.continueArgs
-		execution.LaunchWrapper = cmds.wrapper
-		execution.OpenCodeRuntime = cmds.openCodeRuntime
+		execution.applyAgentCommands(cmds)
 		execution.preferACPV2 = preferACPV2
 		execution.AuthPolicy = req.AuthPolicy
 		execution.LocalRuntimeSelection = req.LocalRuntimeSelection
@@ -2240,7 +2247,6 @@ func (m *Manager) promoteWorkspaceExecution(ctx context.Context, execution *Agen
 			profile := mcpprofile.Normalize(*req.McpProfile)
 			execution.McpProfile = &profile
 		}
-		execution.catalogSavedSource.Store(&cmds.catalogSavedSource)
 		execution.ExecutionProfileID = executionProfileID(req)
 		if profileInfo != nil {
 			execution.CopilotSelectedPlugins = append([]string{}, profileInfo.CopilotSelectedPlugins...)
@@ -2797,15 +2803,9 @@ func (m *Manager) buildExecutionFromInstance(
 	if err != nil {
 		return nil, err
 	}
-	execution.AgentCommand = cmds.initial
-	execution.ContinueCommand = cmds.continue_
-	execution.AgentArgs = cmds.args
-	execution.ContinueArgs = cmds.continueArgs
-	execution.LaunchWrapper = cmds.wrapper
-	execution.OpenCodeRuntime = cmds.openCodeRuntime
+	execution.applyAgentCommands(cmds)
 	execution.LocalRuntimeSelection = req.LocalRuntimeSelection
 	execution.LocalRuntimeEnv = cloneStringMap(req.LocalRuntimeEnv)
-	execution.catalogSavedSource.Store(&cmds.catalogSavedSource)
 	return execution, nil
 }
 

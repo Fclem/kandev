@@ -54,16 +54,30 @@ additive `InspectionOnly` flag and never take part in foreground ownership.
   foreground update path: the blocking `sendUpdate` under `updateEmitMu` and
   the 100-entry `updatesCh` that the process forwarder drains (`adapter.go`,
   `process/manager.go`). The tracker holds at most one pending observation
-  per binding, newest revision wins. The ordered writer takes bounded,
-  low-priority offers from those slots only when no foreground event is
-  waiting. An offer is a copy. The slot stays owned by the tracker, and is
-  marked emitted only when the append commits at the same revision. A newer
-  revision or a refusal leaves it pending. At teardown, the cutoff freezes
-  the slots and the drain takes them. Foreground never waits for parked
-  slots or for further offers. It can wait for at most one inspection
-  append already in flight, because `AppendBatch` runs disk admission and a
-  durable bbolt transaction synchronously on the writer (`journal.go`).
-  The 5 s disk recheck runs off the writer, on the tracker side.
+  per binding, newest revision wins.
+  - **One arbiter:** a single manager-lifetime append arbiter owns every
+    journal append for the agentctl instance. That covers the
+    subprocess-scoped foreground writer and the manager-lifetime writer for
+    inspection and reap projections (`process/manager.go`). Both producers
+    submit to it, so the priority rule and the one-in-flight inspection
+    limit hold across them, including after a successor subprocess starts.
+  - The arbiter takes bounded, low-priority inspection offers from the
+    slots only when no foreground append is waiting. An offer is a copy.
+    The slot stays owned by the tracker, and is marked emitted only when
+    the append commits at the same revision. A newer revision or a refusal
+    leaves it pending. At teardown, the cutoff freezes the slots and the
+    drain takes them.
+  - Foreground never waits for parked slots or for further offers. It can
+    wait for at most one inspection append already in flight, because
+    `AppendBatch` runs disk admission and a durable bbolt transaction
+    synchronously (`journal.go`).
+  - The 5 s disk recheck must not hold a lock that a foreground append
+    needs. Today `sampleDiskCapacity` holds `diskCapacityMu` while the disk
+    reader runs, for up to 2 s (`disk_capacity.go`), and foreground
+    `AppendBatch` admission takes the same path. The recheck therefore
+    samples the disk without that mutex and only publishes a headroom hint.
+    The arbiter revalidates admission under the journal's own checks when
+    it re-offers a slot.
 - **Delivery order limit:** append priority does not reorder committed
   records. The durable stream replays the journal in sequence
   (`api/agent.go`), so a foreground completion appended after inspection
@@ -138,8 +152,9 @@ additive `InspectionOnly` flag and never take part in foreground ownership.
   slots. The writer reads the generation before an attempt and re-offers
   once more after parking if it changed, so an ACK that lands between
   refusal and parking is not lost. Disk pressure is not released by an ACK,
-  so while any slot is held for the physical check, the writer also
-  re-checks disk capacity every 5 s without needing an ACK or new traffic.
+  so while any slot is held for the physical check, the off-writer recheck
+  above republishes its hint every 5 s without needing an ACK or new
+  traffic.
 - **Size:** output is capped at 64 KiB, UTF-8 safe. The title carries the
   full command, as the shared details view requires. One effective size
   ceiling, computed at zero occupancy, governs both trimming and admission,

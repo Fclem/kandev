@@ -61,8 +61,11 @@ tracker design).
   - These projections are placed in tracker-owned slots inside `newSession`,
     before `ResetSession` returns. Slot creation is the invariant, not
     delivery: the writer may defer the slots behind foreground work or
-    capacity. An early delivery lands in the in-flight reset buffer. A late
-    one, after `finishContextReset` has cleared `contextResetInFlight`
+    capacity. The sweeper may apply a retirement effect as soon as it is
+    admitted, so the in-flight reset buffer is not authoritative: an early
+    delivery lands in the buffer or is applied by the sweeper, whichever
+    runs first, and the revision rules make either order safe. A late one,
+    after `finishContextReset` has cleared `contextResetInFlight`
     (`execution_context_reset.go`), applies through ordinary ingress under
     the retirement rule below. The durable effect covers a buffer that a
     failed reset clears. Each one sets an additive `ScopeRetirement` flag.
@@ -118,7 +121,14 @@ tracker design).
     retirement revision. If the reap never verifies, the rows stay until
     agentctl ends and the shared settlement runs.
 - **Teardown drain:** both stop paths run one drain step before any
-  connection closes. A single 5 s deadline covers append, delivery, and ACK.
+  connection closes. A single 5 s deadline bounds appending held slots and
+  waiting for the ACK. It cannot bound uncancellable I/O: `AppendBatch`
+  holds the journal read lock across `db.Update`, including commit, and
+  `Journal.Close` needs the exclusive lock (`journal.go`). The drain is
+  therefore an owned attempt. At the deadline it stops waiting for ACKs,
+  but if an append or close is still in flight, teardown reports a
+  retryable `closing` state. It releases the journal, and reports verified
+  disposal, only after that I/O has returned.
   - **Cutoff:** the drain first freezes every tracker of the instance, so no
     observation is produced after it. The flush target is the journal
     high-water after the frozen trackers' held slots and final projections
@@ -142,20 +152,30 @@ tracker design).
     instance before opening a replacement: Docker reconnect
     (`executor_docker_reconnect_owner.go`), the broker-backed branch
     (`executor_docker.go`), and standalone reconnect
-    (`executor_standalone_reconnect.go`). These paths do not drain the old
-    instance. A historical-owner drain would need backend admission for a
-    non-current owner (`agent_delivery_owner.go`), transcript effects
-    without the successor's foreground state, and a detached ACK path.
-    None of those exists, and each would be a new delivery contract.
-    Instead:
+    (`executor_standalone_reconnect.go`). All three call
+    `ControlClient.DeleteInstance`, the same endpoint as direct deletion
+    (`control_server.go`, `instance/manager.go`).
+    - **No drain:** these paths do not drain the old instance. A
+      historical-owner drain would need backend admission for a non-current
+      owner (`agent_delivery_owner.go`), transcript effects without the
+      successor's foreground state, and a detached ACK path. None of those
+      exists, and each would be a new delivery contract. The control DELETE
+      therefore gains an explicit drain intent: replacement deletion sends
+      `no-drain`, so the server skips the drain wait. Ordinary direct
+      deletion keeps the drain.
+    - **Exact target:** the DELETE also carries the expected producer ID.
+      The server disposes of the instance only when the instance it holds
+      has that producer. It returns a disposal result naming the producer,
+      so a reused instance ID never stands in. A 404 or a lost response is
+      not proof: the backend then verifies independently that the producer
+      is absent before recording death.
+    - **Death and settlement:** death of that producer is recorded only
+      from that exact disposal result, or from verified absence. That
+      installs the death fence and runs producer-scoped settlement, so the
+      old instance's open rows become `ended` with an unknown outcome. The
+      successor is untouched.
     - The Stop-time retained-instance flush is the only delivery attempt
       for the old instance's final projections.
-    - Once the backend has deleted the old instance, the deletion itself is
-      verified death of its producer. The backend records that decision for
-      the producer ID it captured before deleting. That installs the death
-      fence and runs producer-scoped settlement, so the old instance's open
-      rows become `ended` with an unknown outcome, and the successor is
-      untouched.
     - **Loss limit:** a real outcome that was held and not flushed at Stop
       is lost when the instance is deleted, and its row ends as `ended`.
       Public docs record this limit.
@@ -189,7 +209,14 @@ tracker design).
       no-owner result, and deletion proceeds without a drain. Sessions that
       never started take this path (`task_operations.go`).
     - With an owner, it captures the exact stop target (execution ID,
-      agentctl instance, producer ID) and the session incarnation.
+      agentctl instance, producer ID) and the session incarnation. The
+      connected drain needs a current, admitted stream: a current
+      `AgentExecution` with its attached client (`durable_delivery_ack.go`).
+      A healthy retained-only owner without one, such as a persisted
+      standalone record stopped through `stopPersistedStandaloneRecord`
+      (`manager_standalone_restart_cleanup.go`), takes the disconnected
+      teardown path. It falls under the loss limit and still requires the
+      exact token-bound disposal result.
 
     While the token stands, new prompts, steering, queue dispatch, context
     reset, resume, a second deletion, and every other stop entry point

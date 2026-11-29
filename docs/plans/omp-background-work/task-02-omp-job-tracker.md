@@ -187,8 +187,12 @@ liveness as the design specifies.
   binding's pending slot and continues. A capacity generation counter,
   advanced by each successful `Journal.Acknowledge` and by
   `applyDeliveryCapacityLocked` freeing capacity, re-offers held slots; the
-  writer re-checks it once after parking, and re-checks disk capacity every
-  5 s while a slot is held for the physical check. Output is capped at
+  arbiter re-checks it once after parking. An off-writer disk recheck,
+  which never holds `diskCapacityMu` during I/O, republishes a headroom hint
+  every 5 s while a slot is held for the physical check, and the arbiter
+  revalidates admission on re-offer. One manager-lifetime append arbiter
+  serves both the foreground writer and the manager-lifetime inspection
+  and reap writer. Output is capped at
   64 KiB; the title keeps the full command. An event over the size ceiling
   is sent without output, with `OutputTruncated` set, and then with a
   UTF-8-safe title cut that ends in a visible truncation marker.
@@ -488,7 +492,10 @@ stamping, and any new card-mutation path.
      target ACK. A capacity refusal during the drain is retried as ACKs free
      space within the deadline, and an observation produced after the cutoff
      is not part of the flush. With the backend disconnected, teardown
-     proceeds after the 5 s deadline.
+     proceeds after the 5 s deadline. With a bbolt transaction blocked in
+     flight at the deadline, teardown reports the retryable `closing` state
+     and neither releases the journal nor reports verified disposal until
+     that transaction returns.
    - Task ID collision: with a live bash `bg_1`, a task named `bg_1` whose
      adopted speculative child already reported progress yields
      `running/bg_1`, then `running/bg_1-2`, then a terminal for `bg_1-2`.
@@ -526,14 +533,20 @@ stamping, and any new card-mutation path.
    - In-process reset A to B leaves A's rows `unknown`; a verified reap then
      ends both A's and B's rows, and a successor scope C started afterwards is
      untouched.
-   - Replacement deletion, through Docker reconnect with the fallback
-     forced, the broker-backed branch with the old instance live or never
-     started, and standalone reconnect with a retained owner: with a final
-     terminal projection held and the Stop-time flush prevented, the old
-     instance is deleted without a drain. Its producer's rows then become
-     `ended` through producer-scoped settlement, and the successor's rows
-     are untouched. With the flush completed at Stop, the real outcome
-     persists. A plain Docker Stop with a verified reap, a pending terminal
+   - Replacement deletion through the real control endpoint, through Docker
+     reconnect with the fallback forced, the broker-backed branch with the
+     old instance live, and standalone reconnect with a retained owner. The
+     DELETE carries `no-drain` and the expected producer, and the server
+     skips the drain wait, while ordinary direct deletion through the same
+     endpoint still drains. With a final terminal projection held and the
+     Stop-time flush prevented, the old producer's rows become `ended`
+     through producer-scoped settlement, and the successor's rows are
+     untouched. With the flush completed at Stop, the real outcome
+     persists. A never-started instance is deleted the same way; it owns no
+     projection. With the instance ID reused before the DELETE, and
+     separately with a lost DELETE response, death is recorded only from a
+     disposal result naming the expected producer, or from verified absence.
+     A plain Docker Stop with a verified reap, a pending terminal
      projection, and an auxiliary cleanup error that makes the executor
      dispose: the terminal is drained and acknowledged before the client
      closes.
@@ -602,7 +615,15 @@ stamping, and any new card-mutation path.
      the session intact. After a failed stop, the token is cleared and a
      retry succeeds. A never-started session gets a verified no-owner
      result and deletes without a drain; a retained helper found at claim
-     time is captured as an owner.
+     time is captured as an owner. A healthy retained-only owner without an
+     attached, admitted stream goes through `DeleteSession` on the
+     disconnected-teardown path and deletes only with the token-bound
+     disposal result.
+   - Shared arbiter: after a successor subprocess starts, an ACK releases
+     predecessor reap slots while a predecessor append is blocked and a
+     successor completion is already queued; the completion waits for at
+     most that one append. With the disk sampler blocked and no inspection
+     append in flight, a foreground append does not wait on the sampler.
    - An empty finite journal and a record that fits the nominal half-limit
      but not the effective ceiling: it is trimmed to fit and delivered.
    - Inspection budget, once with the production journal configuration (no
@@ -652,7 +673,8 @@ stamping, and any new card-mutation path.
    - The retirement projections are in tracker slots before `newSession`
      returns. On a connected reset with the writer held across the reset
      reply, they apply after lifecycle commits, through normal ingress; when
-     they arrive early, they apply through the buffer. Both persist in
+     they arrive early, the buffer or the sweeper applies them, with the
+     sweeper allowed to run while the reset reply is held. Both persist in
      terminal and `unknown` states.
    - An old terminal observation held until the reset starts, and separately
      until after the final drain, still leaves the row terminal. In both, no

@@ -22,6 +22,10 @@ type inspectionProducerStore interface {
 
 var errInspectionAttachSuperseded = errors.New("inspection attach superseded")
 
+// errInspectionReconnectSuperseded ends a reconnect claim that a newer claim
+// replaced, or whose execution is no longer current, without a failure.
+var errInspectionReconnectSuperseded = errors.New("inspection reconnect claim superseded")
+
 // beginInspectionReconnect runs the transport-loss transition for the
 // execution's last producer before a reconnect's preflight can project
 // anything: its boundary becomes pending at the last-known epoch and its
@@ -40,6 +44,10 @@ func (sm *StreamManager) beginInspectionReconnect(
 	return generation, err
 }
 
+// transitionInspectionTransportLoss retries a refused transition against the
+// immutable producer and generation, without holding the agentctl client.
+// It stops once a newer reconnect claim exists or the execution is no
+// longer current, so a permanent refusal never outlives its claim.
 func (sm *StreamManager) transitionInspectionTransportLoss(
 	ctx context.Context, execution *AgentExecution, delivery AgentDeliveryRepository, producerID string, generation uint64,
 ) error {
@@ -48,6 +56,9 @@ func (sm *StreamManager) transitionInspectionTransportLoss(
 		return nil
 	}
 	for attempt := int32(1); ; attempt++ {
+		if !sm.inspectionReconnectCurrent(execution, generation) {
+			return errInspectionReconnectSuperseded
+		}
 		_, err := store.BeginBackgroundWorkProducerTransportLoss(ctx, execution.SessionID, producerID, generation)
 		if err == nil {
 			return nil
@@ -61,6 +72,13 @@ func (sm *StreamManager) transitionInspectionTransportLoss(
 		case <-time.After(delay):
 		}
 	}
+}
+
+// inspectionReconnectCurrent reports whether generation is still the
+// execution's newest reconnect claim on a current execution.
+func (sm *StreamManager) inspectionReconnectCurrent(execution *AgentExecution, generation uint64) bool {
+	return execution.inspectionReconnect.Load() == generation &&
+		(sm.isExecutionCurrent == nil || sm.isExecutionCurrent(execution))
 }
 
 // commitInspectionAttachBoundary is the ordered dispatch barrier. The

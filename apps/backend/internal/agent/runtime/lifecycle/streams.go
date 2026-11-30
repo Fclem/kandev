@@ -415,19 +415,19 @@ func (sm *StreamManager) streamContext(execution *AgentExecution) context.Contex
 func (sm *StreamManager) connectUpdatesStream(execution *AgentExecution, ready chan<- struct{}) {
 	ctx := sm.streamContext(execution)
 	startupGeneration, attempt := execution.deliveryStreamStartupSnapshot()
-	client, releaseClient := execution.AcquireAgentCtlClient()
-	if client == nil {
+	delivery := sm.deliveryRepository()
+	claim, ok := sm.claimUpdatesStream(ctx, execution, delivery)
+	if !ok {
 		if ready != nil {
 			close(ready)
 		}
 		return
 	}
-	delivery := sm.deliveryRepository()
+	client, releaseClient, inspectionGeneration, cursorErr := claim.client, claim.release, claim.generation, claim.err
 	streamID := execution.DeliveryStreamID
 	if streamID == "" {
 		streamID = execution.SessionID
 	}
-	inspectionGeneration, cursorErr := sm.beginInspectionReconnect(ctx, execution, delivery)
 	var after uint64
 	if cursorErr == nil {
 		after, cursorErr = sm.initialDeliveryReplayCursor(ctx, execution, delivery, client, streamID)
@@ -568,6 +568,41 @@ func (sm *StreamManager) connectUpdatesStream(execution *AgentExecution, ready c
 			zap.String("instance_id", execution.ID),
 			zap.Error(err))
 	}
+}
+
+type updatesStreamClaim struct {
+	client     *agentctl.Client
+	release    func()
+	generation uint64
+	err        error
+}
+
+// claimUpdatesStream reserves this reconnect's claim and runs its
+// transport-loss transition before it takes the agentctl client lease, so a
+// refused transition never holds Stop, Delete, or a client replacement. A
+// claim superseded meanwhile ends quietly, and the claim is revalidated once
+// the lease is held.
+func (sm *StreamManager) claimUpdatesStream(
+	ctx context.Context, execution *AgentExecution, delivery AgentDeliveryRepository,
+) (updatesStreamClaim, bool) {
+	probe, releaseProbe := execution.AcquireAgentCtlClient()
+	releaseProbe()
+	if probe == nil {
+		return updatesStreamClaim{}, false
+	}
+	generation, err := sm.beginInspectionReconnect(ctx, execution, delivery)
+	if errors.Is(err, errInspectionReconnectSuperseded) {
+		return updatesStreamClaim{}, false
+	}
+	client, release := execution.AcquireAgentCtlClient()
+	if client == nil {
+		return updatesStreamClaim{}, false
+	}
+	if !sm.inspectionReconnectCurrent(execution, generation) {
+		release()
+		return updatesStreamClaim{}, false
+	}
+	return updatesStreamClaim{client: client, release: release, generation: generation, err: err}, true
 }
 
 func (sm *StreamManager) reconnectAfterExpiredDeliveryReplay(execution *AgentExecution) {

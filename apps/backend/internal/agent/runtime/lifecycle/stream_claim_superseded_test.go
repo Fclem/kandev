@@ -3,6 +3,8 @@ package lifecycle
 import (
 	"context"
 	"database/sql"
+	"errors"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -87,4 +89,74 @@ func TestSupersededReconnectClaimLeavesCurrentStreamOpen(t *testing.T) {
 	if failure := exec.deliveryStreamConnectError.Load(); failure != nil && failure.err != nil {
 		t.Fatalf("a superseded claim recorded a stream failure: %v", failure.err)
 	}
+}
+
+// refusingTransitionRepository refuses every transport-loss transition, as a
+// locked or failing database would.
+type refusingTransitionRepository struct {
+	AgentDeliveryRepository
+	attempts atomic.Int32
+}
+
+func (r *refusingTransitionRepository) CommitBackgroundWorkAttachBoundary(
+	context.Context, models.BackgroundWorkAttachBoundary,
+) (bool, error) {
+	return false, errors.New("database is locked")
+}
+
+func (r *refusingTransitionRepository) BeginBackgroundWorkProducerTransportLoss(
+	context.Context, string, string, uint64,
+) ([]*models.BackgroundWorkload, error) {
+	r.attempts.Add(1)
+	return nil, errors.New("database is locked")
+}
+
+// A reconnect whose transport-loss transition is refused indefinitely must
+// not hold the agentctl client lease meanwhile: Stop, Delete, and a client
+// replacement take its write side. Once a newer claim exists, the refused
+// claim ends without dialing.
+func TestRefusedTransportLossDoesNotHoldClientAgainstStop(t *testing.T) {
+	mgr := newTestManager(t)
+	mock := newRestartMockAgentctlServer(t, false, false)
+	client := createTestClient(t, mock.server.URL)
+	t.Cleanup(client.Close)
+	exec := &AgentExecution{
+		ID: "exec-refused-transition", TaskID: "task-1", SessionID: "session-1", AgentProfileID: "profile-1",
+		ACPSessionID: "native-1", Status: v1.AgentStatusRunning, WorkspacePath: "/workspace",
+		sessionInitialized: true, agentctl: client, promptDoneCh: make(chan PromptCompletionSignal, 1),
+	}
+	exec.inspectionProducer.Store(&inspectionAttachmentOwner{producerID: "producer-1", generation: 1})
+	require.NoError(t, mgr.executionStore.Add(exec))
+	repo := &refusingTransitionRepository{}
+	mgr.streamManager.setAgentDeliveryRepository(repo)
+
+	finished := make(chan struct{})
+	go func() {
+		defer close(finished)
+		mgr.streamManager.connectUpdatesStream(exec, nil)
+	}()
+	require.Eventually(t, func() bool { return repo.attempts.Load() > 0 }, 5*time.Second, 5*time.Millisecond)
+
+	locked := make(chan struct{})
+	go func() {
+		exec.agentctlLifecycleMu.Lock()
+		close(locked)
+		exec.agentctlLifecycleMu.Unlock()
+	}()
+	select {
+	case <-locked:
+	case <-time.After(2 * time.Second):
+		t.Fatal("a refused transport-loss transition holds the client lease against Stop")
+	}
+
+	exec.inspectionReconnect.Add(1)
+	select {
+	case <-finished:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the superseded reconnect kept retrying its refused transition")
+	}
+	mock.mu.Lock()
+	streams := mock.updateStreamCount
+	mock.mu.Unlock()
+	require.Zero(t, streams, "the superseded reconnect must not dial")
 }

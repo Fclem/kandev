@@ -30,6 +30,8 @@ type guardedStop struct {
 	deadline time.Time
 	flushed  chan struct{}
 	done     chan struct{}
+	// generation is the child generation the stop claim was taken on.
+	generation uint64
 
 	mu             sync.Mutex
 	result         types.TeardownResult
@@ -111,7 +113,7 @@ func (m *Manager) reclaimGuardedStop(
 	if existing.snapshot().State == types.TeardownSealed {
 		return existing, ErrTeardownSealed
 	}
-	if m.guardedStops.active == nil && existing.completedWithoutReap() {
+	if existing.completedWithoutReap() && m.unverifiedReapRetryAdmissible(existing) {
 		// The exact attempt completed without a verified native reap. A
 		// retry under the same producer and child claim reaps again instead
 		// of repeating a completion that can never become terminal; the
@@ -119,6 +121,17 @@ func (m *Manager) reclaimGuardedStop(
 		return m.startGuardedStop(ctx, request), nil
 	}
 	return existing, nil
+}
+
+// unverifiedReapRetryAdmissible re-checks, under startMu, that a retry would
+// still target the child the original claim was taken on and that no other
+// teardown owns the manager. Otherwise the caller only reads the old receipt.
+func (m *Manager) unverifiedReapRetryAdmissible(existing *guardedStop) bool {
+	ledger := &m.guardedStops
+	if ledger.active != nil || ledger.terminal != nil || ledger.legacy != 0 {
+		return false
+	}
+	return m.ProcessGeneration() == existing.generation
 }
 
 func newGuardedStop(request types.TeardownRequest) *guardedStop {
@@ -141,6 +154,7 @@ func (m *Manager) registerGuardedStop(attempt *guardedStop) {
 // startGuardedStop admits and runs an attempt; the caller holds startMu.
 func (m *Manager) startGuardedStop(ctx context.Context, request types.TeardownRequest) *guardedStop {
 	attempt := newGuardedStop(request)
+	attempt.generation = m.ProcessGeneration()
 	m.registerGuardedStop(attempt)
 	m.guardedStops.active = attempt
 	go m.runGuardedStop(context.WithoutCancel(ctx), attempt)

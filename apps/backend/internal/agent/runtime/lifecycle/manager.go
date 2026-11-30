@@ -263,6 +263,10 @@ type Manager struct {
 	stopOnce                           sync.Once
 	turnChangeRetryMu                  sync.Mutex
 	wg                                 sync.WaitGroup
+	// standaloneDisposalWaiters holds the attempt IDs of detached standalone
+	// control disposals that have a running continuation waiter.
+	standaloneDisposalMu      sync.Mutex
+	standaloneDisposalWaiters map[string]struct{}
 	// shuttingDown is flipped true when graceful shutdown begins (see
 	// StopAllAgents) so handlers running in detached goroutines can
 	// short-circuit work that would otherwise race the teardown and log

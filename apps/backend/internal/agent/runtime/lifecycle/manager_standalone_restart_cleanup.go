@@ -117,7 +117,7 @@ func (m *Manager) restoreStandaloneExecutionTeardown(instance *ExecutorInstance)
 		if instance.Client != nil {
 			instance.Client.Close()
 		}
-		m.armDetachedStandaloneDisposalWaiter(instance.InstanceID, attempt)
+		m.armDetachedStandaloneDisposalWaiter(instance.SessionID, attempt, false)
 		return nil
 	}
 	execution, err := buildExecutionTeardownContinuation(instance)
@@ -133,34 +133,77 @@ func (m *Manager) restoreStandaloneExecutionTeardown(instance *ExecutorInstance)
 
 // armDetachedStandaloneDisposalWaiter re-dispatches the persisted control
 // disposal of a detached standalone owner until its receipt is committed.
-// The dispatch is idempotent at agentctl for the same attempt.
-func (m *Manager) armDetachedStandaloneDisposalWaiter(executionID string, attempt *executionTeardownAttempt) {
-	if m.IsShuttingDown() {
+// One manager-owned waiter runs per attempt. Each pass reloads the session's
+// row and continues only while it still carries this exact attempt, so it
+// never acts on whichever row later holds the execution ID. The dispatch is
+// idempotent at agentctl for the same attempt.
+func (m *Manager) armDetachedStandaloneDisposalWaiter(sessionID string, attempt *executionTeardownAttempt, delayFirst bool) {
+	if m.IsShuttingDown() || !m.claimStandaloneDisposalWaiter(attempt.Request.AttemptID) {
 		return
 	}
 	m.wg.Add(1)
 	go func() {
 		defer m.wg.Done()
+		defer m.releaseStandaloneDisposalWaiter(attempt.Request.AttemptID)
 		ticker := time.NewTicker(time.Second)
 		defer ticker.Stop()
-		for {
-			ctx, cancel := context.WithTimeout(context.Background(), types.TeardownDrainBudget)
-			_, err := m.stopPersistedStandaloneExecution(ctx, executionID, attempt.Reason, attempt.Force, nil)
-			cancel()
+		for wait := delayFirst; ; wait = true {
+			if wait {
+				select {
+				case <-m.stopCh:
+					return
+				case <-ticker.C:
+				}
+			}
+			err := m.continueDetachedStandaloneDisposal(sessionID, attempt)
 			if err == nil || !errors.Is(err, ErrExecutionTeardownClosing) {
 				if err != nil {
 					m.logger.Warn("detached standalone disposal stopped retrying",
-						zap.String("execution_id", executionID), zap.Error(err))
+						zap.String("session_id", sessionID), zap.Error(err))
 				}
 				return
 			}
-			select {
-			case <-m.stopCh:
-				return
-			case <-ticker.C:
-			}
 		}
 	}()
+}
+
+// continueDetachedStandaloneDisposal re-dispatches attempt against the
+// session's current row when that row still carries it. A missing row, or a
+// row whose attempt changed, is resolved for this waiter.
+func (m *Manager) continueDetachedStandaloneDisposal(sessionID string, attempt *executionTeardownAttempt) error {
+	ctx, cancel := context.WithTimeout(context.Background(), types.TeardownDrainBudget)
+	defer cancel()
+	row, _, err := m.readRetainedInventory(ctx, sessionID)
+	if err != nil {
+		return errors.Join(ErrExecutionTeardownClosing, err)
+	}
+	if row == nil || row.Runtime != agentruntime.RuntimeStandalone {
+		return nil
+	}
+	persisted, err := loadExecutionTeardown(row)
+	if err != nil || persisted == nil || persisted.Request != attempt.Request {
+		return err
+	}
+	return m.stopPersistedStandaloneRecord(ctx, row, attempt.Reason, attempt.Force, nil)
+}
+
+func (m *Manager) claimStandaloneDisposalWaiter(attemptID string) bool {
+	m.standaloneDisposalMu.Lock()
+	defer m.standaloneDisposalMu.Unlock()
+	if _, running := m.standaloneDisposalWaiters[attemptID]; running {
+		return false
+	}
+	if m.standaloneDisposalWaiters == nil {
+		m.standaloneDisposalWaiters = make(map[string]struct{})
+	}
+	m.standaloneDisposalWaiters[attemptID] = struct{}{}
+	return true
+}
+
+func (m *Manager) releaseStandaloneDisposalWaiter(attemptID string) {
+	m.standaloneDisposalMu.Lock()
+	delete(m.standaloneDisposalWaiters, attemptID)
+	m.standaloneDisposalMu.Unlock()
 }
 
 // liveStandaloneExecutionRow returns the authoritative standalone row for a
@@ -281,11 +324,13 @@ func (m *Manager) stopPersistedStandaloneRecord(
 	}
 	stopWatch.advance(stopWaitRuntime)
 	if err := m.stopWorkspaceRuntime(ctx, backend, instance, force); err != nil {
+		m.continueUnresolvedControlDisposal(row, attempt)
 		return fmt.Errorf("stop persisted standalone runtime: %w", err)
 	}
 	stopWatch.advance(stopWaitPersistence)
 	if attempt != nil {
 		if !disposed {
+			m.continueUnresolvedControlDisposal(row, attempt)
 			return ErrExecutionTeardownClosing
 		}
 	} else if err := m.repairPersistedStandaloneRow(ctx, row); err != nil {
@@ -293,6 +338,15 @@ func (m *Manager) stopPersistedStandaloneRecord(
 	}
 	m.clearRemoteStatus(row.SessionID)
 	return nil
+}
+
+// continueUnresolvedControlDisposal keeps an exact control disposal that
+// ended without its receipt, including after a lost reply, moving without a
+// restart or another request.
+func (m *Manager) continueUnresolvedControlDisposal(row *models.ExecutorRunning, attempt *executionTeardownAttempt) {
+	if attempt != nil && attempt.ControlDisposal {
+		m.armDetachedStandaloneDisposalWaiter(row.SessionID, attempt, true)
+	}
 }
 
 // repairPersistedStandaloneRow keeps the row resumable for a later explicit

@@ -82,6 +82,11 @@ type InspectionWriteFacts struct {
 	Historical bool
 
 	QueueIncarnationID string
+	// LiveOriginTurnID is the origin the live callback resolved from the
+	// same counter epoch. It may fill an unset origin even after the effect
+	// was completed from its retained payload, while the effect's session
+	// incarnation is current.
+	LiveOriginTurnID string
 }
 
 // InspectionWriteContext is what the applicator's transaction decided about

@@ -57,7 +57,7 @@ func (r *Repository) applyInspectionObservationTx(
 			return nil, false, err
 		}
 		if !runnable {
-			return nil, false, nil
+			return r.enrichCompletedEffectOriginTx(ctx, tx, *ref, sessionID, workID, facts.LiveOriginTurnID)
 		}
 		facts.Historical = facts.Historical || arrival == models.BackgroundWorkObservationArrivalHistorical
 		facts.QueueIncarnationID = "" // The effect already pinned the authoritative incarnation.
@@ -167,6 +167,41 @@ func completeObservationEffectTx(ctx context.Context, tx *sqlx.Tx, ref models.Ba
 		models.DeliveryEffectCompleted, time.Now().UTC(),
 		models.BackgroundWorkObservationEffectKey(ref.StreamID, ref.Sequence), models.DeliveryEffectPending)
 	return err
+}
+
+// enrichCompletedEffectOriginTx fills an unset origin from the live callback's
+// same-epoch resolution after the sweeper already completed the effect from
+// its retained payload, which never carries that origin. It writes only when
+// the effect's session incarnation is still current and the row has no
+// origin; a stored origin is kept.
+func (r *Repository) enrichCompletedEffectOriginTx(
+	ctx context.Context, tx *sqlx.Tx, ref models.BackgroundWorkObservationRef, sessionID, workID, originTurnID string,
+) (*models.BackgroundWorkload, bool, error) {
+	if originTurnID == "" {
+		return nil, false, nil
+	}
+	var state, effectSession, incarnation string
+	err := tx.QueryRowxContext(ctx, tx.Rebind(`
+		SELECT state, session_id, incarnation_id FROM agent_delivery_effects WHERE effect_key = ?`),
+		models.BackgroundWorkObservationEffectKey(ref.StreamID, ref.Sequence)).Scan(&state, &effectSession, &incarnation)
+	if errors.Is(err, sql.ErrNoRows) || (err == nil && (state != models.DeliveryEffectCompleted || effectSession != sessionID)) {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	current, found, err := r.sessionQueueIncarnationTx(ctx, tx, sessionID)
+	if err != nil || !found || current != incarnation {
+		return nil, false, err
+	}
+	work, err := r.lockBackgroundWorkload(ctx, tx, sessionID, workID)
+	if err != nil || work == nil || work.OriginTurnID != "" {
+		return nil, false, err
+	}
+	work.OriginTurnID = originTurnID
+	work.Revision++
+	work.QueueIncarnationID = incarnation
+	return work, true, writeInspectionRowTx(ctx, tx, work, nil)
 }
 
 // fillOriginFromSubmissionTx resolves the origin turn from the settled launch

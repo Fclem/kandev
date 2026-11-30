@@ -1745,3 +1745,17 @@ Sixteenth session (Docker teardown-only recovery):
   does not fence the producer when removal fails, then succeeds and
   leaves a durable disposition. The fixture does not launch a real OMP
   child or use a live daemon.
+
+Seventeenth session (native reap vs. journal drain):
+
+- Running the blocked-remap case with `omp acp` reproduced a real stop
+  deadlock in the evidence path: native reap waited on the aggregate
+  process wait group, which included the forwarder waiting on the bbolt
+  writer. The first HTTP stop reported `closing` with `reaped=false`.
+  Guarded stop now observes native process exit independently; the same
+  owned attempt still waits for delivery before reporting completion.
+- The complete `TestGuardedStopDuringBoltRemap` passed with `-race` and the
+  hermetic child (70.376 s), and with `KANDEV_TEST_OMP_BINARY` set to the
+  local `omp` executable (71.213 s). Focused process, API, and instance
+  teardown tests passed with `-race`. Docker Engine operations remain
+  HTTP-controlled; no provider prompt was sent to the native child.

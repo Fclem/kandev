@@ -3767,7 +3767,7 @@ func (m *Manager) Stop(ctx context.Context) error {
 		m.guardedStops.legacy--
 		m.startMu.Unlock()
 	}()
-	return m.stop(ctx)
+	return m.stop(ctx, false)
 }
 
 // StopForTeardown permanently closes process admission and drains prior owners
@@ -3794,7 +3794,7 @@ func (m *Manager) stopForTeardown(ctx context.Context, drain bool) error {
 	flushed, cleanupFailed := m.joinPriorGuardedStop()
 	var stopErr error
 	if !flushed || cleanupFailed {
-		stopErr = m.stop(ctx)
+		stopErr = m.stop(ctx, false)
 	}
 	if stopErr != nil && !m.nativeTeardownReaped() && (m.inspection.started.Load() || m.hasGuardedStop()) {
 		return errors.Join(passthroughErr, previewErr, stopErr)
@@ -3905,7 +3905,7 @@ func (m *Manager) closeDeliveryJournal() error {
 	return m.deliveryJournalCloseErr
 }
 
-func (m *Manager) stop(ctx context.Context) error {
+func (m *Manager) stop(ctx context.Context, reapBeforeDelivery bool) error {
 	m.retireManagedRuntimeRepair()
 	m.stopInProgress.Add(1)
 	defer m.stopInProgress.Add(-1)
@@ -3944,12 +3944,12 @@ func (m *Manager) stop(ctx context.Context) error {
 			auxiliaryStopErr := errors.Join(comparisonStopErr, m.stopShellAndProcesses(ctx))
 			switch {
 			case m.mainReapPending.Load():
-				if err := m.waitForProcessExit(ctx); err != nil {
+				if err := m.waitForStopExit(ctx, reapBeforeDelivery); err != nil {
 					return errors.Join(auxiliaryStopErr, err)
 				}
 				m.mainReapPending.Store(false)
 				m.reapInspectionSource(m.adapter)
-			case tornDown:
+			case tornDown && !reapBeforeDelivery:
 				m.drainAfterLateTeardown(ctx)
 			}
 			return auxiliaryStopErr
@@ -3971,7 +3971,7 @@ func (m *Manager) stop(ctx context.Context) error {
 	auxiliaryStopErr := errors.Join(comparisonStopErr, m.stopShellAndProcesses(ctx))
 	m.closeAdapterAndStdin()
 	m.killProcessGroupIfRequired()
-	mainStopErr := m.waitForProcessExit(ctx)
+	mainStopErr := m.waitForStopExit(ctx, reapBeforeDelivery)
 	m.mainReapPending.Store(mainStopErr != nil)
 	if mainStopErr == nil {
 		m.reapInspectionSource(m.adapter)
@@ -4164,7 +4164,17 @@ func (m *Manager) waitForProcessExit(ctx context.Context) error {
 		m.wg.Wait()
 		close(done)
 	}()
+	return m.waitForMainExit(ctx, done)
+}
 
+func (m *Manager) waitForStopExit(ctx context.Context, reapBeforeDelivery bool) error {
+	if reapBeforeDelivery && m.doneCh != nil {
+		return m.waitForMainExit(ctx, m.doneCh)
+	}
+	return m.waitForProcessExit(ctx)
+}
+
+func (m *Manager) waitForMainExit(ctx context.Context, done <-chan struct{}) error {
 	pid := 0
 	if m.cmd != nil && m.cmd.Process != nil {
 		pid = m.cmd.Process.Pid

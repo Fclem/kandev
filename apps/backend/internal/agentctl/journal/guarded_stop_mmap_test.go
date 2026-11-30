@@ -2,10 +2,13 @@ package journal_test
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"runtime"
 	"strconv"
@@ -25,6 +28,7 @@ import (
 	"github.com/kandev/kandev/internal/agentctl/types"
 	"github.com/kandev/kandev/internal/agentctl/types/streams"
 	"github.com/kandev/kandev/internal/common/logger"
+	"github.com/kandev/kandev/pkg/agent"
 )
 
 func TestGuardedStopDuringBoltRemap(t *testing.T) {
@@ -46,10 +50,19 @@ func testGuardedStopDuringBoltRemap(t *testing.T, intent types.TeardownIntent) {
 		AuthToken:                 forceToken,
 		DeliveryHarnessGeneration: 1, DurableJournalPath: filepath.Join(root, "delivery.bbolt"),
 	}
+	configureRemapChild(t, cfg)
 	manager := process.NewManager(cfg, log)
 	store, err := manager.DeliveryJournal()
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, store.Close()) })
+	t.Cleanup(func() {
+		stopCtx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+		defer cancel()
+		require.NoError(t, manager.StopForTeardown(stopCtx))
+	})
+	require.NoError(t, manager.Start(ctx))
+	require.NotZero(t, manager.ProcessGeneration())
+	require.Equal(t, process.StatusRunning, manager.Status())
 	mux := http.NewServeMux()
 	mux.Handle("/", api.NewServer(cfg, manager, nil, nil, log).Router())
 	mux.HandleFunc("GET /api/v1/instances/"+forceExecutionID, func(w http.ResponseWriter, r *http.Request) {
@@ -101,7 +114,10 @@ func testGuardedStopDuringBoltRemap(t *testing.T, intent types.TeardownIntent) {
 	}
 	result, err := client.StopGuarded(ctx, request)
 	require.NoError(t, err)
-	require.True(t, result.Reaped)
+	if !result.Reaped {
+		stack := make([]byte, 256<<10)
+		t.Fatalf("guarded stop did not reap the child before closing: %+v\n%s", result, stack[:runtime.Stack(stack, true)])
+	}
 	require.Equal(t, request, result.TeardownRequest)
 	require.Eventually(t, func() bool {
 		inventory, err := client.GetTeardownInventory(ctx)
@@ -168,4 +184,27 @@ func waitForBoltRemap() bool {
 			}
 		}
 	}
+}
+
+func configureRemapChild(t *testing.T, cfg *config.InstanceConfig) {
+	t.Helper()
+	home := t.TempDir()
+	cfg.AgentType, cfg.Protocol = "omp-acp", agent.ProtocolACP
+	cfg.AgentEnv = []string{"HOME=" + home, "XDG_CACHE_HOME=" + filepath.Join(home, "cache"), "PATH=" + os.Getenv("PATH")}
+	if binary := os.Getenv("KANDEV_TEST_OMP_BINARY"); binary != "" {
+		cfg.AgentArgs = []string{binary, "acp"}
+		return
+	}
+	binary, err := os.Executable()
+	require.NoError(t, err)
+	cfg.AgentArgs = []string{binary, "-test.run=^TestGuardedRemapChildProcess$"}
+	cfg.AgentEnv = append(cfg.AgentEnv, "KANDEV_TEST_REMAP_CHILD=1")
+}
+
+func TestGuardedRemapChildProcess(t *testing.T) {
+	if os.Getenv("KANDEV_TEST_REMAP_CHILD") != "1" {
+		return
+	}
+	_, err := io.Copy(io.Discard, os.Stdin)
+	require.NoError(t, err)
 }

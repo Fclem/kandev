@@ -151,7 +151,7 @@ func (m *Manager) runGuardedStop(parent context.Context, attempt *guardedStop) {
 			m.CloseAdmission()
 		}
 	} else {
-		cleanupErr = m.stop(ctx)
+		cleanupErr = m.stop(ctx, true)
 	}
 	reaped := m.nativeTeardownReaped()
 	attempt.recordReap(reaped, cleanupErr)
@@ -159,6 +159,10 @@ func (m *Manager) runGuardedStop(parent context.Context, attempt *guardedStop) {
 		attempt.publishFlushTarget(target)
 	}
 	if reaped {
+		// Native reap must not wait for the durable writer. The attempt
+		// still owns the delivery drain and must not release the journal
+		// or admit a successor while that writer is in flight.
+		m.wg.Wait()
 		m.drainInspection(ctx, terminal, source, ready)
 		// The append arbiter may still be owned after the bounded slot pass.
 		release := m.acquireForegroundAppend()

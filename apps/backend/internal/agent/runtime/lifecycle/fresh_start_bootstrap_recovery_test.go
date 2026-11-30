@@ -405,6 +405,7 @@ func TestFreshStartBootstrapCancellationLeavesUncommittedStream(t *testing.T) {
 			execution := f.execution(server)
 			sm := NewStreamManager(newTestLogger(), StreamCallbacks{}, nil, nil)
 			t.Cleanup(sm.Wait)
+			sm.setAgentDeliveryRepository(f.repo)
 			after, err := sm.initialDeliveryReplayCursor(ctx, execution, f.repo, server.client, freshStartRecoveryStreamTwo)
 			require.NoError(t, err)
 			require.Zero(t, after)

@@ -25,6 +25,7 @@ func TestDurableDeliveryFallbackProjectionRetry(t *testing.T) {
 	require.NoError(t, repo.UpsertExecutorRunning(t.Context(), &models.ExecutorRunning{ID: "session-1", SessionID: "session-1", TaskID: "task", AgentExecutionID: execution.ID, Status: models.ExecutorRunningStatusRunning}))
 	require.NoError(t, repo.CreateHarnessSessionGeneration(t.Context(), &models.HarnessSessionGeneration{SessionID: "session-1", IncarnationID: "owner", Generation: 1, NativeSessionID: "native", CreationReason: "initial"}))
 	defer sm.Wait()
+	sm.setAgentDeliveryRepository(repo)
 	_, err := repo.DB().Exec(`CREATE TRIGGER fail_fallback BEFORE INSERT ON task_session_turns BEGIN SELECT RAISE(ABORT,'projection failure'); END`)
 	require.NoError(t, err)
 	require.Error(t, sm.processAgentEvent(context.Background(), execution, client, repo, event, 0))

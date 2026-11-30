@@ -97,6 +97,7 @@ func TestDurableRetentionBootstrapWaitsForCommittedGeneration(t *testing.T) {
 	client := agentctl.NewClient(address.Hostname(), port, newTestLogger())
 	manager := NewStreamManager(newTestLogger(), StreamCallbacks{}, nil, nil)
 	defer manager.Wait()
+	manager.setAgentDeliveryRepository(repo)
 	execution, event := retentionBootstrapOwner()
 	execution.agentctl = client
 	processor := newStreamEventProcessor(manager, ctx, execution, client, repo, 0, nil)

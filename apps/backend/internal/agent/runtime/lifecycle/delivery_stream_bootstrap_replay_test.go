@@ -118,6 +118,9 @@ func TestBootstrapReplayIgnoresExitFromFailedPredecessorManager(t *testing.T) {
 		},
 	}, nil, nil)
 	defer streamManager.Wait()
+	// The ACK cap reads the projected cursor the recording repository keeps;
+	// the wrapper hides it only from the bootstrap preflight.
+	streamManager.setAgentDeliveryRepository(repo)
 	after, err := streamManager.initialDeliveryReplayCursor(ctx, execution, delivery, client, execution.DeliveryStreamID)
 	if err != nil || after != 0 {
 		t.Fatalf("replacement bootstrap preflight = (%d, %v), want (0, nil)", after, err)

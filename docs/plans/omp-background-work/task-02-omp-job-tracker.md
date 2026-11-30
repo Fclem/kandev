@@ -1652,3 +1652,10 @@ Fifteenth session (no-owner admission):
   read; the deletion reservation remains held.
 - Focused lifecycle race tests verified that an untracked standalone
   instance prevents deletion and an empty inventory permits it.
+
+- A retained stop cannot satisfy a tracked deletion claim. A stale detached
+  standalone inventory row is rejected before runtime contact.
+- For detached standalone rows that already identify the guarded producer
+  but have no stop attempt, deletion reuses the same disposal identity on
+  retry. The exact receipt fences the producer and commits the stopped row
+  before acknowledgement. Focused lifecycle race tests passed.

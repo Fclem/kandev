@@ -8,6 +8,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
+
 	"github.com/kandev/kandev/internal/agent/executor"
 	"github.com/kandev/kandev/internal/agent/runtime/activity"
 	"github.com/kandev/kandev/internal/agentctl/types"
@@ -196,6 +198,18 @@ func (m *Manager) stopPersistedStandaloneRecord(
 	}
 	if attempt != nil && attempt.Disposed {
 		return m.repairPersistedStandaloneRow(ctx, row)
+	}
+	if identity, scoped := ctx.Value(sessionDeletionContextKey{}).(sessionDeletionIdentity); scoped && attempt == nil {
+		if producer := getMetadataString(row.Metadata, metadataAgentctlProducerID); producer != "" {
+			key := "kandev/delete-detached/v1\x00" + identity.incarnationID + "\x00" + row.AgentExecutionID + "\x00" + producer
+			attempt = &executionTeardownAttempt{
+				Request: types.TeardownRequest{
+					AttemptID:  uuid.NewSHA1(uuid.NameSpaceOID, []byte(key)).String(),
+					ProducerID: producer, Intent: types.TeardownTerminal,
+				},
+				Reason: reason, Force: force, HardDeadline: row.UpdatedAt.Add(types.TeardownDrainBudget),
+			}
+		}
 	}
 	instance := &ExecutorInstance{
 		InstanceID:           row.AgentExecutionID,

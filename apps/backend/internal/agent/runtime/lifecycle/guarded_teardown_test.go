@@ -363,3 +363,40 @@ func testStandaloneStartupDisposalReceipt(t *testing.T, rotate bool) {
 		t.Fatal("startup did not resolve the retained disposal receipt")
 	}
 }
+
+func TestDetachedStandaloneDeletionRetriesExactDisposal(t *testing.T) {
+	ctx := t.Context()
+	repo, _ := openRetentionLifecycleRepository(t, filepath.Join(t.TempDir(), "delivery.db"))
+	require.NoError(t, repo.CreateTask(ctx, &models.Task{ID: "task", Title: "Delete detached owner"}))
+	require.NoError(t, repo.CreateTaskSession(ctx, &models.TaskSession{ID: "session", TaskID: "task"}))
+	require.NoError(t, repo.UpsertExecutorRunning(ctx, &models.ExecutorRunning{
+		SessionID: "session", TaskID: "task", AgentExecutionID: "execution", Runtime: executor.NameStandalone,
+		Status: models.ExecutorRunningStatusRunning, Metadata: map[string]interface{}{metadataAgentctlProducerID: "producer"},
+	}))
+	backend := &MockExecutor{name: executor.NameStandalone}
+	manager, _ := newRuntimeSelectionManager(t, backend)
+	manager.SetExecutorRunningWriter(repo)
+	var dead string
+	manager.backgroundWorkProducerDisposed = func(_ context.Context, _, producer string) error {
+		dead = producer
+		return nil
+	}
+	session, err := repo.GetTaskSession(ctx, "session")
+	require.NoError(t, err)
+	ctx = WithSessionDeletionIdentity(ctx, session)
+	for range 2 {
+		require.ErrorIs(t, manager.StopAgentWithReason(ctx, "execution", StopReasonSessionDeleted, true), ErrExecutionTeardownClosing)
+	}
+	require.Len(t, backend.stopInstanceCalls, 2)
+	first, retry := backend.stopInstanceCalls[0], backend.stopInstanceCalls[1]
+	require.Equal(t, first.teardownRequest, retry.teardownRequest)
+	require.Equal(t, "producer", retry.teardownRequest.ProducerID)
+	require.NotEmpty(t, retry.teardownRequest.AttemptID)
+	require.Empty(t, dead, "runtime return without a receipt cannot fence the producer")
+	require.NoError(t, retry.producerDisposed(ctx, "session", types.TeardownResult{
+		InstanceID: "execution", TeardownRequest: retry.teardownRequest, State: types.TeardownDisposed, Reaped: true,
+	}))
+	require.Equal(t, "producer", dead)
+	require.NoError(t, manager.StopAgentWithReason(ctx, "execution", StopReasonSessionDeleted, true))
+	require.Len(t, backend.stopInstanceCalls, 2, "a committed receipt completes deletion without another stop")
+}

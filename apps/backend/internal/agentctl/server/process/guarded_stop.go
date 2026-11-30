@@ -194,6 +194,7 @@ func (m *Manager) runGuardedStop(parent context.Context, attempt *guardedStop) {
 	terminal := attempt.request.Intent != types.TeardownRetained
 	if terminal && attempt.request.Intent == types.TeardownTerminal {
 		m.CloseAdmission()
+		m.fenceAdapterForTeardown()
 		_ = m.WaitForAdmission(context.WithoutCancel(ctx))
 	}
 	var source *inspectionSourceEntry

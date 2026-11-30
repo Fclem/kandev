@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/kandev/kandev/internal/agentctl/types"
+	"go.uber.org/zap"
 )
 
 // ErrInspectionTeardownClosing means the exact teardown still owns the
@@ -77,6 +78,7 @@ func (m *Manager) terminalInspectionTeardown(ctx context.Context, discard bool) 
 		defer close(attempt.done)
 		drainCtx, cancel := context.WithDeadline(context.WithoutCancel(ctx), attempt.deadline)
 		defer cancel()
+		m.fenceAdapterForTeardown()
 		_ = m.WaitForAdmission(context.WithoutCancel(drainCtx))
 		if discard {
 			m.freezeInspectionProducer()
@@ -84,6 +86,23 @@ func (m *Manager) terminalInspectionTeardown(ctx context.Context, discard bool) 
 		attempt.err = m.stopForTeardown(drainCtx, !discard)
 	}()
 	return attempt
+}
+
+// fenceAdapterForTeardown closes the exact adapter before a terminal teardown
+// joins its request owners. An owner such as a successful LoadSession can be
+// parked on an adapter barrier that ignores request cancellation and only the
+// adapter's close releases; joining it first would hold the native reap
+// behind a worker blocked on journal I/O. A closed adapter binds nothing late,
+// and the stop that follows closes it again idempotently.
+func (m *Manager) fenceAdapterForTeardown() {
+	if stopping := m.shutdownIntent.Load(); stopping != nil {
+		stopping.Store(true)
+	}
+	if current := m.GetAdapter(); current != nil {
+		if err := current.Close(); err != nil {
+			m.logger.Debug("failed to close adapter before joining request owners", zap.Error(err))
+		}
+	}
 }
 
 func (m *Manager) drainTerminalInspection(ctx context.Context) {

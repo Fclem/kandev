@@ -15,6 +15,7 @@ import (
 	agentctl "github.com/kandev/kandev/internal/agent/runtime/agentctl"
 	"github.com/kandev/kandev/internal/agentctl/types"
 	"github.com/kandev/kandev/internal/task/models"
+	v1 "github.com/kandev/kandev/pkg/api/v1"
 )
 
 const executionTeardownMetadataKey = "guarded_teardown"
@@ -26,6 +27,8 @@ var (
 	errTeardownPeerChanged      = errors.New("authenticated teardown peer changed producer")
 )
 
+var errDockerTeardownControlOffline = errors.New("saved Docker control listener is unreachable")
+
 type executionTeardownAttempt struct {
 	Request         types.TeardownRequest   `json:"request"`
 	Reason          string                  `json:"reason"`
@@ -36,6 +39,7 @@ type executionTeardownAttempt struct {
 	Disposed        bool                    `json:"disposed,omitempty"`
 	CaptureChild    bool                    `json:"capture_child,omitempty"`
 	StopReport      retainedStopReport      `json:"stop_report,omitempty"`
+	ControlOffline  bool                    `json:"-"`
 	IdleSuspension  *IdleSuspensionIdentity `json:"idle_suspension,omitempty"`
 }
 
@@ -210,6 +214,9 @@ func (m *Manager) stopAgentctlBeforeRuntime(
 	client := execution.currentAgentCtlClient()
 	execution.agentctlLifecycleMu.Unlock()
 	if client == nil {
+		if attempt != nil && attempt.ControlOffline {
+			return m.completeExecutionTeardown(ctx, execution, nil, attempt, types.TeardownResult{}, errDockerTeardownControlOffline)
+		}
 		return false, ErrExecutionTeardownClosing
 	}
 	fresh := attempt == nil
@@ -316,6 +323,9 @@ func retainedTeardownReport(prior retainedStopReport, result types.TeardownResul
 }
 
 func teardownAttemptUnreported(err error) bool {
+	if errors.Is(err, errDockerTeardownControlOffline) {
+		return true
+	}
 	var response *agentctl.TeardownHTTPError
 	if errors.As(err, &response) {
 		return response.Status == http.StatusNotFound || response.Status >= 500
@@ -446,7 +456,7 @@ func (m *Manager) completeExecutionTeardown(
 		return false, err
 	}
 	execution.agentctlLifecycleMu.Lock()
-	if execution.currentAgentCtlClient() == client {
+	if client != nil && execution.currentAgentCtlClient() == client {
 		client.Close()
 	}
 	execution.agentctlLifecycleMu.Unlock()
@@ -619,9 +629,19 @@ func buildDockerTeardownContinuation(row *models.ExecutorRunning, instance *Exec
 	if err != nil {
 		return nil, err
 	}
-	execution, err := buildExecutionTeardownContinuation(instance)
-	if err != nil {
-		return nil, err
+	var execution *AgentExecution
+	if instance.recoveredControlOffline {
+		current.ControlOffline = true
+		execution = &AgentExecution{
+			ID: row.AgentExecutionID, TaskID: row.TaskID, SessionID: row.SessionID, RuntimeName: row.Runtime,
+			ContainerID: instance.ContainerID, WorkspacePath: row.WorktreePath, Status: v1.AgentStatusRunning, metadata: row.Metadata,
+		}
+		execution.restoreIdleActivity(row.Metadata)
+	} else {
+		execution, err = buildExecutionTeardownContinuation(instance)
+		if err != nil {
+			return nil, err
+		}
 	}
 	execution.teardownAttempt.Store(current)
 	execution.AgentProfileID = row.ExecutionProfileID
@@ -656,6 +676,17 @@ func dockerTeardownAbsence(record *models.ExecutorRunning, containerID string) *
 	return &ExecutorInstance{
 		InstanceID: record.AgentExecutionID, SessionID: record.SessionID, TaskID: record.TaskID,
 		RuntimeName: record.Runtime, ContainerID: containerID, Metadata: record.Metadata, recoveredContainerAbsent: true,
+	}
+}
+
+func dockerTeardownControlOffline(record *models.ExecutorRunning, containerID string, attempt *executionTeardownAttempt, err error) *ExecutorInstance {
+	if attempt == nil || !teardownAttemptUnreported(err) || time.Now().Before(attempt.HardDeadline) ||
+		(attempt.Request.Intent == types.TeardownRetained && attempt.StopReport != retainedStopUnavailable) {
+		return nil
+	}
+	return &ExecutorInstance{
+		InstanceID: record.AgentExecutionID, SessionID: record.SessionID, TaskID: record.TaskID,
+		RuntimeName: record.Runtime, ContainerID: containerID, Metadata: record.Metadata, recoveredControlOffline: true,
 	}
 }
 

@@ -867,6 +867,7 @@ type ExecutorInstance struct {
 
 	recoveredDisposal        *agentctltypes.TeardownResult
 	recoveredContainerAbsent bool
+	recoveredControlOffline  bool
 	verifyContainerTeardown  bool
 
 	// Env is the adopted instance's own runtime environment, read back rather

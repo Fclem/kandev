@@ -121,7 +121,7 @@ func (m *Manager) stopAttachedRemoteOwner(
 ) (bool, error) {
 	if ri.RuntimeName != entry.record.Runtime || ri.SessionID != entry.record.SessionID ||
 		ri.InstanceID != entry.record.AgentExecutionID || ri.TaskID != entry.record.TaskID ||
-		(ri.Client == nil && !ri.recoveredContainerAbsent) {
+		(ri.Client == nil && !ri.recoveredContainerAbsent && !ri.recoveredControlOffline) {
 		m.discardRemoteRecoveryInstance(ri)
 		return false, errors.New("runtime returned a different or unauthenticated remote execution")
 	}

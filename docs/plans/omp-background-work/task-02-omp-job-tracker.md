@@ -1767,3 +1767,10 @@ Seventeenth session (native reap vs. journal drain):
   The inventory and guarded disposal share one control lease; no legacy
   DELETE fallback is used. The lifecycle regression failed before the
   change; focused lifecycle, API, and instance tests passed with `-race`.
+
+- With the original hard deadline expired and the exact Docker Engine
+  container still positively identified, a transport failure reaching
+  its saved control listener no longer strands terminal teardown after
+  backend restart. Verified removal still precedes the producer death
+  fence. The local Docker regression failed before this change; focused
+  lifecycle recovery and disposition tests passed with `-race`.

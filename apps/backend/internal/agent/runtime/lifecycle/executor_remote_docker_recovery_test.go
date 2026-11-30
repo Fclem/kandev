@@ -323,19 +323,25 @@ func TestRemoteDockerRecoversExactTeardownWithoutStatus(t *testing.T) {
 }
 
 func TestLocalDockerRecoversExactTeardownWithoutStartingContainer(t *testing.T) {
-	t.Run("closing", func(t *testing.T) { testLocalDockerTeardownRecovery(t, false) })
-	t.Run("already removed", func(t *testing.T) { testLocalDockerTeardownRecovery(t, true) })
+	t.Run("closing", func(t *testing.T) { testLocalDockerTeardownRecovery(t, false, false) })
+	t.Run("already removed", func(t *testing.T) { testLocalDockerTeardownRecovery(t, true, false) })
+	t.Run("control listener down", func(t *testing.T) { testLocalDockerTeardownRecovery(t, false, true) })
 }
 
-func testLocalDockerTeardownRecovery(t *testing.T, removed bool) {
+func testLocalDockerTeardownRecovery(t *testing.T, removed, controlDown bool) {
 	t.Helper()
 	attempt := executionTeardownAttempt{
 		Request: types.TeardownRequest{AttemptID: "pending", ProducerID: "producer", Intent: types.TeardownTerminal},
 		Reason:  StopReasonSessionDeleted, Force: true, HardDeadline: time.Now().Add(time.Minute),
 	}
 	fixture := newRemoteDockerRecoveryFixture(t, "running", remoteDockerRecoveryInstance{closing: &attempt, producer: "producer"})
+	if controlDown {
+		attempt.HardDeadline = time.Now().Add(-time.Second)
+		fixture.control.server.Close()
+	}
 	fixture.engine.mu.Lock()
 	fixture.engine.removed = removed
+	fixture.engine.allowRemoval = controlDown
 	fixture.engine.mu.Unlock()
 	runtime := &DockerExecutor{
 		docker: fixture.remoteSession.dockerClient, endpoints: fixture.remoteSession.endpoints,
@@ -362,16 +368,30 @@ func testLocalDockerTeardownRecovery(t *testing.T, removed bool) {
 	})
 	manager.SetExecutorRunningWriter(repo)
 	manager.SetSecretStore(store)
-	var disposed string
+	disposed := make(chan string, 1)
 	manager.SetBackgroundWorkProducerDisposed(func(_ context.Context, _, producer string) error {
-		disposed = producer
+		disposed <- producer
 		return nil
 	})
 	require.NoError(t, manager.StartDeferredRemoteRecovery(ctx))
+	if controlDown {
+		require.Eventually(t, func() bool {
+			row, err := repo.GetExecutorRunningBySessionID(ctx, record.SessionID)
+			if err != nil {
+				return false
+			}
+			done, _ := hasPersistedDeletionDisposal(row)
+			return done
+		}, 5*time.Second, 10*time.Millisecond)
+		require.Equal(t, attempt.Request.ProducerID, <-disposed)
+		require.Greater(t, fixture.engine.mutationCalls(), 0)
+		require.Empty(t, fixture.instance.snapshot())
+		return
+	}
 	recovered, exists := manager.executionStore.Get(record.AgentExecutionID)
 	if removed {
 		require.False(t, exists)
-		require.Equal(t, attempt.Request.ProducerID, disposed)
+		require.Equal(t, attempt.Request.ProducerID, <-disposed)
 		row, err := repo.GetExecutorRunningBySessionID(ctx, record.SessionID)
 		require.NoError(t, err)
 		done, err := hasPersistedDeletionDisposal(row)

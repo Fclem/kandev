@@ -922,9 +922,9 @@ func (r *DockerExecutor) recoverDockerTeardown(ctx context.Context, record *mode
 			return nil
 		}
 	}
-	peer := r.recoverDockerTeardownPeer(ctx, client, req, record, containerID, containerIP, attempt)
+	peer, probeErr := r.recoverDockerTeardownPeer(ctx, client, req, record, containerID, containerIP, attempt)
 	if peer == nil {
-		return nil
+		return dockerTeardownControlOffline(record, containerID, attempt, probeErr)
 	}
 	return &ExecutorInstance{
 		InstanceID: record.AgentExecutionID, TaskID: record.TaskID, SessionID: record.SessionID,
@@ -936,23 +936,26 @@ func (r *DockerExecutor) recoverDockerTeardown(ctx context.Context, record *mode
 func (r *DockerExecutor) recoverDockerTeardownPeer(
 	ctx context.Context, client *docker.Client, req *ExecutorCreateRequest, record *models.ExecutorRunning,
 	containerID, containerIP string, attempt *executionTeardownAttempt,
-) *agentctl.Client {
+) (*agentctl.Client, error) {
 	controlHost, controlPort, err := r.resolveEndpoint(ctx, client, containerID, AgentCtlPort, containerIP)
 	if err != nil {
-		return nil
+		return nil, err
 	}
 	control := agentctl.NewControlClient(controlHost, controlPort, r.logger, agentctl.WithControlAuthToken(req.AuthToken))
 	defer control.Close()
+	if err := control.Health(ctx); err != nil {
+		return nil, err
+	}
 	info, token, outcome := recoverRemoteDockerControlInstance(ctx, control, req, record)
 	if outcome != "" || !validRemoteDockerInstance(info, req, record) {
-		return nil
+		return nil, nil
 	}
 	host, port, err := r.resolveEndpoint(ctx, client, containerID, info.Port, containerIP)
 	if err != nil {
-		return nil
+		return nil, err
 	}
 	peer, _, _ := recoverDockerTeardownClient(ctx, r.logger, host, port, control, req, record, info, token, attempt)
-	return peer
+	return peer, nil
 }
 
 // Close closes the Docker client if it was initialized.

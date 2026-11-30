@@ -3,6 +3,7 @@ package lifecycle
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
 
@@ -76,7 +77,7 @@ func (r *RemoteDockerExecutor) recoverRemoteDockerRecord(
 	if outcome != "" {
 		return nil, outcome
 	}
-	if instance.recoveredContainerAbsent {
+	if instance.recoveredContainerAbsent || instance.recoveredControlOffline {
 		return instance, ""
 	}
 	session.setAgentctlClient(client)
@@ -114,9 +115,12 @@ func (r *RemoteDockerExecutor) attachRemoteDockerRecord(
 		}
 		return nil, nil, outcome
 	}
-	control, outcome := r.remoteDockerControl(ctx, req, record.SessionID, containerID, session.endpoints)
-	if outcome != "" {
-		return nil, nil, outcome
+	control, err := r.remoteDockerControl(ctx, req, record.SessionID, containerID, session.endpoints)
+	if err != nil {
+		if offline := dockerTeardownControlOffline(record, containerID, attempt, err); offline != nil {
+			return offline, nil, ""
+		}
+		return nil, nil, RecoveryOutcomeUnknown
 	}
 	defer control.Close()
 	info, token, outcome := recoverRemoteDockerControlInstance(ctx, control, req, record)
@@ -231,12 +235,12 @@ func (r *RemoteDockerExecutor) remoteDockerControl(
 	sessionID string,
 	containerID string,
 	endpoints containerEndpointResolver,
-) (*agentctl.ControlClient, RecoveryCandidateOutcome) {
+) (*agentctl.ControlClient, error) {
 	controlHost, controlPort, err := endpoints.Resolve(ctx, containerID, AgentCtlPort, "")
 	if err != nil {
 		r.logger.Debug("remote Docker recovery cannot reach saved agentctl control endpoint",
 			zap.String("session_id", sessionID), zap.Error(err))
-		return nil, RecoveryOutcomeUnknown
+		return nil, fmt.Errorf("%w: %v", errContainerEndpointResolution, err)
 	}
 	control := agentctl.NewControlClient(controlHost, controlPort, r.logger,
 		agentctl.WithControlAuthToken(req.AuthToken))
@@ -244,9 +248,9 @@ func (r *RemoteDockerExecutor) remoteDockerControl(
 		control.Close()
 		r.logger.Debug("remote Docker recovery control server is unavailable",
 			zap.String("session_id", sessionID), zap.Error(err))
-		return nil, RecoveryOutcomeUnknown
+		return nil, err
 	}
-	return control, ""
+	return control, nil
 }
 
 func (r *RemoteDockerExecutor) authenticateRemoteDockerInstance(

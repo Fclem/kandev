@@ -137,6 +137,24 @@ func (a *Adapter) syncNotifQueueThenBounded(
 	}
 }
 
+// awaitFailedLoadBarrier clears a failed load at a FIFO barrier behind its
+// queued replay. A cancelled request stops waiting (teardown cancels request
+// owners before it closes the adapter); the barrier stays queued and clears
+// the load when the worker reaches it, or directly when Close drops the queue.
+func (a *Adapter) awaitFailedLoadBarrier(ctx context.Context, clearFailedLoad func()) {
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		if !a.syncNotifQueueThen(clearFailedLoad) {
+			clearFailedLoad()
+		}
+	}()
+	select {
+	case <-done:
+	case <-ctx.Done():
+	}
+}
+
 // startUpdateWorker spawns the goroutine that drains notifQueue and calls
 // handleACPUpdate for each notification. Called exactly once from
 // NewAdapter so the queue always has a consumer for the adapter's

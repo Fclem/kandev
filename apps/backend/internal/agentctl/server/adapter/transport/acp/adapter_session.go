@@ -736,6 +736,8 @@ func (a *Adapter) LoadSession(ctx context.Context, sessionID string, mcpServers 
 	// We set a flag to suppress these notifications to avoid duplicating messages in the database.
 	// The flag will be cleared when we send the next prompt (see Prompt method).
 	a.mu.Lock()
+	a.loadEpoch++
+	loadEpoch := a.loadEpoch
 	a.isLoadingSession = true
 	a.loadingSessionID = sessionID
 	a.loadReplayPlan = nil
@@ -767,19 +769,18 @@ func (a *Adapter) LoadSession(ctx context.Context, sessionID string, mcpServers 
 		// after LoadSession returns its error.
 		clearFailedLoad := func() {
 			a.mu.Lock()
+			defer a.mu.Unlock()
+			if a.loadEpoch != loadEpoch {
+				return
+			}
 			a.isLoadingSession = false
 			a.loadingSessionID = ""
 			a.loadReplayPlan = nil
 			a.pendingCopilotNative = nil
 			a.pendingCopilotNativeDropped = false
 			a.clearCopilotInterruptionLocked()
-			a.mu.Unlock()
 		}
-		if !a.syncNotifQueueThen(clearFailedLoad) {
-			// Close cancels lifetimeCtx and drops the remaining queue. The
-			// barrier callback will not run in that case, so clean up directly.
-			clearFailedLoad()
-		}
+		a.awaitFailedLoadBarrier(ctx, clearFailedLoad)
 		span.RecordError(err)
 		return &SessionRestoreError{Reason: sessionRestoreReason(err), Cause: err}
 	}

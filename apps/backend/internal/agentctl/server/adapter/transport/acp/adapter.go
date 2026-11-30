@@ -249,7 +249,10 @@ type Adapter struct {
 	// loadingSessionID identifies the restore owner before the binding barrier
 	// publishes it as sessionID.
 	loadingSessionID string
-	loadReplayPlan   *acp.SessionUpdatePlan
+	// loadEpoch identifies the newest LoadSession, so a failed load's queued
+	// cleanup never clears a later load's suppression.
+	loadEpoch      uint64
+	loadReplayPlan *acp.SessionUpdatePlan
 
 	// nativeGeneration identifies the current native conversation within this
 	// process. A reset, new, load, or resume advances it so stale plugin claims

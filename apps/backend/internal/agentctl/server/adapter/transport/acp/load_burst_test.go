@@ -529,6 +529,55 @@ func TestLoadSession_FailureBarrierUnblocksOnClose(t *testing.T) {
 	}
 }
 
+// A cancelled load request (terminal teardown cancels owned operations) must
+// not wait for a parked update worker: teardown closes the adapter only after
+// its request owners return. Suppression stays until the queued barrier runs.
+func TestLoadSession_FailureBarrierReleasesCancelledRequest(t *testing.T) {
+	a, fake, ctx := setupReplayLoadTest(t)
+	fake.loadErr = errReplayLoadFailed
+
+	workerBlocked, releaseWorker := blockReplayWorker(t, a)
+	loadCtx, cancelLoad := context.WithCancel(ctx)
+	loadDone := make(chan error, 1)
+	go func() { loadDone <- a.LoadSession(loadCtx, "cancelled-replay-session", nil) }()
+	select {
+	case <-workerBlocked:
+	case <-ctx.Done():
+		t.Fatal("failed-load replay did not reach blocked update worker")
+	}
+	cancelLoad()
+	select {
+	case err := <-loadDone:
+		if err == nil {
+			t.Fatal("cancelled LoadSession reported success")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("cancelled LoadSession waited for the parked update worker")
+	}
+	a.mu.RLock()
+	loading := a.isLoadingSession
+	a.mu.RUnlock()
+	if !loading {
+		t.Fatal("suppression cleared before the queued replay drained")
+	}
+
+	releaseWorker()
+	deadline := time.After(2 * time.Second)
+	for {
+		a.mu.RLock()
+		loading, replayPlan := a.isLoadingSession, a.loadReplayPlan
+		a.mu.RUnlock()
+		if !loading && replayPlan == nil {
+			break
+		}
+		select {
+		case <-deadline:
+			t.Fatal("failed load state was not cleared at the queued barrier")
+		case <-time.After(5 * time.Millisecond):
+		}
+	}
+}
+
 func setupReplayLoadTest(t *testing.T) (*Adapter, *replayLoadAgent, context.Context) {
 	t.Helper()
 

@@ -1827,3 +1827,27 @@ Seventeenth session (native reap vs. journal drain):
   typechecking and touched-file Oxlint passed.
 - The subscription hydrator's early-B regression passed (three focused
   Vitest tests, no Go `-race`).
+
+### Verification at `23e10d3c44`
+
+- `go run -trimpath ./cmd/sqlguard ./internal` passed (not `-race`).
+- SQLite store conformance passed with `-race` (129.577 s).
+- Store conformance with PostgreSQL 18 configured passed with `-race`
+  (445.737 s), including the explicit-tag upgrade for both engines.
+- The broad PostgreSQL 18 repository filter from the fourth session
+  passed in 1629.989 s, not `-race`, with `-timeout 30m` and no
+  statement-timeout override. The earlier broad failures did not recur.
+- `make -C apps/backend lint` passed (0 issues; not a race run).
+- After simplifying the chip's close condition, both background-work
+  component suites passed (36 Vitest tests; no Go `-race`).
+
+### Blocked acceptance evidence
+
+- The recorded-fixture replay still depends on work order 01. No isolated,
+  spend-limited provider credential was available for that capture; the
+  native `omp acp` teardown test sent no provider prompt.
+- The full live-Docker teardown and retained-Resume matrix was not run.
+  The host's active containerd snapshotter uses `/dev/sda2`; disposable
+  runtime artifacts must be kept on `/dev/sdd`. The blocked-bbolt tests
+  used real journal, process, stream, and deletion code with controlled
+  Engine HTTP. They do not establish the live-container result.

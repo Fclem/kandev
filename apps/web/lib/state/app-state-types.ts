@@ -718,7 +718,7 @@ export type AppState = KanbanSlice & {
   ) => void;
   setActiveBackgroundWorkload: (sessionId: string, workId: string) => void;
   clearBackgroundWork: (sessionId: string) => void;
-  setBackgroundWorkLoading: (sessionId: string, loading: boolean) => void;
+  failBackgroundWorkRead: (sessionId: string) => void;
   /* prettier-ignore */ setSidebarActiveView: UIA["setSidebarActiveView"];
   createSidebarView: UIA["createSidebarView"];
   selectSidebarPluginGrouping: UIA["selectSidebarPluginGrouping"];

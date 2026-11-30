@@ -12,6 +12,7 @@ import (
 
 	"github.com/jmoiron/sqlx"
 
+	"github.com/kandev/kandev/internal/authz"
 	commonlogger "github.com/kandev/kandev/internal/common/logger"
 	"github.com/kandev/kandev/internal/db"
 	"github.com/kandev/kandev/internal/db/dialect"
@@ -211,6 +212,7 @@ func (r *sqliteRepository) ListUsers(ctx context.Context) ([]*models.User, error
 
 // DeleteUser removes the user row with the given id.
 func (r *sqliteRepository) DeleteUser(ctx context.Context, id string) error {
+	defer authz.ObservationRevocation("")()
 	_, err := r.db.ExecContext(ctx, r.db.Rebind(`DELETE FROM users WHERE id = ?`), id)
 	return err
 }
@@ -232,6 +234,7 @@ func (r *sqliteRepository) CreateUser(ctx context.Context, user *models.User) er
 // promote the pre-auth default-user row into the admin account (preserving the
 // row keeps all existing user settings intact) and by profile edits.
 func (r *sqliteRepository) UpdateUserProfile(ctx context.Context, id, email, displayName, role string) (*models.User, error) {
+	defer authz.ObservationRevocation("")()
 	result, err := r.db.ExecContext(ctx, r.db.Rebind(`
 		UPDATE users SET email = ?, display_name = ?, role = ?, updated_at = ?
 		WHERE id = ?
@@ -248,6 +251,7 @@ func (r *sqliteRepository) UpdateUserProfile(ctx context.Context, id, email, dis
 // UpdateUserRoleStatus updates a user's role and status, returning the
 // refreshed row.
 func (r *sqliteRepository) UpdateUserRoleStatus(ctx context.Context, id, role, status string) (*models.User, error) {
+	defer authz.ObservationRevocation("")()
 	result, err := r.db.ExecContext(ctx, r.db.Rebind(`
 		UPDATE users SET role = ?, status = ?, updated_at = ?
 		WHERE id = ?

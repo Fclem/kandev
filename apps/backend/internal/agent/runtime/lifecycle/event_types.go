@@ -415,6 +415,7 @@ type AgentStreamEventPayload struct {
 	TaskID                          string                `json:"task_id"`
 	SessionID                       string                `json:"session_id"` // Task session ID
 	Data                            *AgentStreamEventData `json:"data"`
+	DeliveryIncarnationID           string                `json:"-"`
 }
 
 // GitEventType discriminates the type of git event

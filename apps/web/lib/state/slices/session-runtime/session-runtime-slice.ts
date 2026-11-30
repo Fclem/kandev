@@ -16,6 +16,7 @@ import {
 import { buildSessionViewActions } from "./session-runtime-view-actions";
 import { buildSessionGitCheckoutActions } from "./session-runtime-git-checkout-actions";
 import { buildBackgroundWorkActions } from "./session-runtime-background-work";
+import { clearSessionBackgroundWork } from "./background-output-window";
 import { buildSessionConfigurationFeedbackActions } from "./session-configuration-feedback";
 import {
   buildUserShellActions,
@@ -65,11 +66,7 @@ function purgePerSessionRuntime(state: SessionRuntimeSliceState, sessionId: stri
   delete state.launchWarning.bySessionId[sessionId];
   delete state.sessionPollMode.bySessionId[sessionId];
   delete state.embeddedVscodeSupport.bySessionId[sessionId];
-  delete state.backgroundWork.workloadsBySessionId[sessionId];
-  delete state.backgroundWork.outputWindowsBySessionId[sessionId];
-  delete state.backgroundWork.activeWorkIdBySessionId[sessionId];
-  delete state.backgroundWork.loadingBySessionId[sessionId];
-  delete state.backgroundWork.readGenerationBySessionId[sessionId];
+  clearSessionBackgroundWork(state.backgroundWork, sessionId);
 }
 
 /** Process status + output for every process owned by the session. */
@@ -171,6 +168,7 @@ export const defaultSessionRuntimeState: SessionRuntimeSliceState = {
     nextOutputWindowGeneration: 1,
     activeWorkIdBySessionId: {},
     loadingBySessionId: {},
+    readStatusBySessionId: {},
     readGenerationBySessionId: {},
     nextReadGeneration: 1,
   },

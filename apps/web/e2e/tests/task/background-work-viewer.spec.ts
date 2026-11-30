@@ -3,6 +3,7 @@ import { watchWs, type WsWatcher } from "../../helpers/causal-waits";
 import { firstSessionId } from "../../helpers/session";
 import { SessionPage } from "../../pages/session-page";
 import { expectLiveJobSurvivesSnapshot } from "./background-work-snapshot.helpers";
+import { expectBackgroundWorkIncarnationIsolation } from "./background-work-incarnation.helpers";
 
 test("a live background job survives an older empty snapshot", async ({
   testPage,
@@ -10,6 +11,14 @@ test("a live background job survives an older empty snapshot", async ({
   seedData,
 }) => {
   await expectLiveJobSurvivesSnapshot(testPage, apiClient, seedData);
+});
+
+test("a replacement session rejects delayed background work", async ({
+  testPage,
+  apiClient,
+  seedData,
+}) => {
+  await expectBackgroundWorkIncarnationIsolation(testPage, apiClient, seedData);
 });
 
 const RUNNING_ID = "bg-running";

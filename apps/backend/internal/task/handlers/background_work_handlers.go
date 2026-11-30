@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"strings"
 
@@ -10,15 +11,27 @@ import (
 
 	"github.com/kandev/kandev/internal/agentctl/types/streams"
 	"github.com/kandev/kandev/internal/task/models"
+	"github.com/kandev/kandev/internal/task/repository/repoerrors"
 	ws "github.com/kandev/kandev/pkg/websocket"
 )
 
+const backgroundWorkNotFound = "not found"
+
 type httpBackgroundWorkloadListResponse struct {
-	Workloads []streams.WorkloadRunObservation `json:"workloads"`
+	Workloads          []streams.WorkloadRunObservation `json:"workloads"`
+	QueueIncarnationID string                           `json:"queue_incarnation_id"`
 }
 
 type httpBackgroundWorkloadDetailResponse struct {
 	Workload streams.WorkloadRunObservation `json:"workload"`
+}
+
+func toWorkloadListResponse(snapshot models.BackgroundWorkSnapshot) httpBackgroundWorkloadListResponse {
+	dtos := make([]streams.WorkloadRunObservation, 0, len(snapshot.Workloads))
+	for _, w := range snapshot.Workloads {
+		dtos = append(dtos, toWorkloadObservation(w))
+	}
+	return httpBackgroundWorkloadListResponse{Workloads: dtos, QueueIncarnationID: snapshot.QueueIncarnationID}
 }
 
 func toWorkloadObservation(w *models.BackgroundWorkload) streams.WorkloadRunObservation {
@@ -57,6 +70,8 @@ func toWorkloadObservation(w *models.BackgroundWorkload) streams.WorkloadRunObse
 		StartedAt:       w.StartedAt,
 		FinishedAt:      w.FinishedAt,
 		Revision:        w.Revision,
+
+		QueueIncarnationID: w.QueueIncarnationID,
 	}
 }
 
@@ -74,17 +89,17 @@ func (h *TaskHandlers) httpListBackgroundWorkloads(c *gin.Context) {
 		c.JSON(http.StatusOK, httpBackgroundWorkloadListResponse{Workloads: []streams.WorkloadRunObservation{}})
 		return
 	}
-	workloads, err := h.service.ListBackgroundWorkloads(c.Request.Context(), sessionID)
+	snapshot, err := h.service.ListBackgroundWorkloads(c.Request.Context(), sessionID)
 	if err != nil {
+		if errors.Is(err, repoerrors.ErrTaskNotFound) {
+			c.JSON(http.StatusNotFound, gin.H{"error": backgroundWorkNotFound})
+			return
+		}
 		h.logger.Error("failed to list background workloads", zap.String("session_id", sessionID), zap.Error(err))
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
-	dtos := make([]streams.WorkloadRunObservation, 0, len(workloads))
-	for _, w := range workloads {
-		dtos = append(dtos, toWorkloadObservation(w))
-	}
-	c.JSON(http.StatusOK, httpBackgroundWorkloadListResponse{Workloads: dtos})
+	c.JSON(http.StatusOK, toWorkloadListResponse(snapshot))
 }
 
 func (h *TaskHandlers) httpGetBackgroundWorkload(c *gin.Context) {
@@ -104,6 +119,10 @@ func (h *TaskHandlers) httpGetBackgroundWorkload(c *gin.Context) {
 	}
 	workload, err := h.service.GetBackgroundWorkload(c.Request.Context(), sessionID, workID)
 	if err != nil {
+		if errors.Is(err, repoerrors.ErrTaskNotFound) {
+			c.JSON(http.StatusNotFound, gin.H{"error": backgroundWorkNotFound})
+			return
+		}
 		h.logger.Error("failed to get background workload", zap.String("session_id", sessionID), zap.String("work_id", workID), zap.Error(err))
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
@@ -128,15 +147,14 @@ func (h *TaskHandlers) wsListBackgroundWorkloads(ctx context.Context, msg *ws.Me
 	if h.service == nil {
 		return ws.NewResponse(msg.ID, msg.Action, httpBackgroundWorkloadListResponse{Workloads: []streams.WorkloadRunObservation{}})
 	}
-	workloads, err := h.service.ListBackgroundWorkloads(ctx, req.SessionID)
+	snapshot, err := h.service.ListBackgroundWorkloads(ctx, req.SessionID)
 	if err != nil {
+		if errors.Is(err, repoerrors.ErrTaskNotFound) {
+			return ws.NewError(msg.ID, msg.Action, ws.ErrorCodeNotFound, backgroundWorkNotFound, nil)
+		}
 		return ws.NewError(msg.ID, msg.Action, ws.ErrorCodeInternalError, err.Error(), nil)
 	}
-	dtos := make([]streams.WorkloadRunObservation, 0, len(workloads))
-	for _, w := range workloads {
-		dtos = append(dtos, toWorkloadObservation(w))
-	}
-	return ws.NewResponse(msg.ID, msg.Action, httpBackgroundWorkloadListResponse{Workloads: dtos})
+	return ws.NewResponse(msg.ID, msg.Action, toWorkloadListResponse(snapshot))
 }
 
 func (h *TaskHandlers) wsGetBackgroundWorkload(ctx context.Context, msg *ws.Message) (*ws.Message, error) {
@@ -155,6 +173,9 @@ func (h *TaskHandlers) wsGetBackgroundWorkload(ctx context.Context, msg *ws.Mess
 	}
 	workload, err := h.service.GetBackgroundWorkload(ctx, req.SessionID, req.WorkID)
 	if err != nil {
+		if errors.Is(err, repoerrors.ErrTaskNotFound) {
+			return ws.NewError(msg.ID, msg.Action, ws.ErrorCodeNotFound, backgroundWorkNotFound, nil)
+		}
 		return ws.NewError(msg.ID, msg.Action, ws.ErrorCodeInternalError, err.Error(), nil)
 	}
 	if workload == nil {
@@ -211,6 +232,10 @@ func (h *TaskHandlers) httpGetBackgroundWorkloadUsage(c *gin.Context) {
 	}
 	usage, err := h.service.GetBackgroundWorkloadUsage(c.Request.Context(), sessionID, workID)
 	if err != nil {
+		if errors.Is(err, repoerrors.ErrTaskNotFound) {
+			c.JSON(http.StatusNotFound, gin.H{"error": backgroundWorkNotFound})
+			return
+		}
 		h.logger.Error("get background workload usage failed", zap.String("session_id", sessionID), zap.String("work_id", workID), zap.Error(err))
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return

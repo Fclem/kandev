@@ -3,11 +3,13 @@ package sqlite
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"testing"
 	"time"
 
 	"github.com/kandev/kandev/internal/agentctl/types/streams"
 	"github.com/kandev/kandev/internal/task/models"
+	"github.com/kandev/kandev/internal/task/repository/repoerrors"
 )
 
 const (
@@ -161,6 +163,12 @@ func testApplyObservationEffectOnce(t *testing.T, repo *Repository) {
 	if err != nil || work == nil || !changed {
 		t.Fatalf("first apply = %+v, %v, %v; want the row written", work, changed, err)
 	}
+	// Keep this committed row while the textual session ID changes incarnation.
+	published := work
+	authorized, err := repo.GetTaskSession(ctx, observationSessionID)
+	if err != nil || authorized == nil {
+		t.Fatalf("session for authorization = %+v, %v", authorized, err)
+	}
 	if work, _, err := repo.ApplyInspectionObservation(ctx, observationSessionID, "omp:job", ref, facts, decide); err != nil || work != nil {
 		t.Fatalf("second apply = %+v, %v; want a no-op on the completed effect", work, err)
 	}
@@ -168,6 +176,15 @@ func testApplyObservationEffectOnce(t *testing.T, repo *Repository) {
 	reincarnated := observationDeliveryEvent(t, 2, runningObservation("native-1"))
 	projectObservation(t, repo, reincarnated, models.InspectionAdmission{LiveNativeSessionID: "native-1"})
 	seedAgentDeliveryTestSession(t, repo, observationSessionID, "incarnation-b")
+	if published.QueueIncarnationID != observationIncarnation {
+		t.Fatalf("delayed publication incarnation = %q, want %q", published.QueueIncarnationID, observationIncarnation)
+	}
+	for _, id := range []string{"", "omp:job"} {
+		snapshot, err := repo.ReadBackgroundWorkSnapshot(ctx, authorized, id, true)
+		if !errors.Is(err, repoerrors.ErrTaskNotFound) || len(snapshot.Workloads) != 0 || snapshot.QueueIncarnationID != "" {
+			t.Fatalf("read authorized under previous incarnation = %+v, %v", snapshot, err)
+		}
+	}
 	ref = &models.BackgroundWorkObservationRef{StreamID: reincarnated.StreamID, Sequence: reincarnated.Sequence}
 	if work, _, err := repo.ApplyInspectionObservation(ctx, observationSessionID, "omp:job", ref, facts, decide); err != nil || work != nil {
 		t.Fatalf("apply after reincarnation = %+v, %v; want a no-op", work, err)
@@ -178,6 +195,59 @@ func testApplyObservationEffectOnce(t *testing.T, repo *Repository) {
 	}
 	if pending, err := repo.ListPendingBackgroundWorkObservations(ctx, models.BackgroundWorkObservationRef{}, 10); err != nil || len(pending) != 0 {
 		t.Fatalf("pending = %+v, %v; want none", pending, err)
+	}
+}
+
+func TestBackgroundWorkPendingEffectCannotFollowProductionSessionReuse(t *testing.T) {
+	for _, engine := range []string{"SQLite", "Postgres"} {
+		t.Run(engine, func(t *testing.T) {
+			testBackgroundWorkPendingEffectAcrossDeletion(t, newObservationRepoFor(t, engine))
+		})
+	}
+}
+
+func testBackgroundWorkPendingEffectAcrossDeletion(t *testing.T, repo *Repository) {
+	t.Helper()
+	ctx := t.Context()
+	original, err := repo.GetTaskSession(ctx, observationSessionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	event := observationDeliveryEvent(t, 1, runningObservation("native-1"))
+	projectObservation(t, repo, event, models.InspectionAdmission{LiveNativeSessionID: "native-1"})
+	captured, err := repo.ListPendingBackgroundWorkObservations(ctx, models.BackgroundWorkObservationRef{}, 10)
+	if err != nil || len(captured) != 1 {
+		t.Fatalf("captured pending effects = %+v, %v", captured, err)
+	}
+	if err := repo.InstallBackgroundWorkOwnerFence(ctx, original.ID, observationProducerID); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.DeleteTaskSession(ctx, original); err != nil {
+		t.Fatal(err)
+	}
+	replacement := &models.TaskSession{ID: original.ID, TaskID: original.TaskID}
+	if err := repo.CreateTaskSession(ctx, replacement); !errors.Is(err, repoerrors.ErrAgentDeliveryIdentityRetiring) {
+		t.Fatalf("session creation before retirement = %v", err)
+	}
+	purgeDeliveryRetirementJobs(t, repo)
+	if err := repo.CreateTaskSession(ctx, replacement); err != nil {
+		t.Fatal(err)
+	}
+	if replacement.QueueIncarnationID == original.QueueIncarnationID {
+		t.Fatal("new session reused the retired incarnation")
+	}
+	decide := func(*models.BackgroundWorkload, models.InspectionWriteContext) (*models.BackgroundWorkload, *models.BackgroundRun, bool) {
+		t.Fatal("applicator reached a row reducer after its session incarnation retired")
+		return nil, nil, false
+	}
+	facts := models.InspectionWriteFacts{ProducerID: observationProducerID}
+	work, _, err := repo.ApplyInspectionObservation(ctx, replacement.ID, "omp:job", &captured[0].Ref, facts, decide)
+	if err != nil || work != nil {
+		t.Fatalf("delayed observation applied after reuse: %+v, %v", work, err)
+	}
+	snapshot, err := repo.ReadBackgroundWorkSnapshot(ctx, replacement, "", false)
+	if err != nil || len(snapshot.Workloads) != 0 || snapshot.QueueIncarnationID != replacement.QueueIncarnationID {
+		t.Fatalf("replacement snapshot = %+v, %v", snapshot, err)
 	}
 }
 

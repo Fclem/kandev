@@ -7,6 +7,7 @@ import (
 	"github.com/gin-gonic/gin"
 
 	"github.com/kandev/kandev/internal/auth/authn"
+	"github.com/kandev/kandev/internal/task/models"
 )
 
 // Per-user scoping hooks for the WebSocket gateway (opt-in authentication).
@@ -23,6 +24,8 @@ type SubscriptionAccessPolicy struct {
 	// Run gates run.subscribe. Nil (the zero-AuthPolicy case) leaves every
 	// run subscription unchecked, matching Task/Session.
 	Run func(ctx context.Context, runID string) error
+
+	Observation func(ctx context.Context, sessionID, expectedIncarnation string) (models.BackgroundWorkSessionAccess, error)
 }
 
 // WorkspaceOwnerResolver resolves a workspace's owning user ID ("" = unowned

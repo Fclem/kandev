@@ -80,6 +80,8 @@ type InspectionWriteFacts struct {
 	Nonterminal bool
 	// Historical marks an observation received outside a live attach.
 	Historical bool
+
+	QueueIncarnationID string
 }
 
 // InspectionWriteContext is what the applicator's transaction decided about

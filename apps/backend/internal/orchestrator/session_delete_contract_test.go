@@ -207,6 +207,10 @@ func TestDeleteSessionLetsStreamFinishWhileStopOwnsDeletion(t *testing.T) {
 	require.ErrorIs(t, svc.StopExecution(ctx, executionID, "competing stop", true), ErrSessionDeletionInProgress)
 	require.ErrorIs(t, svc.StopSessionSynchronously(ctx, sessionID, "competing stop", true), ErrSessionDeletionInProgress)
 	require.ErrorIs(t, svc.CancelTaskExecution(ctx, taskID, "competing task stop", true), ErrSessionDeletionInProgress)
+	require.ErrorIs(t, svc.ResetAgentContext(ctx, sessionID), ErrSessionDeletionInProgress)
+	preserved, err := repo.GetTaskSession(ctx, sessionID)
+	require.NoError(t, err)
+	require.Equal(t, models.TaskSessionStateWaitingForInput, preserved.State)
 	require.ErrorIs(t, svc.CheckSessionDeletionAdmission(ctx, sessionID, executionID, true), ErrSessionDeletionInProgress)
 	close(acknowledge)
 	select {

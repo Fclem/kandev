@@ -16,6 +16,10 @@ vi.mock("@/lib/state/dockview-store", () => ({
 
 const WORK_ID = "work-1";
 const SESSION_ID = "session-1";
+const INCARNATION = "incarnation-a";
+const DETAIL_PARAMS = { workId: WORK_ID, queueIncarnationId: INCARNATION };
+const REPLACEMENT_WORK_TITLE = "B workload";
+const REPLACEMENT_INCARNATION = "incarnation-b";
 const WORK_TITLE = "Build Watcher";
 const CHIP_TEST_ID = "background-work-chip";
 const SUMMARY_TEST_ID = "background-work-summary-list";
@@ -35,6 +39,7 @@ const ACTIVE_TAB_STATE = "active";
 const DATA_STATE_ATTR = "data-state";
 
 let mockWorkloads: WorkloadRunObservation[] = [];
+let mockIncarnation = INCARNATION;
 const mockLoading = false;
 const executeActionMock = vi.fn().mockResolvedValue({ success: true });
 
@@ -42,6 +47,7 @@ vi.mock("@/hooks/domains/session/use-background-work", () => ({
   useBackgroundWork: () => {
     const active = mockWorkloads.filter((w) => ["running", "waiting"].includes(w.state)).length;
     return {
+      queueIncarnationId: mockIncarnation,
       workloads: mockWorkloads,
       runningWorkloads: mockWorkloads.filter((w) => w.state === "running"),
       activeWorkloads: mockWorkloads.filter((w) => ["running", "waiting"].includes(w.state)),
@@ -131,6 +137,7 @@ describe("BackgroundWorkChip", () => {
     fireEvent.click(screen.getByTestId(SUMMARY_OPEN_BUTTON_TEST_ID));
     expect(addBackgroundWorkPanel).toHaveBeenCalledWith({
       sessionId: SESSION_ID,
+      queueIncarnationId: INCARNATION,
       workId: WORK_ID,
       title: WORK_TITLE,
       inCenter: true,
@@ -399,7 +406,7 @@ describe("BackgroundWorkPanel", () => {
   });
 
   it("renders detail view with actions and output when workId is given", async () => {
-    render(<BackgroundWorkPanel panelId="background-work:work-1" params={{ workId: WORK_ID }} />);
+    render(<BackgroundWorkPanel panelId="background-work:work-1" params={DETAIL_PARAMS} />);
 
     expect(screen.getByTestId("background-work-detail-work-1")).toBeTruthy();
     expect(screen.getByText("Listening for changes...")).toBeTruthy();
@@ -427,7 +434,7 @@ describe("BackgroundWorkPanel", () => {
         output: undefined,
       }),
     ];
-    render(<BackgroundWorkPanel panelId="background-work:work-1" params={{ workId: WORK_ID }} />);
+    render(<BackgroundWorkPanel panelId="background-work:work-1" params={DETAIL_PARAMS} />);
 
     expect(screen.queryByTestId(STOP_BUTTON_TEST_ID)).toBeNull();
     expect(screen.queryByTestId(INTERRUPT_BUTTON_TEST_ID)).toBeNull();
@@ -454,7 +461,7 @@ describe("BackgroundWorkPanel", () => {
         },
       }),
     ];
-    render(<BackgroundWorkPanel panelId="background-work:work-1" params={{ workId: WORK_ID }} />);
+    render(<BackgroundWorkPanel panelId="background-work:work-1" params={DETAIL_PARAMS} />);
 
     expect(screen.getByTestId("background-work-state-work-1").textContent).toBe("Failed");
     expect(screen.getByText("Exit 2")).toBeTruthy();
@@ -463,9 +470,46 @@ describe("BackgroundWorkPanel", () => {
   });
 
   it("keeps an explicit supported write-input control", () => {
-    render(<BackgroundWorkPanel panelId="background-work:work-1" params={{ workId: WORK_ID }} />);
+    render(<BackgroundWorkPanel panelId="background-work:work-1" params={DETAIL_PARAMS} />);
     expect(screen.getByPlaceholderText("Input...")).toBeTruthy();
   });
+});
+
+it("does not reuse an open desktop detail for a same-ID workload in a new incarnation", () => {
+  mockWorkloads = [workload({ state: "running" })];
+  const { rerender } = render(
+    <BackgroundWorkPanel panelId="background-work:work-1" params={DETAIL_PARAMS} />,
+  );
+  try {
+    expect(screen.getByTestId(DETAIL_COMMAND_TEST_ID).textContent).toBe(WORK_TITLE);
+    mockIncarnation = REPLACEMENT_INCARNATION;
+    mockWorkloads = [workload({ title: REPLACEMENT_WORK_TITLE, state: "running" })];
+    rerender(<BackgroundWorkPanel panelId="background-work:work-1" params={DETAIL_PARAMS} />);
+    expect(screen.queryByTestId(DETAIL_COMMAND_TEST_ID)).toBeNull();
+    expect(screen.getByTestId(CARD_WORK_1_TEST_ID).textContent).toContain(REPLACEMENT_WORK_TITLE);
+  } finally {
+    mockIncarnation = INCARNATION;
+    cleanup();
+  }
+});
+
+it("clears the phone detail selection when its running workload ID is reused", () => {
+  mockWorkloads = [workload({ state: "running" })];
+  const { rerender } = render(
+    <BackgroundWorkMobilePanel sessionId={SESSION_ID} onClose={() => {}} />,
+  );
+  try {
+    fireEvent.click(screen.getByTestId(`open-workload-${WORK_ID}`));
+    expect(screen.getByTestId(DRAWER_DETAIL_TEST_ID)).toBeTruthy();
+    mockIncarnation = REPLACEMENT_INCARNATION;
+    mockWorkloads = [workload({ title: REPLACEMENT_WORK_TITLE, state: "running" })];
+    rerender(<BackgroundWorkMobilePanel sessionId={SESSION_ID} onClose={() => {}} />);
+    expect(screen.queryByTestId(DRAWER_DETAIL_TEST_ID)).toBeNull();
+    expect(screen.getByTestId(CARD_WORK_1_TEST_ID).textContent).toContain(REPLACEMENT_WORK_TITLE);
+  } finally {
+    mockIncarnation = INCARNATION;
+    cleanup();
+  }
 });
 
 describe("BackgroundWorkPanel overview", () => {
@@ -559,7 +603,7 @@ describe("BackgroundWorkPanel overview", () => {
   it("shows the complete command in the detail surface", () => {
     const command = "npm run build --watch --filter=@kandev/a-very-long-unbroken-package-name";
     mockWorkloads = [workload({ title: command, state: "running" })];
-    render(<BackgroundWorkPanel panelId="background-work:work-1" params={{ workId: WORK_ID }} />);
+    render(<BackgroundWorkPanel panelId="background-work:work-1" params={DETAIL_PARAMS} />);
 
     const detailCommand = screen.getByTestId(DETAIL_COMMAND_TEST_ID);
     expect(detailCommand.textContent).toContain(command);

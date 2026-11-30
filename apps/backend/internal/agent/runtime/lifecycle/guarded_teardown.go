@@ -215,7 +215,7 @@ func (m *Manager) stopAgentctlBeforeRuntime(
 	execution.agentctlLifecycleMu.Unlock()
 	if client == nil {
 		if attempt != nil && attempt.ControlOffline {
-			return m.completeExecutionTeardown(ctx, execution, nil, attempt, types.TeardownResult{}, errDockerTeardownControlOffline)
+			return m.retryDisconnectedDockerTeardown(ctx, execution, attempt)
 		}
 		return false, ErrExecutionTeardownClosing
 	}
@@ -680,7 +680,7 @@ func dockerTeardownAbsence(record *models.ExecutorRunning, containerID string) *
 }
 
 func dockerTeardownControlOffline(record *models.ExecutorRunning, containerID string, attempt *executionTeardownAttempt, err error) *ExecutorInstance {
-	if attempt == nil || !teardownAttemptUnreported(err) || time.Now().Before(attempt.HardDeadline) ||
+	if attempt == nil || !teardownAttemptUnreported(err) ||
 		(attempt.Request.Intent == types.TeardownRetained && attempt.StopReport != retainedStopUnavailable) {
 		return nil
 	}

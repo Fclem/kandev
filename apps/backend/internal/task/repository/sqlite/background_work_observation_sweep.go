@@ -144,6 +144,10 @@ func (r *Repository) FillBackgroundWorkOrigins(ctx context.Context, sessionID st
 		return nil, err
 	}
 	defer func() { _ = tx.Rollback() }()
+	incarnation, found, err := r.sessionQueueIncarnationTx(ctx, tx, sessionID)
+	if err != nil || !found {
+		return nil, err
+	}
 	var ids []string
 	if err := tx.SelectContext(ctx, &ids, tx.Rebind(`
 		SELECT w.id FROM task_session_background_work w
@@ -172,6 +176,7 @@ func (r *Repository) FillBackgroundWorkOrigins(ctx context.Context, sessionID st
 		if err := writeInspectionRowTx(ctx, tx, work, nil); err != nil {
 			return nil, err
 		}
+		work.QueueIncarnationID = incarnation
 		filled = append(filled, work)
 	}
 	return filled, tx.Commit()

@@ -8,6 +8,7 @@ import type {
 import { getWebSocketClient } from "@/lib/ws/connection";
 
 export type ListBackgroundWorkloadsResponse = {
+  queue_incarnation_id: string;
   workloads: WorkloadRunObservation[];
 };
 
@@ -16,6 +17,7 @@ export type GetBackgroundWorkloadResponse = {
 };
 
 export type BackgroundWorkloadUsageResponse = {
+  queue_incarnation_id: string;
   work_id: string;
   tokens_in: number;
   tokens_out: number;

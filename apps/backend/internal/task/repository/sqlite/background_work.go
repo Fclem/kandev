@@ -219,13 +219,32 @@ func (r *Repository) UpsertBackgroundWorkload(ctx context.Context, workload *mod
 	if err != nil {
 		return err
 	}
-	_, err = r.db.ExecContext(ctx, r.db.Rebind(query), args...)
-	return err
+	tx, err := r.beginBackgroundWorkTx(ctx, workload.SessionID)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	incarnation, found, err := r.sessionQueueIncarnationTx(ctx, tx, workload.SessionID)
+	if err != nil {
+		return err
+	}
+	if !found || (workload.QueueIncarnationID != "" && workload.QueueIncarnationID != incarnation) {
+		return models.ErrExecutionRotated
+	}
+	if _, err := tx.ExecContext(ctx, tx.Rebind(query), args...); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	workload.QueueIncarnationID = incarnation
+	return nil
 }
 
 func (r *Repository) GetBackgroundWorkload(ctx context.Context, sessionID, id string) (*models.BackgroundWorkload, error) {
-	query := `SELECT ` + backgroundWorkloadColumns + `
-	   FROM task_session_background_work WHERE session_id = ? AND id = ?`
+	query := `SELECT ` + backgroundWorkloadColumns + `,
+		(SELECT queue_incarnation_id FROM task_sessions WHERE id = task_session_background_work.session_id) AS queue_incarnation_id
+		FROM task_session_background_work WHERE session_id = ? AND id = ?`
 	var work models.BackgroundWorkload
 	err := r.ro.GetContext(ctx, &work, r.ro.Rebind(query), sessionID, id)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -235,17 +254,6 @@ func (r *Repository) GetBackgroundWorkload(ctx context.Context, sessionID, id st
 		return nil, err
 	}
 	return &work, nil
-}
-
-func (r *Repository) ListBackgroundWorkloadsBySession(ctx context.Context, sessionID string) ([]*models.BackgroundWorkload, error) {
-	query := `SELECT ` + backgroundWorkloadColumns + `
-	   FROM task_session_background_work WHERE session_id = ? ORDER BY created_at ASC`
-	var workloads []*models.BackgroundWorkload
-	err := r.ro.SelectContext(ctx, &workloads, r.ro.Rebind(query), sessionID)
-	if err != nil {
-		return nil, err
-	}
-	return workloads, nil
 }
 
 // ListSessionIDsWithOpenBackgroundWork returns the sessions that still have a
@@ -292,6 +300,15 @@ func (r *Repository) UpsertBackgroundRun(ctx context.Context, run *models.Backgr
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
+	if run.QueueIncarnationID != "" {
+		incarnation, found, err := r.sessionQueueIncarnationTx(ctx, tx, run.SessionID)
+		if err != nil {
+			return err
+		}
+		if !found || incarnation != run.QueueIncarnationID {
+			return models.ErrExecutionRotated
+		}
+	}
 	write, err := reconcileBackgroundRun(ctx, tx, run)
 	if err != nil {
 		return err

@@ -11,6 +11,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/jmoiron/sqlx"
 
+	"github.com/kandev/kandev/internal/authz"
 	"github.com/kandev/kandev/internal/db"
 	"github.com/kandev/kandev/internal/db/dialect"
 )
@@ -157,6 +158,7 @@ func (s *Store) Count(ctx context.Context) (int, error) {
 
 // UpdateNameStatus changes an org's display name and/or status.
 func (s *Store) UpdateNameStatus(ctx context.Context, id, name, status string) (*Org, error) {
+	defer authz.ObservationRevocation("")()
 	existing, err := s.Get(ctx, id)
 	if err != nil {
 		return nil, err
@@ -181,6 +183,7 @@ func (s *Store) UpdateNameStatus(ctx context.Context, id, name, status string) (
 // Delete removes the organization row. Callers are responsible for removing
 // the org's data first; this is the last step.
 func (s *Store) Delete(ctx context.Context, id string) error {
+	defer authz.ObservationRevocation("")()
 	_, err := s.db.ExecContext(ctx, s.db.Rebind(`DELETE FROM orgs WHERE id = ?`), id)
 	return err
 }

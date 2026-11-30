@@ -499,6 +499,26 @@ func (s *Service) AuthorizeSessionAccess(ctx context.Context, sessionID string) 
 	return s.AuthorizeSessionScope(ctx, sessionID, authz.ScopeWorkspaceRead)
 }
 
+// AuthorizeBackgroundWorkSession binds read access to the authorized task,
+// workspace, and exact queue incarnation, not merely the textual session ID.
+func (s *Service) AuthorizeBackgroundWorkSession(ctx context.Context, sessionID, expectedIncarnation string) (models.BackgroundWorkSessionAccess, error) {
+	session, err := s.sessions.GetTaskSession(ctx, sessionID)
+	if err != nil {
+		return models.BackgroundWorkSessionAccess{}, err
+	}
+	if session == nil || session.QueueIncarnationID == "" ||
+		(expectedIncarnation != "" && session.QueueIncarnationID != expectedIncarnation) {
+		return models.BackgroundWorkSessionAccess{}, repoerrors.ErrTaskNotFound
+	}
+	workspace, err := s.authorizeTaskIDWorkspace(ctx, session.TaskID)
+	if err != nil {
+		return models.BackgroundWorkSessionAccess{}, err
+	}
+	return models.BackgroundWorkSessionAccess{
+		TaskID: session.TaskID, WorkspaceID: workspace, QueueIncarnationID: session.QueueIncarnationID,
+	}, nil
+}
+
 // AuthorizeSessionScope enforces one scope on the workspace owning a session.
 // Execution surfaces (terminal, shell, file writes, port previews) use
 // authz.ScopeSessionExec so a viewer who may read a transcript never gets a

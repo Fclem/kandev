@@ -277,6 +277,40 @@ describe("session subscription readiness", () => {
   });
 });
 
+it("refreshes retained subscription and focus for B and ignores a late A acknowledgement", async () => {
+  const { client, socket } = connectClient();
+  const sessionId = "sess-1";
+  const old = client.subscribeSessionWithReady(sessionId, "incarnation-a");
+  const releaseFocus = client.focusSession(sessionId, "incarnation-a");
+  const requestA = sessionSubscribeRequest(socket);
+  const current = client.subscribeSessionWithReady(sessionId, "incarnation-b");
+  const requestB = sessionSubscribeRequest(socket, 2);
+  const b = { session_id: sessionId, queue_incarnation_id: "incarnation-b" };
+  expect(requestB.payload).toEqual(b);
+  expect(
+    socket.sent.filter((message) => message.action === "session.focus").at(-1)?.payload,
+  ).toEqual(b);
+
+  const ready = vi.fn();
+  void current.ready.then(ready);
+  socket.receive({
+    id: requestA.id,
+    type: "response",
+    payload: { success: true, session_id: sessionId, queue_incarnation_id: "incarnation-a" },
+  });
+  await expect(old.ready).rejects.toThrow("Session subscription released");
+  expect(ready).not.toHaveBeenCalled();
+  socket.receive({ id: requestB.id, type: "response", payload: { success: true, ...b } });
+  acknowledge(socket, sessionSubscribeRequest(socket, 1));
+  await expect(current.ready).resolves.toBeUndefined();
+
+  old.unsubscribe();
+  expect(socket.sent.some((message) => message.action === "session.unsubscribe")).toBe(false);
+  releaseFocus();
+  current.unsubscribe();
+  expect(socket.sent.find((message) => message.action === "session.unfocus")?.payload).toEqual(b);
+});
+
 describe("session Git refresh response", () => {
   it("cancels a foreground refresh waiter without accepting its late response", async () => {
     const { client, socket } = connectClient();

@@ -1259,7 +1259,7 @@ type BackgroundWorkRepository interface {
 	SettleBackgroundWorkloads(ctx context.Context, sessionID string, finishedAt time.Time) ([]*models.BackgroundWorkload, error)
 	UpsertBackgroundWorkload(ctx context.Context, workload *models.BackgroundWorkload) error
 	GetBackgroundWorkload(ctx context.Context, sessionID, id string) (*models.BackgroundWorkload, error)
-	ListBackgroundWorkloadsBySession(ctx context.Context, sessionID string) ([]*models.BackgroundWorkload, error)
+	ReadBackgroundWorkSnapshot(ctx context.Context, session *models.TaskSession, workID string, usage bool) (models.BackgroundWorkSnapshot, error)
 	DeleteBackgroundWorkloadsBySession(ctx context.Context, sessionID string) error
 	ListSessionIDsWithOpenBackgroundWork(ctx context.Context) ([]string, error)
 	UpsertBackgroundRun(ctx context.Context, run *models.BackgroundRun) error

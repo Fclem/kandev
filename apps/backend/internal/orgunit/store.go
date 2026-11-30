@@ -11,6 +11,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/jmoiron/sqlx"
 
+	"github.com/kandev/kandev/internal/authz"
 	"github.com/kandev/kandev/internal/db"
 	"github.com/kandev/kandev/internal/db/dialect"
 )
@@ -185,6 +186,7 @@ func (s *Store) Rename(ctx context.Context, id, name string) error {
 // descendant in one transaction. Doing it in two statements would leave the
 // subtree pointing at an ancestor chain that no longer exists.
 func (s *Store) Reparent(ctx context.Context, unit *Unit, newParent *Unit) error {
+	defer authz.ObservationRevocation("")()
 	oldPrefix := unit.Path
 	newPath := strings.TrimSuffix(newParent.Path, "/") + "/" + unit.ID + "/"
 
@@ -213,6 +215,7 @@ func (s *Store) Reparent(ctx context.Context, unit *Unit, newParent *Unit) error
 
 // Delete removes a unit. The caller has already established that it is empty.
 func (s *Store) Delete(ctx context.Context, id string) error {
+	defer authz.ObservationRevocation("")()
 	tx, err := s.db.BeginTxx(ctx, nil)
 	if err != nil {
 		return err
@@ -241,6 +244,7 @@ func (s *Store) ChildCount(ctx context.Context, id string) (int, error) {
 
 // SetMember adds or re-roles a member.
 func (s *Store) SetMember(ctx context.Context, m *Member) error {
+	defer authz.ObservationRevocation("")()
 	m.CreatedAt = time.Now().UTC()
 	_, err := s.db.ExecContext(ctx, s.db.Rebind(`
 		INSERT INTO unit_members (unit_id, user_id, role, added_by, created_at)
@@ -252,6 +256,7 @@ func (s *Store) SetMember(ctx context.Context, m *Member) error {
 
 // RemoveMember drops a membership row.
 func (s *Store) RemoveMember(ctx context.Context, unitID, userID string) error {
+	defer authz.ObservationRevocation("")()
 	_, err := s.db.ExecContext(ctx, s.db.Rebind(
 		`DELETE FROM unit_members WHERE unit_id = ? AND user_id = ?`), unitID, userID)
 	return err
@@ -396,6 +401,7 @@ func (s *Store) AncestorMemberIDs(ctx context.Context, path string) ([]string, e
 // is the deletion path for a whole tenant: without it, deleting an
 // organization leaves its tree behind with nothing pointing at it.
 func (s *Store) DeleteByOrg(ctx context.Context, orgID string) error {
+	defer authz.ObservationRevocation("")()
 	tx, err := s.db.BeginTxx(ctx, nil)
 	if err != nil {
 		return err

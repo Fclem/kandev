@@ -37,6 +37,15 @@ export function recordOutputEviction(
   window.evicted += count;
 }
 
+export function clearSessionBackgroundWork(state: BackgroundWorkState, sessionId: string) {
+  delete state.workloadsBySessionId[sessionId];
+  delete state.outputWindowsBySessionId[sessionId];
+  delete state.activeWorkIdBySessionId[sessionId];
+  delete state.loadingBySessionId[sessionId];
+  delete state.readStatusBySessionId[sessionId];
+  delete state.readGenerationBySessionId[sessionId];
+}
+
 export function buildBackgroundOutputActions(set: ImmerSet) {
   return {
     appendBackgroundWorkloadOutput: (
@@ -70,11 +79,7 @@ export function buildBackgroundOutputActions(set: ImmerSet) {
       }),
     clearBackgroundWork: (sessionId: string) =>
       set((draft) => {
-        delete draft.backgroundWork.workloadsBySessionId[sessionId];
-        delete draft.backgroundWork.outputWindowsBySessionId[sessionId];
-        delete draft.backgroundWork.activeWorkIdBySessionId[sessionId];
-        delete draft.backgroundWork.loadingBySessionId[sessionId];
-        delete draft.backgroundWork.readGenerationBySessionId[sessionId];
+        clearSessionBackgroundWork(draft.backgroundWork, sessionId);
       }),
   };
 }

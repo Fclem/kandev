@@ -3,13 +3,28 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { StoreApi } from "zustand";
 import { StateProvider, useAppStoreApi } from "@/components/state-provider";
 import { defaultFeaturesState } from "@/lib/state/slices/features/features-slice";
+import { defaultState } from "@/lib/state/default-state";
 import type { AppState } from "@/lib/state/store";
 import type { WorkloadRunObservation } from "@/lib/types/background-work";
 import { BackgroundWorkPanel } from "./background-work-panel";
 import { BackgroundWorkChip } from "./background-work-chip";
 
 const SESSION = "session-clear";
+const INCARNATION = "incarnation-output";
+const OTHER_SESSION = "another-session";
 const WORK = "work-clear";
+const DETAIL_PARAMS = { sessionId: SESSION, workId: WORK, queueIncarnationId: INCARNATION };
+const initialState = {
+  features: { ...defaultFeaturesState.features, agentBackgroundWork: true },
+  connection: { ...defaultState.connection, status: "connected" as const },
+  taskSessions: {
+    ...defaultState.taskSessions,
+    items: {
+      [SESSION]: { id: SESSION, queue_incarnation_id: INCARNATION } as never,
+      [OTHER_SESSION]: { id: OTHER_SESSION, queue_incarnation_id: INCARNATION } as never,
+    },
+  },
+};
 const CAP = 200 * 1024;
 const BUTTON = "button";
 const CLEAR = "Clear view";
@@ -33,8 +48,18 @@ const workload: WorkloadRunObservation = {
 
 vi.mock("@/lib/api/domains/background-work-api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/api/domains/background-work-api")>()),
-  listBackgroundWorkloads: vi.fn(async () => ({ workloads: [workload] })),
+  listBackgroundWorkloads: vi.fn(async () => ({
+    workloads: [workload],
+    queue_incarnation_id: INCARNATION,
+  })),
 }));
+
+vi.mock("@/lib/ws/connection", () => ({
+  useWebSocketClient: () => subscriptionClient,
+}));
+const subscriptionClient = {
+  subscribeSessionWithReady: () => ({ ready: Promise.resolve(), unsubscribe: () => {} }),
+};
 
 let store: StoreApi<AppState>;
 function CaptureStore() {
@@ -44,11 +69,9 @@ function CaptureStore() {
 
 async function mountDetail() {
   const result = render(
-    <StateProvider
-      initialState={{ features: { ...defaultFeaturesState.features, agentBackgroundWork: true } }}
-    >
+    <StateProvider initialState={initialState}>
       <CaptureStore />
-      <BackgroundWorkPanel panelId="detail" params={{ sessionId: SESSION, workId: WORK }} />
+      <BackgroundWorkPanel panelId="detail" params={DETAIL_PARAMS} />
     </StateProvider>,
   );
   await screen.findByTestId(`background-work-detail-${WORK}`);
@@ -151,12 +174,10 @@ describe("background workload clear with a rolling window", () => {
 describe("background workload view isolation and phone output", () => {
   it("keeps Clear view local to one detail view", async () => {
     render(
-      <StateProvider
-        initialState={{ features: { ...defaultFeaturesState.features, agentBackgroundWork: true } }}
-      >
+      <StateProvider initialState={initialState}>
         <CaptureStore />
-        <BackgroundWorkPanel panelId="first" params={{ sessionId: SESSION, workId: WORK }} />
-        <BackgroundWorkPanel panelId="second" params={{ sessionId: SESSION, workId: WORK }} />
+        <BackgroundWorkPanel panelId="first" params={DETAIL_PARAMS} />
+        <BackgroundWorkPanel panelId="second" params={DETAIL_PARAMS} />
       </StateProvider>,
     );
     await waitFor(() =>
@@ -184,11 +205,9 @@ describe("background workload view isolation and phone output", () => {
         ]),
     );
     result.rerender(
-      <StateProvider
-        initialState={{ features: { ...defaultFeaturesState.features, agentBackgroundWork: true } }}
-      >
+      <StateProvider initialState={initialState}>
         <CaptureStore />
-        <BackgroundWorkPanel panelId="detail" params={{ sessionId: SESSION, workId: "second" }} />
+        <BackgroundWorkPanel panelId="detail" params={{ ...DETAIL_PARAMS, workId: "second" }} />
       </StateProvider>,
     );
     expect(screen.getByText("second workload")).toBeTruthy();
@@ -196,18 +215,16 @@ describe("background workload view isolation and phone output", () => {
     act(() =>
       store
         .getState()
-        .setBackgroundWorkloads("another-session", [
+        .setBackgroundWorkloads(OTHER_SESSION, [
           { ...workload, work_id: "second", output: "other session" },
         ]),
     );
     result.rerender(
-      <StateProvider
-        initialState={{ features: { ...defaultFeaturesState.features, agentBackgroundWork: true } }}
-      >
+      <StateProvider initialState={initialState}>
         <CaptureStore />
         <BackgroundWorkPanel
           panelId="detail"
-          params={{ sessionId: "another-session", workId: "second" }}
+          params={{ ...DETAIL_PARAMS, sessionId: OTHER_SESSION, workId: "second" }}
         />
       </StateProvider>,
     );
@@ -219,11 +236,7 @@ describe("background workload view isolation and phone output", () => {
     Object.defineProperty(window, "innerWidth", { configurable: true, value: 390 });
     try {
       render(
-        <StateProvider
-          initialState={{
-            features: { ...defaultFeaturesState.features, agentBackgroundWork: true },
-          }}
-        >
+        <StateProvider initialState={initialState}>
           <CaptureStore />
           <BackgroundWorkChip sessionId={SESSION} />
         </StateProvider>,

@@ -25,6 +25,8 @@ type outboundNotification struct {
 	action    string
 	sessionID string
 	messageID string
+
+	observation *observationSendAdmission
 }
 
 type replaceableNotificationKey struct {
@@ -116,6 +118,9 @@ func (c *Client) signalNotificationWake() {
 }
 
 func (c *Client) enqueueNotification(frame outboundNotification) bool {
+	if frame.action == ws.ActionSessionBackgroundWorkUpdated && (frame.observation == nil || frame.sessionID == "") {
+		return false
+	}
 	key, replaceable := frame.replaceableKey()
 	if replaceable {
 		return c.enqueueReplaceable(frame, key)
@@ -127,7 +132,7 @@ func (c *Client) enqueueNotification(frame outboundNotification) bool {
 		return false
 	}
 	c.ensureNotificationSchedulerLocked()
-	if frame.sessionID != "" && len(c.replaceableBySession[frame.sessionID]) > 0 {
+	if frame.sessionID != "" && (frame.action == ws.ActionSessionBackgroundWorkUpdated || len(c.replaceableBySession[frame.sessionID]) > 0) {
 		accepted := c.enqueueSemanticBarrierLocked(frame)
 		c.mu.Unlock()
 		if accepted {

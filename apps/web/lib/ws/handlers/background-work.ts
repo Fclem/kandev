@@ -8,7 +8,10 @@ export function registerBackgroundWorkHandlers(store: StoreApi<AppState>): WsHan
     "session.background_work.updated": (message) => {
       const payload = message.payload as WorkloadRunObservation | undefined;
       if (!payload?.session_id || !payload.work_id) return;
-      store.getState().updateBackgroundWorkload(payload.session_id, payload);
+      const state = store.getState();
+      const incarnation = state.taskSessions.items[payload.session_id]?.queue_incarnation_id;
+      if (!incarnation || payload.queue_incarnation_id !== incarnation) return;
+      state.updateBackgroundWorkload(payload.session_id, payload);
     },
     "session.background_work.output": (message) => {
       const payload = message.payload as WorkloadOutputChunk | undefined;

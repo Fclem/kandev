@@ -70,6 +70,10 @@ type Client struct {
 	gitRefreshNextID          uint64
 	gitRefreshClosed          bool
 
+	sessionSendClaim            sync.Mutex
+	sessionRegistrations        map[string]sessionRegistrations
+	sessionRegistrationSequence uint64
+
 	// Replaceable session.message.updated traffic is scheduled separately from
 	// semantic notifications so one noisy session cannot fill the shared FIFO.
 	// Each session queue contains replaceable segments separated by semantic
@@ -190,6 +194,10 @@ func (c *Client) handleSessionMembershipMessage(msg *ws.Message) bool {
 		}
 	case ws.ActionSessionUnsubscribe:
 		c.handleSessionUnsubscribe(msg)
+	case ws.ActionSessionFocus:
+		c.handleSessionFocus(msg)
+	case ws.ActionSessionUnfocus:
+		c.handleSessionUnfocus(msg)
 	default:
 		return false
 	}
@@ -353,6 +361,14 @@ type SessionSubscribeRequest struct {
 	ReplaceCursor    bool    `json:"replace_cursor,omitempty"`
 	ConsumerID       string  `json:"consumer_id,omitempty"`
 	WireID           string  `json:"wire_id,omitempty"`
+
+	QueueIncarnationID string `json:"queue_incarnation_id,omitempty"`
+}
+
+type sessionMembershipResponse struct {
+	SessionID          string `json:"session_id"`
+	QueueIncarnationID string `json:"queue_incarnation_id,omitempty"`
+	Success            bool   `json:"success"`
 }
 
 // ownUserTopic resolves the user-topic this client may subscribe to: its own
@@ -411,14 +427,14 @@ func (c *Client) registerSessionSubscription(msg *ws.Message) (string, bool) {
 		return "", false
 	}
 
-	if !c.maySubscribeSession(msg, req.SessionID) {
+	access, allowed := c.authorizeSessionRegistration(msg, req)
+	if !allowed {
 		return "", false
 	}
 
-	newMembership := c.hub.SubscribeToSession(c, req.SessionID)
-	resp, _ := ws.NewResponse(msg.ID, msg.Action, map[string]interface{}{
-		"success":    true,
-		"session_id": req.SessionID,
+	newMembership := c.hub.subscribeToSession(c, req.SessionID, access)
+	resp, _ := ws.NewResponse(msg.ID, msg.Action, sessionMembershipResponse{
+		Success: true, SessionID: req.SessionID, QueueIncarnationID: access.QueueIncarnationID,
 	})
 	c.sendMessage(resp)
 
@@ -630,7 +646,7 @@ func (c *Client) handleSessionUnsubscribe(msg *ws.Message) {
 		c.sendError(msg.ID, msg.Action, ws.ErrorCodeBadRequest, "legacy session stream subscriptions are no longer supported", nil)
 		return
 	}
-	c.hub.UnsubscribeFromSession(c, req.SessionID)
+	c.hub.unsubscribeFromSession(c, req.SessionID, req.QueueIncarnationID)
 	resp, _ := ws.NewResponse(msg.ID, msg.Action, map[string]interface{}{
 		"success":    true,
 		"session_id": req.SessionID,
@@ -653,14 +669,14 @@ func (c *Client) handleSessionFocus(msg *ws.Message) {
 		c.sendError(msg.ID, msg.Action, ws.ErrorCodeValidation, "session_id is required", nil)
 		return
 	}
-	if !c.maySubscribeSession(msg, req.SessionID) {
+	access, allowed := c.authorizeSessionRegistration(msg, req)
+	if !allowed {
 		return
 	}
-	c.hub.FocusSession(c, req.SessionID)
+	c.hub.focusSession(c, req.SessionID, access)
 
-	resp, _ := ws.NewResponse(msg.ID, msg.Action, map[string]interface{}{
-		"success":    true,
-		"session_id": req.SessionID,
+	resp, _ := ws.NewResponse(msg.ID, msg.Action, sessionMembershipResponse{
+		Success: true, SessionID: req.SessionID, QueueIncarnationID: access.QueueIncarnationID,
 	})
 	c.sendMessage(resp)
 }
@@ -812,7 +828,7 @@ func (c *Client) handleSessionUnfocus(msg *ws.Message) {
 		c.sendError(msg.ID, msg.Action, ws.ErrorCodeValidation, "session_id is required", nil)
 		return
 	}
-	c.hub.UnfocusSession(c, req.SessionID)
+	c.hub.unfocusSession(c, req.SessionID, req.QueueIncarnationID)
 
 	resp, _ := ws.NewResponse(msg.ID, msg.Action, map[string]interface{}{
 		"success":    true,
@@ -944,6 +960,12 @@ func (c *Client) WritePump() {
 		}
 		return true
 	}
+	writeFrame := func(frame outboundNotification) bool {
+		if frame.action == ws.ActionSessionBackgroundWorkUpdated && !c.admitObservation(frame) {
+			return true
+		}
+		return writeMessage(frame.data)
+	}
 	writeClose := func() {
 		if err := c.conn.SetWriteDeadline(time.Now().Add(writeWait)); err != nil {
 			c.logger.Debug("failed to set write deadline", zap.Error(err))
@@ -991,7 +1013,7 @@ func (c *Client) WritePump() {
 		if semanticSinceReplaceable >= semanticPriorityBurst {
 			if frame, ok := c.popNextReplaceable(); ok {
 				semanticSinceReplaceable = 0
-				if !writeMessage(frame.data) {
+				if !writeFrame(frame) {
 					return
 				}
 				continue
@@ -1016,7 +1038,7 @@ func (c *Client) WritePump() {
 
 		if frame, ok := c.popNextReplaceable(); ok {
 			semanticSinceReplaceable = 0
-			if !writeMessage(frame.data) {
+			if !writeFrame(frame) {
 				return
 			}
 			continue

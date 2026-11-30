@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jmoiron/sqlx"
 
 	"github.com/kandev/kandev/internal/db/dialect"
 	"github.com/kandev/kandev/internal/task/models"
@@ -110,7 +111,7 @@ const selectSubagentContextColumns = `
 // agent_execution_id the final tiebreak — the generated id is deliberately
 // never used.
 func (r *Repository) ListSubagentContextsBySession(ctx context.Context, sessionID string) ([]*models.SubagentContext, error) {
-	return r.listSubagentContexts(ctx, "task_session_id", sessionID)
+	return r.listSubagentContexts(ctx, r.ro, "task_session_id", sessionID)
 }
 
 // ListSubagentContextsByTurn returns every subagent context recorded under a
@@ -119,15 +120,13 @@ func (r *Repository) ListSubagentContextsBySession(ctx context.Context, sessionI
 // turn (AC-2a preserves the original turn) never appears here for the newer
 // turn.
 func (r *Repository) ListSubagentContextsByTurn(ctx context.Context, turnID string) ([]*models.SubagentContext, error) {
-	return r.listSubagentContexts(ctx, "turn_id", turnID)
+	return r.listSubagentContexts(ctx, r.ro, "turn_id", turnID)
 }
 
-// listSubagentContexts concatenates column directly into the query. Safe by
-// construction ONLY because both call sites above pass a hardcoded literal
-// ("task_session_id", "turn_id") — column must never be, or be derived from,
-// caller/request input.
-func (r *Repository) listSubagentContexts(ctx context.Context, column, value string) ([]*models.SubagentContext, error) {
-	rows, err := r.ro.QueryContext(ctx, r.ro.Rebind(`
+// listSubagentContexts concatenates column into SQL. Every caller supplies a
+// fixed column name; it must never be derived from request input.
+func (r *Repository) listSubagentContexts(ctx context.Context, queryer sqlx.QueryerContext, column, value string) ([]*models.SubagentContext, error) {
+	rows, err := queryer.QueryContext(ctx, r.ro.Rebind(`
 		SELECT `+selectSubagentContextColumns+`
 		FROM task_session_subagents
 		WHERE `+column+` = ?

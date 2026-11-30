@@ -34,6 +34,7 @@ import {
   updatePromptMessage,
 } from "./prompt-message-actions";
 import { purgeSessionRuntimeState } from "@/lib/state/slices/session-runtime/session-runtime-slice";
+import { clearSessionBackgroundWork } from "@/lib/state/slices/session-runtime/background-output-window";
 import { mergeTaskSession, mergeWorkspaceRecoveryProjection } from "./session-merge";
 import { syncEnvironmentMapping, syncPrepareProgress } from "./session-environment-sync";
 import type { SessionRuntimeSliceState } from "@/lib/state/slices/session-runtime/types";
@@ -959,18 +960,22 @@ function buildRemoveTaskSessionAction(set: ImmerSet) {
     });
 }
 
-function resetQueueStateForReincarnation(
+function resetSessionIncarnationState(
   draft: Pick<SessionSliceState, "queue">,
   existing: TaskSession | undefined,
   incoming: Pick<TaskSession, "id" | "queue_incarnation_id">,
 ): void {
   if (
-    !existing ||
-    incoming.queue_incarnation_id === undefined ||
-    existing.queue_incarnation_id === incoming.queue_incarnation_id
+    !incoming.queue_incarnation_id ||
+    existing?.queue_incarnation_id === incoming.queue_incarnation_id
   ) {
     return;
   }
+  clearSessionBackgroundWork(
+    (draft as SessionSliceState & SessionRuntimeSliceState).backgroundWork,
+    incoming.id,
+  );
+  if (!existing) return;
   delete draft.queue.bySessionId[incoming.id];
   delete draft.queue.metaBySessionId[incoming.id];
   delete draft.queue.activeOperationBySessionId[incoming.id];
@@ -1020,7 +1025,7 @@ function buildTaskSessionReconciliationActions(set: ImmerSet) {
         const merged = admitted.map((session) => {
           const existing = draft.taskSessions.items[session.id];
           const requestEpoch = hydrationEpochsAtRequestStart[session.id];
-          resetQueueStateForReincarnation(draft, existing, session);
+          resetSessionIncarnationState(draft, existing, session);
           const snapshot = mergeTaskSessionSnapshot(existing, session, {
             current: {
               activity: draft.taskSessions.activityEpochBySession?.[session.id] ?? 0,
@@ -1067,7 +1072,7 @@ function buildTaskSessionReconciliationActions(set: ImmerSet) {
           epochs[session.id] = (epochs[session.id] ?? 0) + 1;
         }
         const existing = draft.taskSessions.items[session.id];
-        resetQueueStateForReincarnation(draft, existing, session);
+        resetSessionIncarnationState(draft, existing, session);
         if (!existing && draft.taskSessionsByTask.loadedByTaskId[taskId]) {
           // State events intentionally carry partial session rows. When one
           // introduces a new session, let useTaskSessions hydrate fields such
@@ -1113,7 +1118,7 @@ function buildTaskSessionActions(set: ImmerSet) {
       set((draft) => {
         if (isConfirmedSessionRemoved(draft.taskSessions, session.id)) return;
         const existingSession = draft.taskSessions.items[session.id];
-        resetQueueStateForReincarnation(draft, existingSession, session);
+        resetSessionIncarnationState(draft, existingSession, session);
         const mergedSnapshot = mergeTaskSessionActionSnapshot(
           existingSession,
           session,

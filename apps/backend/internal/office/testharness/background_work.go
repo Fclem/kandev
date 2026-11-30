@@ -69,6 +69,8 @@ func recordBackgroundWorkHandler(
 			ExitCode:  req.ExitCode,
 			Output:    req.Output,
 			Revision:  req.Revision,
+
+			QueueIncarnationID: session.QueueIncarnationID,
 		}
 		committed, err := taskSvc.RecordBackgroundWorkloadObservationWithResult(
 			c.Request.Context(), obs, session.TaskID, req.SessionID,

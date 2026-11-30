@@ -616,6 +616,7 @@ export type BackgroundWorkState = {
   nextOutputWindowGeneration: number;
   activeWorkIdBySessionId: Record<string, string>;
   loadingBySessionId: Record<string, boolean>;
+  readStatusBySessionId: Record<string, "ready" | "error">;
   readGenerationBySessionId: Record<string, number>;
   nextReadGeneration: number;
 };
@@ -799,7 +800,7 @@ export type SessionRuntimeSliceActions = ConfigurationFeedback.ConfigurationFeed
   appendBackgroundWorkloadOutput: (sessionId: string, chunk: WorkloadOutputChunk) => void;
   setActiveBackgroundWorkload: (sessionId: string, workId: string) => void;
   clearBackgroundWork: (sessionId: string) => void;
-  setBackgroundWorkLoading: (sessionId: string, loading: boolean) => void;
+  failBackgroundWorkRead: (sessionId: string) => void;
 };
 
 export type SessionRuntimeSlice = SessionRuntimeSliceState & SessionRuntimeSliceActions;

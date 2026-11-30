@@ -19,6 +19,8 @@ type BackgroundWorkloadUsageDTO struct {
 	TokenProvenance string `json:"token_provenance,omitempty"`
 	CostProvenance  string `json:"cost_provenance,omitempty"`
 	Provenance      string `json:"provenance"` // "reported" | "estimated" | "unavailable"
+
+	QueueIncarnationID string `json:"queue_incarnation_id"`
 }
 
 func matchSubagentContext(workload *models.BackgroundWorkload, sc *models.SubagentContext) bool {
@@ -44,19 +46,14 @@ func (s *Service) GetBackgroundWorkloadUsage(ctx context.Context, sessionID, wor
 	if sessionID == "" || workID == "" {
 		return nil, errors.New("session ID and work ID are required")
 	}
-	if err := s.AuthorizeSessionAccess(ctx, sessionID); err != nil {
+	snapshot, err := s.readBackgroundWorkSnapshot(ctx, sessionID, workID, true)
+	if err != nil {
 		return nil, err
 	}
-	if s.backgroundWork == nil {
-		return nil, errors.New("background work repository not configured")
-	}
-	workload, err := s.backgroundWork.GetBackgroundWorkload(ctx, sessionID, workID)
-	if err != nil || workload == nil {
+	if len(snapshot.Workloads) == 0 {
 		return nil, repoerrors.ErrTaskNotFound
 	}
-	if workload.SessionID != sessionID {
-		return nil, repoerrors.ErrTaskNotFound
-	}
+	workload := snapshot.Workloads[0]
 
 	result := &BackgroundWorkloadUsageDTO{
 		WorkID:          workID,
@@ -65,18 +62,13 @@ func (s *Service) GetBackgroundWorkloadUsage(ctx context.Context, sessionID, wor
 		Provenance:      "unavailable",
 	}
 
-	// Check for attributable child subagent usage from subagent contexts
-	if s.subagentContexts != nil && workload.Kind == "subagent" {
-		contexts, err := s.subagentContexts.ListSubagentContextsBySession(ctx, sessionID)
-		if err == nil {
-			for _, sc := range contexts {
-				if matchSubagentContext(workload, sc) && sc.TotalTokens != nil && *sc.TotalTokens > 0 {
-					result.TokensTotal = *sc.TotalTokens
-					result.TokenProvenance = "reported"
-					result.Provenance = "reported"
-					break
-				}
-			}
+	result.QueueIncarnationID = snapshot.QueueIncarnationID
+	for _, sc := range snapshot.Subagents {
+		if matchSubagentContext(workload, sc) && sc.TotalTokens != nil && *sc.TotalTokens > 0 {
+			result.TokensTotal = *sc.TotalTokens
+			result.TokenProvenance = "reported"
+			result.Provenance = "reported"
+			break
 		}
 	}
 

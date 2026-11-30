@@ -72,6 +72,7 @@ function buildBackgroundWorkLoadActions(set: ImmerSet) {
         reconcileOutputWindows(draft.backgroundWork, sessionId, existingList, merged);
         draft.backgroundWork.workloadsBySessionId[sessionId] = merged;
         draft.backgroundWork.loadingBySessionId[sessionId] = false;
+        draft.backgroundWork.readStatusBySessionId[sessionId] = "ready";
       }),
     updateBackgroundWorkload: (
       sessionId: string,
@@ -108,9 +109,10 @@ function buildBackgroundWorkLoadActions(set: ImmerSet) {
       set((draft) => {
         draft.backgroundWork.activeWorkIdBySessionId[sessionId] = workId;
       }),
-    setBackgroundWorkLoading: (sessionId: string, loading: boolean) =>
+    failBackgroundWorkRead: (sessionId: string) =>
       set((draft) => {
-        draft.backgroundWork.loadingBySessionId[sessionId] = loading;
+        draft.backgroundWork.loadingBySessionId[sessionId] = false;
+        draft.backgroundWork.readStatusBySessionId[sessionId] = "error";
       }),
   };
 }

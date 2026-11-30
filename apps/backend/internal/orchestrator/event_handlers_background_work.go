@@ -31,6 +31,7 @@ func (s *Service) handleBackgroundWorkUpdatedEvent(ctx context.Context, payload 
 	}
 	obs := *payload.Data.BackgroundWork
 	obs.SessionID = sessionID
+	obs.QueueIncarnationID = payload.DeliveryIncarnationID
 	if payload.Data.BackgroundWorkEffectStreamID != "" {
 		ref := models.BackgroundWorkObservationRef{
 			StreamID: payload.Data.BackgroundWorkEffectStreamID,
@@ -74,10 +75,7 @@ func (s *Service) recordBackgroundWorkObservation(
 				zap.String("session_id", sessionID),
 				zap.String("work_id", obs.WorkID),
 				zap.Error(err))
-			if obs.InspectionOnly {
-				return streams.WorkloadRunObservation{}
-			}
-			return obs
+			return streams.WorkloadRunObservation{}
 		}
 		return withCommittedCapabilities(obs, committed)
 	}
@@ -233,12 +231,12 @@ func (s *Service) recordBackgroundWorkObservationFromToolPayload(ctx context.Con
 	default:
 		return
 	}
+	obs.QueueIncarnationID = payload.DeliveryIncarnationID
 
 	if s.backgroundWorkObserver != nil {
 		published := s.recordBackgroundWorkObservation(ctx, obs, payload.TaskID, payload.SessionID)
-		if s.eventBus != nil {
-			subject := events.BuildBackgroundWorkUpdatedSubject(payload.SessionID)
-			_ = s.eventBus.Publish(ctx, subject, bus.NewEvent(events.BackgroundWorkUpdated, "orchestrator", &published))
+		if published.WorkID != "" {
+			s.publishBackgroundWorkObservation(ctx, payload.SessionID, published)
 		}
 	}
 }
@@ -554,13 +552,8 @@ func (s *Service) settleBackgroundWorkLocked(ctx context.Context, sessionID stri
 		s.logger.Warn("failed to settle open background work",
 			zap.String("session_id", sessionID), zap.Error(err))
 	}
-	if s.eventBus == nil {
-		return
-	}
-	subject := events.BuildBackgroundWorkUpdatedSubject(sessionID)
-	for i := range settled {
-		obs := settled[i]
-		_ = s.eventBus.Publish(ctx, subject, bus.NewEvent(events.BackgroundWorkUpdated, "orchestrator", &obs))
+	for _, obs := range settled {
+		s.publishBackgroundWorkObservation(ctx, sessionID, obs)
 	}
 }
 

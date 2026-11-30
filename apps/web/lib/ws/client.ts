@@ -397,6 +397,10 @@ export class WebSocketClient {
   private subscriptions = new Map<string, number>();
   private sessionSubscriptions = new Map<string, number>();
   private sessionSubscriptionReadiness = new Map<string, SessionSubscriptionReadiness>();
+  private sessionWireIdentities = new Map<
+    string,
+    { incarnation: string; registration?: Promise<void> }
+  >();
   private coreSessionStreams = new Map<string, CoreSessionStream>();
   private coreSessionRecoveryHandlers = new Map<string, Set<CoreSessionRecoveryHandler>>();
   private coreConversationSessions = new Set<string>();
@@ -544,7 +548,8 @@ export class WebSocketClient {
     return this.subscribeSessionWithReady(sessionId).unsubscribe;
   }
 
-  subscribeSessionWithReady(sessionId: string): SessionSubscriptionHandle {
+  subscribeSessionWithReady(sessionId: string, incarnation?: string): SessionSubscriptionHandle {
+    this.adoptSessionIncarnation(sessionId, incarnation);
     const currentCount = this.sessionSubscriptions.get(sessionId) ?? 0;
     const nextCount = currentCount + 1;
     this.sessionSubscriptions.set(sessionId, nextCount);
@@ -553,14 +558,109 @@ export class WebSocketClient {
       this.startSessionSubscription(sessionId, readiness);
     }
     return {
-      ready: readiness.promise,
+      ready: incarnation
+        ? this.waitForIncarnationMembership(sessionId, readiness)
+        : readiness.promise,
       unsubscribe: () => this.unsubscribeSession(sessionId),
     };
   }
 
+  private adoptSessionIncarnation(sessionId: string, incarnation?: string) {
+    if (!incarnation || this.sessionWireIdentities.get(sessionId)?.incarnation === incarnation) {
+      return;
+    }
+    this.sessionWireIdentities.set(sessionId, { incarnation });
+    if (this.status !== "connected") return;
+    if (this.sessionFocusCounts.has(sessionId)) this.sendSessionFocus(sessionId);
+    if (this.sessionSubscriptions.has(sessionId)) {
+      void this.requestSessionMembership(sessionId).catch(() => undefined);
+    }
+  }
+
+  private releaseSessionWireIdentity(sessionId: string) {
+    if (!this.sessionSubscriptions.has(sessionId) && !this.sessionFocusCounts.has(sessionId)) {
+      this.sessionWireIdentities.delete(sessionId);
+    }
+  }
+
+  private sessionMembershipPayload(sessionId: string) {
+    const incarnation = this.sessionWireIdentities.get(sessionId)?.incarnation;
+    return { session_id: sessionId, ...(incarnation ? { queue_incarnation_id: incarnation } : {}) };
+  }
+
+  private sendSessionFocus(sessionId: string) {
+    this.send({
+      id: generateUUID(),
+      type: "request",
+      action: "session.focus",
+      payload: this.sessionMembershipPayload(sessionId),
+    });
+  }
+
+  private requestSessionMembership(sessionId: string): Promise<void> {
+    const identity = this.sessionWireIdentities.get(sessionId);
+    if (identity?.registration) return identity.registration;
+    const request = this.request<{
+      success?: boolean;
+      session_id?: string;
+      queue_incarnation_id?: string;
+    }>(
+      SESSION_SUBSCRIBE_ACTION,
+      this.sessionMembershipPayload(sessionId),
+      SESSION_ENTRY_REQUEST_TIMEOUT_MS,
+    );
+    if (!identity) return request.then(() => undefined);
+    const registration = request
+      .then((ack) => {
+        if (
+          this.sessionWireIdentities.get(sessionId) !== identity ||
+          identity.registration !== registration ||
+          ack?.success !== true ||
+          ack.session_id !== sessionId ||
+          ack.queue_incarnation_id !== identity.incarnation
+        ) {
+          throw new Error(SESSION_SUBSCRIPTION_RELEASED_ERROR);
+        }
+      })
+      .catch((error: unknown) => {
+        if (identity.registration === registration) identity.registration = undefined;
+        throw error;
+      });
+    identity.registration = registration;
+    return registration;
+  }
+
+  private async registerLegacyWithCore(sessionId: string) {
+    while (this.sessionSubscriptions.has(sessionId)) {
+      const identity = this.sessionWireIdentities.get(sessionId);
+      try {
+        await this.requestSessionMembership(sessionId);
+        if (this.sessionWireIdentities.get(sessionId) === identity) return;
+      } catch (error) {
+        if (this.sessionWireIdentities.get(sessionId) === identity) throw error;
+      }
+    }
+  }
+
+  private waitForIncarnationMembership(sessionId: string, readiness: SessionSubscriptionReadiness) {
+    if (this.status === "connected" && this.socket) return this.requestSessionMembership(sessionId);
+    const identity = this.sessionWireIdentities.get(sessionId);
+    return readiness.promise.then(() => {
+      if (!identity?.registration || this.sessionWireIdentities.get(sessionId) !== identity) {
+        throw new Error(SESSION_SUBSCRIPTION_RELEASED_ERROR);
+      }
+      return identity.registration;
+    });
+  }
+
   resubscribeSession(sessionId: string): Promise<void> {
     if (!this.sessionSubscriptions.has(sessionId)) return Promise.resolve();
+    const previous = this.sessionSubscriptionReadiness.get(sessionId);
     const readiness = this.getOrCreateSessionSubscriptionReadiness(sessionId, true);
+    if (previous && previous !== readiness) {
+      const identity = this.sessionWireIdentities.get(sessionId);
+      if (identity) identity.registration = undefined;
+    }
     if (this.status === "connected" && this.socket) {
       this.startSessionSubscription(sessionId, readiness);
     }
@@ -584,17 +684,13 @@ export class WebSocketClient {
     return readiness.promise;
   }
 
-  focusSession(sessionId: string) {
+  focusSession(sessionId: string, incarnation?: string) {
+    this.adoptSessionIncarnation(sessionId, incarnation);
     const currentCount = this.sessionFocusCounts.get(sessionId) ?? 0;
     const nextCount = currentCount + 1;
     this.sessionFocusCounts.set(sessionId, nextCount);
     if (this.status === "connected" && nextCount === 1) {
-      this.send({
-        id: generateUUID(),
-        type: "request",
-        action: "session.focus",
-        payload: { session_id: sessionId },
-      });
+      this.sendSessionFocus(sessionId);
     }
     return () => this.unfocusSession(sessionId);
   }
@@ -631,9 +727,10 @@ export class WebSocketClient {
           id: generateUUID(),
           type: "request",
           action: "session.unfocus",
-          payload: { session_id: sessionId },
+          payload: this.sessionMembershipPayload(sessionId),
         });
       }
+      this.releaseSessionWireIdentity(sessionId);
       return;
     }
     this.sessionFocusCounts.set(sessionId, nextCount);
@@ -676,6 +773,8 @@ export class WebSocketClient {
     const nextCount = currentCount - 1;
 
     if (nextCount <= 0) {
+      const identity = this.sessionWireIdentities.get(sessionId);
+      if (identity) identity.registration = undefined;
       this.sessionSubscriptions.delete(sessionId);
       this.cancelSessionSubscriptionReadiness(sessionId);
       const stream = this.coreSessionStreams.get(sessionId);
@@ -720,9 +819,10 @@ export class WebSocketClient {
           id: generateUUID(),
           type: "request",
           action: SESSION_UNSUBSCRIBE_ACTION,
-          payload: { session_id: sessionId },
+          payload: this.sessionMembershipPayload(sessionId),
         });
       }
+      this.releaseSessionWireIdentity(sessionId);
       return;
     }
     this.sessionSubscriptions.set(sessionId, nextCount);
@@ -1292,11 +1392,7 @@ export class WebSocketClient {
     }
     stream.ready = false;
     stream.pendingEvents.length = 0;
-    const legacySubscription = this.request(
-      SESSION_SUBSCRIBE_ACTION,
-      { session_id: sessionId },
-      SESSION_ENTRY_REQUEST_TIMEOUT_MS,
-    );
+    const legacySubscription = this.registerLegacyWithCore(sessionId);
     const orderedSubscription = this.request<unknown>(
       SESSION_SUBSCRIBE_ACTION,
       {
@@ -1365,11 +1461,7 @@ export class WebSocketClient {
   ) {
     stream.ready = false;
     stream.conversationPendingChanges.length = 0;
-    const legacySubscription = this.request(
-      SESSION_SUBSCRIBE_ACTION,
-      { session_id: sessionId },
-      SESSION_ENTRY_REQUEST_TIMEOUT_MS,
-    );
+    const legacySubscription = this.registerLegacyWithCore(sessionId);
     const conversationSubscription = this.request<unknown>(
       "session.conversation.subscribe",
       {
@@ -1672,6 +1764,7 @@ export class WebSocketClient {
 
   private resetSessionSubscriptionReadiness(error: Error, retainActiveSubscriptions = false) {
     const readinessEntries = [...this.sessionSubscriptionReadiness.entries()];
+    for (const identity of this.sessionWireIdentities.values()) identity.registration = undefined;
     this.sessionSubscriptionReadiness.clear();
     for (const [, readiness] of readinessEntries) {
       if (readiness.retryTimer) {
@@ -1704,12 +1797,7 @@ export class WebSocketClient {
       this.startSessionSubscription(sessionId, readiness);
     });
     this.sessionFocusCounts.forEach((_count, sessionId) => {
-      this.send({
-        id: generateUUID(),
-        type: "request",
-        action: "session.focus",
-        payload: { session_id: sessionId },
-      });
+      this.sendSessionFocus(sessionId);
     });
     this.runSubscriptions.forEach((_count, runId) => {
       this.send({

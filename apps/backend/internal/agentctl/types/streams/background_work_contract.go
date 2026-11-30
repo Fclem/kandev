@@ -126,6 +126,9 @@ type WorkloadRunObservation struct {
 	FinishedAt      *time.Time           `json:"finished_at,omitempty"`
 	Revision        int64                `json:"revision"`
 
+	// QueueIncarnationID is set by the backend from the committed projection.
+	QueueIncarnationID string `json:"queue_incarnation_id,omitempty"`
+
 	// InspectionOnly marks a workload-only observation that never takes part
 	// in foreground ownership, accounting, or prompt admission. Revision is
 	// then the adapter's revision for the binding.

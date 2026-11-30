@@ -20,6 +20,7 @@ import (
 	notificationservice "github.com/kandev/kandev/internal/notifications/service"
 	officesqlite "github.com/kandev/kandev/internal/office/repository/sqlite"
 	"github.com/kandev/kandev/internal/org"
+	"github.com/kandev/kandev/internal/task/models"
 	"github.com/kandev/kandev/internal/task/repository/repoerrors"
 	sqliterepo "github.com/kandev/kandev/internal/task/repository/sqlite"
 	taskservice "github.com/kandev/kandev/internal/task/service"
@@ -122,15 +123,30 @@ func gatewayAuthPolicy(
 			return ok
 		},
 		Subscriptions: gateways.SubscriptionAccessPolicy{
-			Task:    taskSvc.AuthorizeTaskAccess,
-			Session: taskSvc.AuthorizeSessionAccess,
-			Run:     runSubscriptionCheck(taskSvc, officeRepo),
+			Task:        taskSvc.AuthorizeTaskAccess,
+			Session:     taskSvc.AuthorizeSessionAccess,
+			Run:         runSubscriptionCheck(taskSvc, officeRepo),
+			Observation: backgroundWorkSessionAccess(authSvc, taskSvc),
 		},
 		WorkspaceOwner:   newWorkspaceOwnerResolver(taskRepo),
 		WorkspaceReaders: taskSvc.WorkspaceReaderIDs,
 		// The user-shell actions name a task environment and treat task_id as
 		// optional, so the dispatch backstop needs an environment-keyed check.
 		ActionEnvironment: taskSvc.AuthorizeEnvironmentAccess,
+	}
+}
+
+func backgroundWorkSessionAccess(authSvc *auth.Service, tasks *taskservice.Service) func(context.Context, string, string) (models.BackgroundWorkSessionAccess, error) {
+	return func(ctx context.Context, sessionID, incarnation string) (models.BackgroundWorkSessionAccess, error) {
+		if identity, ok := authn.IdentityFromContext(ctx); ok && !identity.Synthetic {
+			current, active := authSvc.IdentityForUser(ctx, identity.UserID)
+			if !active {
+				return models.BackgroundWorkSessionAccess{}, repoerrors.ErrTaskNotFound
+			}
+			current.SessionID, current.TokenID = identity.SessionID, identity.TokenID
+			ctx = authn.WithIdentity(ctx, current)
+		}
+		return tasks.AuthorizeBackgroundWorkSession(ctx, sessionID, incarnation)
 	}
 }
 

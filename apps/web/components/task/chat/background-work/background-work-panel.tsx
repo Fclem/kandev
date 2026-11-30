@@ -32,18 +32,32 @@ export type BackgroundWorkPanelProps = {
   params?: Record<string, unknown>;
 };
 
-export function BackgroundWorkPanel({ params }: BackgroundWorkPanelProps) {
+export function BackgroundWorkPanel({ panelId, params }: BackgroundWorkPanelProps) {
   const activeSessionId = useAppStore((state) => state.tasks.activeSessionId);
   const sessionId =
     typeof params?.sessionId === "string" && params.sessionId ? params.sessionId : activeSessionId;
   const workId = typeof params?.workId === "string" ? params.workId : undefined;
-  const { workloads, isLoading, isInitialLoading, loadError, executeAction, fetchWorkloads } =
-    useBackgroundWork(sessionId);
+  const {
+    workloads,
+    isLoading,
+    isInitialLoading,
+    loadError,
+    executeAction,
+    fetchWorkloads,
+    queueIncarnationId,
+  } = useBackgroundWork(sessionId);
+  const detailIncarnation = params?.queueIncarnationId;
+  const staleDetail = Boolean(
+    workId && queueIncarnationId && detailIncarnation !== queueIncarnationId,
+  );
+  useEffect(() => {
+    if (staleDetail) useDockviewStore.getState().api?.getPanel(panelId)?.api.close();
+  }, [panelId, staleDetail]);
 
   const selectedWorkload = useMemo(() => {
-    if (!workId) return null;
+    if (!workId || !queueIncarnationId || staleDetail) return null;
     return workloads.find((w) => w.work_id === workId) ?? null;
-  }, [workloads, workId]);
+  }, [workloads, workId, queueIncarnationId, staleDetail]);
 
   if (selectedWorkload) {
     return (
@@ -62,10 +76,11 @@ export function BackgroundWorkPanel({ params }: BackgroundWorkPanelProps) {
         isLoading={isLoading || isInitialLoading}
         loadError={loadError}
         onRetry={fetchWorkloads}
-        resetKey={sessionId}
+        resetKey={sessionId && `${sessionId}:${queueIncarnationId ?? ""}`}
         onOpenWorkload={(workload) => {
           useDockviewStore.getState().addBackgroundWorkPanel?.({
             sessionId: sessionId ?? undefined,
+            queueIncarnationId,
             workId: workload.work_id,
             title: workload.title,
             inCenter: true,

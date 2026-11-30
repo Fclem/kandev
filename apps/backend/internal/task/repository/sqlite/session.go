@@ -17,6 +17,7 @@ import (
 	agentdto "github.com/kandev/kandev/internal/agent/dto"
 	"github.com/kandev/kandev/internal/agentctl/tracing"
 	"github.com/kandev/kandev/internal/auth/authn"
+	"github.com/kandev/kandev/internal/authz"
 	"github.com/kandev/kandev/internal/common/constants"
 	"github.com/kandev/kandev/internal/db"
 	"github.com/kandev/kandev/internal/db/dialect"
@@ -5098,6 +5099,16 @@ func (r *Repository) DeleteTaskSessionWithAttachments(
 	if session == nil || session.ID == "" || session.TaskID == "" || session.QueueIncarnationID == "" {
 		return nil, errors.New("task session identity is required")
 	}
+	deleted, err := r.deleteTaskSessionWithAttachmentsSQL(ctx, session)
+	if err != nil {
+		return nil, err
+	}
+	r.notifyTaskSessionQueuePurged(ctx, session.TaskID, session.ID)
+	return deleted, nil
+}
+
+func (r *Repository) deleteTaskSessionWithAttachmentsSQL(ctx context.Context, session *models.TaskSession) ([]*models.TaskMessageAttachment, error) {
+	defer authz.ObservationRevocation("")()
 	tx, err := r.db.BeginTxx(ctx, nil)
 	if err != nil {
 		return nil, err
@@ -5144,7 +5155,6 @@ func (r *Repository) DeleteTaskSessionWithAttachments(
 	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
-	r.notifyTaskSessionQueuePurged(ctx, session.TaskID, session.ID)
 	return deletedAttachments, nil
 }
 

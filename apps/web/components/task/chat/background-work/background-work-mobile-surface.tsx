@@ -343,6 +343,7 @@ export function BackgroundWorkMobilePanel({
   onClose: () => void;
 }) {
   const {
+    queueIncarnationId,
     workloads,
     runningWorkloads,
     isLoading,
@@ -353,6 +354,7 @@ export function BackgroundWorkMobilePanel({
   } = useBackgroundWork(sessionId);
   return (
     <BackgroundWorkMobileSurface
+      key={`${sessionId}:${queueIncarnationId ?? ""}`}
       sessionId={sessionId}
       workloads={workloads}
       runningWorkloads={runningWorkloads}

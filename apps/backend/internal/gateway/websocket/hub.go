@@ -565,7 +565,7 @@ func (h *Hub) BroadcastToTask(taskID string, msg *ws.Message) {
 	h.sendToClients(data, clients, msg.Action)
 }
 
-// getSessionRecipientsLocked returns the deduped set of clients that should
+// snapshotSessionRecipients returns the deduped set of clients that should
 // receive a session-scoped broadcast: those subscribed to the session OR
 // focused on it.
 //
@@ -577,22 +577,20 @@ func (h *Hub) BroadcastToTask(taskID string, msg *ws.Message) {
 // ref-count was transiently dropped, it must still receive session events
 // (e.g. the session.message.updated that marks an agent_boot script_execution
 // completed) — otherwise the UI is stuck until a manual refetch.
-func (h *Hub) getSessionRecipientsLocked(sessionID string) []*Client {
+func (h *Hub) snapshotSessionRecipients(sessionID string) []sessionRecipient {
 	h.mu.RLock()
 	defer h.mu.RUnlock()
 	subs := h.sessionSubscribers[sessionID]
 	focus := h.sessionMode.focusByClient[sessionID]
-	clients := make([]*Client, 0, len(subs)+len(focus))
-	seen := make(map[*Client]struct{}, len(subs)+len(focus))
+	clients := make([]sessionRecipient, 0, len(subs)+len(focus))
 	for client := range subs {
-		seen[client] = struct{}{}
-		clients = append(clients, client)
+		clients = append(clients, sessionRecipient{client: client, registrations: client.sessionRegistrations[sessionID]})
 	}
 	for client := range focus {
-		if _, ok := seen[client]; ok {
+		if subs[client] {
 			continue
 		}
-		clients = append(clients, client)
+		clients = append(clients, sessionRecipient{client: client, registrations: client.sessionRegistrations[sessionID]})
 	}
 	return clients
 }
@@ -629,20 +627,16 @@ func (h *Hub) authorizedTaskRecipients(taskID string) []*Client {
 }
 
 func (h *Hub) authorizedSessionRecipients(sessionID string) []*Client {
-	clients := h.getSessionRecipientsLocked(sessionID)
-	allowed, denied := h.partitionAuthorized(clients, sessionID, h.authPolicy.Subscriptions.Session)
-	if len(denied) == 0 {
-		return allowed
+	recipients := h.snapshotSessionRecipients(sessionID)
+	authorize := h.authPolicy.Subscriptions.Session
+	allowed := make([]*Client, 0, len(recipients))
+	for _, recipient := range recipients {
+		if authorize != nil && authorize(recipient.client.dispatchContext(), sessionID) != nil {
+			h.evictSessionRecipient(sessionID, recipient)
+			continue
+		}
+		allowed = append(allowed, recipient.client)
 	}
-	h.mu.Lock()
-	for _, client := range denied {
-		removeClientFromSubscriberMap(h.sessionSubscribers, sessionID, client)
-		removeClientFromSubscriberMap(h.sessionMode.focusByClient, sessionID, client)
-		delete(client.sessionSubscriptions, sessionID)
-		delete(client.sessionFocus, sessionID)
-	}
-	h.mu.Unlock()
-	h.recomputeSessionMode(sessionID)
 	return allowed
 }
 
@@ -726,29 +720,48 @@ func (h *Hub) SubscribeToTask(client *Client, taskID string) {
 // whether this call created new membership. Callers use the transition to
 // decide whether an initial detail snapshot is needed.
 func (h *Hub) SubscribeToSession(client *Client, sessionID string) bool {
+	return h.subscribeToSession(client, sessionID, models.BackgroundWorkSessionAccess{})
+}
+
+func (h *Hub) subscribeToSession(client *Client, sessionID string, access models.BackgroundWorkSessionAccess) bool {
+	client.sessionSendClaim.Lock()
 	h.mu.Lock()
-	wasSubscribed := client.sessionSubscriptions[sessionID]
+	newMembership := client.registerSessionMembershipLocked(sessionID, access, false)
 	if _, ok := h.sessionSubscribers[sessionID]; !ok {
 		h.sessionSubscribers[sessionID] = make(map[*Client]bool)
 	}
 	h.sessionSubscribers[sessionID][client] = true
 	client.sessionSubscriptions[sessionID] = true
 	h.mu.Unlock()
+	client.sessionSendClaim.Unlock()
 
 	h.logger.Debug("Client subscribed to session",
 		zap.String("client_id", client.ID),
 		zap.String("session_id", sessionID))
 
 	h.recomputeSessionMode(sessionID)
-	if !wasSubscribed {
+	if newMembership {
 		h.replaySessionLaunchWarning(client, sessionID)
 	}
-	return !wasSubscribed
+	return newMembership
 }
 
 // UnsubscribeFromSession unsubscribes a client from session notifications
 func (h *Hub) UnsubscribeFromSession(client *Client, sessionID string) {
+	h.unsubscribeFromSession(client, sessionID, "")
+}
+
+func (h *Hub) unsubscribeFromSession(client *Client, sessionID, incarnation string) {
+	client.sessionSendClaim.Lock()
 	h.mu.Lock()
+	pair := client.sessionRegistrations[sessionID]
+	if incarnation != "" && pair.subscription.access.QueueIncarnationID != incarnation {
+		h.mu.Unlock()
+		client.sessionSendClaim.Unlock()
+		return
+	}
+	pair.subscription = sessionRegistration{}
+	client.storeSessionRegistrationsLocked(sessionID, pair)
 	delete(client.sessionSubscriptions, sessionID)
 	if clients, ok := h.sessionSubscribers[sessionID]; ok {
 		delete(clients, client)
@@ -757,6 +770,7 @@ func (h *Hub) UnsubscribeFromSession(client *Client, sessionID string) {
 		}
 	}
 	h.mu.Unlock()
+	client.sessionSendClaim.Unlock()
 
 	h.recomputeSessionMode(sessionID)
 }

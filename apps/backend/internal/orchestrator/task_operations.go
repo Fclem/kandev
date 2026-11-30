@@ -12533,25 +12533,16 @@ func (s *Service) ResetAgentContext(ctx context.Context, sessionID string) error
 	if err := s.authorizeSession(ctx, sessionID); err != nil {
 		return err
 	}
-
-	session, err := s.repo.GetTaskSession(ctx, sessionID)
+	session, err := s.beginManualContextReset(ctx, sessionID)
 	if err != nil {
-		return fmt.Errorf("session not found: %w", err)
+		return err
 	}
-	if session.State != models.TaskSessionStateWaitingForInput {
-		return fmt.Errorf("agent must be idle to reset context, current state: %s", session.State)
-	}
-	if hasRunning, hasErr := s.repo.HasExecutorRunningRow(ctx, sessionID); hasErr != nil || !hasRunning {
-		return fmt.Errorf("no active agent execution for session %s", sessionID)
-	}
-
-	// Set STARTING so frontend disables input and shows restarting state
-	s.updateTaskSessionState(ctx, session.TaskID, sessionID, models.TaskSessionStateStarting, "", false, session)
-
-	if ok := s.resetAgentContext(ctx, session.TaskID, session, "user_request"); !ok {
-		// Restore WAITING_FOR_INPUT on failure
+	if _, err := s.resetAgentContextWithError(ctx, session.TaskID, session, "user_request"); err != nil {
+		if errors.Is(err, ErrSessionDeletionInProgress) {
+			return err
+		}
 		s.setSessionWaitingForInput(ctx, session.TaskID, sessionID)
-		return fmt.Errorf("failed to reset agent context for session %s", sessionID)
+		return fmt.Errorf("failed to reset agent context for session %s: %w", sessionID, err)
 	}
 
 	// Restore WAITING_FOR_INPUT — handleAgentReady ignores events during reset
@@ -12559,6 +12550,33 @@ func (s *Service) ResetAgentContext(ctx context.Context, sessionID string) error
 
 	s.createContextResetMessage(ctx, session.TaskID, sessionID)
 	return nil
+}
+
+func (s *Service) beginManualContextReset(ctx context.Context, sessionID string) (*models.TaskSession, error) {
+	guard := s.lockCancelInFlightGuard(sessionID)
+	defer guard.release()
+	if s.isSessionDeletionInProgress(sessionID) {
+		return nil, ErrSessionDeletionInProgress
+	}
+	session, err := s.repo.GetTaskSession(ctx, sessionID)
+	if err != nil {
+		return nil, fmt.Errorf("session not found: %w", err)
+	}
+	if session.State != models.TaskSessionStateWaitingForInput {
+		return nil, fmt.Errorf("agent must be idle to reset context, current state: %s", session.State)
+	}
+	if hasRunning, hasErr := s.repo.HasExecutorRunningRow(ctx, sessionID); hasErr != nil || !hasRunning {
+		return nil, fmt.Errorf("no active agent execution for session %s", sessionID)
+	}
+	// Publish STARTING before yielding the guard so deletion cannot claim the
+	// session between validation and reset admission.
+	starting, changed := s.updateTaskSessionStateWithHook(
+		ctx, session.TaskID, sessionID, models.TaskSessionStateStarting, "", false, nil, session,
+	)
+	if !changed {
+		return nil, models.ErrExecutionRotated
+	}
+	return starting, nil
 }
 
 // GetQueuedTasks returns tasks in the queue

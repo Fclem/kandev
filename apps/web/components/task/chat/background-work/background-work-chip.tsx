@@ -40,6 +40,7 @@ export function BackgroundWorkChip(props: BackgroundWorkChipProps) {
   const [phoneInspectionActive, setPhoneInspectionActive] = useState(false);
   const triggerRef = useRef<HTMLButtonElement>(null);
   const {
+    queueIncarnationId,
     workloads,
     isLoading,
     isInitialLoading,
@@ -47,24 +48,16 @@ export function BackgroundWorkChip(props: BackgroundWorkChipProps) {
     runningWorkloads,
     fetchWorkloads,
     executeAction,
-  } = useBackgroundWork(sessionId, {
-    detailActive,
-  });
+  } = useBackgroundWork(sessionId, { detailActive });
   const runningCount = runningWorkloads.length;
   const showChip = runningCount > 0;
   const keepPhoneSurface = usesDrawer && open && phoneInspectionActive;
 
   useEffect(() => {
-    if (usesDrawer || !open || showChip) return;
+    if (!open || showChip || keepPhoneSurface) return;
     setOpen(false);
     onRequestComposerFocus?.();
-  }, [onRequestComposerFocus, open, showChip, usesDrawer]);
-
-  useEffect(() => {
-    if (!usesDrawer || !open || phoneInspectionActive || runningCount > 0) return;
-    setOpen(false);
-    onRequestComposerFocus?.();
-  }, [onRequestComposerFocus, open, phoneInspectionActive, runningCount, usesDrawer]);
+  }, [onRequestComposerFocus, open, showChip, keepPhoneSurface]);
 
   if (!enabled || (!showChip && !keepPhoneSurface)) return null;
 
@@ -83,6 +76,7 @@ export function BackgroundWorkChip(props: BackgroundWorkChipProps) {
     setOpen(false);
     useDockviewStore.getState().addBackgroundWorkPanel?.({
       sessionId: sessionId ?? undefined,
+      queueIncarnationId: workId ? queueIncarnationId : undefined,
       workId,
       title,
       inCenter: true,
@@ -92,6 +86,7 @@ export function BackgroundWorkChip(props: BackgroundWorkChipProps) {
   if (usesDrawer) {
     return (
       <BackgroundWorkDrawer
+        surfaceKey={`${sessionId}:${queueIncarnationId ?? ""}`}
         open={open}
         setOpen={close}
         showChip={showChip}
@@ -150,6 +145,7 @@ function BackgroundWorkDrawer({
   onRetry,
   onAction,
   sessionId,
+  surfaceKey,
   triggerRef,
   inspectionActive,
   onInspectionChange,
@@ -166,6 +162,7 @@ function BackgroundWorkDrawer({
   onRetry: () => Promise<void>;
   onAction: (req: { action: "stop" | "interrupt"; work_id?: string }) => Promise<unknown>;
   sessionId: string | null;
+  surfaceKey: string;
   triggerRef: React.RefObject<HTMLButtonElement | null>;
   inspectionActive: boolean;
   onInspectionChange: (active: boolean) => void;
@@ -196,6 +193,7 @@ function BackgroundWorkDrawer({
           <DrawerDescription>{t("task:backgroundWorkDetailsDescription")}</DrawerDescription>
         </DrawerHeader>
         <BackgroundWorkMobileSurface
+          key={surfaceKey}
           sessionId={sessionId}
           workloads={workloads}
           isLoading={isLoading}

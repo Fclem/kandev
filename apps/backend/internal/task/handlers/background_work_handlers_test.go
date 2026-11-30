@@ -23,14 +23,16 @@ type bgWorkMockRepo struct {
 	workloads map[string]*models.BackgroundWorkload
 }
 
-func (r *bgWorkMockRepo) ListBackgroundWorkloadsBySession(ctx context.Context, sessionID string) ([]*models.BackgroundWorkload, error) {
-	var list []*models.BackgroundWorkload
+func (r *bgWorkMockRepo) ReadBackgroundWorkSnapshot(_ context.Context, session *models.TaskSession, workID string, _ bool) (models.BackgroundWorkSnapshot, error) {
+	result := models.BackgroundWorkSnapshot{QueueIncarnationID: session.QueueIncarnationID}
 	for _, w := range r.workloads {
-		if w.SessionID == sessionID {
-			list = append(list, w)
+		if w.SessionID == session.ID && (workID == "" || w.ID == workID) {
+			view := *w
+			view.QueueIncarnationID = session.QueueIncarnationID
+			result.Workloads = append(result.Workloads, &view)
 		}
 	}
-	return list, nil
+	return result, nil
 }
 
 func (r *bgWorkMockRepo) GetBackgroundWorkload(ctx context.Context, sessionID, id string) (*models.BackgroundWorkload, error) {
@@ -79,7 +81,7 @@ func (r *bgWorkMockRepo) GetBackgroundActionReceipt(ctx context.Context, session
 }
 
 func (r *bgWorkMockRepo) GetTaskSession(ctx context.Context, id string) (*models.TaskSession, error) {
-	return &models.TaskSession{ID: id, TaskID: "task-1"}, nil
+	return &models.TaskSession{ID: id, TaskID: "task-1", QueueIncarnationID: "incarnation-1"}, nil
 }
 
 type mockDispatcher struct{}
@@ -130,6 +132,7 @@ func TestHTTPListBackgroundWorkloads(t *testing.T) {
 
 	require.Equal(t, http.StatusOK, rec.Code)
 	assert.Contains(t, rec.Body.String(), "work-1")
+	assert.Contains(t, rec.Body.String(), `"queue_incarnation_id":"incarnation-1"`)
 }
 
 func TestHTTPGetBackgroundWorkload(t *testing.T) {

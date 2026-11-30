@@ -36,6 +36,7 @@ export type WorkloadCapabilities = {
 
 export type WorkloadRunObservation = {
   session_id?: string;
+  queue_incarnation_id?: string;
   work_id: string;
   run_id?: string;
   kind: WorkloadKind;

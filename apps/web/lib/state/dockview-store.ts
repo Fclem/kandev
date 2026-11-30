@@ -300,6 +300,7 @@ type DockviewStore = {
     quiet?: boolean;
     inCenter?: boolean;
     sessionId?: string;
+    queueIncarnationId?: string;
     workId?: string;
     title?: string;
   }) => void;

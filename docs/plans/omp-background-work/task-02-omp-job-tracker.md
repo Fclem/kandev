@@ -1039,10 +1039,9 @@ sequential
 
 ## Results
 
-In progress (2026-11-29). The adapter tracker, inspection lane, durable
-observation effects, and producer settlement are implemented. Teardown and
-incarnation-scoped gateway/web publication remain open. Recorded OMP fixtures
-do not exist (work order 01 is blocked), so the adapter tests use synthetic
+Implementation is in place through teardown and incarnation-scoped delivery.
+The live Docker Engine teardown matrix remains unverified, and work order
+01 is blocked on recorded OMP fixtures. Adapter tests use synthetic
 frames based on the OMP 19.0.0 shapes in `protocol-evidence.md`.
 
 Done:
@@ -1774,3 +1773,57 @@ Seventeenth session (native reap vs. journal drain):
   backend restart. Verified removal still precedes the producer death
   fence. The local Docker regression failed before this change; focused
   lifecycle recovery and disposition tests passed with `-race`.
+- Before the hard deadline, a disconnected Docker control listener can
+  be recovered under the same persisted teardown attempt. The waiter
+  revalidates the task, container and attempt before retrying and
+  resumes authenticated teardown if the listener returns. Focused local
+  and remote Docker recovery tests passed with `-race` (10.118 s).
+- Manual context reset checks the deletion reservation before publishing
+  `STARTING`. The reset and competing stops are refused while deletion
+  yields the cancel-in-flight lock. Focused orchestrator reset and
+  deletion tests passed with `-race` (2.160 s).
+- `TestGuardedStopDuringBoltRemap` passed both retain and terminal with
+  `-race` and the installed `omp acp` (71.61 s). With the real journal
+  pinned and inspection delivery negotiated, the terminal case restarted
+  backend lifecycle and ran `DeleteSession` twice while closing. Neither
+  attempt removed the session or container. After release, the waiter
+  retried an Engine removal failure, then recorded exact disposition.
+  A fresh `DeleteSession` succeeded without removing another container.
+  Docker Engine HTTP was controlled; the active daemon's containerd
+  snapshot storage is on `/dev/sda2`, not the permitted scratch drive.
+
+### Slice 6: committed identity and send admission
+
+- Observation admission carries the committed row's `queue_incarnation_id`;
+  list, detail, and attributed usage verify the authorized session in one
+  SQL snapshot. An empty list still identifies its incarnation. The
+  delayed-effect regression failed before the change. Focused repository,
+  task service, task handler, orchestrator and gateway tests passed with
+  `-race`. The effect/read-rotation and round-trip cases passed against
+  SQLite and PostgreSQL 18 with `-race` and `-timeout 30m`.
+- A pending effect captured before real session deletion did not follow
+  the textual ID into B. Production creation refused B until retirement,
+  then created a new incarnation with an empty workload snapshot. This
+  passed on SQLite and PostgreSQL 18 with `-race` and `-timeout 30m`.
+- The PostgreSQL 18 background-work, producer settlement, and workspace
+  cascade/reorder checks passed with `-race` and `-timeout 30m` (12.801 s
+  for the targeted SQLite/PostgreSQL package run).
+- The scheduler retains exact recipient registrations through dequeue.
+  Workspace, session, task transfer, and inherited identity mutations fence
+  send admission, not the network write. The real Gorilla socket test
+  blocked the first frame in `net.Conn.Write`: member removal still
+  committed, the admitted frame arrived after release, and the next queued
+  observation did not. `TestBackgroundWorkAdmission*` and ordered membership
+  tests passed with `-race`. Incremental output uses its existing route.
+- A delayed denial through ordinary session fan-out was released after B
+  refreshed; it evicted neither B's subscription nor B's focus. The
+  focused gateway run passed with `-race` (2.216 s).
+- Browser tests against the real backend and SPA passed in Chromium
+  desktop and the emulated phone for both live-before-snapshot and
+  same-ID recreation. The latter uses the persisted retirement worker
+  and holds A's HTTP response and notification until B hydrates and
+  subscribes. Playwright and its backend build did not use `-race`.
+- Nine targeted Vitest files passed (109 tests, no Go `-race`). Web
+  typechecking and touched-file Oxlint passed.
+- The subscription hydrator's early-B regression passed (three focused
+  Vitest tests, no Go `-race`).

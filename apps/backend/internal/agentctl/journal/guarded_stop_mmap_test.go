@@ -114,18 +114,15 @@ func testGuardedStopDuringBoltRemap(t *testing.T, intent types.TeardownIntent) {
 	}
 	result, err := client.StopGuarded(ctx, request)
 	require.NoError(t, err)
-	if !result.Reaped {
-		stack := make([]byte, 256<<10)
-		t.Fatalf("guarded stop did not reap the child before closing: %+v\n%s", result, stack[:runtime.Stack(stack, true)])
-	}
 	require.Equal(t, request, result.TeardownRequest)
 	require.Eventually(t, func() bool {
 		inventory, err := client.GetTeardownInventory(ctx)
 		if err != nil {
 			return false
 		}
-		return len(inventory.TeardownAttempts) == 1 && inventory.TeardownAttempts[0].State == types.TeardownClosing
-	}, types.TeardownDrainBudget+time.Second, 10*time.Millisecond)
+		return len(inventory.TeardownAttempts) == 1 &&
+			inventory.TeardownAttempts[0].State == types.TeardownClosing && inventory.TeardownAttempts[0].Reaped
+	}, 3*types.TeardownDrainBudget, 10*time.Millisecond, "native reap must finish while the journal writer remains pinned")
 	var waitForDisposal func()
 	if intent == types.TeardownTerminal {
 		waitForDisposal = startGuardedForceOwner(t, log, request, portString)
@@ -135,7 +132,7 @@ func testGuardedStopDuringBoltRemap(t *testing.T, intent types.TeardownIntent) {
 			inventory, err := client.GetTeardownInventory(ctx)
 			return err == nil && len(inventory.TeardownAttempts) == 1 &&
 				inventory.JournalIOStalled && inventory.TeardownAttempts[0].State == types.TeardownRetainedState
-		}, types.TeardownHardLimit, 50*time.Millisecond)
+		}, types.TeardownHardLimit+types.TeardownDrainBudget, 50*time.Millisecond)
 	}
 	select {
 	case <-appended:

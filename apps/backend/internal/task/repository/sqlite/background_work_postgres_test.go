@@ -66,12 +66,13 @@ func TestPostgresBackgroundWorkRepositoryRoundTrip(t *testing.T) {
 		t.Fatalf("GetBackgroundWorkload returned unexpected record: %#v", got)
 	}
 
-	list, err := repo.ListBackgroundWorkloadsBySession(ctx, sessionID)
+	session, err := repo.GetTaskSession(ctx, sessionID)
 	if err != nil {
-		t.Fatalf("ListBackgroundWorkloadsBySession: %v", err)
+		t.Fatal(err)
 	}
-	if len(list) != 1 || list[0].ID != workID {
-		t.Fatalf("ListBackgroundWorkloadsBySession count = %d, want 1", len(list))
+	list, err := repo.ReadBackgroundWorkSnapshot(ctx, session, "", false)
+	if err != nil || len(list.Workloads) != 1 || list.Workloads[0].ID != workID {
+		t.Fatalf("ReadBackgroundWorkSnapshot: %+v, %v", list, err)
 	}
 
 	runID := uuid.New().String()
@@ -138,12 +139,9 @@ func TestPostgresBackgroundWorkRepositoryRoundTrip(t *testing.T) {
 	if err := repo.DeleteBackgroundWorkloadsBySession(ctx, sessionID); err != nil {
 		t.Fatalf("DeleteBackgroundWorkloadsBySession: %v", err)
 	}
-	afterDelete, err := repo.ListBackgroundWorkloadsBySession(ctx, sessionID)
-	if err != nil {
-		t.Fatalf("ListBackgroundWorkloadsBySession after delete: %v", err)
-	}
-	if len(afterDelete) != 0 {
-		t.Fatalf("expected 0 workloads after delete, got %d", len(afterDelete))
+	afterDelete, err := repo.ReadBackgroundWorkSnapshot(ctx, session, "", false)
+	if err != nil || len(afterDelete.Workloads) != 0 || afterDelete.QueueIncarnationID != session.QueueIncarnationID {
+		t.Fatalf("expected an empty snapshot for %q: %+v, %v", session.QueueIncarnationID, afterDelete, err)
 	}
 }
 

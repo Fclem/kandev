@@ -8,7 +8,9 @@ import (
 	"unicode/utf8"
 
 	"github.com/kandev/kandev/internal/agentctl/types/streams"
+	"github.com/kandev/kandev/internal/authz"
 	"github.com/kandev/kandev/internal/task/models"
+	"github.com/kandev/kandev/internal/task/repository/repoerrors"
 )
 
 func truncateUTF8End(s string, maxBytes int) (string, bool) {
@@ -23,34 +25,56 @@ func truncateUTF8End(s string, maxBytes int) (string, bool) {
 }
 
 // ListBackgroundWorkloads returns all background workloads for a session.
-func (s *Service) ListBackgroundWorkloads(ctx context.Context, sessionID string) ([]*models.BackgroundWorkload, error) {
-	if s.backgroundWork == nil {
-		return []*models.BackgroundWorkload{}, nil
-	}
-	sessionID = strings.TrimSpace(sessionID)
-	if sessionID == "" {
-		return nil, errors.New("session id is required")
-	}
-	if err := s.AuthorizeSessionAccess(ctx, sessionID); err != nil {
-		return nil, err
-	}
-	return s.backgroundWork.ListBackgroundWorkloadsBySession(ctx, sessionID)
+func (s *Service) ListBackgroundWorkloads(ctx context.Context, sessionID string) (models.BackgroundWorkSnapshot, error) {
+	return s.readBackgroundWorkSnapshot(ctx, sessionID, "", false)
 }
 
 // GetBackgroundWorkload returns a specific workload by ID within a session.
 func (s *Service) GetBackgroundWorkload(ctx context.Context, sessionID, workID string) (*models.BackgroundWorkload, error) {
-	if s.backgroundWork == nil {
-		return nil, nil
-	}
-	sessionID = strings.TrimSpace(sessionID)
 	workID = strings.TrimSpace(workID)
-	if sessionID == "" || workID == "" {
-		return nil, errors.New("session id and work id are required")
+	if workID == "" {
+		return nil, errors.New("work id is required")
 	}
-	if err := s.AuthorizeSessionAccess(ctx, sessionID); err != nil {
+	snapshot, err := s.readBackgroundWorkSnapshot(ctx, sessionID, workID, false)
+	if err != nil || len(snapshot.Workloads) == 0 {
 		return nil, err
 	}
-	return s.backgroundWork.GetBackgroundWorkload(ctx, sessionID, workID)
+	return snapshot.Workloads[0], nil
+}
+
+func (s *Service) readBackgroundWorkSnapshot(ctx context.Context, sessionID, workID string, usage bool) (models.BackgroundWorkSnapshot, error) {
+	sessionID = strings.TrimSpace(sessionID)
+	if sessionID == "" {
+		return models.BackgroundWorkSnapshot{}, errors.New("session id is required")
+	}
+	session, err := s.sessions.GetTaskSession(ctx, sessionID)
+	if errors.Is(err, models.ErrTaskSessionNotFound) {
+		return models.BackgroundWorkSnapshot{}, repoerrors.ErrTaskNotFound
+	}
+	if err != nil {
+		return models.BackgroundWorkSnapshot{}, err
+	}
+	if session == nil || session.QueueIncarnationID == "" {
+		return models.BackgroundWorkSnapshot{}, repoerrors.ErrTaskNotFound
+	}
+	if s.needsWorkspaceAuthorization(ctx) {
+		workspace, err := s.authorizeTaskIDWorkspace(ctx, session.TaskID)
+		if err != nil {
+			return models.BackgroundWorkSnapshot{}, err
+		}
+		defer authz.ObservationAdmission(workspace)()
+		current, err := s.authorizeTaskIDWorkspace(ctx, session.TaskID)
+		if err != nil {
+			return models.BackgroundWorkSnapshot{}, err
+		}
+		if workspace != current {
+			return models.BackgroundWorkSnapshot{}, repoerrors.ErrTaskNotFound
+		}
+	}
+	if s.backgroundWork == nil {
+		return models.BackgroundWorkSnapshot{QueueIncarnationID: session.QueueIncarnationID}, nil
+	}
+	return s.backgroundWork.ReadBackgroundWorkSnapshot(ctx, session, workID, usage)
 }
 
 func applyWorkloadOutputBounds(work *models.BackgroundWorkload, obsOutput string, obsTruncated bool, obsOffset int64, existing *models.BackgroundWorkload) {
@@ -206,6 +230,10 @@ func (s *Service) RecordBackgroundWorkloadObservationWithResult(
 	}
 
 	work := s.buildBackgroundWorkloadModel(obs, existing, taskID, sessionID, workID)
+	work.QueueIncarnationID = obs.QueueIncarnationID
+	if work.QueueIncarnationID == "" && existing != nil {
+		work.QueueIncarnationID = existing.QueueIncarnationID
+	}
 	if err := s.backgroundWork.UpsertBackgroundWorkload(ctx, work); err != nil {
 		return streams.WorkloadRunObservation{}, err
 	}
@@ -221,6 +249,7 @@ func (s *Service) RecordBackgroundWorkloadObservationWithResult(
 			StartedAt:      obs.StartedAt,
 			FinishedAt:     obs.FinishedAt,
 		}
+		run.QueueIncarnationID = work.QueueIncarnationID
 		if err := s.backgroundWork.UpsertBackgroundRun(ctx, run); err != nil {
 			return streams.WorkloadRunObservation{}, err
 		}
@@ -279,6 +308,7 @@ func settledWorkloadObservation(work *models.BackgroundWorkload) streams.Workloa
 		FinishedAt:      work.FinishedAt,
 		Revision:        work.Revision,
 	}
+	obs.QueueIncarnationID = work.QueueIncarnationID
 	if work.ParentWorkID != nil {
 		obs.ParentWorkID = *work.ParentWorkID
 	}

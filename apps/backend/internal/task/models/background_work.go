@@ -40,6 +40,24 @@ type BackgroundWorkload struct {
 	OwnerProducerID string    `json:"-" db:"owner_producer_id"`
 	CreatedAt       time.Time `json:"created_at" db:"created_at"`
 	UpdatedAt       time.Time `json:"updated_at" db:"updated_at"`
+
+	// QueueIncarnationID is the session incarnation captured with this row.
+	QueueIncarnationID string `json:"queue_incarnation_id" db:"queue_incarnation_id"`
+}
+
+// BackgroundWorkSnapshot binds workload and optional usage data to a session.
+type BackgroundWorkSnapshot struct {
+	QueueIncarnationID string
+	Workloads          []*BackgroundWorkload
+	Subagents          []*SubagentContext
+}
+
+// BackgroundWorkSessionAccess identifies exactly the session registration
+// authorized to receive an observation.
+type BackgroundWorkSessionAccess struct {
+	TaskID             string
+	WorkspaceID        string
+	QueueIncarnationID string
 }
 
 // BackgroundRun tracks an individual execution run of a workload.
@@ -54,6 +72,8 @@ type BackgroundRun struct {
 	FinishedAt     *time.Time `json:"finished_at,omitempty" db:"finished_at"`
 	CreatedAt      time.Time  `json:"created_at" db:"created_at"`
 	UpdatedAt      time.Time  `json:"updated_at" db:"updated_at"`
+
+	QueueIncarnationID string `json:"-" db:"-"`
 }
 
 // BackgroundActionReceipt records an action execution attempt on a workload.

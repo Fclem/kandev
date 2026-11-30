@@ -60,12 +60,13 @@ func (r *Repository) applyInspectionObservationTx(
 			return nil, false, nil
 		}
 		facts.Historical = facts.Historical || arrival == models.BackgroundWorkObservationArrivalHistorical
+		facts.QueueIncarnationID = "" // The effect already pinned the authoritative incarnation.
 	}
 	writeCtx, err := r.inspectionWriteContextTx(ctx, tx, sessionID, facts)
 	if err != nil {
 		return nil, false, err
 	}
-	work, changed, err := r.decideInspectionRowTx(ctx, tx, sessionID, workID, func(existing *models.BackgroundWorkload) (*models.BackgroundWorkload, *models.BackgroundRun, bool) {
+	work, changed, err := r.decideInspectionRowTx(ctx, tx, sessionID, workID, facts.QueueIncarnationID, func(existing *models.BackgroundWorkload) (*models.BackgroundWorkload, *models.BackgroundRun, bool) {
 		return decide(existing, writeCtx)
 	})
 	if err != nil {
@@ -82,9 +83,13 @@ func (r *Repository) applyInspectionObservationTx(
 // decideInspectionRowTx locks the stored row, applies decide, fills an unset
 // origin from the settled submission, and writes the result.
 func (r *Repository) decideInspectionRowTx(
-	ctx context.Context, tx *sqlx.Tx, sessionID, workID string,
+	ctx context.Context, tx *sqlx.Tx, sessionID, workID, expectedIncarnation string,
 	decide func(existing *models.BackgroundWorkload) (*models.BackgroundWorkload, *models.BackgroundRun, bool),
 ) (*models.BackgroundWorkload, bool, error) {
+	incarnation, found, err := r.sessionQueueIncarnationTx(ctx, tx, sessionID)
+	if err != nil || !found || (expectedIncarnation != "" && expectedIncarnation != incarnation) {
+		return nil, false, err
+	}
 	existing, err := r.lockBackgroundWorkload(ctx, tx, sessionID, workID)
 	if err != nil {
 		return nil, false, err
@@ -96,6 +101,7 @@ func (r *Repository) decideInspectionRowTx(
 	if work == nil {
 		return nil, false, nil
 	}
+	work.QueueIncarnationID = incarnation
 	filled, err := r.fillOriginFromSubmissionTx(ctx, tx, work, changed)
 	if err != nil {
 		return nil, false, err

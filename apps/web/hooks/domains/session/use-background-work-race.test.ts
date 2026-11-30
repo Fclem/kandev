@@ -1,4 +1,4 @@
-import { act, renderHook } from "@testing-library/react";
+import { act, renderHook, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { create, useStore } from "zustand";
 import { immer } from "zustand/middleware/immer";
@@ -11,9 +11,32 @@ import type { WorkloadRunObservation } from "@/lib/types/background-work";
 
 const listBackgroundWorkloads = vi.fn();
 let store: ReturnType<typeof makeStore>;
+const INCARNATION = "incarnation-1";
+const connection = { status: "connected" } as const;
+const taskSessions = {
+  items: {
+    "session-a": { queue_incarnation_id: INCARNATION },
+    "session-b": { queue_incarnation_id: INCARNATION },
+  },
+};
+type WorkloadTestStore = SessionRuntimeSlice & {
+  connection: typeof connection;
+  taskSessions: typeof taskSessions;
+};
+
+const subscriptionClient = {
+  subscribeSessionWithReady: () => ({ ready: Promise.resolve(), unsubscribe: () => {} }),
+};
+vi.mock("@/lib/ws/connection", () => ({ useWebSocketClient: () => subscriptionClient }));
 
 function makeStore() {
-  return create<SessionRuntimeSlice>()(immer<SessionRuntimeSlice>(createSessionRuntimeSlice));
+  return create<WorkloadTestStore>()(
+    immer((set, get) => ({
+      ...createSessionRuntimeSlice(set, get),
+      connection,
+      taskSessions,
+    })),
+  );
 }
 
 vi.mock("@/lib/api/domains/background-work-api", () => ({
@@ -22,10 +45,7 @@ vi.mock("@/lib/api/domains/background-work-api", () => ({
 }));
 vi.mock("@/hooks/domains/features/use-feature", () => ({ useFeature: () => true }));
 vi.mock("@/components/state-provider", () => ({
-  useAppStore: (selector: (state: SessionRuntimeSlice) => unknown) =>
-    useStore(store, (state) =>
-      selector({ ...state, connection: { status: "disconnected" } } as SessionRuntimeSlice),
-    ),
+  useAppStore: (selector: (state: WorkloadTestStore) => unknown) => useStore(store, selector),
   useAppStoreApi: () => store,
 }));
 
@@ -50,13 +70,11 @@ const work: WorkloadRunObservation = {
 };
 
 function deferRead() {
-  let resolve!: (value: { workloads: WorkloadRunObservation[] }) => void;
-  listBackgroundWorkloads.mockReturnValueOnce(
-    new Promise<{ workloads: WorkloadRunObservation[] }>((done) => {
-      resolve = done;
-    }),
-  );
-  return (workloads: WorkloadRunObservation[]) => resolve({ workloads });
+  type Snapshot = { workloads: WorkloadRunObservation[]; queue_incarnation_id: string };
+  const { promise, resolve } = Promise.withResolvers<Snapshot>();
+  listBackgroundWorkloads.mockReturnValueOnce(promise);
+  return (workloads: WorkloadRunObservation[]) =>
+    resolve({ workloads, queue_incarnation_id: INCARNATION });
 }
 
 beforeEach(() => {
@@ -68,6 +86,7 @@ describe("background workload snapshot and live update ordering", () => {
   it("keeps a running job received while the initial empty snapshot is in flight", async () => {
     const finishRead = deferRead();
     const { result } = renderHook(() => useBackgroundWork(SESSION_ID));
+    await waitFor(() => expect(listBackgroundWorkloads).toHaveBeenCalledTimes(1));
 
     act(() => store.getState().updateBackgroundWorkload(SESSION_ID, work));
     expect(result.current.runningWorkloads).toEqual([work]);
@@ -81,6 +100,7 @@ describe("background workload snapshot and live update ordering", () => {
   it("merges independent snapshot rows without dropping a job discovered live", async () => {
     const finishRead = deferRead();
     const { result } = renderHook(() => useBackgroundWork(SESSION_ID));
+    await waitFor(() => expect(listBackgroundWorkloads).toHaveBeenCalledTimes(1));
     act(() => store.getState().updateBackgroundWorkload(SESSION_ID, work));
     const history = { ...work, work_id: "history", state: "completed" as const };
 
@@ -94,6 +114,7 @@ describe("background workload snapshot and live update ordering", () => {
     store.getState().setBackgroundWorkloads(SESSION_ID, [work, history]);
     const finishRead = deferRead();
     const { result } = renderHook(() => useBackgroundWork(SESSION_ID));
+    await waitFor(() => expect(listBackgroundWorkloads).toHaveBeenCalledTimes(1));
     const completed = { ...work, state: "completed" as const, revision: 2 };
     act(() => store.getState().updateBackgroundWorkload(SESSION_ID, completed));
 
@@ -108,8 +129,10 @@ describe("background workload read ownership", () => {
   it("does not publish an older consumer's result or settle a newer pending read", async () => {
     const finishOlder = deferRead();
     const first = renderHook(() => useBackgroundWork(SESSION_ID));
+    await waitFor(() => expect(listBackgroundWorkloads).toHaveBeenCalledTimes(1));
     const finishNewer = deferRead();
     const second = renderHook(() => useBackgroundWork(SESSION_ID));
+    await waitFor(() => expect(listBackgroundWorkloads).toHaveBeenCalledTimes(2));
 
     await act(async () => finishOlder([work]));
 
@@ -129,8 +152,10 @@ describe("background workload read ownership", () => {
     store.getState().setBackgroundWorkloads(SESSION_ID, [work]);
     const finishOlder = deferRead();
     const first = renderHook(() => useBackgroundWork(SESSION_ID));
+    await waitFor(() => expect(listBackgroundWorkloads).toHaveBeenCalledTimes(1));
     const finishNewer = deferRead();
     renderHook(() => useBackgroundWork(SESSION_ID));
+    await waitFor(() => expect(listBackgroundWorkloads).toHaveBeenCalledTimes(2));
 
     await act(async () => finishNewer([]));
     await act(async () => finishOlder([work]));
@@ -142,8 +167,10 @@ describe("background workload read ownership", () => {
     let failOlder!: (error: Error) => void;
     listBackgroundWorkloads.mockReturnValueOnce(new Promise((_, reject) => (failOlder = reject)));
     const first = renderHook(() => useBackgroundWork(SESSION_ID));
+    await waitFor(() => expect(listBackgroundWorkloads).toHaveBeenCalledTimes(1));
     const finishNewer = deferRead();
     const second = renderHook(() => useBackgroundWork(SESSION_ID));
+    await waitFor(() => expect(listBackgroundWorkloads).toHaveBeenCalledTimes(2));
     await act(async () => finishNewer([work]));
 
     await act(async () => failOlder(new Error("old read failed")));
@@ -159,10 +186,13 @@ describe("background workload read ownership", () => {
     const { result, rerender } = renderHook(({ sessionId }) => useBackgroundWork(sessionId), {
       initialProps: { sessionId: SESSION_ID },
     });
+    await waitFor(() => expect(listBackgroundWorkloads).toHaveBeenCalledTimes(1));
     const finishB = deferRead();
     rerender({ sessionId: "session-b" });
+    await waitFor(() => expect(listBackgroundWorkloads).toHaveBeenCalledTimes(2));
     const finishLatestA = deferRead();
     rerender({ sessionId: SESSION_ID });
+    await waitFor(() => expect(listBackgroundWorkloads).toHaveBeenCalledTimes(3));
 
     await act(async () => finishFirstA([work]));
     expect(result.current.workloads).toEqual([]);
@@ -181,6 +211,7 @@ describe("background workload read ownership", () => {
     store.getState().setBackgroundWorkloads("session-b", [replacement]);
     const finishRead = deferRead();
     renderHook(() => useBackgroundWork(SESSION_ID));
+    await waitFor(() => expect(listBackgroundWorkloads).toHaveBeenCalledTimes(1));
     act(() => {
       if (operation === "clear") store.getState().clearBackgroundWork(SESSION_ID);
       else store.setState((draft) => purgeSessionRuntimeState(draft, SESSION_ID));
@@ -198,6 +229,7 @@ describe("background workload read ownership", () => {
   it("finishes the shared cache read after its initiating consumer unmounts", async () => {
     const finishRead = deferRead();
     const first = renderHook(() => useBackgroundWork(SESSION_ID));
+    await waitFor(() => expect(listBackgroundWorkloads).toHaveBeenCalledTimes(1));
     first.unmount();
 
     await act(async () => finishRead([work]));

@@ -145,14 +145,20 @@ function buildSidePanelActions(get: StoreGet) {
       );
     },
     addBackgroundWorkPanel: (
-      opts?: SidePanelOpts & { sessionId?: string; workId?: string; title?: string },
+      opts?: SidePanelOpts & {
+        sessionId?: string;
+        queueIncarnationId?: string;
+        workId?: string;
+        title?: string;
+      },
     ) => {
       const { api, centerGroupId } = get();
       if (!api) return;
       const sId = opts?.sessionId || "";
       let id = "background-work";
       if (opts?.workId) {
-        id = sId ? `background-work:${sId}:${opts.workId}` : `background-work:${opts.workId}`;
+        const detailScope = [sId, opts.queueIncarnationId, opts.workId].filter(Boolean).join(":");
+        id = `background-work:${detailScope}`;
       } else if (sId) {
         id = `background-work:${sId}`;
       }
@@ -164,7 +170,11 @@ function buildSidePanelActions(get: StoreGet) {
           id,
           component: "background-work",
           title,
-          params: { sessionId: sId, workId: opts?.workId },
+          params: {
+            sessionId: sId,
+            workId: opts?.workId,
+            ...(opts?.queueIncarnationId ? { queueIncarnationId: opts.queueIncarnationId } : {}),
+          },
         },
         opts,
       );

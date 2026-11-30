@@ -326,9 +326,17 @@ func TestLocalDockerRecoversExactTeardownWithoutStartingContainer(t *testing.T) 
 	t.Run("closing", func(t *testing.T) { testLocalDockerTeardownRecovery(t, false, false) })
 	t.Run("already removed", func(t *testing.T) { testLocalDockerTeardownRecovery(t, true, false) })
 	t.Run("control listener down", func(t *testing.T) { testLocalDockerTeardownRecovery(t, false, true) })
+	t.Run("control listener down before deadline", func(t *testing.T) {
+		testLocalDockerTeardownRecoveryAt(t, false, true, time.Now().Add(2*time.Second))
+	})
 }
 
 func testLocalDockerTeardownRecovery(t *testing.T, removed, controlDown bool) {
+	t.Helper()
+	testLocalDockerTeardownRecoveryAt(t, removed, controlDown, time.Now().Add(-time.Second))
+}
+
+func testLocalDockerTeardownRecoveryAt(t *testing.T, removed, controlDown bool, hardDeadline time.Time) {
 	t.Helper()
 	attempt := executionTeardownAttempt{
 		Request: types.TeardownRequest{AttemptID: "pending", ProducerID: "producer", Intent: types.TeardownTerminal},
@@ -336,7 +344,7 @@ func testLocalDockerTeardownRecovery(t *testing.T, removed, controlDown bool) {
 	}
 	fixture := newRemoteDockerRecoveryFixture(t, "running", remoteDockerRecoveryInstance{closing: &attempt, producer: "producer"})
 	if controlDown {
-		attempt.HardDeadline = time.Now().Add(-time.Second)
+		attempt.HardDeadline = hardDeadline
 		fixture.control.server.Close()
 	}
 	fixture.engine.mu.Lock()
@@ -375,6 +383,9 @@ func testLocalDockerTeardownRecovery(t *testing.T, removed, controlDown bool) {
 	})
 	require.NoError(t, manager.StartDeferredRemoteRecovery(ctx))
 	if controlDown {
+		if time.Now().Before(attempt.HardDeadline) {
+			require.Zero(t, fixture.engine.mutationCalls(), "startup cannot advance the saved hard deadline")
+		}
 		require.Eventually(t, func() bool {
 			row, err := repo.GetExecutorRunningBySessionID(ctx, record.SessionID)
 			if err != nil {

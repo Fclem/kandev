@@ -454,6 +454,7 @@ func (p *EventPublisher) publishAgentStreamEventWithAttempt(
 		ResourceCircuitKey:              execution.resourceCircuitKey(),
 		AgentType:                       execution.AgentID,
 		TaskID:                          execution.TaskID,
+		DeliveryIncarnationID:           execution.DeliveryIncarnationID,
 		SessionID:                       execution.SessionID,
 		Data:                            eventData,
 	}

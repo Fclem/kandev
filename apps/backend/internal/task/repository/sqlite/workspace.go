@@ -11,6 +11,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/jmoiron/sqlx"
 
+	"github.com/kandev/kandev/internal/authz"
 	"github.com/kandev/kandev/internal/task/models"
 	"github.com/kandev/kandev/internal/task/repository/repoerrors"
 )
@@ -135,6 +136,7 @@ func (r *Repository) UpdateWorkspaceIfUnchanged(ctx context.Context, workspace *
 }
 
 func (r *Repository) updateWorkspace(ctx context.Context, workspace *models.Workspace, expected *time.Time) error {
+	defer authz.ObservationRevocation(workspace.ID)()
 	if workspace.ACPIdleTimeoutMinutes == 0 {
 		workspace.ACPIdleTimeoutMinutes = 120
 	}
@@ -180,6 +182,7 @@ func (r *Repository) updateWorkspace(ctx context.Context, workspace *models.Work
 
 // DeleteWorkspace deletes a workspace by ID
 func (r *Repository) DeleteWorkspace(ctx context.Context, id string) error {
+	defer authz.ObservationRevocation(id)()
 	result, err := r.db.ExecContext(ctx, r.db.Rebind(`DELETE FROM workspaces WHERE id = ?`), id)
 	if err != nil {
 		return err
@@ -235,6 +238,20 @@ func (r *Repository) deleteWorkspaceCascade(
 	expectedName *string,
 	cleanup func(context.Context, *sqlx.Tx) error,
 ) ([]*models.Task, []*models.Workflow, error) {
+	tasks, workflows, err := r.deleteWorkspaceCascadeSQL(ctx, id, expectedName, cleanup)
+	if err != nil {
+		return nil, nil, err
+	}
+	for _, task := range tasks {
+		r.notifyTaskQueuePurged(ctx, task.ID)
+	}
+	return tasks, workflows, nil
+}
+
+func (r *Repository) deleteWorkspaceCascadeSQL(
+	ctx context.Context, id string, expectedName *string, cleanup func(context.Context, *sqlx.Tx) error,
+) ([]*models.Task, []*models.Workflow, error) {
+	defer authz.ObservationRevocation(id)()
 	tx, err := r.db.BeginTxx(ctx, r.hierarchyTxOptions())
 	if err != nil {
 		return nil, nil, err
@@ -266,37 +283,7 @@ func (r *Repository) deleteWorkspaceCascade(
 	if err != nil {
 		return nil, nil, err
 	}
-	// Lock every workflow_steps row this workspace owns BEFORE any task row:
-	// ReorderStepTasks and lockTaskStepForWrite's callers (Archive/Delete/
-	// Unarchive) both lock a step before the task rows inside it, so this
-	// cascade must acquire the same two resources in the same order or a
-	// concurrent reorder of one of these steps can deadlock against it on
-	// Postgres (each transaction waiting on the resource the other already
-	// holds). Sorted id order mirrors the task-row locking below.
-	if err := r.lockWorkspaceStepRowsInTx(ctx, tx, id); err != nil {
-		return nil, nil, err
-	}
-	// Establish the global lock order task-row -> queue-session before
-	// purging the queues: lifecycle admission takes the task row first and
-	// then the session lock, so taking session locks first here would invert
-	// the order and deadlock the two on Postgres. Guard every affected task
-	// row in stable sorted id order, WITHOUT reordering the inventory returned
-	// to the caller (listWorkspaceCascadeDeleteTasks orders created_at ASC,
-	// id ASC and the service consumes that order).
-	lockIDs := make([]string, len(tasks))
-	for i, task := range tasks {
-		lockIDs[i] = task.ID
-	}
-	sort.Strings(lockIDs)
-	for _, taskID := range lockIDs {
-		if err := r.managedDeletionBarrierTx(ctx, tx, taskID); err != nil {
-			return nil, nil, err
-		}
-		if err := r.lockTaskRowInTx(ctx, tx, taskID); err != nil {
-			return nil, nil, fmt.Errorf("guard cascade task row %s: %w", taskID, err)
-		}
-	}
-	if err := r.purgeWorkspaceTaskQueuesInTx(ctx, tx, tasks); err != nil {
+	if err := r.lockAndPurgeWorkspaceQueues(ctx, tx, id, tasks); err != nil {
 		return nil, nil, err
 	}
 	if cleanup != nil {
@@ -305,22 +292,54 @@ func (r *Repository) deleteWorkspaceCascade(
 		}
 	}
 
+	if err := r.removeWorkspaceCascadeRowsTx(ctx, tx, id, expectedName); err != nil {
+		return nil, nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, nil, err
+	}
+	return tasks, workflows, nil
+}
+
+func (r *Repository) lockAndPurgeWorkspaceQueues(ctx context.Context, tx *sqlx.Tx, id string, tasks []*models.Task) error {
+	// Step reorder and ordinary task deletion take step locks before task rows.
+	if err := r.lockWorkspaceStepRowsInTx(ctx, tx, id); err != nil {
+		return err
+	}
+	// Match queue admission's task-row -> queue-session order without changing
+	// the inventory order returned to the caller.
+	lockIDs := make([]string, len(tasks))
+	for i, task := range tasks {
+		lockIDs[i] = task.ID
+	}
+	sort.Strings(lockIDs)
+	for _, taskID := range lockIDs {
+		if err := r.managedDeletionBarrierTx(ctx, tx, taskID); err != nil {
+			return err
+		}
+		if err := r.lockTaskRowInTx(ctx, tx, taskID); err != nil {
+			return fmt.Errorf("guard cascade task row %s: %w", taskID, err)
+		}
+	}
+	return r.purgeWorkspaceTaskQueuesInTx(ctx, tx, tasks)
+}
+
+func (r *Repository) removeWorkspaceCascadeRowsTx(ctx context.Context, tx *sqlx.Tx, id string, expectedName *string) error {
 	rows, err := r.deleteWorkspaceCascadeRow(ctx, tx, id, expectedName)
 	if err != nil {
-		return nil, nil, err
+		return err
 	}
 	if rows == 0 {
 		if expectedName != nil {
-			return nil, nil, r.confirmedWorkspaceDeleteMismatch(ctx, tx, id)
+			return r.confirmedWorkspaceDeleteMismatch(ctx, tx, id)
 		}
-		return nil, nil, workspaceNotFoundError(id)
+		return workspaceNotFoundError(id)
 	}
-
 	if _, err := tx.ExecContext(ctx, r.db.Rebind(`
 		DELETE FROM tasks
 		WHERE workspace_id = ?
 	`), id); err != nil {
-		return nil, nil, err
+		return err
 	}
 	if _, err := tx.ExecContext(ctx, r.db.Rebind(`
 		DELETE FROM workflow_steps
@@ -330,21 +349,13 @@ func (r *Repository) deleteWorkspaceCascade(
 			WHERE workspace_id = ?
 		)
 	`), id); err != nil {
-		return nil, nil, err
+		return err
 	}
-	if _, err := tx.ExecContext(ctx, r.db.Rebind(`
+	_, err = tx.ExecContext(ctx, r.db.Rebind(`
 		DELETE FROM workflows
 		WHERE workspace_id = ?
-	`), id); err != nil {
-		return nil, nil, err
-	}
-	if err := tx.Commit(); err != nil {
-		return nil, nil, err
-	}
-	for _, task := range tasks {
-		r.notifyTaskQueuePurged(ctx, task.ID)
-	}
-	return tasks, workflows, nil
+	`), id)
+	return err
 }
 
 func (r *Repository) purgeWorkspaceTaskQueuesInTx(ctx context.Context, tx *sqlx.Tx, tasks []*models.Task) error {

@@ -4,6 +4,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/kandev/kandev/internal/task/models"
 	"go.uber.org/zap"
 )
 
@@ -89,16 +90,23 @@ func (h *Hub) AddSessionModeListener(l SessionModeListener) {
 // FocusSession marks a session as focused by the given client. Causes the
 // session mode to transition to fast (immediately).
 func (h *Hub) FocusSession(client *Client, sessionID string) {
+	h.focusSession(client, sessionID, models.BackgroundWorkSessionAccess{})
+}
+
+func (h *Hub) focusSession(client *Client, sessionID string, access models.BackgroundWorkSessionAccess) {
 	if sessionID == "" {
 		return
 	}
+	client.sessionSendClaim.Lock()
 	h.mu.Lock()
+	client.registerSessionMembershipLocked(sessionID, access, true)
 	if _, ok := h.sessionMode.focusByClient[sessionID]; !ok {
 		h.sessionMode.focusByClient[sessionID] = make(map[*Client]bool)
 	}
 	h.sessionMode.focusByClient[sessionID][client] = true
 	client.sessionFocus[sessionID] = true
 	h.mu.Unlock()
+	client.sessionSendClaim.Unlock()
 
 	h.logger.Debug("client focused session",
 		zap.String("client_id", client.ID),
@@ -109,10 +117,23 @@ func (h *Hub) FocusSession(client *Client, sessionID string) {
 
 // UnfocusSession removes the focus mark for the given client.
 func (h *Hub) UnfocusSession(client *Client, sessionID string) {
+	h.unfocusSession(client, sessionID, "")
+}
+
+func (h *Hub) unfocusSession(client *Client, sessionID, incarnation string) {
 	if sessionID == "" {
 		return
 	}
+	client.sessionSendClaim.Lock()
 	h.mu.Lock()
+	pair := client.sessionRegistrations[sessionID]
+	if incarnation != "" && pair.focus.access.QueueIncarnationID != incarnation {
+		h.mu.Unlock()
+		client.sessionSendClaim.Unlock()
+		return
+	}
+	pair.focus = sessionRegistration{}
+	client.storeSessionRegistrationsLocked(sessionID, pair)
 	if clients, ok := h.sessionMode.focusByClient[sessionID]; ok {
 		delete(clients, client)
 		if len(clients) == 0 {
@@ -121,6 +142,7 @@ func (h *Hub) UnfocusSession(client *Client, sessionID string) {
 	}
 	delete(client.sessionFocus, sessionID)
 	h.mu.Unlock()
+	client.sessionSendClaim.Unlock()
 
 	h.logger.Debug("client unfocused session",
 		zap.String("client_id", client.ID),

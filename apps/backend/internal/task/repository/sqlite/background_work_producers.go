@@ -147,6 +147,10 @@ func (r *Repository) BeginBackgroundWorkProducerTransportLoss(
 		return nil, err
 	}
 	defer func() { _ = tx.Rollback() }()
+	incarnation, found, err := r.sessionQueueIncarnationTx(ctx, tx, sessionID)
+	if err != nil || !found {
+		return nil, err
+	}
 	existing, err := r.getBackgroundWorkProducerTx(ctx, tx, sessionID, producerID)
 	if err != nil {
 		return nil, err
@@ -161,7 +165,7 @@ func (r *Repository) BeginBackgroundWorkProducerTransportLoss(
 		generation, time.Now().UTC(), sessionID, producerID); err != nil {
 		return nil, err
 	}
-	aged, err := r.ageProducerRunningRowsTx(ctx, tx, sessionID, producerID)
+	aged, err := r.ageProducerRunningRowsTx(ctx, tx, sessionID, producerID, incarnation)
 	if err != nil {
 		return nil, err
 	}
@@ -194,7 +198,7 @@ func (r *Repository) MarkBackgroundWorkProducersPendingOnStartup(ctx context.Con
 }
 
 func (r *Repository) ageProducerRunningRowsTx(
-	ctx context.Context, tx *sqlx.Tx, sessionID, producerID string,
+	ctx context.Context, tx *sqlx.Tx, sessionID, producerID, incarnation string,
 ) ([]*models.BackgroundWorkload, error) {
 	var ids []string
 	if err := tx.SelectContext(ctx, &ids, tx.Rebind(`
@@ -212,6 +216,7 @@ func (r *Repository) ageProducerRunningRowsTx(
 		if work == nil || work.State != string(streams.RunStateRunning) {
 			continue
 		}
+		work.QueueIncarnationID = incarnation
 		work.State = string(streams.RunStateUnknown)
 		work.Revision++
 		if err := writeProducerRowTx(ctx, tx, work); err != nil {
@@ -365,6 +370,10 @@ func (r *Repository) SettleBackgroundWorkProducerPage(
 		return nil, false, err
 	}
 	defer func() { _ = tx.Rollback() }()
+	incarnation, found, err := r.sessionQueueIncarnationTx(ctx, tx, sessionID)
+	if err != nil || !found {
+		return nil, false, err
+	}
 	producer, err := r.getBackgroundWorkProducerTx(ctx, tx, sessionID, producerID)
 	if err != nil || producer == nil || producer.SettledAt == nil {
 		return nil, false, err
@@ -387,6 +396,7 @@ func (r *Repository) SettleBackgroundWorkProducerPage(
 		if work == nil {
 			continue
 		}
+		work.QueueIncarnationID = incarnation
 		work.State = string(streams.RunStateEnded)
 		work.FinishedAt = &finishedAt
 		work.Revision++

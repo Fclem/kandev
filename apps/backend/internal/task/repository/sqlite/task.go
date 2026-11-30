@@ -17,6 +17,7 @@ import (
 	"github.com/jmoiron/sqlx"
 
 	"github.com/kandev/kandev/internal/agentctl/tracing"
+	"github.com/kandev/kandev/internal/authz"
 	internaldb "github.com/kandev/kandev/internal/db"
 	"github.com/kandev/kandev/internal/db/dialect"
 	"github.com/kandev/kandev/internal/orchestrator/messagequeue"
@@ -3960,6 +3961,16 @@ func (r *Repository) DeleteTaskWithVacatedStep(ctx context.Context, id string) (
 }
 
 func (r *Repository) deleteTaskWithVacatedStep(ctx context.Context, id string, claim *managed.DeleteClaim) (string, error) {
+	step, err := r.deleteTaskSQL(ctx, id, claim)
+	if err != nil {
+		return "", err
+	}
+	r.notifyTaskQueuePurged(ctx, id)
+	return step, nil
+}
+
+func (r *Repository) deleteTaskSQL(ctx context.Context, id string, claim *managed.DeleteClaim) (string, error) {
+	defer authz.ObservationRevocation("")()
 	tx, err := r.db.BeginTxx(ctx, r.hierarchyTxOptions())
 	if err != nil {
 		return "", err
@@ -4006,14 +4017,8 @@ func (r *Repository) deleteTaskWithVacatedStep(ctx context.Context, id string, c
 	if err := r.StageTurnHistoryCleanupForTask(ctx, tx, id); err != nil {
 		return "", err
 	}
-	result, err := tx.ExecContext(ctx, r.db.Rebind(`DELETE FROM tasks WHERE id = ?`), id)
-	if err != nil {
+	if err := r.deleteTaskRowInTx(ctx, tx, id); err != nil {
 		return "", err
-	}
-
-	rows, _ := result.RowsAffected()
-	if rows == 0 {
-		return "", fmt.Errorf("%w: %s", ErrTaskNotFound, id)
 	}
 	if err := r.purgeTaskQueueInTx(ctx, tx, id, sessions, true); err != nil {
 		return "", err
@@ -4024,8 +4029,19 @@ func (r *Repository) deleteTaskWithVacatedStep(ctx context.Context, id string, c
 	if err := tx.Commit(); err != nil {
 		return "", err
 	}
-	r.notifyTaskQueuePurged(ctx, id)
 	return vacatedStepID, nil
+}
+
+func (r *Repository) deleteTaskRowInTx(ctx context.Context, tx *sqlx.Tx, id string) error {
+	result, err := tx.ExecContext(ctx, r.db.Rebind(`DELETE FROM tasks WHERE id = ?`), id)
+	if err != nil {
+		return err
+	}
+	rows, _ := result.RowsAffected()
+	if rows == 0 {
+		return fmt.Errorf("%w: %s", ErrTaskNotFound, id)
+	}
+	return nil
 }
 
 // ListTasks returns all non-archived, non-ephemeral tasks for a workflow

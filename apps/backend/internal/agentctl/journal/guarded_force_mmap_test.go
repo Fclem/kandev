@@ -23,6 +23,8 @@ import (
 	"github.com/kandev/kandev/internal/common/logger"
 	"github.com/kandev/kandev/internal/db"
 	"github.com/kandev/kandev/internal/events/bus"
+	"github.com/kandev/kandev/internal/orchestrator"
+	orchexecutor "github.com/kandev/kandev/internal/orchestrator/executor"
 	"github.com/kandev/kandev/internal/secrets"
 	"github.com/kandev/kandev/internal/task/models"
 	tasksqlite "github.com/kandev/kandev/internal/task/repository/sqlite"
@@ -47,7 +49,8 @@ func startGuardedForceOwner(t *testing.T, log *logger.Logger, request types.Tear
 	backend := lifecycle.NewDockerExecutor(config.DockerConfig{Host: "tcp" + strings.TrimPrefix(engine.URL, "http")}, "", log)
 	backends := lifecycle.NewExecutorRegistry(log)
 	backends.Register(backend)
-	manager := lifecycle.NewManager(registry.NewRegistry(log), bus.NewMemoryEventBus(log), backends, nil, nil, nil,
+	eventBus := bus.NewMemoryEventBus(log)
+	manager := lifecycle.NewManager(registry.NewRegistry(log), eventBus, backends, nil, nil, nil,
 		lifecycle.ExecutorFallbackWarn, t.TempDir(), log)
 	connection, err := db.OpenSQLite(filepath.Join(t.TempDir(), "delivery.sqlite"))
 	require.NoError(t, err)
@@ -58,6 +61,9 @@ func startGuardedForceOwner(t *testing.T, log *logger.Logger, request types.Tear
 	t.Cleanup(func() { require.NoError(t, manager.Stop()) })
 	manager.SetExecutorRunningWriter(repo)
 	manager.SetSecretStore(forceFixtureSecrets{})
+	service := orchestrator.NewService(orchestrator.DefaultServiceConfig(), eventBus,
+		forceLifecycleAdapter{manager: manager}, nil, repo, nil, nil, nil, log)
+	manager.SetSessionDeletionAdmission(service.CheckSessionDeletionAdmission)
 	var dead atomic.Bool
 	manager.SetBackgroundWorkProducerDisposed(func(_ context.Context, sessionID, producer string) error {
 		if sessionID != forceSessionID || producer != request.ProducerID {
@@ -67,7 +73,9 @@ func startGuardedForceOwner(t *testing.T, log *logger.Logger, request types.Tear
 		return nil
 	})
 	require.NoError(t, repo.CreateTask(ctx, &models.Task{ID: forceTaskID, Title: "Test guarded force during mmap"}))
-	require.NoError(t, repo.CreateTaskSession(ctx, &models.TaskSession{ID: forceSessionID, TaskID: forceTaskID}))
+	require.NoError(t, repo.CreateTaskSession(ctx, &models.TaskSession{
+		ID: forceSessionID, TaskID: forceTaskID, State: models.TaskSessionStateWaitingForInput,
+	}))
 	require.NoError(t, repo.UpsertExecutorRunning(ctx, &models.ExecutorRunning{
 		TaskID: forceTaskID, SessionID: forceSessionID, AgentExecutionID: forceExecutionID, ContainerID: forceContainerID,
 		Runtime: executor.NameDocker, Status: models.ExecutorRunningStatusRunning, Resumable: true, ResumeToken: "keep",
@@ -83,12 +91,10 @@ func startGuardedForceOwner(t *testing.T, log *logger.Logger, request types.Tear
 	require.NoError(t, manager.StartDeferredRemoteRecovery(ctx))
 	owner, exists := manager.GetExecution(forceExecutionID)
 	require.True(t, exists, "the exact closing owner must be restored at restart")
-	session, err := repo.GetTaskSession(ctx, forceSessionID)
-	require.NoError(t, err)
-	deletionCtx := lifecycle.WithSessionDeletionIdentity(ctx, session)
 	for range 2 {
-		require.ErrorIs(t, manager.StopAgentWithReason(deletionCtx, forceExecutionID, lifecycle.StopReasonSessionDeleted, true),
-			lifecycle.ErrExecutionTeardownClosing)
+		require.ErrorIs(t, service.DeleteSession(ctx, forceSessionID), lifecycle.ErrExecutionTeardownClosing)
+		_, err := repo.GetTaskSession(ctx, forceSessionID)
+		require.NoError(t, err, "a stop without exact disposition must leave the session intact")
 	}
 	stillTracked, exists := manager.GetExecution(forceExecutionID)
 	require.True(t, exists)
@@ -111,9 +117,28 @@ func startGuardedForceOwner(t *testing.T, log *logger.Logger, request types.Tear
 		}, 5*time.Second, 10*time.Millisecond, "the durable waiter did not complete after journal release")
 		require.GreaterOrEqual(t, engineState.kills.Load(), int32(2))
 		require.EqualValues(t, 1, engineState.removals.Load())
-		require.NoError(t, manager.StopAgentWithReason(deletionCtx, forceExecutionID, lifecycle.StopReasonSessionDeleted, true))
+		require.NoError(t, service.DeleteSession(ctx, forceSessionID))
+		_, err := repo.GetTaskSession(ctx, forceSessionID)
+		require.ErrorIs(t, err, models.ErrTaskSessionNotFound)
 		require.EqualValues(t, 1, engineState.removals.Load(), "a durable receipt must not remove another owner")
 	}
+}
+
+type forceLifecycleAdapter struct {
+	orchexecutor.AgentManagerClient
+	manager *lifecycle.Manager
+}
+
+func (a forceLifecycleAdapter) GetExecutionIDForSession(ctx context.Context, id string) (string, error) {
+	return a.manager.GetExecutionIDForSession(ctx, id)
+}
+
+func (a forceLifecycleAdapter) StopAgentWithReason(ctx context.Context, id, reason string, force bool) error {
+	return a.manager.StopAgentWithReason(ctx, id, reason, force)
+}
+
+func (a forceLifecycleAdapter) VerifySessionDeletionAbsent(ctx context.Context) error {
+	return a.manager.VerifySessionDeletionAbsent(ctx)
 }
 
 type forceFixtureSecrets struct{ secrets.SecretStore }

@@ -150,7 +150,7 @@ func TestBackgroundWorkServiceObservations(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListBackgroundWorkloads: %v", err)
 	}
-	if len(list) != 1 || list[0].ID != workID {
+	if len(list.Workloads) != 1 || list.Workloads[0].ID != workID {
 		t.Fatalf("unexpected workloads list: %#v", list)
 	}
 
@@ -204,7 +204,7 @@ func TestBackgroundWorkReadAuthorization(t *testing.T) {
 	// Internal or owner access succeeds
 	ownerCtx := ctxAs("user-a")
 	list, err := svc.ListBackgroundWorkloads(ownerCtx, sessionID)
-	if err != nil || len(list) != 1 {
+	if err != nil || len(list.Workloads) != 1 {
 		t.Fatalf("owner ListBackgroundWorkloads: got %v, err %v", list, err)
 	}
 	got, err := svc.GetBackgroundWorkload(ownerCtx, sessionID, workID)

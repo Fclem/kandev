@@ -8,6 +8,7 @@ import (
 
 	"github.com/jmoiron/sqlx"
 
+	"github.com/kandev/kandev/internal/authz"
 	"github.com/kandev/kandev/internal/task/models"
 )
 
@@ -86,6 +87,7 @@ func (r *Repository) ListWorkspaceIDsForMember(ctx context.Context, userID strin
 
 // UpsertWorkspaceMember adds a member or changes an existing member's role.
 func (r *Repository) UpsertWorkspaceMember(ctx context.Context, member *models.WorkspaceMember) error {
+	defer authz.ObservationRevocation(member.WorkspaceID)()
 	if member.CreatedAt.IsZero() {
 		member.CreatedAt = time.Now().UTC()
 	}
@@ -100,6 +102,7 @@ func (r *Repository) UpsertWorkspaceMember(ctx context.Context, member *models.W
 // DeleteWorkspaceMember removes one membership row. Removing a row that does
 // not exist is not an error.
 func (r *Repository) DeleteWorkspaceMember(ctx context.Context, workspaceID, userID string) error {
+	defer authz.ObservationRevocation(workspaceID)()
 	_, err := r.db.ExecContext(ctx, r.db.Rebind(`
 		DELETE FROM workspace_members WHERE workspace_id = ? AND user_id = ?
 	`), workspaceID, userID)
@@ -111,6 +114,7 @@ func (r *Repository) DeleteWorkspaceMember(ctx context.Context, workspaceID, use
 // are also cleared explicitly from the deleted handler so the behavior does
 // not depend on the dialect honoring the cascade.
 func (r *Repository) DeleteWorkspaceMembersByWorkspace(ctx context.Context, workspaceID string) error {
+	defer authz.ObservationRevocation(workspaceID)()
 	_, err := r.db.ExecContext(ctx, r.db.Rebind(`
 		DELETE FROM workspace_members WHERE workspace_id = ?
 	`), workspaceID)
@@ -144,6 +148,7 @@ func (r *Repository) CountWorkspaceMembers(ctx context.Context) (map[string]int,
 // TransferWorkspaceOwnership moves the accountable owner in one transaction:
 // workspaces.owner_id and the mirroring owner row must never disagree.
 func (r *Repository) TransferWorkspaceOwnership(ctx context.Context, workspaceID, fromUserID, toUserID string) error {
+	defer authz.ObservationRevocation(workspaceID)()
 	tx, err := r.db.BeginTxx(ctx, nil)
 	if err != nil {
 		return err
@@ -209,6 +214,7 @@ func (r *Repository) DeleteWorkspaceMembersByUser(ctx context.Context, userID st
 	if userID == "" {
 		return nil
 	}
+	defer authz.ObservationRevocation("")()
 	_, err := r.db.ExecContext(ctx, r.db.Rebind(`
 		DELETE FROM workspace_members WHERE user_id = ?
 	`), userID)

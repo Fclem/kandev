@@ -17,6 +17,9 @@ import { getWebSocketClient } from "@/lib/ws/connection";
  */
 export function useTaskFocus(sessionId: string | null | undefined) {
   const connectionStatus = useAppStore((state) => state.connection.status);
+  const incarnation = useAppStore((state) =>
+    sessionId ? state.taskSessions.items[sessionId]?.queue_incarnation_id : undefined,
+  );
 
   useEffect(() => {
     if (!sessionId) return;
@@ -25,6 +28,6 @@ export function useTaskFocus(sessionId: string | null | undefined) {
     const client = getWebSocketClient();
     if (!client) return;
 
-    return client.focusSession(sessionId);
-  }, [sessionId, connectionStatus]);
+    return client.focusSession(sessionId, incarnation);
+  }, [sessionId, incarnation, connectionStatus]);
 }

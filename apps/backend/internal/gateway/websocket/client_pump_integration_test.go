@@ -3,6 +3,7 @@ package websocket
 import (
 	"context"
 	"encoding/json"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -29,6 +30,11 @@ type connectedClient struct {
 // pumps together so tests can exercise the full receive/dispatch/send path.
 func newConnectedClient(t *testing.T) *connectedClient {
 	t.Helper()
+	return newConnectedClientWithListener(t, authn.Identity{}, nil)
+}
+
+func newConnectedClientWithListener(t *testing.T, identity authn.Identity, wrap func(net.Listener) net.Listener) *connectedClient {
+	t.Helper()
 	log, err := logger.NewLogger(logger.LoggingConfig{Level: "error", Format: "json"})
 	if err != nil {
 		t.Fatalf("logger: %v", err)
@@ -48,12 +54,12 @@ func newConnectedClient(t *testing.T) *connectedClient {
 
 	ready := make(chan *Client, 1)
 	pumpsDone := make(chan struct{})
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		conn, upgradeErr := testWSUpgrader.Upgrade(w, r, nil)
 		if upgradeErr != nil {
 			return
 		}
-		client := NewClient("client-1", authn.Identity{}, conn, hub, log)
+		client := NewClient("client-1", identity, conn, hub, log)
 		hub.Register(client)
 		ready <- client
 
@@ -66,6 +72,10 @@ func newConnectedClient(t *testing.T) *connectedClient {
 		<-writeDone
 		close(pumpsDone)
 	}))
+	if wrap != nil {
+		srv.Listener = wrap(srv.Listener)
+	}
+	srv.Start()
 	t.Cleanup(srv.Close)
 
 	browser, resp, err := gorillaws.DefaultDialer.Dial("ws"+strings.TrimPrefix(srv.URL, "http"), nil)

@@ -1,83 +1,60 @@
 import { describe, expect, it, vi, beforeEach } from "vitest";
 import { renderHook, waitFor, act } from "@testing-library/react";
 import type { WorkloadRunObservation } from "@/lib/types/background-work";
-import type { BackgroundWorkState } from "@/lib/state/slices/session-runtime/types";
+import { useStore, type StoreApi } from "zustand";
+import { createAppStore, type AppState } from "@/lib/state/store";
 
 const SESSION_ID = "session-1";
+const INCARNATION = "incarnation-1";
 const BUILD_WATCHER = "Build Watcher";
 const listBackgroundWorkloads = vi.fn();
 const executeBackgroundAction = vi.fn();
 
 vi.mock("@/lib/api/domains/background-work-api", () => ({
-  listBackgroundWorkloads: (...args: unknown[]) => listBackgroundWorkloads(...args),
+  listBackgroundWorkloads: async (...args: unknown[]) => ({
+    queue_incarnation_id: INCARNATION,
+    ...(await listBackgroundWorkloads(...args)),
+  }),
   executeBackgroundAction: (...args: unknown[]) => executeBackgroundAction(...args),
 }));
 
-let storeState: Record<string, unknown>;
-const beginBackgroundWorkRead = vi.fn((sessionId: string) => {
-  const backgroundWork = storeState.backgroundWork as BackgroundWorkState;
-  const generation = backgroundWork.nextReadGeneration ?? 1;
-  backgroundWork.nextReadGeneration = generation + 1;
-  backgroundWork.readGenerationBySessionId ??= {};
-  backgroundWork.readGenerationBySessionId[sessionId] = generation;
-  return generation;
-});
-const setBackgroundWorkLoading = vi.fn((sessionId: string, loading: boolean) => {
-  (storeState.backgroundWork as BackgroundWorkState).loadingBySessionId[sessionId] = loading;
-});
-const setBackgroundWorkloads = vi.fn((sessionId: string, workloads: WorkloadRunObservation[]) => {
-  storeState.backgroundWork = {
-    ...((storeState.backgroundWork as Record<string, unknown>) || {}),
-    workloadsBySessionId: {
-      ...((storeState.backgroundWork as Record<string, Record<string, unknown>>)
-        ?.workloadsBySessionId || {}),
-      [sessionId]: workloads,
-    },
-  };
-});
-const setActiveBackgroundWorkload = vi.fn((sessionId: string, workId: string) => {
-  storeState.backgroundWork = {
-    ...((storeState.backgroundWork as Record<string, unknown>) || {}),
-    activeWorkIdBySessionId: {
-      ...((storeState.backgroundWork as Record<string, Record<string, unknown>>)
-        ?.activeWorkIdBySessionId || {}),
-      [sessionId]: workId,
-    },
-  };
-});
+let store: StoreApi<AppState>;
+let setBackgroundWorkloads: AppState["setBackgroundWorkloads"];
+const subscriptionClient = {
+  subscribeSessionWithReady: () => ({ ready: Promise.resolve(), unsubscribe: () => {} }),
+};
+vi.mock("@/lib/ws/connection", () => ({ useWebSocketClient: () => subscriptionClient }));
 
 vi.mock("@/components/state-provider", () => ({
-  useAppStore: (selector: (state: Record<string, unknown>) => unknown) =>
-    selector({ connection: { status: "disconnected" }, ...storeState }),
-  useAppStoreApi: () => ({
-    getState: () => ({
-      ...storeState,
-      beginBackgroundWorkRead,
-      setBackgroundWorkLoading,
-      setBackgroundWorkloads,
-      setActiveBackgroundWorkload,
-    }),
-  }),
+  useAppStore: (selector: (state: AppState) => unknown) => useStore(store, selector),
+  useAppStoreApi: () => store,
 }));
 
 import { useBackgroundWork } from "./use-background-work";
 
-describe("useBackgroundWork fetching", () => {
-  beforeEach(() => {
-    vi.clearAllMocks();
-    listBackgroundWorkloads.mockResolvedValue({ workloads: [] });
-    storeState = {
-      features: {
-        agentBackgroundWork: true,
-      },
-      backgroundWork: {
-        workloadsBySessionId: {},
-        activeWorkIdBySessionId: {},
-        loadingBySessionId: {},
-      },
-    };
+beforeEach(() => {
+  vi.clearAllMocks();
+  listBackgroundWorkloads.mockResolvedValue({ workloads: [] });
+  store = createAppStore();
+  setBackgroundWorkloads = vi.fn(store.getState().setBackgroundWorkloads);
+  const state = store.getState();
+  store.setState({
+    setBackgroundWorkloads,
+    connection: { ...state.connection, status: "connected" },
+    features: { ...state.features, agentBackgroundWork: true },
+    taskSessions: {
+      ...state.taskSessions,
+      items: Object.fromEntries(
+        [SESSION_ID, "session-a", "session-b"].map((id) => [
+          id,
+          { id, queue_incarnation_id: INCARNATION } as never,
+        ]),
+      ),
+    },
   });
+});
 
+describe("useBackgroundWork fetching", () => {
   it("reports initial loading until the first session read settles", async () => {
     let resolveList: ((value: { workloads: WorkloadRunObservation[] }) => void) | undefined;
     listBackgroundWorkloads.mockReturnValueOnce(
@@ -91,6 +68,7 @@ describe("useBackgroundWork fetching", () => {
     expect(result.current.isInitialLoading).toBe(true);
     expect(result.current.workloads).toEqual([]);
 
+    await waitFor(() => expect(resolveList).toBeDefined());
     await act(async () => {
       resolveList?.({
         workloads: [
@@ -134,20 +112,6 @@ describe("useBackgroundWork fetching", () => {
 });
 
 describe("useBackgroundWork request generations", () => {
-  beforeEach(() => {
-    vi.clearAllMocks();
-    storeState = {
-      features: {
-        agentBackgroundWork: true,
-      },
-      backgroundWork: {
-        workloadsBySessionId: {},
-        activeWorkIdBySessionId: {},
-        loadingBySessionId: {},
-      },
-    };
-  });
-
   it("does not settle readiness from an older read across A-B-A session changes", async () => {
     const pending: Array<(value: { workloads: WorkloadRunObservation[] }) => void> = [];
     listBackgroundWorkloads.mockImplementation(
@@ -249,17 +213,10 @@ describe("useBackgroundWork calculations", () => {
       },
     ];
 
-    storeState.backgroundWork = {
-      workloadsBySessionId: {
-        [SESSION_ID]: mockWorkloads,
-      },
-      activeWorkIdBySessionId: {
-        [SESSION_ID]: "work-2",
-      },
-      loadingBySessionId: {},
-    };
+    store.getState().setBackgroundWorkloads(SESSION_ID, mockWorkloads);
+    store.getState().setActiveBackgroundWorkload(SESSION_ID, "work-2");
 
-    const { result } = renderHook(() => useBackgroundWork(SESSION_ID));
+    const { result } = renderHook(() => useBackgroundWork(SESSION_ID, { detailActive: false }));
 
     expect(result.current.totalCount).toBe(2);
     expect(result.current.runningCount).toBe(1);
@@ -276,46 +233,40 @@ describe("useBackgroundWork calculations", () => {
 
 describe("useBackgroundWork history views", () => {
   it("counts unknown activity separately and keeps terminal history", () => {
-    storeState.backgroundWork = {
-      workloadsBySessionId: {
-        [SESSION_ID]: [
-          {
-            work_id: "work-1",
-            title: "CI poller",
-            kind: "shell",
-            state: "unknown",
-            capabilities: {
-              discovery: "events_only",
-              output: "none",
-              transcript: false,
-              parentage: false,
-              reasoning_summary: false,
-              attributable_usage: false,
-            },
-            revision: 1,
-          },
-          {
-            work_id: "work-2",
-            title: "Local tests",
-            kind: "shell",
-            state: "completed",
-            capabilities: {
-              discovery: "events_only",
-              output: "none",
-              transcript: false,
-              parentage: false,
-              reasoning_summary: false,
-              attributable_usage: false,
-            },
-            revision: 2,
-          },
-        ],
+    store.getState().setBackgroundWorkloads(SESSION_ID, [
+      {
+        work_id: "work-1",
+        title: "CI poller",
+        kind: "shell",
+        state: "unknown",
+        capabilities: {
+          discovery: "events_only",
+          output: "none",
+          transcript: false,
+          parentage: false,
+          reasoning_summary: false,
+          attributable_usage: false,
+        },
+        revision: 1,
       },
-      activeWorkIdBySessionId: {},
-      loadingBySessionId: {},
-    };
+      {
+        work_id: "work-2",
+        title: "Local tests",
+        kind: "shell",
+        state: "completed",
+        capabilities: {
+          discovery: "events_only",
+          output: "none",
+          transcript: false,
+          parentage: false,
+          reasoning_summary: false,
+          attributable_usage: false,
+        },
+        revision: 2,
+      },
+    ]);
 
-    const { result } = renderHook(() => useBackgroundWork(SESSION_ID));
+    const { result } = renderHook(() => useBackgroundWork(SESSION_ID, { detailActive: false }));
 
     expect(result.current.unknownCount).toBe(1);
     expect(result.current.runningCount).toBe(0);
@@ -337,33 +288,26 @@ describe("useBackgroundWork actions", () => {
       action: "stop",
     });
 
-    storeState.backgroundWork = {
-      workloadsBySessionId: {
-        [SESSION_ID]: [
-          {
-            work_id: "work-1",
-            title: BUILD_WATCHER,
-            kind: "shell",
-            state: "running",
-            capabilities: {
-              discovery: "snapshot",
-              output: "stream",
-              transcript: false,
-              parentage: false,
-              reasoning_summary: false,
-              attributable_usage: false,
-            },
-            revision: 1,
-          },
-        ],
+    store.getState().setBackgroundWorkloads(SESSION_ID, [
+      {
+        work_id: "work-1",
+        title: BUILD_WATCHER,
+        kind: "shell",
+        state: "running",
+        capabilities: {
+          discovery: "snapshot",
+          output: "stream",
+          transcript: false,
+          parentage: false,
+          reasoning_summary: false,
+          attributable_usage: false,
+        },
+        revision: 1,
       },
-      activeWorkIdBySessionId: {
-        [SESSION_ID]: "work-1",
-      },
-      loadingBySessionId: {},
-    };
+    ]);
+    store.getState().setActiveBackgroundWorkload(SESSION_ID, "work-1");
 
-    const { result } = renderHook(() => useBackgroundWork(SESSION_ID));
+    const { result } = renderHook(() => useBackgroundWork(SESSION_ID, { detailActive: false }));
 
     let actionRes;
     await act(async () => {

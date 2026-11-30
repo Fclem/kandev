@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/kandev/kandev/internal/authz"
 	"github.com/kandev/kandev/internal/task/models"
 	"github.com/kandev/kandev/internal/task/repository/repoerrors"
 )
@@ -14,6 +15,9 @@ import (
 // UpdateWorkspaceFields writes supplied columns and returns the row observed
 // by that statement. A supplied timestamp fences the same atomic write.
 func (r *Repository) UpdateWorkspaceFields(ctx context.Context, id string, update models.WorkspaceFieldUpdate, expected *time.Time) (*models.Workspace, error) {
+	if update.UnitID != nil {
+		defer authz.ObservationRevocation(id)()
+	}
 	assignments := []string{"updated_at = ?"}
 	args := []any{time.Now().UTC()}
 	appendValue := func(column string, value any) {

@@ -63,7 +63,7 @@ func TestSessionBroadcastEvictsSubscriberAndFocusAfterAccessRevocation(t *testin
 	if client.sessionSubscriptions["session-1"] || client.sessionFocus["session-1"] {
 		t.Fatal("revoked client retained its session subscription or focus")
 	}
-	if clients := hub.getSessionRecipientsLocked("session-1"); len(clients) != 0 {
+	if clients := hub.snapshotSessionRecipients("session-1"); len(clients) != 0 {
 		t.Fatalf("revoked session recipients = %d, want 0", len(clients))
 	}
 }

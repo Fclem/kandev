@@ -33,6 +33,10 @@ func (r *Repository) SettleBackgroundWorkloads(ctx context.Context, sessionID st
 		return nil, err
 	}
 	defer func() { _ = tx.Rollback() }()
+	incarnation, found, err := r.sessionQueueIncarnationTx(ctx, tx, sessionID)
+	if err != nil || !found {
+		return nil, err
+	}
 	// Rows with OMP provenance settle per producer, never session-wide.
 	query, args, err := sqlx.In(`SELECT w.* FROM task_session_background_work w
   WHERE w.session_id = ? AND w.owner_producer_id = '' AND (w.state NOT IN (?) OR EXISTS (
@@ -50,6 +54,7 @@ func (r *Repository) SettleBackgroundWorkloads(ctx context.Context, sessionID st
 		return nil, err
 	}
 	for _, work := range workloads {
+		work.QueueIncarnationID = incarnation
 		if streams.RunState(work.State).IsTerminal() {
 			continue
 		}

@@ -5,6 +5,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/kandev/kandev/internal/agentctl/types/streams"
 	"github.com/kandev/kandev/internal/common/logger"
 	"github.com/kandev/kandev/internal/events"
 	"github.com/kandev/kandev/internal/events/bus"
@@ -158,6 +159,12 @@ func (b *SessionStreamBroadcaster) subscribe(eventBus bus.EventBus, subject, act
 		}
 		if action == ws.ActionSessionLaunchWarning {
 			b.hub.rememberAndBroadcastSessionLaunchWarning(sessionID, msg)
+			return nil
+		}
+		if action == ws.ActionSessionBackgroundWorkUpdated {
+			if observation, ok := event.Data.(*streams.WorkloadRunObservation); ok {
+				b.hub.broadcastBackgroundWorkObservation(sessionID, observation.QueueIncarnationID, msg)
+			}
 			return nil
 		}
 		b.hub.BroadcastToSession(sessionID, msg)

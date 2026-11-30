@@ -209,15 +209,9 @@ func (m *Manager) stopPersistedStandaloneRecord(
 		return m.repairPersistedStandaloneRow(ctx, row)
 	}
 	if identity, scoped := ctx.Value(sessionDeletionContextKey{}).(sessionDeletionIdentity); scoped && attempt == nil {
-		if producer := getMetadataString(row.Metadata, metadataAgentctlProducerID); producer != "" {
-			key := "kandev/delete-detached/v1\x00" + identity.incarnationID + "\x00" + row.AgentExecutionID + "\x00" + producer
-			attempt = &executionTeardownAttempt{
-				Request: types.TeardownRequest{
-					AttemptID:  uuid.NewSHA1(uuid.NameSpaceOID, []byte(key)).String(),
-					ProducerID: producer, Intent: types.TeardownTerminal,
-				},
-				Reason: reason, Force: force, HardDeadline: row.UpdatedAt.Add(types.TeardownDrainBudget),
-			}
+		row, attempt, err = m.stageDetachedStandaloneTeardown(ctx, identity, row, reason, force)
+		if err != nil {
+			return err
 		}
 	}
 	instance := &ExecutorInstance{
@@ -287,4 +281,52 @@ func uniquePersistedStandaloneExecution(
 		found = row
 	}
 	return found, nil
+}
+
+// stageDetachedStandaloneTeardown durably records the exact deletion attempt
+// for a detached standalone owner before its stop is dispatched, with a CAS
+// on the observed row, and returns the row as stored. A restart after the
+// stop was accepted but before its receipt commits then finds the fence, so
+// adoption and Resume cannot select that owner and the receipt still matches.
+// A row without producer evidence keeps the legacy path.
+func (m *Manager) stageDetachedStandaloneTeardown(
+	ctx context.Context, identity sessionDeletionIdentity, row *models.ExecutorRunning, reason string, force bool,
+) (*models.ExecutorRunning, *executionTeardownAttempt, error) {
+	producer := getMetadataString(row.Metadata, metadataAgentctlProducerID)
+	if producer == "" {
+		return row, nil, nil
+	}
+	key := "kandev/delete-detached/v1\x00" + identity.incarnationID + "\x00" + row.AgentExecutionID + "\x00" + producer
+	attempt := &executionTeardownAttempt{
+		Request: types.TeardownRequest{
+			AttemptID:  uuid.NewSHA1(uuid.NameSpaceOID, []byte(key)).String(),
+			ProducerID: producer, Intent: types.TeardownTerminal,
+		},
+		Reason: reason, Force: force, HardDeadline: row.UpdatedAt.Add(types.TeardownDrainBudget),
+	}
+	store, ok := m.runningWriter.(persistedTeardownCompletionStore)
+	if !ok {
+		return nil, nil, errors.New("cannot persist detached standalone teardown")
+	}
+	staged := *row
+	staged.Metadata = maps.Clone(row.Metadata)
+	staged.Metadata[executionTeardownMetadataKey] = attempt
+	if err := store.CompleteExecutorRunningTeardownIfCurrent(ctx, &staged); err != nil {
+		return nil, nil, err
+	}
+	stored, _, err := m.readRetainedInventory(ctx, row.SessionID)
+	if err != nil {
+		return nil, nil, err
+	}
+	if stored == nil || stored.ID != row.ID || stored.AgentExecutionID != row.AgentExecutionID {
+		return nil, nil, models.ErrExecutionRotated
+	}
+	persisted, err := loadExecutionTeardown(stored)
+	if err != nil {
+		return nil, nil, err
+	}
+	if persisted == nil || persisted.Request != attempt.Request {
+		return nil, nil, models.ErrExecutionRotated
+	}
+	return stored, persisted, nil
 }

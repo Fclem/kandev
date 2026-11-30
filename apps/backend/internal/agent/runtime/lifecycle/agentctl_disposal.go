@@ -106,6 +106,11 @@ func checkRetainedTeardownCandidate(info *agentctl.InstanceInfo) error {
 	if info.JournalHeldPath != "" || info.Status == string(types.TeardownAbandoned) {
 		return ErrRetainedJournalHeld
 	}
+	// A stopping or closing instance may be disposing at instance level,
+	// which its process ledger does not list.
+	if info.Status == instanceStatusStopping || info.Status == string(types.TeardownClosing) {
+		return ErrExecutionTeardownClosing
+	}
 	if info.JournalIOStalled {
 		return ErrRetainedStorageBusy
 	}
@@ -116,6 +121,9 @@ func checkRetainedTeardownCandidate(info *agentctl.InstanceInfo) error {
 	}
 	return nil
 }
+
+// instanceStatusStopping is agentctl's instance status while a stop runs.
+const instanceStatusStopping = "stopping"
 
 func capturedAgentctlProducer(metadata map[string]interface{}, capable bool, producerID string) map[string]interface{} {
 	if !capable {

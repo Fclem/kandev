@@ -172,6 +172,36 @@ func TestProducerFenceSettlesPendingOwnerAcrossStreams(t *testing.T) {
 	}
 }
 
+// A verified death can be decided before the producer's first observation
+// reaches SQL. The fence must still commit, so the first authenticated
+// observation inherits it and cannot leave a live workload for a dead owner.
+func TestVerifiedDeathBeforeFirstReceiptFencesProducer(t *testing.T) {
+	for _, engine := range []string{"SQLite", "Postgres"} {
+		t.Run(engine, func(t *testing.T) {
+			repo := newObservationRepoFor(t, engine)
+			ctx := t.Context()
+			if err := repo.InstallBackgroundWorkOwnerFence(ctx, observationSessionID, observationProducerID); err != nil {
+				t.Fatal(err)
+			}
+			obs := producerObservation(streams.RunStateRunning, 1, 1)
+			event := observationDeliveryEvent(t, 1, obs)
+			pending, _ := projectObservation(t, repo, event, models.InspectionAdmission{LiveNativeSessionID: "native-1"})
+			if !pending {
+				t.Fatal("the first authenticated observation was not admitted")
+			}
+			fence, err := repo.GetAgentDeliveryEffect(ctx, models.BackgroundWorkOwnerSettledEffectKey(observationProducerID, observationStreamID))
+			if err != nil || fence == nil {
+				t.Fatalf("first receipt did not inherit the settled producer's fence: %+v, %v", fence, err)
+			}
+			ref := &models.BackgroundWorkObservationRef{StreamID: event.StreamID, Sequence: event.Sequence}
+			row := applyProducerObservation(t, repo, obs, ref)
+			if row == nil || row.State != string(streams.RunStateEnded) {
+				t.Fatalf("nonterminal observation after a verified death = %+v, want ended", row)
+			}
+		})
+	}
+}
+
 func testProducerFenceSettlesPendingOwner(t *testing.T, engine string) {
 	t.Helper()
 	repo := newObservationRepoFor(t, engine)

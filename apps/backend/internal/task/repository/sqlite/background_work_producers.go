@@ -284,13 +284,22 @@ func (r *Repository) InstallBackgroundWorkOwnerFence(ctx context.Context, sessio
 		return err
 	}
 	producer, err := r.getBackgroundWorkProducerTx(ctx, tx, sessionID, producerID)
-	if err != nil || producer == nil {
+	if err != nil {
 		return err
 	}
 	now := time.Now().UTC()
-	if _, err := tx.ExecContext(ctx, tx.Rebind(`
-		UPDATE task_session_background_producers SET settled_at = COALESCE(settled_at, ?)
-		WHERE session_id = ? AND producer_id = ?`), now, sessionID, producerID); err != nil {
+	if producer == nil {
+		// The death was verified before the producer's first receipt. A settled
+		// placeholder makes that receipt inherit the fence for its stream.
+		_, err = tx.ExecContext(ctx, tx.Rebind(`
+			INSERT INTO task_session_background_producers (session_id, producer_id, settled_at, updated_at)
+			VALUES (?, ?, ?, ?) ON CONFLICT (session_id, producer_id) DO NOTHING`), sessionID, producerID, now, now)
+	} else {
+		_, err = tx.ExecContext(ctx, tx.Rebind(`
+			UPDATE task_session_background_producers SET settled_at = COALESCE(settled_at, ?)
+			WHERE session_id = ? AND producer_id = ?`), now, sessionID, producerID)
+	}
+	if err != nil {
 		return err
 	}
 	for _, streamID := range streams {

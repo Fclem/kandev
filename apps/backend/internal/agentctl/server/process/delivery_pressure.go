@@ -3,6 +3,7 @@ package process
 import (
 	"context"
 	"errors"
+	"fmt"
 	"syscall"
 	"time"
 
@@ -12,6 +13,12 @@ import (
 )
 
 var errDeliveryPressure = errors.New("durable delivery requires recovery before prompt admission")
+
+// errDeliveryCancelledTail refuses a capacity-refused nonterminal event of a
+// submission that delivery pressure already cancelled. Waiting for an ACK
+// would strand the submission's terminal behind it; the forwarder's failure
+// drain discards the rest of the tail and the terminal commits alone.
+var errDeliveryCancelledTail = errors.New("durable delivery refused a pressure-cancelled submission's nonterminal output")
 
 // DeliveryHealth is independent of the native process status. A live process
 // with blocked output must remain reachable for status, replay, ACK, and Stop.
@@ -155,7 +162,27 @@ func (m *Manager) appendDeliveryWithRecovery(ctx context.Context, j *journal.Jou
 		if err := m.waitForDeliveryCapacity(ctx, j, events, err); err != nil {
 			return nil, err
 		}
+		if m.pressureCancelledTail(events) {
+			return nil, fmt.Errorf("%w: %w", errDeliveryCancelledTail, err)
+		}
 	}
+}
+
+// pressureCancelledTail reports a batch carrying nonterminal output of the
+// submission that delivery pressure cancelled.
+func (m *Manager) pressureCancelledTail(events []journal.Event) bool {
+	m.deliveryActiveMu.RLock()
+	cancelledID := m.deliveryPressureCancelledID
+	m.deliveryActiveMu.RUnlock()
+	if cancelledID == "" {
+		return false
+	}
+	for _, event := range events {
+		if !event.Terminal && event.SubmissionID == cancelledID {
+			return true
+		}
+	}
+	return false
 }
 
 func (m *Manager) deliveryEventsCommitted(events []journal.Event) {

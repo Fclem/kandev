@@ -221,6 +221,21 @@ func (w *deliveryEventWriter) commit(batch []deliveryWriteRequest) {
 	release := w.manager.acquireForegroundAppend()
 	committed, err := w.manager.persistDeliveryBatch(w.ctx, updates)
 	release()
+	if errors.Is(err, errDeliveryCancelledTail) {
+		// The refused tail must not hold a terminal that shares its batch:
+		// refuse the cancelled submission's nonterminal output and commit the
+		// rest by itself, so the terminal can use the terminal reserve.
+		kept, refused := w.manager.splitCancelledTail(batch)
+		if len(kept) > 0 && len(refused) > 0 {
+			w.finish(refused, nil, err)
+			w.commit(kept)
+			return
+		}
+	}
+	w.finish(batch, committed, err)
+}
+
+func (w *deliveryEventWriter) finish(batch []deliveryWriteRequest, committed []adapter.AgentEvent, err error) {
 	for i, request := range batch {
 		result := deliveryWriteResult{update: request.update, err: err}
 		if err == nil {
@@ -229,6 +244,26 @@ func (w *deliveryEventWriter) commit(batch []deliveryWriteRequest) {
 		request.result <- result
 		w.release(request.size)
 	}
+}
+
+// splitCancelledTail separates the pressure-cancelled submission's
+// nonterminal requests from the rest of a batch, keeping each side in order.
+func (m *Manager) splitCancelledTail(batch []deliveryWriteRequest) (kept, refused []deliveryWriteRequest) {
+	m.deliveryActiveMu.RLock()
+	cancelledID := m.deliveryPressureCancelledID
+	m.deliveryActiveMu.RUnlock()
+	for _, request := range batch {
+		submissionID := request.update.DeliverySubmissionID
+		if submissionID == "" {
+			submissionID = m.deliverySubmissionIDForEvent(request.update)
+		}
+		if cancelledID != "" && submissionID == cancelledID && !isTerminalDeliveryEvent(request.update) {
+			refused = append(refused, request)
+			continue
+		}
+		kept = append(kept, request)
+	}
+	return kept, refused
 }
 
 func isTerminalDeliveryEvent(event adapter.AgentEvent) bool {

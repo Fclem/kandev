@@ -191,16 +191,33 @@ func (s *Service) sweepBackgroundWorkObservations(ctx context.Context) error {
 			break
 		}
 	}
-	sessions, err := applier.ListSessionsWithUnresolvedBackgroundWorkOrigins(ctx, backgroundWorkOriginSessionPage)
-	if err != nil {
-		return err
-	}
-	for _, sessionID := range sessions {
-		if err := s.fillAndPublishBackgroundWorkOrigins(ctx, applier, sessionID); err != nil {
+	return s.fillAllBackgroundWorkOrigins(ctx, applier)
+}
+
+// fillAllBackgroundWorkOrigins drains every page of sessions with a
+// resolvable origin. A page that makes no progress ends the pass; the
+// sweeper's next pass retries it.
+func (s *Service) fillAllBackgroundWorkOrigins(ctx context.Context, applier BackgroundWorkEffectApplier) error {
+	seen := map[string]bool{}
+	for {
+		sessions, err := applier.ListSessionsWithUnresolvedBackgroundWorkOrigins(ctx, backgroundWorkOriginSessionPage)
+		if err != nil {
 			return err
 		}
+		progressed := false
+		for _, sessionID := range sessions {
+			if seen[sessionID] {
+				continue
+			}
+			seen[sessionID], progressed = true, true
+			if err := s.fillAndPublishBackgroundWorkOrigins(ctx, applier, sessionID); err != nil {
+				return err
+			}
+		}
+		if len(sessions) < backgroundWorkOriginSessionPage || !progressed {
+			return nil
+		}
 	}
-	return nil
 }
 
 func (s *Service) sweepBackgroundWorkObservation(

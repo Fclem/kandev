@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -78,12 +80,16 @@ func (a *effectApplier) FillBackgroundWorkOrigins(_ context.Context, sessionID s
 	return filled, nil
 }
 
-func (a *effectApplier) ListSessionsWithUnresolvedBackgroundWorkOrigins(context.Context, int) ([]string, error) {
+func (a *effectApplier) ListSessionsWithUnresolvedBackgroundWorkOrigins(_ context.Context, limit int) ([]string, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	sessions := make([]string, 0, len(a.origins))
 	for sessionID := range a.origins {
 		sessions = append(sessions, sessionID)
+	}
+	slices.Sort(sessions)
+	if limit > 0 && len(sessions) > limit {
+		sessions = sessions[:limit]
 	}
 	return sessions, nil
 }
@@ -148,6 +154,18 @@ func TestBackgroundWorkSweepAppliesPendingEffectsAndOrigins(t *testing.T) {
 	require.Equal(t, []models.BackgroundWorkObservationRef{first}, applier.applied)
 	require.True(t, applier.completed[broken], "an undecodable payload completes as a no-op")
 	require.Len(t, *published, 2, "the applied row and the origin fill are published")
+}
+
+// One sweep pass fills every session with a resolvable origin, not only the
+// first page.
+func TestBackgroundWorkSweepFillsOriginsBeyondOnePage(t *testing.T) {
+	applier := &effectApplier{completed: map[models.BackgroundWorkObservationRef]bool{}, origins: map[string][]streams.WorkloadRunObservation{}}
+	for i := range backgroundWorkOriginSessionPage + 1 {
+		applier.origins[fmt.Sprintf("session-%03d", i)] = []streams.WorkloadRunObservation{{WorkID: "omp:a", OriginTurnID: "turn"}}
+	}
+	svc, _ := newEffectService(t, applier, "session-000")
+	require.NoError(t, svc.sweepBackgroundWorkObservations(context.Background()))
+	require.Empty(t, applier.origins, "sessions past the first page were left unresolved")
 }
 
 // A trigger during a pass causes another pass, and a failed pass retries on

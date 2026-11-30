@@ -1643,3 +1643,12 @@ Fourteenth session (deletion admission):
 - Focused `TestDeleteSession` and lifecycle guarded-stop race tests
   passed. Positive no-owner evidence and complete retained-owner
   disposition are still open.
+
+Fifteenth session (no-owner admission):
+
+- The no-execution deletion path reads authenticated standalone inventory
+  in addition to checking the tracked, persisted, and pending remote
+  owners. The cancel-in-flight mutex is released during the inventory
+  read; the deletion reservation remains held.
+- Focused lifecycle race tests verified that an untracked standalone
+  instance prevents deletion and an empty inventory permits it.

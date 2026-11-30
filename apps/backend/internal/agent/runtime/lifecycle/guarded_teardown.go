@@ -67,6 +67,46 @@ func (m *Manager) checkStopDeletionAdmission(ctx context.Context, executionID st
 	return nil
 }
 
+// VerifySessionDeletionAbsent checks ownership without probing a journal or
+// treating an untracked execution as proof of absence.
+func (m *Manager) VerifySessionDeletionAbsent(ctx context.Context) error {
+	identity, ok := ctx.Value(sessionDeletionContextKey{}).(sessionDeletionIdentity)
+	if !ok {
+		return errors.New("session deletion identity is required")
+	}
+	if err := m.checkSessionDeletionAdmission(ctx, identity.sessionID, "", true); err != nil {
+		return err
+	}
+	if _, err := m.deletionStopInventory(ctx, identity, ""); err != nil {
+		return err
+	}
+	if _, tracked := m.executionStore.GetBySessionID(identity.sessionID); tracked ||
+		m.pendingRemoteRecoveryForSession(identity.sessionID) != nil {
+		return models.ErrExecutionRotated
+	}
+	if m.executorRegistry == nil {
+		return errors.New("standalone deletion inventory is unavailable")
+	}
+	backend, err := m.executorRegistry.GetBackend(executor.NameStandalone)
+	if err != nil {
+		return err
+	}
+	runtime, ok := backend.(*StandaloneExecutor)
+	if !ok {
+		return errors.New("standalone deletion inventory is unavailable")
+	}
+	instances, err := runtime.listInstancesWithRetry(ctx)
+	if err != nil {
+		return err
+	}
+	for _, instance := range instances {
+		if instance != nil && instance.SessionID == identity.sessionID {
+			return ErrExecutionTeardownClosing
+		}
+	}
+	return nil
+}
+
 func (m *Manager) acquirePromptOperation(ctx context.Context, execution *AgentExecution) (func(), error) {
 	release, err := execution.acquireContextResetOperation(ctx)
 	if err != nil {

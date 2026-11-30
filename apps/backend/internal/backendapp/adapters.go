@@ -732,6 +732,10 @@ func (a *lifecycleAdapter) StopAgent(ctx context.Context, agentInstanceID string
 	return a.mgr.StopAgent(ctx, agentInstanceID, force)
 }
 
+func (a *lifecycleAdapter) VerifySessionDeletionAbsent(ctx context.Context) error {
+	return a.mgr.VerifySessionDeletionAbsent(ctx)
+}
+
 // StopAgentWithReason stops a running agent and propagates the stop reason to runtime teardown.
 // The lifecycle-tier not-found sentinel is normalized to the public runtime
 // sentinel at this seam so orchestrator consumers depend only on

@@ -6447,12 +6447,24 @@ func (s *Service) stopClaimedSessionForDeletion(
 	if s.lspLeases != nil {
 		s.lspLeases.StopLSPLeasesForSession(session.ID)
 	}
+	stopCtx := agentruntime.WithSessionDeletionIdentity(context.WithValue(ctx, sessionDeletionClaimKey{}, claim), session)
 	if claim.executionID == "" {
-		return nil
+		verifier, ok := s.agentManager.(interface{ VerifySessionDeletionAbsent(context.Context) error })
+		if !ok {
+			return nil
+		}
+		guard.unlock()
+		if err := verifier.VerifySessionDeletionAbsent(stopCtx); err != nil {
+			return err
+		}
+		if err := guard.relockWithContext(ctx); err != nil {
+			return err
+		}
+		_, err := s.sessionForDeletion(ctx, session)
+		return err
 	}
 	// The delivery callback takes the same guard before it can release an ACK.
 	guard.unlock()
-	stopCtx := agentruntime.WithSessionDeletionIdentity(context.WithValue(ctx, sessionDeletionClaimKey{}, claim), session)
 	if err := s.executor.StopExecution(stopCtx, claim.executionID, lifecycle.StopReasonSessionDeleted, true); err != nil {
 		return fmt.Errorf("failed to stop session execution before deletion: %w", err)
 	}

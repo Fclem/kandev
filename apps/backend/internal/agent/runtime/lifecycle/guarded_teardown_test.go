@@ -20,6 +20,25 @@ import (
 	"github.com/kandev/kandev/internal/task/models"
 )
 
+func TestVerifySessionDeletionAbsentRejectsUntrackedStandaloneOwner(t *testing.T) {
+	ctx := t.Context()
+	control := newStandaloneControlServer(t, true)
+	control.listInstances = []*agentctl.InstanceInfo{{ID: "untracked", SessionID: "session", TaskID: "task"}}
+	repo, _ := openRetentionLifecycleRepository(t, filepath.Join(t.TempDir(), "delivery.db"))
+	manager, _ := newRuntimeSelectionManager(t, control.executor(t))
+	manager.SetExecutorRunningWriter(repo)
+	require.NoError(t, repo.CreateTask(ctx, &models.Task{ID: "task", Title: "Retained deletion owner"}))
+	require.NoError(t, repo.CreateTaskSession(ctx, &models.TaskSession{ID: "session", TaskID: "task"}))
+	session, err := repo.GetTaskSession(ctx, "session")
+	require.NoError(t, err)
+	ctx = WithSessionDeletionIdentity(ctx, session)
+	require.ErrorIs(t, manager.VerifySessionDeletionAbsent(ctx), ErrExecutionTeardownClosing)
+	control.mu.Lock()
+	control.listInstances = []*agentctl.InstanceInfo{}
+	control.mu.Unlock()
+	require.NoError(t, manager.VerifySessionDeletionAbsent(ctx))
+}
+
 func TestStopAgentWithReasonKeepsACKAdmissionDuringGuardedStop(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 7*time.Second)
 	defer cancel()

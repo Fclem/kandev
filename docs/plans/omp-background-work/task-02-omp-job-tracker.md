@@ -2005,7 +2005,29 @@ Each change has a regression test that failed before the fix.
 - acpdbg (finding 15): `await_frame` scans a logically ordered view of every
   received frame, including replies and serviced agent requests.
   `TestScriptAwaitFrameMatchesRepliesAndServicedRequests`.
-- Open: findings 3 (late preflight replacing a newer socket), 4 (native
-  reap behind WS request owners), 6 (old-peer Docker deletion success and
-  exited exact containers), 7 (live native authorization racing a reset),
-  and 10 (sweeper discarding a same-epoch live origin).
+- Stream claim (finding 3): each execution records its newest updates-stream
+  claim. The agentctl client starts and installs a dial only while that
+  claim is current, checked under its install lock, so a preflight that
+  stalled past a newer stream returns `ErrUpdatesStreamSuperseded` without
+  closing it. `TestSupersededUpdatesStreamClaimCannotReplaceCurrentStream`.
+- Old Docker peers (finding 6): deleting an upgrade-shaped row whose
+  authenticated peer predates guarded disposal stops that exact legacy
+  instance and removes the exact container; an exited exact container is
+  removed. Both complete the deletion.
+  `TestDetachedDockerDeletionResolvesUpgradeShapedRows`.
+- Reset race (finding 7): the inspection projection reads the live native
+  session and commits under the execution's native binding gate, which a
+  context reset holds while it replaces `ACPSessionID`.
+  `TestInspectionProjectionSerializesWithContextResetCommit`.
+- Live origin (finding 10): when the sweeper already completed an effect
+  from its retained payload, the live callback's same-epoch origin fills an
+  unset origin while the effect's session incarnation is current.
+  `TestLiveOriginEnrichesEffectCompletedBySweeper`.
+- Request owners (finding 4): a failed LoadSession whose request is
+  cancelled (terminal teardown cancels owned operations) stops waiting for
+  its FIFO cleanup barrier, so the stop's admission drain no longer waits on
+  a parked update worker before it closes the adapter. The barrier stays
+  queued and clears that load, keyed by a load epoch so it never clears a
+  later load; successful-load bind barriers still wait, so no late bind.
+  `TestLoadSession_FailureBarrierReleasesCancelledRequest`. The end-to-end
+  guarded-stop scenario with a blocked append was not added as a test.

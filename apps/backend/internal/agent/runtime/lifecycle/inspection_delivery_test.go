@@ -136,6 +136,57 @@ func TestInspectionDeliveryRefusalIsRetryable(t *testing.T) {
 	}
 }
 
+// The sweeper applies an effect from its retained payload, so the same-epoch
+// launch origin must reach the store at admission, before any callback runs.
+// A launch stamped in another counter epoch supplies none, since that epoch's
+// generation numbers belong to a rebuilt execution object.
+func TestInspectionAdmissionCarriesSameEpochLaunchOrigin(t *testing.T) {
+	for _, test := range []struct {
+		name      string
+		sameEpoch bool
+		want      string
+	}{
+		{name: "same epoch", sameEpoch: true, want: "turn-launch"},
+		{name: "other epoch", want: ""},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			repository := &inspectionDeliveryRepository{pending: true}
+			repository.cursor = &models.AgentDeliveryCursor{StreamID: "stream-1", ReceivedSequence: 3}
+			repository.onProject = func() { repository.cursor.ProjectedSequence = 3 }
+			// No lifecycle callback runs, as when the sweeper wins: the stored
+			// admission is then the only source of the fallback origin.
+			sm := NewStreamManager(newTestLogger(), StreamCallbacks{}, nil, nil)
+			sm.setAgentDeliveryRepository(repository)
+			event := inspectionAgentEvent()
+			execution, client, acked := deliveryProjectionFixture(t, event, &recordingAgentDeliveryAcknowledger{})
+			execution.ACPSessionID = "native-1"
+			execution.promptLifecycleMu.Lock()
+			execution.promptGeneration = 8
+			execution.promptTurnIDs = map[uint64]string{7: "turn-launch", 8: "turn-later-prompt"}
+			execution.promptLifecycleMu.Unlock()
+			event.BackgroundWork.LaunchSubmissionID = "submission-unsettled"
+			event.BackgroundWork.LaunchPromptGeneration = 7
+			event.BackgroundWork.LaunchCounterEpoch = "epoch-of-a-rebuilt-object"
+			if test.sameEpoch {
+				event.BackgroundWork.LaunchCounterEpoch = execution.CounterEpoch()
+			}
+			defer sm.Wait()
+			if err := sm.processPreparedAgentEvent(context.Background(), execution, client, repository,
+				preparedAgentEvent{event: event, durableEvent: durableAgentEvent(execution, event)}, 0); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case <-acked:
+			case <-time.After(3 * time.Second):
+				t.Fatal("delivery was not acknowledged")
+			}
+			if got := repository.admission.LiveOriginTurnID; got != test.want {
+				t.Fatalf("admission origin = %q, want %q", got, test.want)
+			}
+		})
+	}
+}
+
 func TestInspectionRetryDelayBacksOffToThirtySeconds(t *testing.T) {
 	if got := inspectionRetryDelay(1); got != inspectionRetryBaseDelay {
 		t.Fatalf("first retry = %v", got)

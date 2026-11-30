@@ -2045,3 +2045,52 @@ Each change has a regression test that failed before the fix.
   later load; successful-load bind barriers still wait, so no late bind.
   `TestLoadSession_FailureBarrierReleasesCancelledRequest`. The end-to-end
   guarded-stop scenario with a blocked append was not added as a test.
+
+### Code review round 3 fixes
+
+Each change has a regression test that failed before the fix.
+
+- Retention fence (finding 1): the upgrade-shaped Docker probe is read-only.
+  An old peer, an exited container, or a container already gone is cleaned
+  up only under `retention.AcquireMutation` and the retained-resource check,
+  after the deletion row is confirmed current and the authenticated peer is
+  classified again. `TestDetachedDockerDeletionPreservesRetainedWorkspace`.
+- Request owners (finding 2): terminal stop and terminal disposal close the
+  exact adapter before they join request owners, so an owner parked on an
+  adapter barrier (such as a successful LoadSession) is released without
+  waiting for a worker blocked on journal I/O, and the native reap is not
+  held behind the append. A closed adapter binds nothing late.
+  `TestTerminalStopReapsBeforeParkedRequestOwnerAndBlockedAppend`.
+- Reconnect lease (finding 3): a reconnect runs its transport-loss
+  transition before it takes the agentctl client lease, stops retrying once
+  a newer claim exists or the execution is no longer current, and
+  revalidates its claim after taking the lease.
+  `TestRefusedTransportLossDoesNotHoldClientAgainstStop`.
+- Load replay (finding 4): replayed raw call IDs for a native session that
+  is not installed yet are staged and become that scope's possibly-owned IDs
+  when it is bound; an uninstalled handle still gets no live binding and no
+  retirement. `TestOMPFirstLoadReplayKeepsReplayedCallIDAmbiguous`.
+- Early death (finding 5): a verified death recorded before the producer's
+  first receipt persists a settled placeholder producer, so the first
+  receipt inherits it and commits the stream fence.
+  `TestVerifiedDeathBeforeFirstReceiptFencesProducer` (SQLite, Postgres).
+- Standalone continuation (finding 6): an exact detached standalone control
+  disposal that returns closing, or loses its reply, arms one manager-owned
+  waiter per attempt. Each pass reloads the session's row and re-dispatches
+  only while that row still carries the same persisted attempt.
+  `TestDetachedStandaloneClosingDisposalContinuesWithoutRestart`.
+- acpdbg (finding 7): every received frame carries a unique read-loop wire
+  sequence; `await_frame` orders and marks by it, so adjacent replies keep
+  wire order and a step without `since` never matches a frame an earlier step
+  consumed. `TestScriptAwaitFrameStartsAfterConsumedReply`,
+  `TestScriptFrameHistoryKeepsWireOrderOfAdjacentReplies`.
+- Tracker memory (finding 8): a raw call ID keeps one current invocation and
+  a reuse count; only the structured title inputs of a plausible launch
+  (async bash, eval cell, task batch) are kept; a retired scope records no
+  new call IDs; held terminals drop their input; the write-only reconcile
+  map is removed. `TestOMPTrackerRetainsOnlyCompactCallEvidence`.
+- Admission origin (finding 9): a lifecycle test drives an inspection event
+  through live projection with no callback and checks that admission
+  carries the same-epoch launch turn, and none for another epoch.
+  `TestInspectionAdmissionCarriesSameEpochLaunchOrigin`; removing the
+  admission assignment makes it fail.

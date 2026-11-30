@@ -2009,12 +2009,15 @@ Each change has a regression test that failed before the fix.
   claim. The agentctl client starts and installs a dial only while that
   claim is current, checked under its install lock, so a preflight that
   stalled past a newer stream returns `ErrUpdatesStreamSuperseded` without
-  closing it. `TestSupersededUpdatesStreamClaimCannotReplaceCurrentStream`.
+  closing it. `TestSupersededUpdatesStreamClaimCannotReplaceCurrentStream`;
+  at the lifecycle level, `TestSupersededReconnectClaimLeavesCurrentStreamOpen`
+  stalls a reconnect preflight while a newer claim installs the stream.
 - Old Docker peers (finding 6): deleting an upgrade-shaped row whose
   authenticated peer predates guarded disposal stops that exact legacy
   instance and removes the exact container; an exited exact container is
-  removed. Both complete the deletion; the test then deletes the session
-  row as the orchestrator does after a successful stop.
+  removed. Both complete the deletion, and local Docker also removes the
+  per-instance session dir as the other deletion paths do. The test then
+  deletes the session row as the orchestrator does after a successful stop.
   `TestDetachedDockerDeletionResolvesUpgradeShapedRows`.
 - Reset race (finding 7): the inspection projection reads the live native
   session and commits under the execution's native binding gate, which a

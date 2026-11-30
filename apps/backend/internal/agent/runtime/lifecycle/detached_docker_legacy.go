@@ -53,7 +53,7 @@ func (r *DockerExecutor) probeUpgradedDockerOwner(ctx context.Context, record *m
 	if err != nil {
 		return "", ErrExecutionTeardownClosing
 	}
-	return probeUpgradedDockerPeer(ctx, client, req, record, containerID, func() (*agentctl.ControlClient, error) {
+	producer, err := probeUpgradedDockerPeer(ctx, client, req, record, containerID, func() (*agentctl.ControlClient, error) {
 		containerIP := ""
 		if r.endpoints == nil {
 			if containerIP, err = client.GetContainerIP(ctx, containerID); err != nil {
@@ -71,6 +71,11 @@ func (r *DockerExecutor) probeUpgradedDockerOwner(ctx context.Context, record *m
 		}
 		return control, nil
 	})
+	if errors.Is(err, errDetachedDockerAbsent) && r.kandevHomeDir != "" && req.InstanceID != "" {
+		// The exact container is gone, so deletion owns its session state.
+		CleanupAgentSessionDir(InstanceSessionRoot(r.kandevHomeDir, req.InstanceID), r.logger)
+	}
+	return producer, err
 }
 
 func (r *RemoteDockerExecutor) probeUpgradedDockerOwner(ctx context.Context, record *models.ExecutorRunning) (string, error) {

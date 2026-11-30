@@ -3,6 +3,7 @@ package lifecycle
 import (
 	"context"
 	"net/http"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -25,14 +26,14 @@ import (
 func TestDetachedDockerDeletionResolvesUpgradeShapedRows(t *testing.T) {
 	for _, name := range []executor.Name{executor.NameDocker, executor.NameRemoteDocker} {
 		t.Run(string(name)+"/guarded peer", func(t *testing.T) {
-			manager, deleteCtx, record, fixture, dead := upgradeShapedDockerDeletion(t, name, "producer", "running")
+			manager, deleteCtx, record, fixture, dead, _ := upgradeShapedDockerDeletion(t, name, "producer", "running")
 			require.NoError(t, manager.StopAgentWithReason(deleteCtx, record.AgentExecutionID, StopReasonSessionDeleted, true))
 			require.Equal(t, []string{"producer"}, *dead)
 			require.Greater(t, fixture.engine.mutationCalls(), 0, "disposition must reach the exact container")
 		})
 		t.Run(string(name)+"/old peer", func(t *testing.T) {
-			manager, deleteCtx, record, fixture, dead := upgradeShapedDockerDeletion(t, name, "", "running")
-			requireSessionDeletionSucceeds(t, manager, deleteCtx, record)
+			manager, deleteCtx, record, fixture, dead, sessionRoot := upgradeShapedDockerDeletion(t, name, "", "running")
+			requireSessionDeletionSucceeds(t, manager, deleteCtx, record, sessionRoot)
 			require.Empty(t, *dead)
 			require.True(t, slices.ContainsFunc(fixture.controlRequests(), func(r remoteDockerHTTPRequest) bool {
 				return r.method == http.MethodDelete && strings.HasPrefix(r.path, "/api/v1/instances/")
@@ -40,13 +41,13 @@ func TestDetachedDockerDeletionResolvesUpgradeShapedRows(t *testing.T) {
 			require.True(t, fixture.containerRemoved(), "the exact old container must be removed")
 		})
 		t.Run(string(name)+"/exited container", func(t *testing.T) {
-			manager, deleteCtx, record, fixture, dead := upgradeShapedDockerDeletion(t, name, "", "exited")
-			requireSessionDeletionSucceeds(t, manager, deleteCtx, record)
+			manager, deleteCtx, record, fixture, dead, sessionRoot := upgradeShapedDockerDeletion(t, name, "", "exited")
+			requireSessionDeletionSucceeds(t, manager, deleteCtx, record, sessionRoot)
 			require.Empty(t, *dead)
 			require.True(t, fixture.containerRemoved(), "the exact exited container must be removed")
 		})
 		t.Run(string(name)+"/container gone", func(t *testing.T) {
-			manager, deleteCtx, record, _, dead := upgradeShapedDockerDeletion(t, name, "", "gone")
+			manager, deleteCtx, record, _, dead, _ := upgradeShapedDockerDeletion(t, name, "", "gone")
 			require.NoError(t, manager.StopAgentWithReason(deleteCtx, record.AgentExecutionID, StopReasonSessionDeleted, true))
 			require.Empty(t, *dead)
 		})
@@ -55,10 +56,16 @@ func TestDetachedDockerDeletionResolvesUpgradeShapedRows(t *testing.T) {
 
 // requireSessionDeletionSucceeds runs the session deletion's runtime stop and
 // then removes the session as the orchestrator does after a successful stop.
-func requireSessionDeletionSucceeds(t *testing.T, manager *Manager, deleteCtx context.Context, record *models.ExecutorRunning) {
+// A local Docker deletion also removes the per-instance session dir.
+func requireSessionDeletionSucceeds(
+	t *testing.T, manager *Manager, deleteCtx context.Context, record *models.ExecutorRunning, sessionRoot string,
+) {
 	t.Helper()
 	require.NoError(t, manager.StopAgentWithReason(deleteCtx, record.AgentExecutionID, StopReasonSessionDeleted, true),
 		"the deletion's runtime stop must succeed")
+	if sessionRoot != "" {
+		require.NoDirExists(t, sessionRoot, "the per-instance session dir must be cleaned")
+	}
 	identity, ok := deleteCtx.Value(sessionDeletionContextKey{}).(sessionDeletionIdentity)
 	require.True(t, ok)
 	repo := manager.runningWriter.(*tasksqlite.Repository)
@@ -71,10 +78,11 @@ func requireSessionDeletionSucceeds(t *testing.T, manager *Manager, deleteCtx co
 
 // upgradeShapedDockerDeletion builds a detached Docker row with no teardown
 // attempt or producer evidence; state is the exact container's engine state,
-// or "gone" when the container no longer exists.
+// or "gone" when the container no longer exists. A local Docker backend also
+// gets a seeded per-instance session dir, whose path is returned.
 func upgradeShapedDockerDeletion(
 	t *testing.T, name executor.Name, peerProducer, state string,
-) (*Manager, context.Context, *models.ExecutorRunning, *remoteDockerRecoveryFixture, *[]string) {
+) (*Manager, context.Context, *models.ExecutorRunning, *remoteDockerRecoveryFixture, *[]string, string) {
 	t.Helper()
 	ctx := t.Context()
 	engineState := state
@@ -86,16 +94,20 @@ func upgradeShapedDockerDeletion(
 	fixture.engine.allowRemoval = true
 	fixture.engine.removed = state == "gone"
 	fixture.engine.mu.Unlock()
+	record := fixture.record("saved", "")
 	var backend ExecutorBackend = fixture.executor
+	sessionRoot := ""
 	if name == executor.NameDocker {
+		home := t.TempDir()
+		sessionRoot = InstanceSessionRoot(home, record.AgentExecutionID)
+		require.NoError(t, os.MkdirAll(sessionRoot, 0o755))
 		backend = &DockerExecutor{
 			docker: fixture.remoteSession.dockerClient, endpoints: fixture.remoteSession.endpoints,
-			initialized: true, logger: newTestLogger(),
+			initialized: true, logger: newTestLogger(), kandevHomeDir: home,
 		}
 	}
 	manager, _ := newRuntimeSelectionManager(t, backend)
 	repo, _ := openRetentionLifecycleRepository(t, filepath.Join(t.TempDir(), "delivery.db"))
-	record := fixture.record("saved", "")
 	record.Runtime, record.Status = name, models.ExecutorRunningStatusStopped
 	require.NoError(t, repo.CreateTask(ctx, &models.Task{ID: record.TaskID, Title: "Delete an upgraded Docker owner"}))
 	require.NoError(t, repo.CreateTaskSession(ctx, &models.TaskSession{ID: record.SessionID, TaskID: record.TaskID}))
@@ -113,5 +125,5 @@ func upgradeShapedDockerDeletion(
 	}
 	session, err := repo.GetTaskSession(ctx, record.SessionID)
 	require.NoError(t, err)
-	return manager, WithSessionDeletionIdentity(ctx, session), record, fixture, dead
+	return manager, WithSessionDeletionIdentity(ctx, session), record, fixture, dead, sessionRoot
 }

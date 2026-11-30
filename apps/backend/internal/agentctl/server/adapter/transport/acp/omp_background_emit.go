@@ -152,15 +152,16 @@ func ompStructuredTruncation(result map[string]any) bool {
 // ompTitle derives a title from structured launch input: the bash command,
 // the eval cell title or language and first line, or the shared task agent.
 func ompTitle(typ string, inv *ompInvocation) string {
-	input, _ := inv.rawInput.(map[string]any)
 	var title string
-	switch typ {
-	case ompTypeBash:
-		title, _ = input["command"].(string)
-	case ompTypeEval:
-		title = ompEvalTitle(input)
-	case ompTypeTask:
-		title = ompTaskTitle(input)
+	if titles := inv.launchTitles; titles != nil {
+		switch typ {
+		case ompTypeBash:
+			title = titles.bash
+		case ompTypeEval:
+			title = titles.eval
+		case ompTypeTask:
+			title = titles.task
+		}
 	}
 	if strings.TrimSpace(title) != "" {
 		return title
@@ -169,6 +170,30 @@ func ompTitle(typ string, inv *ompInvocation) string {
 		return inv.title
 	}
 	return typ
+}
+
+// ompLaunchTitlesFrom keeps only the structured title inputs of a plausible
+// launch: an async bash command, an eval cell (eval auto-backgrounds), or a
+// task batch. Other tool input is not retained.
+func ompLaunchTitlesFrom(raw any) *ompLaunchTitles {
+	input, _ := raw.(map[string]any)
+	if input == nil {
+		return nil
+	}
+	var titles ompLaunchTitles
+	if async, _ := input["async"].(bool); async {
+		titles.bash, _ = input["command"].(string)
+	}
+	if _, cell := input["code"]; cell {
+		titles.eval = ompEvalTitle(input)
+	}
+	if _, batch := input["tasks"]; batch {
+		titles.task = ompTaskTitle(input)
+	}
+	if titles == (ompLaunchTitles{}) {
+		return nil
+	}
+	return &titles
 }
 
 func ompEvalTitle(input map[string]any) string {

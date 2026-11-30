@@ -1,6 +1,10 @@
 package acp
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/coder/acp-go-sdk"
+)
 
 // A plain terminal tool result (no async details) closes the invocation's
 // card like a launch result does, so a later job terminal in the same prompt
@@ -33,5 +37,68 @@ func TestOMPUninstalledHandleCreatesNoWorkloadOrRetirement(t *testing.T) {
 	h.drain()
 	if len(h.emitted) != 0 {
 		t.Fatalf("emitted = %+v, want nothing for an uninstalled handle", h.emitted)
+	}
+}
+
+// A load replays its target before the binding barrier installs it. The
+// replayed raw call IDs must still count as possibly owned once the handle is
+// bound, so a later prompt reusing one cannot bind it as a new launch.
+func TestOMPFirstLoadReplayKeepsReplayedCallIDAmbiguous(t *testing.T) {
+	a := newOMPTestAdapter(t, true)
+	replayed := ompToolCall("reused", map[string]any{"command": "old", "async": true})
+	replayed.SessionId = "native-2"
+	a.ompBeginLoadReplay()
+	a.enqueueACPUpdate(replayed)
+	a.ompEndLoadReplay(true)
+	a.installNativeBindingBarrier("native-2", true, false)
+	turn := openOMPPrompt(a, 1)
+	live := ompToolCall("reused", map[string]any{"command": "new", "async": true})
+	live.SessionId = "native-2"
+	a.enqueueACPUpdate(live)
+	running := ompToolUpdate("reused", acp.ToolCallStatusCompleted, ompAsyncOutput("running", "bg_1", "bash", "", nil))
+	running.SessionId = "native-2"
+	a.enqueueACPUpdate(running)
+	a.ompPromptClosed(true, false)
+	a.clearPromptTurn(turn)
+	if got := a.InspectionOffers(); len(got) != 0 {
+		t.Fatalf("a replayed raw call ID was bound as a new launch: %+v", got)
+	}
+}
+
+// The tracker keeps compact ownership evidence for ordinary tool calls: no
+// tool input is retained unless the call is a plausible launch, a reused raw
+// call ID keeps one current invocation, and a retired scope records no new
+// call IDs. Launch titles still come from structured input.
+func TestOMPTrackerRetainsOnlyCompactCallEvidence(t *testing.T) {
+	h := newOMPHarness(t)
+	h.openPrompt()
+	large := map[string]any{"path": "/tmp/file", "content": string(make([]byte, 1<<16))}
+	for range 3 {
+		h.toolCall("call-edit", large)
+	}
+	h.toolCall("call-a", map[string]any{"command": "sleep 3", "async": true})
+	h.update("call-a", ompStatusDone, ompAsyncOutput("running", "bg_1", "bash", "", nil))
+	h.closePrompt()
+
+	h.tracker.mu.Lock()
+	scope := h.tracker.scopes[h.session]
+	edit := scope.invocations["call-edit"]
+	if edit == nil || edit.count != 3 || edit.current.launchTitles != nil {
+		h.tracker.mu.Unlock()
+		t.Fatalf("ordinary call evidence = %+v, want one current invocation with no retained input", edit)
+	}
+	h.tracker.mu.Unlock()
+	if len(h.emitted) == 0 || h.emitted[0].Title != "sleep 3" {
+		t.Fatalf("emitted = %+v, want the launch titled by its command", h.emitted)
+	}
+
+	h.tracker.retireScope(h.session, "native-2")
+	h.drain()
+	h.toolCall("call-after-retire", large)
+	h.tracker.mu.Lock()
+	_, recorded := scope.invocations["call-after-retire"]
+	h.tracker.mu.Unlock()
+	if recorded {
+		t.Fatal("a retired scope recorded a new call ID")
 	}
 }

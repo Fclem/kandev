@@ -160,7 +160,21 @@ type ompInvocation struct {
 	launch       ompLaunchRef
 	cardTerminal bool
 	title        string
-	rawInput     any
+	// launchTitles is set only for a plausible launch.
+	launchTitles *ompLaunchTitles
+}
+
+// ompLaunchTitles holds the structured title inputs of a plausible launch,
+// already reduced to the title each job type would use.
+type ompLaunchTitles struct {
+	bash, eval, task string
+}
+
+// ompCallHistory is the compact ownership evidence of one raw call ID: its
+// current invocation and how many tool_calls reused the ID.
+type ompCallHistory struct {
+	current *ompInvocation
+	count   int
 }
 
 type ompBinding struct {
@@ -186,11 +200,10 @@ type ompBinding struct {
 type ompScope struct {
 	nativeSessionID string
 	retired         bool
-	invocations     map[string][]*ompInvocation
+	invocations     map[string]*ompCallHistory
 	possiblyOwned   map[string]bool
 	bindings        []*ompBinding
 	byTriple        map[ompTriple]*ompBinding
-	reconcile       map[ompTriple]bool
 }
 
 type ompHeld struct {
@@ -230,8 +243,12 @@ type ompJobTracker struct {
 	// scopeOrder keeps every scope of this process incarnation in creation
 	// order for reap.
 	scopeOrder []*ompScope
-	current    string
-	held       []ompHeld
+	// replayStaged holds the raw call IDs a load replayed for a native
+	// session before it was installed. They are only possibly-owned evidence
+	// and move into that session's scope when it is bound.
+	replayStaged map[string]map[string]bool
+	current      string
+	held         []ompHeld
 
 	promptOpen   bool
 	promptToken  uint64
@@ -276,12 +293,16 @@ func (t *ompJobTracker) setCurrentScope(nativeSessionID string) {
 func (t *ompJobTracker) scopeLocked(nativeSessionID string) *ompScope {
 	scope := t.scopes[nativeSessionID]
 	if scope == nil {
+		possiblyOwned := t.replayStaged[nativeSessionID]
+		delete(t.replayStaged, nativeSessionID)
+		if possiblyOwned == nil {
+			possiblyOwned = map[string]bool{}
+		}
 		scope = &ompScope{
 			nativeSessionID: nativeSessionID,
-			invocations:     map[string][]*ompInvocation{},
-			possiblyOwned:   map[string]bool{},
+			invocations:     map[string]*ompCallHistory{},
+			possiblyOwned:   possiblyOwned,
 			byTriple:        map[ompTriple]*ompBinding{},
-			reconcile:       map[ompTriple]bool{},
 		}
 		t.scopes[nativeSessionID] = scope
 		t.scopeOrder = append(t.scopeOrder, scope)

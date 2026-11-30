@@ -18,9 +18,12 @@ func (t *ompJobTracker) observeLocked(f ompFrame) (ompRouting, bool) {
 		return ompRouteOrdinary, false
 	}
 	// Only an installed native session owns evidence: a handle that was
-	// never bound creates no scope, binding, or retirement.
+	// never bound creates no scope, binding, or retirement. A load replays
+	// its target before installing it, so replayed call IDs are staged as
+	// possibly-owned evidence for that target's scope.
 	scope := t.scopes[f.nativeSessionID]
 	if scope == nil {
+		t.stageReplayLocked(f)
 		return ompRouteOrdinary, false
 	}
 	if f.toolCall {
@@ -56,6 +59,24 @@ func (t *ompJobTracker) observeLocked(f ompFrame) (ompRouting, bool) {
 	return t.observeUnboundLocked(scope, inv, async, f)
 }
 
+func (t *ompJobTracker) stageReplayLocked(f ompFrame) {
+	if f.mode != ompIngressLoadReplay || f.nativeSessionID == "" {
+		return
+	}
+	if _, async := readOMPAsync(f.rawOutput); !f.toolCall && !async {
+		return
+	}
+	if t.replayStaged == nil {
+		t.replayStaged = map[string]map[string]bool{}
+	}
+	staged := t.replayStaged[f.nativeSessionID]
+	if staged == nil {
+		staged = map[string]bool{}
+		t.replayStaged[f.nativeSessionID] = staged
+	}
+	staged[f.callID] = true
+}
+
 func (t *ompJobTracker) recordOrdinaryCardTerminalLocked(inv *ompInvocation, f ompFrame) {
 	if inv != nil && inv.live && t.launchPromptOpenLocked(inv) && (f.status == ompStatusDone || f.status == ompStatusError) {
 		inv.cardTerminal = true
@@ -64,36 +85,45 @@ func (t *ompJobTracker) recordOrdinaryCardTerminalLocked(inv *ompInvocation, f o
 
 // startInvocationLocked makes a new tool_call current for its raw call ID.
 // Reusing a raw call ID makes every earlier binding on it ambiguous and drops
-// held terminals for it.
+// held terminals for it. A call keeps only compact ownership evidence; its
+// structured title inputs are kept only for a plausible launch. A retired
+// scope never binds again, so it records no unseen call IDs.
 func (t *ompJobTracker) startInvocationLocked(scope *ompScope, f ompFrame) {
 	if f.mode == ompIngressLoadReplay {
 		scope.possiblyOwned[f.callID] = true
 		return
 	}
-	inv := &ompInvocation{callID: f.callID, live: true, title: f.title, rawInput: f.rawInput}
+	history := scope.invocations[f.callID]
+	if history == nil && scope.retired {
+		return
+	}
+	inv := &ompInvocation{callID: f.callID, live: true, title: f.title, launchTitles: ompLaunchTitlesFrom(f.rawInput)}
 	if t.promptOpen {
 		inv.promptToken = t.promptToken
 	}
 	if !t.windowClosed && f.generation != 0 && t.launchRef != nil {
 		inv.launch = t.launchRef(f.generation)
 	}
-	if len(scope.invocations[f.callID]) > 0 {
+	if history != nil {
 		for _, b := range scope.bindings {
 			if b.triple.callID == f.callID {
 				b.ambiguous = true
 			}
 		}
 		t.dropHeldLocked(scope, f.callID)
+	} else {
+		history = &ompCallHistory{}
+		scope.invocations[f.callID] = history
 	}
-	scope.invocations[f.callID] = append(scope.invocations[f.callID], inv)
+	history.current = inv
+	history.count++
 }
 
 func (s *ompScope) currentInvocation(callID string) *ompInvocation {
-	invs := s.invocations[callID]
-	if len(invs) == 0 {
-		return nil
+	if history := s.invocations[callID]; history != nil {
+		return history.current
 	}
-	return invs[len(invs)-1]
+	return nil
 }
 
 // match finds the binding a frame belongs to. Task bindings belong to their
@@ -113,7 +143,8 @@ func (s *ompScope) match(async ompAsync, callID string) *ompBinding {
 // owns reports whether a not-yet-bound frame belongs unambiguously to the
 // current invocation.
 func (s *ompScope) owns(inv *ompInvocation, callID string) bool {
-	return inv != nil && inv.live && len(s.invocations[callID]) == 1 && !s.possiblyOwned[callID]
+	history := s.invocations[callID]
+	return inv != nil && inv.live && history != nil && history.count == 1 && !s.possiblyOwned[callID]
 }
 
 func (t *ompJobTracker) launchPromptOpenLocked(inv *ompInvocation) bool {
@@ -192,7 +223,6 @@ func (t *ompJobTracker) bindLocked(scope *ompScope, inv *ompInvocation, triple o
 	}
 	scope.bindings = append(scope.bindings, b)
 	scope.byTriple[triple] = b
-	delete(scope.reconcile, triple)
 	b.state = streams.RunStateRunning
 	t.emitLocked(b, t.observationLocked(b, streams.RunStateRunning, nil))
 	if held, ok := t.takeHeldLocked(scope, triple); ok {
@@ -251,9 +281,10 @@ func ompRunState(state string) streams.RunState {
 }
 
 // holdTerminalLocked keeps a terminal that arrived before its launch. The
-// connection-wide cap discards the oldest and marks its triple for
-// reconciliation; no terminal is ever synthesized for it.
+// connection-wide cap discards the oldest; no terminal is ever synthesized
+// for it.
 func (t *ompJobTracker) holdTerminalLocked(scope *ompScope, triple ompTriple, async ompAsync, f ompFrame) {
+	f.rawInput = nil // A held terminal is matched by its triple; its input is not kept.
 	for i, held := range t.held {
 		if held.scope == scope && held.triple == triple {
 			t.held[i] = ompHeld{scope: scope, triple: triple, frame: f, async: async}
@@ -261,8 +292,7 @@ func (t *ompJobTracker) holdTerminalLocked(scope *ompScope, triple ompTriple, as
 		}
 	}
 	if len(t.held) >= ompHeldTerminalCap {
-		oldest := t.held[0]
-		oldest.scope.reconcile[oldest.triple] = true
+		t.held[0] = ompHeld{}
 		t.held = t.held[1:]
 	}
 	t.held = append(t.held, ompHeld{scope: scope, triple: triple, frame: f, async: async})

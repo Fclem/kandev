@@ -1917,3 +1917,11 @@ Each change below has a regression test that failed before the fix.
   `TestScriptReplyExcludesTextAfterResponseAndOtherSessions`,
   `TestScriptAttributesOverlappingSameSessionPromptsByTurnOrder`, and
   `TestScriptInvalidationRecordAfterLastWaitFailsRun`.
+- Upgraded Docker rows (finding 13): a detached deletion of a stopped Docker
+  or remote Docker row with neither an attempt nor producer evidence probes
+  the exact saved container and the authenticated control instance. A
+  guarded peer is disposed under its authenticated producer, an old peer
+  (no guarded disposal, no producer) takes the pre-guarded deletion path,
+  and a container proven gone completes once the observed row is current.
+  `TestDetachedDockerDeletionResolvesUpgradeShapedRows` covers all three
+  for both runtimes with controlled Engine and agentctl HTTP.

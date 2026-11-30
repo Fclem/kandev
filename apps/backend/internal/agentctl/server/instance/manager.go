@@ -368,6 +368,8 @@ func (m *Manager) startInstance(ctx context.Context, admission *createAdmission,
 		producerID:      procMgr.ProcessManagerID(),
 		journalPath:     instanceCfg.DurableJournalPath,
 		listenerDone:    make(chan struct{}),
+
+		queueIncarnationID: req.DeliveryIncarnationID,
 	}
 	inst.MarkActivity()
 

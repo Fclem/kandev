@@ -79,8 +79,8 @@ func (m *Manager) checkStopDeletionAdmission(ctx context.Context, executionID st
 	return nil
 }
 
-// VerifySessionDeletionAbsent checks ownership without probing a journal or
-// treating an untracked execution as proof of absence.
+// VerifySessionDeletionAbsent either proves absence or disposes the exact
+// inventory-only standalone owner under the active deletion reservation.
 func (m *Manager) VerifySessionDeletionAbsent(ctx context.Context) error {
 	identity, ok := ctx.Value(sessionDeletionContextKey{}).(sessionDeletionIdentity)
 	if !ok {
@@ -107,16 +107,51 @@ func (m *Manager) VerifySessionDeletionAbsent(ctx context.Context) error {
 	if !ok {
 		return errors.New("standalone deletion inventory is unavailable")
 	}
-	instances, err := runtime.listInstancesWithRetry(ctx)
+	return m.disposeInventoryOnlyStandalone(ctx, identity, runtime)
+}
+
+func (m *Manager) disposeInventoryOnlyStandalone(ctx context.Context, identity sessionDeletionIdentity, runtime *StandaloneExecutor) error {
+	control, controlCtx, release, _, err := runtime.acquireControl(ctx)
 	if err != nil {
 		return err
 	}
-	for _, instance := range instances {
-		if instance != nil && instance.SessionID == identity.sessionID {
-			return ErrExecutionTeardownClosing
-		}
+	defer release()
+	inventory, err := runtime.listTeardownInventoryWithRetry(controlCtx, control)
+	if err != nil {
+		return err
 	}
-	return nil
+	candidate, err := inventoryOnlyDeletionCandidate(inventory.Instances, identity)
+	if err != nil || candidate == nil {
+		return err
+	}
+	if m.backgroundWorkProducerDisposed == nil {
+		return errors.New("cannot record exact producer death")
+	}
+	if _, err := m.deletionStopInventory(controlCtx, identity, ""); err != nil {
+		return err
+	}
+	if err := m.checkSessionDeletionAdmission(controlCtx, identity.sessionID, "", true); err != nil {
+		return err
+	}
+	return disposeCapturedAgentctl(controlCtx, control, candidate, types.TeardownDrain,
+		func(ctx context.Context, sessionID string, result types.TeardownResult) error {
+			return m.backgroundWorkProducerDisposed(ctx, sessionID, result.ProducerID)
+		})
+}
+
+func inventoryOnlyDeletionCandidate(instances []*agentctl.InstanceInfo, identity sessionDeletionIdentity) (*agentctl.InstanceInfo, error) {
+	var candidate *agentctl.InstanceInfo
+	for _, instance := range instances {
+		if instance == nil || instance.SessionID != identity.sessionID {
+			continue
+		}
+		if candidate != nil || instance.TaskID != identity.taskID || instance.QueueIncarnationID != identity.incarnationID ||
+			!instance.GuardedDispose || instance.ProducerID == "" || instance.ID == "" {
+			return nil, ErrExecutionTeardownClosing
+		}
+		candidate = instance
+	}
+	return candidate, nil
 }
 
 func (m *Manager) acquirePromptOperation(ctx context.Context, execution *AgentExecution) (func(), error) {

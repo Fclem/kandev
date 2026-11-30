@@ -74,9 +74,10 @@ type Instance struct {
 	TaskID string
 
 	// manager is the process manager handling the agent subprocess (unexported)
-	producerID  string
-	journalPath string
-	manager     processManager
+	producerID         string
+	queueIncarnationID string
+	journalPath        string
+	manager            processManager
 
 	// server is the HTTP server for this instance's API (unexported)
 	server instanceHTTPServer
@@ -341,6 +342,9 @@ type InstanceInfo struct {
 	// TaskID is the task ID this instance was created for, if any.
 	TaskID string `json:"task_id,omitempty"`
 
+	// QueueIncarnationID identifies the durable Kandev session lifetime.
+	QueueIncarnationID string `json:"queue_incarnation_id,omitempty"`
+
 	WorkspaceExcludedRoots []string `json:"workspace_excluded_roots,omitempty"`
 
 	// WorkspaceSourceRoots is the live, current source-root allowlist this
@@ -417,6 +421,7 @@ func (i *Instance) Info() *InstanceInfo {
 		CreatedAt:                  i.CreatedAt,
 		SessionID:                  i.SessionID,
 		TaskID:                     i.TaskID,
+		QueueIncarnationID:         i.queueIncarnationID,
 		WorkspaceSourceRoots:       sourceRoots,
 		ProviderSessionID:          providerSessionID,
 		CopilotNativeSessionEvents: copilotNativeSessionEvents,

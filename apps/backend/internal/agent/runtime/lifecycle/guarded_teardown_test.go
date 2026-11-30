@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"strconv"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -37,6 +38,73 @@ func TestVerifySessionDeletionAbsentRejectsUntrackedStandaloneOwner(t *testing.T
 	control.listInstances = []*agentctl.InstanceInfo{}
 	control.mu.Unlock()
 	require.NoError(t, manager.VerifySessionDeletionAbsent(ctx))
+}
+
+func TestSessionDeletionDisposesOnlyInventoryOwnerWithExactIncarnation(t *testing.T) {
+	ctx := t.Context()
+	repo, _ := openRetentionLifecycleRepository(t, filepath.Join(t.TempDir(), "delivery.db"))
+	require.NoError(t, repo.CreateTask(ctx, &models.Task{ID: "task", Title: "Delete untracked owner"}))
+	require.NoError(t, repo.CreateTaskSession(ctx, &models.TaskSession{ID: "session", TaskID: "task", QueueIncarnationID: "current"}))
+	session, err := repo.GetTaskSession(ctx, "session")
+	require.NoError(t, err)
+	var ownsIncarnation atomic.Bool
+	requests := make(chan types.TeardownRequest, 2)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/instances":
+			incarnation := "retired"
+			if ownsIncarnation.Load() {
+				incarnation = session.QueueIncarnationID
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"guarded_dispose": true,
+				"instances": []map[string]any{{
+					"id": "detached", "session_id": session.ID, "task_id": session.TaskID,
+					"guarded_dispose": true, "producer_id": "original-producer", "queue_incarnation_id": incarnation,
+				}},
+			})
+		case "/api/v1/instances/detached/dispose":
+			var req types.TeardownRequest
+			if json.NewDecoder(r.Body).Decode(&req) != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			requests <- req
+			_ = json.NewEncoder(w).Encode(types.TeardownResult{
+				TeardownRequest: req, InstanceID: "detached", State: types.TeardownDisposed, Reaped: true,
+			})
+		case "/api/v1/instances/detached/dispose/ack":
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(server.Close)
+	host, rawPort, err := net.SplitHostPort(server.Listener.Addr().String())
+	require.NoError(t, err)
+	port, err := strconv.Atoi(rawPort)
+	require.NoError(t, err)
+	log := newTestLogger()
+	manager, _ := newRuntimeSelectionManager(t, NewStandaloneExecutor(agentctl.NewControlClient(host, port, log), host, port, log))
+	manager.SetExecutorRunningWriter(repo)
+	var fenced string
+	manager.SetBackgroundWorkProducerDisposed(func(_ context.Context, _, producer string) error {
+		fenced = producer
+		return nil
+	})
+	deletionCtx := WithSessionDeletionIdentity(ctx, session)
+	require.ErrorIs(t, manager.VerifySessionDeletionAbsent(deletionCtx), ErrExecutionTeardownClosing)
+	require.Empty(t, requests)
+	ownsIncarnation.Store(true)
+	require.NoError(t, manager.VerifySessionDeletionAbsent(deletionCtx))
+	select {
+	case got := <-requests:
+		require.Equal(t, "original-producer", got.ProducerID)
+		require.Equal(t, types.TeardownDrain, got.Intent)
+	default:
+		t.Fatal("deletion did not dispose the captured standalone owner")
+	}
+	require.Equal(t, "original-producer", fenced)
 }
 
 func TestStopAgentWithReasonKeepsACKAdmissionDuringGuardedStop(t *testing.T) {

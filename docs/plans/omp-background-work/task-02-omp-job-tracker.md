@@ -1759,3 +1759,11 @@ Seventeenth session (native reap vs. journal drain):
   local `omp` executable (71.213 s). Focused process, API, and instance
   teardown tests passed with `-race`. Docker Engine operations remain
   HTTP-controlled; no provider prompt was sent to the native child.
+
+- An untracked standalone owner with no SQL execution row can now be
+  disposed under the deletion reservation if authenticated control inventory
+  matches the session's exact task and queue incarnation and names its
+  guarded producer. A mismatched or missing incarnation leaves it untouched.
+  The inventory and guarded disposal share one control lease; no legacy
+  DELETE fallback is used. The lifecycle regression failed before the
+  change; focused lifecycle, API, and instance tests passed with `-race`.

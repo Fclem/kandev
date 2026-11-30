@@ -79,6 +79,22 @@ func TestScriptInvalidationRecordAfterLastWaitFailsRun(t *testing.T) {
 	}
 }
 
+// await_frame sees every received frame in logical order: a matched prompt
+// reply and a serviced agent request are recorded like notifications.
+func TestScriptAwaitFrameMatchesRepliesAndServicedRequests(t *testing.T) {
+	steps := `{
+  "permissions": [{"kind": "execute", "input": {"command": "sleep 3; echo ok"}}],
+  "steps": [
+    {"action": "prompt", "name": "run", "text": "Run the command.", "wait": false},
+    {"action": "await_frame", "since": "run", "timeout": "5s", "match": {"method": "session/request_permission"}},
+    {"action": "await_frame", "since": "run", "timeout": "5s", "match": {"result.stopReason": "end_turn"}},
+    {"action": "assert_reply_contains", "prompt": "run", "contains": ["PERMISSION:opt-once"]}
+  ]}`
+	if _, _, err := runScriptAgainstHelper(t, scriptHelper{scenario: "permission", command: "sleep 3; echo ok"}, steps); err != nil {
+		t.Fatalf("RunScript: %v", err)
+	}
+}
+
 func (a *fakeScriptAgent) lateTextPrompt(id any) {
 	a.text("EARLY")
 	a.write(map[string]any{

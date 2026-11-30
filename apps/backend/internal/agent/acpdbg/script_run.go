@@ -67,7 +67,29 @@ type scriptRun struct {
 	failure error
 	// logSeq[i] is the read loop's queue position of log[i].
 	logSeq []uint64
+	// frames is every received frame in logical order for await_frame:
+	// notifications, serviced agent requests, and RPC replies. A queued frame
+	// at position p has key 2p+1; a reply routed after p queued frames has
+	// key 2p, so it sorts after the notifications written before it.
+	frames     []keyedFrame
+	frameMarks map[string]uint64
+	popped     uint64
 }
+
+type keyedFrame struct {
+	key   uint64
+	frame Frame
+}
+
+func (s *scriptRun) recordFrame(key uint64, frame Frame) {
+	i := sort.Search(len(s.frames), func(i int) bool { return s.frames[i].key > key })
+	s.frames = append(s.frames, keyedFrame{})
+	copy(s.frames[i+1:], s.frames[i:])
+	s.frames[i] = keyedFrame{key: key, frame: frame}
+}
+
+// frameMark is the key at which frames received from now on start.
+func (s *scriptRun) frameMark() uint64 { return 2 * s.popped }
 
 // RunScript runs initialize and session/new, then every step in order. Every
 // frame is written to the runner's JSONL recorder.
@@ -82,7 +104,7 @@ func RunScript(ctx context.Context, r *Runner, script *Script, opts ScriptOption
 	_ = r.rec.Meta("agent_info", map[string]any{"agent_name": probe.AgentName, keyVersion: probe.AgentVersion})
 	run := &scriptRun{
 		r: r, script: script, scratch: opts.Scratch, sessionID: probe.SessionID,
-		marks: map[string]int{}, captures: map[string]string{},
+		marks: map[string]int{}, frameMarks: map[string]uint64{}, captures: map[string]string{},
 		saved: map[string]Frame{}, prompts: map[string]*scriptPrompt{},
 	}
 	result := &ScriptResult{ProbeResult: *probe}
@@ -138,6 +160,7 @@ func (s *scriptRun) runStep(ctx context.Context, step ScriptStep) error {
 	}
 	if step.Name != "" {
 		s.marks[step.Name] = len(s.log)
+		s.frameMarks[step.Name] = s.frameMark()
 	}
 	switch step.Action {
 	case actionPrompt:
@@ -277,21 +300,21 @@ func (s *scriptRun) awaitCall(ctx context.Context, prompt *scriptPrompt, step Sc
 }
 
 func (s *scriptRun) stepAwaitFrame(ctx context.Context, step ScriptStep) error {
-	next := len(s.log)
+	since := s.frameMark()
 	if step.Since != "" {
-		next = s.marks[step.Since]
+		since = s.frameMarks[step.Since]
 	}
 	return s.waitUntil(ctx, step.timeout(), step.FailIfFiles, func() (bool, error) {
-		for ; next < len(s.log); next++ {
-			frame := s.log[next]
-			matched, err := frameMatches(frame, step.Match, s.captures)
-			if err != nil || !matched {
-				if err != nil {
-					return false, err
-				}
-				continue
+		// Replies can sort before frames already seen, so rescan from the mark.
+		start := sort.Search(len(s.frames), func(i int) bool { return s.frames[i].key >= since })
+		for _, keyed := range s.frames[start:] {
+			matched, err := frameMatches(keyed.frame, step.Match, s.captures)
+			if err != nil {
+				return false, err
 			}
-			return true, s.captureFrame(step, frame)
+			if matched {
+				return true, s.captureFrame(step, keyed.frame)
+			}
 		}
 		return false, nil
 	})
@@ -526,6 +549,8 @@ func (s *scriptRun) drainFrames() error {
 		if !ok {
 			return nil
 		}
+		s.popped = seq + 1
+		s.recordFrame(2*seq+1, frame)
 		if isHumanQuestionFrame(s.r.cfg.AgentID, frame) {
 			return ErrHumanQuestionPending
 		}
@@ -556,6 +581,7 @@ func (s *scriptRun) collect(call *scriptPrompt) bool {
 		mark := call.call.oobMark
 		call.doneAt = sort.Search(len(s.logSeq), func(i int) bool { return s.logSeq[i] >= mark })
 		call.result = resp
+		s.recordFrame(2*mark, resp)
 		return true
 	default:
 		return false

@@ -102,7 +102,11 @@ func (r *Repository) decideInspectionRowTx(
 		return nil, false, nil
 	}
 	work.QueueIncarnationID = incarnation
-	filled, err := r.fillOriginFromSubmissionTx(ctx, tx, work, changed)
+	storedOrigin := ""
+	if existing != nil {
+		storedOrigin = existing.OriginTurnID
+	}
+	filled, err := r.fillOriginFromSubmissionTx(ctx, tx, work, storedOrigin, changed)
 	if err != nil {
 		return nil, false, err
 	}
@@ -165,15 +169,19 @@ func completeObservationEffectTx(ctx context.Context, tx *sqlx.Tx, ref models.Ba
 	return err
 }
 
-// fillOriginFromSubmissionTx resolves an unset origin turn from the settled
-// launch submission inside the write's transaction. The public revision
-// advances unless the caller's decision already advanced it.
-func (r *Repository) fillOriginFromSubmissionTx(ctx context.Context, tx *sqlx.Tx, work *models.BackgroundWorkload, revised bool) (bool, error) {
-	if work.OriginTurnID != "" || work.OriginSubmissionID == "" {
+// fillOriginFromSubmissionTx resolves the origin turn from the settled launch
+// submission inside the write's transaction. It takes precedence over an
+// origin this write is about to fill from the live generation fallback, but
+// never replaces storedOrigin. The public revision advances unless the
+// caller's decision already advanced it.
+func (r *Repository) fillOriginFromSubmissionTx(
+	ctx context.Context, tx *sqlx.Tx, work *models.BackgroundWorkload, storedOrigin string, revised bool,
+) (bool, error) {
+	if storedOrigin != "" || work.OriginSubmissionID == "" {
 		return false, nil
 	}
 	turnID, err := settledSubmissionTurnTx(ctx, tx, work.OriginSubmissionID)
-	if err != nil || turnID == "" {
+	if err != nil || turnID == "" || turnID == work.OriginTurnID {
 		return false, err
 	}
 	work.OriginTurnID = turnID

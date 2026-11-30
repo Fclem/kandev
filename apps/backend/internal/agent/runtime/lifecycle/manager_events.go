@@ -1767,9 +1767,7 @@ func (m *Manager) handleAgentEventState(execution *AgentExecution, event agentct
 			}
 		}
 	case streams.EventTypeBackgroundWorkUpdated:
-		if event.BackgroundWork != nil && !event.BackgroundWork.InspectionOnly && event.BackgroundWork.OriginTurnID == "" {
-			event.BackgroundWork.OriginTurnID = execution.promptTurnIDForGeneration(event.PromptGeneration)
-		}
+		resolveBackgroundWorkOrigin(execution, event)
 	case "tool_call":
 		// ACP tool_call events do not carry the lifecycle prompt generation
 		// either (same gap as message_chunk/reasoning). Neither this dispatch

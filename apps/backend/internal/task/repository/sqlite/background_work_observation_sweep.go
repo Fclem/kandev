@@ -166,7 +166,7 @@ func (r *Repository) FillBackgroundWorkOrigins(ctx context.Context, sessionID st
 		if work == nil {
 			continue
 		}
-		changed, err := r.fillOriginFromSubmissionTx(ctx, tx, work, false)
+		changed, err := r.fillOriginFromSubmissionTx(ctx, tx, work, work.OriginTurnID, false)
 		if err != nil {
 			return nil, err
 		}

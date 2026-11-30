@@ -117,9 +117,42 @@ func TestInspectionProjectorDisposition(t *testing.T) {
 }
 
 // Without a live execution the projector validates the native handle against
-// the delivery owner's persisted native session.
-func TestInspectionProjectorUsesPersistedNativeSessionWithoutLiveExecution(t *testing.T) {
-	repo := newObservationRepo(t)
+// the committed native binding of the event's own delivery owner, never the
+// executor row that currently carries the session ID: that row may be missing
+// or already rotated to a successor's handle.
+func TestInspectionProjectorUsesDeliveryOwnerNativeBindingWithoutLiveExecution(t *testing.T) {
+	for _, engine := range []string{"SQLite", "Postgres"} {
+		for _, executorToken := range []string{"", "native-2"} {
+			t.Run(engine+" executor token "+executorToken, func(t *testing.T) {
+				testDeliveryOwnerNativeBinding(t, newObservationRepoFor(t, engine), executorToken)
+			})
+		}
+	}
+}
+
+func testDeliveryOwnerNativeBinding(t *testing.T, repo *Repository, executorToken string) {
+	if err := repo.CreateHarnessSessionGeneration(context.Background(), &models.HarnessSessionGeneration{
+		SessionID: observationSessionID, IncarnationID: observationIncarnation, Generation: 1,
+		NativeSessionID: "native-1", AgentType: "omp", CreationReason: "test",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if executorToken != "" {
+		seedObservationExecutorToken(t, repo, executorToken)
+	}
+	if pending, _ := projectObservation(t, repo, observationDeliveryEvent(t, 1, runningObservation("native-1")), models.InspectionAdmission{}); !pending {
+		t.Fatal("the delivery owner's matching observation was rejected")
+	}
+	for i, handle := range []string{"native-0", "native-2"} {
+		event := observationDeliveryEvent(t, int64(i+2), runningObservation(handle))
+		if pending, _ := projectObservation(t, repo, event, models.InspectionAdmission{}); pending {
+			t.Fatalf("an observation on %s was authorized", handle)
+		}
+	}
+}
+
+func seedObservationExecutorToken(t *testing.T, repo *Repository, token string) {
+	t.Helper()
 	now := time.Now().UTC()
 	var taskID string
 	if err := repo.db.Get(&taskID, repo.db.Rebind(`SELECT task_id FROM task_sessions WHERE id = ?`), observationSessionID); err != nil {
@@ -127,14 +160,8 @@ func TestInspectionProjectorUsesPersistedNativeSessionWithoutLiveExecution(t *te
 	}
 	if _, err := repo.db.Exec(repo.db.Rebind(`
 		INSERT INTO executors_running (id, session_id, task_id, executor_id, resume_token, created_at, updated_at)
-		VALUES ('running-1', ?, ?, 'executor-1', 'native-1', ?, ?)`), observationSessionID, taskID, now, now); err != nil {
+		VALUES ('running-1', ?, ?, 'executor-1', ?, ?, ?)`), observationSessionID, taskID, token, now, now); err != nil {
 		t.Fatal(err)
-	}
-	if pending, _ := projectObservation(t, repo, observationDeliveryEvent(t, 1, runningObservation("native-1")), models.InspectionAdmission{}); !pending {
-		t.Fatal("an observation on the persisted native session was rejected")
-	}
-	if pending, _ := projectObservation(t, repo, observationDeliveryEvent(t, 2, runningObservation("native-0")), models.InspectionAdmission{}); pending {
-		t.Fatal("an observation on another native session was authorized")
 	}
 }
 

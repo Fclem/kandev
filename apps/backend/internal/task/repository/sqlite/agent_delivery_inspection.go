@@ -78,7 +78,9 @@ func (r *Repository) inspectionObservationEffectTx(
 	if !found || incarnation != stored.IncarnationID || admission.StaleOwner {
 		return effect, nil
 	}
-	authorized, err := r.inspectionObservationAuthorizedTx(ctx, tx, stored.SessionID, obs, admission)
+	authorized, err := r.inspectionObservationAuthorizedTx(ctx, tx, stored.SessionID, obs, admission, &deliveryOwner{
+		incarnationID: stored.IncarnationID, harnessGeneration: stored.HarnessGeneration,
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -92,12 +94,21 @@ func (r *Repository) inspectionObservationEffectTx(
 	return effect, nil
 }
 
+// deliveryOwner is the authenticated delivery owner of a sequenced event.
+type deliveryOwner struct {
+	incarnationID     string
+	harnessGeneration int64
+}
+
 // inspectionObservationAuthorizedTx decides admission. A death fence does not
 // reject: every applicator reads the fence in its own transaction and stores
 // a fenced producer's nonterminal observation as ended, keeping a real
-// outcome.
+// outcome. Without a live native session, a sequenced event is checked
+// against its own delivery owner's committed native binding; only legacy
+// unsequenced delivery, which has no owner, reads the runtime row.
 func (r *Repository) inspectionObservationAuthorizedTx(
-	ctx context.Context, tx *sqlx.Tx, sessionID string, obs *streams.WorkloadRunObservation, admission models.InspectionAdmission,
+	ctx context.Context, tx *sqlx.Tx, sessionID string, obs *streams.WorkloadRunObservation,
+	admission models.InspectionAdmission, owner *deliveryOwner,
 ) (bool, error) {
 	if obs.ScopeRetirement {
 		return streams.ScopeRetirementStateAllowed(obs.State), nil
@@ -108,7 +119,11 @@ func (r *Repository) inspectionObservationAuthorizedTx(
 	current := admission.LiveNativeSessionID
 	if current == "" {
 		var err error
-		current, err = r.persistedNativeSessionTx(ctx, tx, sessionID)
+		if owner != nil {
+			current, err = r.ownerNativeSessionTx(ctx, tx, sessionID, *owner)
+		} else {
+			current, err = r.persistedNativeSessionTx(ctx, tx, sessionID)
+		}
 		if err != nil {
 			return false, err
 		}
@@ -134,7 +149,7 @@ func (r *Repository) AuthorizeInspectionObservation(
 	if _, found, err := r.sessionQueueIncarnationTx(ctx, tx, sessionID); err != nil || !found {
 		return false, err
 	}
-	authorized, err := r.inspectionObservationAuthorizedTx(ctx, tx, sessionID, &obs, admission)
+	authorized, err := r.inspectionObservationAuthorizedTx(ctx, tx, sessionID, &obs, admission, nil)
 	if err != nil {
 		return false, err
 	}
@@ -177,8 +192,8 @@ func (r *Repository) sessionQueueIncarnationTx(ctx context.Context, tx *sqlx.Tx,
 	return incarnation, err == nil, err
 }
 
-// persistedNativeSessionTx reads the delivery owner's persisted native
-// session handle.
+// persistedNativeSessionTx reads the runtime row's native session handle for
+// legacy unsequenced delivery, which has no delivery owner.
 func (r *Repository) persistedNativeSessionTx(ctx context.Context, tx *sqlx.Tx, sessionID string) (string, error) {
 	var token sql.NullString
 	err := tx.QueryRowxContext(ctx, r.db.Rebind(
@@ -187,4 +202,18 @@ func (r *Repository) persistedNativeSessionTx(ctx context.Context, tx *sqlx.Tx, 
 		return "", nil
 	}
 	return token.String, err
+}
+
+// ownerNativeSessionTx reads the native session committed for the delivery
+// owner's harness generation.
+func (r *Repository) ownerNativeSessionTx(ctx context.Context, tx *sqlx.Tx, sessionID string, owner deliveryOwner) (string, error) {
+	var nativeSessionID string
+	err := tx.QueryRowxContext(ctx, r.db.Rebind(`
+		SELECT native_session_id FROM harness_session_generations
+		WHERE session_id = ? AND incarnation_id = ? AND generation = ?`),
+		sessionID, owner.incarnationID, owner.harnessGeneration).Scan(&nativeSessionID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	return nativeSessionID, err
 }

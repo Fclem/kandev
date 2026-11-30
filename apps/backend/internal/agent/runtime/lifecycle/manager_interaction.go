@@ -1572,7 +1572,7 @@ func (m *Manager) StopAgentWithReason(ctx context.Context, executionID string, r
 		return fmt.Errorf("execution %q no longer owns the pending remote recovery", executionID)
 	}
 	if attempt := execution.teardownAttempt.Load(); attempt != nil {
-		if attempt.IdleSuspension != nil {
+		if attempt.IdleSuspension != nil || (scopedDeletion && attempt.Request.Intent == agentctltypes.TeardownRetained) {
 			return ErrExecutionTeardownClosing
 		}
 		reason, force = attempt.Reason, attempt.Force

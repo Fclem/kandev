@@ -59,6 +59,17 @@ func TestTerminalContainerFallbackFencesProducerOnlyAfterExactStop(t *testing.T)
 		Request: request, Reason: StopReasonSessionDeleted, Force: true, HardDeadline: time.Now().Add(-time.Second),
 	})
 	require.NoError(t, manager.executionStore.Add(execution))
+	sessionForStop, err := repo.GetTaskSession(ctx, execution.SessionID)
+	require.NoError(t, err)
+	terminal := execution.teardownAttempt.Load()
+	retained := *terminal
+	retained.Request.Intent = types.TeardownRetained
+	retained.Reason, retained.Force, retained.Confirmed = "", false, true
+	execution.teardownAttempt.Store(&retained)
+	require.ErrorIs(t, manager.StopAgentWithReason(WithSessionDeletionIdentity(ctx, sessionForStop),
+		execution.ID, StopReasonSessionDeleted, true), ErrExecutionTeardownClosing)
+	require.Empty(t, docker.stopInstanceCalls, "a retained stop cannot satisfy a deletion claim")
+	execution.teardownAttempt.Store(terminal)
 	require.NoError(t, manager.persistExecutorRunningResult(ctx, execution))
 	var dead []string
 	manager.backgroundWorkProducerDisposed = func(_ context.Context, _, producer string) error {

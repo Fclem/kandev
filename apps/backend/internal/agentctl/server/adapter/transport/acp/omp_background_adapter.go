@@ -25,26 +25,34 @@ type ompAdapterState struct {
 	tracker *ompJobTracker
 	wake    chan struct{}
 
-	// mu orders ingress-mode stamps with mode transitions and the cutoff.
-	mu           sync.Mutex
-	mode         ompIngressMode
+	// mu guards the ingress mode and the restore and inspection-host state.
+	mu   sync.Mutex
+	mode ompIngressMode
+	// loadsOpen counts session/load requests without a successful response;
+	// replayFenced records a load that ended without one, whose replay may
+	// still arrive. Ingress returns to live only when no load is open and
+	// none failed, so a later load's response never ends an earlier replay.
+	loadsOpen    int
+	replayFenced bool
 	responseSeen bool
 	host         shared.InspectionHost
-	stamped      uint64
-	intakeClosed bool
 
-	// claim orders the worker's per-item reduction with the teardown
-	// reducer; claimCond wakes the reducer once the worker reduces an item it
-	// dequeued before the cutoff, or exits.
-	claim           sync.Mutex
-	claimCond       *sync.Cond
-	observedThrough uint64
-	workerDone      bool
-	// intake is held shared across each frame's stamp and queue send, and
-	// exclusively by the cutoff, so every frame stamped before the cutoff is
-	// queued when the reducer drains, and later frames queue behind the
-	// items it hands back.
-	intake sync.RWMutex
+	// claim is the one short lock for intake closure, frame admission, and
+	// reduction. It is never held while waiting for queue capacity or for the
+	// worker: every admitted frame's evidence stays in unreduced, in ingress
+	// order, until the worker or the cutoff reduces it, so the cutoff never
+	// needs a frame to reach or leave the queue.
+	claim        sync.Mutex
+	intakeClosed bool
+	unreduced    []*ompEvidence
+}
+
+// ompEvidence is one admitted frame's inspection evidence. reduced and
+// jobOnly are guarded by ompAdapterState.claim.
+type ompEvidence struct {
+	item    notifWork
+	reduced bool
+	jobOnly bool
 }
 
 func newOMPAdapterState(agentID string, backgroundWorkEnabled bool) *ompAdapterState {
@@ -52,7 +60,6 @@ func newOMPAdapterState(agentID string, backgroundWorkEnabled bool) *ompAdapterS
 		return nil
 	}
 	state := &ompAdapterState{wake: make(chan struct{}, 1), responseSeen: true}
-	state.claimCond = sync.NewCond(&state.claim)
 	state.tracker = newOMPJobTracker(uuid.NewString(), nil, state.launchReference, state.signal)
 	return state
 }
@@ -75,27 +82,30 @@ func (s *ompAdapterState) launchReference(generation uint64) ompLaunchRef {
 	return ompLaunchRef{SubmissionID: submissionID, Generation: generation, Epoch: epoch}
 }
 
-// stamp reads the restore mode and attach epoch at ingress, under the lock
-// that switches the mode, and numbers the frame in ingress order. A frame
-// stamped after the teardown cutoff closes intake carries no inspection
-// evidence.
-func (s *ompAdapterState) stamp() (mode ompIngressMode, epoch, seq uint64, open bool) {
+// admit stamps a frame at ingress with the restore mode and attach epoch,
+// read under the lock that switches the mode, and registers its evidence in
+// ingress order. A frame admitted after the teardown cutoff closed intake
+// carries no inspection evidence.
+func (s *ompAdapterState) admit(item *notifWork) {
 	if s == nil {
-		return ompIngressLive, 0, 0, true
+		return
 	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	item.ompMode = s.mode
 	if s.host != nil {
-		epoch = s.host.AttachEpoch()
+		item.attachEpoch = s.host.AttachEpoch()
 	}
-	s.stamped++
-	return s.mode, epoch, s.stamped, !s.intakeClosed
-}
-
-func (s *ompAdapterState) setMode(mode ompIngressMode) {
-	s.mu.Lock()
-	s.mode = mode
 	s.mu.Unlock()
+	evidence := &ompEvidence{}
+	s.claim.Lock()
+	defer s.claim.Unlock()
+	item.ompEvidence = evidence
+	if s.intakeClosed {
+		evidence.reduced = true
+		return
+	}
+	evidence.item = *item
+	s.unreduced = append(s.unreduced, evidence)
 }
 
 // observeOMPFrame is the single raw tap. It runs on the update worker before
@@ -193,17 +203,31 @@ func (a *Adapter) ompBindScope(previousSessionID, sessionID string) {
 
 // ompBeginLoadReplay marks frames enqueued from now on as replayed history.
 func (a *Adapter) ompBeginLoadReplay() {
-	if a.omp != nil {
-		a.omp.setMode(ompIngressLoadReplay)
+	if a.omp == nil {
+		return
 	}
+	a.omp.mu.Lock()
+	a.omp.loadsOpen++
+	a.omp.mode = ompIngressLoadReplay
+	a.omp.mu.Unlock()
 }
 
-// ompEndLoadReplay returns ingress to live after this load's own response
-// watermark was observed. A load that ended by local timeout or error never
-// calls it, so its handle stays in load-replay for the transport's life.
-func (a *Adapter) ompEndLoadReplay() {
-	if a.omp != nil {
-		a.omp.setMode(ompIngressLive)
+// ompEndLoadReplay closes one load. A load that ended by local timeout or
+// error fences the handle in load-replay for the transport's life, whatever
+// later loads do; a successful load returns ingress to live only when no
+// other load is open and none failed.
+func (a *Adapter) ompEndLoadReplay(succeeded bool) {
+	if a.omp == nil {
+		return
+	}
+	a.omp.mu.Lock()
+	defer a.omp.mu.Unlock()
+	a.omp.loadsOpen--
+	if !succeeded {
+		a.omp.replayFenced = true
+	}
+	if a.omp.loadsOpen == 0 && !a.omp.replayFenced {
+		a.omp.mode = ompIngressLive
 	}
 }
 

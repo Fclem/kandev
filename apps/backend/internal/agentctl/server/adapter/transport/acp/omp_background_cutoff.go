@@ -1,97 +1,48 @@
 package acp
 
 // ompReduceQueued reduces one dequeued item's inspection evidence under the
-// claim and reports whether the item is job-only and stays off the card.
+// claim, unless the cutoff already did, and reports whether the item is
+// job-only and stays off the card.
 func (a *Adapter) ompReduceQueued(item notifWork) bool {
 	s := a.omp
-	if s == nil {
+	if s == nil || item.ompEvidence == nil {
 		return false
-	}
-	if item.ompReduced {
-		return item.ompJobOnly
 	}
 	s.claim.Lock()
 	defer s.claim.Unlock()
-	jobOnly := a.observeOMPFrame(item.notif, item)
-	s.observedThrough = max(s.observedThrough, item.ompSeq)
-	s.claimCond.Broadcast()
-	return jobOnly
+	if !item.ompEvidence.reduced {
+		a.ompReduceLocked(item.ompEvidence)
+	}
+	return item.ompEvidence.jobOnly
 }
 
-func (a *Adapter) ompWorkerExited() {
+func (a *Adapter) ompReduceLocked(evidence *ompEvidence) {
 	s := a.omp
-	if s == nil {
-		return
-	}
-	s.claim.Lock()
-	s.workerDone = true
-	s.claimCond.Broadcast()
-	s.claim.Unlock()
-}
-
-// ompCutoff closes inspection intake and reduces the inspection evidence of
-// every frame accepted before it, in ingress order, so a following freeze or
-// reap sees all of it without waiting on foreground work. Frames still queued
-// are reduced here and handed back to the worker for their foreground part.
-func (a *Adapter) ompCutoff() {
-	s := a.omp
-	if s == nil {
-		return
-	}
-	s.intake.Lock()
-	defer s.intake.Unlock()
-	s.mu.Lock()
-	s.intakeClosed = true
-	cutoff := s.stamped
-	s.mu.Unlock()
-
-	queued := a.reduceQueued(cutoff)
-	for _, item := range queued {
-		select {
-		case a.notifQueue <- item:
-		case <-a.lifetimeCtx.Done():
+	evidence.jobOnly = a.observeOMPFrame(evidence.item.notif, evidence.item)
+	evidence.reduced = true
+	for i, pending := range s.unreduced {
+		if pending == evidence {
+			s.unreduced = append(s.unreduced[:i], s.unreduced[i+1:]...)
 			return
 		}
 	}
 }
 
-func (a *Adapter) reduceQueued(cutoff uint64) []notifWork {
+// ompCutoff closes inspection intake and reduces, in ingress order, the
+// evidence of every frame admitted before it that the worker has not reduced,
+// so a following freeze or reap sees all of it. It holds only the claim: it
+// never waits for the worker, for foreground work, or for a sender blocked on
+// queue capacity, and every frame keeps its queue position for its foreground
+// part.
+func (a *Adapter) ompCutoff() {
 	s := a.omp
+	if s == nil {
+		return
+	}
 	s.claim.Lock()
 	defer s.claim.Unlock()
-	queued := a.takeQueuedWork()
-	next := cutoff + 1
-	for _, item := range queued {
-		if item.ompSeq != 0 && !item.ompReduced {
-			next = item.ompSeq
-			break
-		}
-	}
-	// A frame the worker dequeued but has not reduced yet precedes every
-	// queued frame; wait for it so evidence stays in ingress order.
-	for s.observedThrough+1 < next && !s.workerDone {
-		s.claimCond.Wait()
-	}
-	for i := range queued {
-		item := &queued[i]
-		if item.ompReduced || item.sync != nil || item.cursorChild != nil || item.native != nil {
-			continue
-		}
-		item.ompJobOnly = a.observeOMPFrame(item.notif, *item)
-		item.ompReduced = true
-	}
-	return queued
-}
-
-// takeQueuedWork drains notifQueue without blocking.
-func (a *Adapter) takeQueuedWork() []notifWork {
-	var queued []notifWork
-	for {
-		select {
-		case item := <-a.notifQueue:
-			queued = append(queued, item)
-		default:
-			return queued
-		}
+	s.intakeClosed = true
+	for len(s.unreduced) > 0 {
+		a.ompReduceLocked(s.unreduced[0])
 	}
 }

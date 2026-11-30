@@ -1,0 +1,126 @@
+package acp
+
+import (
+	"context"
+	"io"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	acpsdk "github.com/coder/acp-go-sdk"
+
+	acpclient "github.com/kandev/kandev/internal/agentctl/server/acp"
+)
+
+// heldReplayAgent holds its first session/load past the caller's deadline and
+// streams that load's replay only when released. Later loads answer at once.
+type heldReplayAgent struct {
+	sessionRequestCaptureAgent
+	conn     *acpsdk.AgentSideConnection
+	loads    int
+	release  chan struct{}
+	replayed chan struct{}
+	// delivered counts notifications the client handed to the adapter.
+	delivered atomic.Int64
+}
+
+func (a *heldReplayAgent) LoadSession(ctx context.Context, req acpsdk.LoadSessionRequest) (acpsdk.LoadSessionResponse, error) {
+	a.mu.Lock()
+	a.loads++
+	first := a.loads == 1
+	a.mu.Unlock()
+	if !first {
+		return acpsdk.LoadSessionResponse{}, nil
+	}
+	<-a.release
+	_ = a.conn.SessionUpdate(context.Background(), ompToolCall("call-r", map[string]any{"command": "old", "async": true}))
+	_ = a.conn.SessionUpdate(context.Background(), ompToolUpdate("call-r", acpsdk.ToolCallStatusCompleted,
+		ompAsyncOutput("running", "bg_1", "bash", "", nil)))
+	close(a.replayed)
+	return acpsdk.LoadSessionResponse{}, nil
+}
+
+func newHeldReplayAdapter(t *testing.T) (*Adapter, *heldReplayAgent, *acpsdk.ClientSideConnection) {
+	t.Helper()
+	a := newOMPTestAdapter(t, true)
+	toAgent, fromClient := io.Pipe()
+	toClient, fromAgent := io.Pipe()
+	t.Cleanup(func() {
+		_ = toAgent.Close()
+		_ = fromClient.Close()
+		_ = toClient.Close()
+		_ = fromAgent.Close()
+	})
+	fake := &heldReplayAgent{release: make(chan struct{}), replayed: make(chan struct{})}
+	client := acpclient.NewClient(acpclient.WithUpdateHandler(func(n acpsdk.SessionNotification) {
+		a.enqueueACPUpdate(n)
+		fake.delivered.Add(1)
+	}))
+	conn := acpsdk.NewClientSideConnection(client, fromClient, toClient)
+	fake.conn = acpsdk.NewAgentSideConnection(fake, fromAgent, toAgent)
+	return a, fake, conn
+}
+
+// waitForDelivered waits until the client delivered want notifications to
+// the adapter, then until the worker processed them.
+func waitForDelivered(t *testing.T, a *Adapter, fake *heldReplayAgent, want int64) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if fake.delivered.Load() >= want {
+			a.syncNotifQueue()
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("fewer than %d notifications were delivered", want)
+}
+
+// A load that timed out locally may still stream replay after a later load
+// succeeds. The later response says nothing about the earlier replay, so the
+// handle stays in load-replay and the late frames create no inspection slot.
+func TestOMPTimedOutLoadReplayStaysFencedAfterLaterLoadSucceeds(t *testing.T) {
+	a, fake, conn := newHeldReplayAdapter(t)
+	req := acpsdk.LoadSessionRequest{SessionId: "native-1", Cwd: t.TempDir(), McpServers: []acpsdk.McpServer{}}
+
+	timeoutCtx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	_, err := a.loadSessionWithReplay(timeoutCtx, conn, req)
+	cancel()
+	if err == nil {
+		t.Fatal("the held load returned without timing out")
+	}
+	if _, err := a.loadSessionWithReplay(t.Context(), conn, req); err != nil {
+		t.Fatalf("second load: %v", err)
+	}
+
+	turn := openOMPPrompt(a, 1)
+	close(fake.release)
+	<-fake.replayed
+	waitForDelivered(t, a, fake, 2)
+	a.ompPromptClosed(true, false)
+	a.clearPromptTurn(turn)
+	if offers := a.InspectionOffers(); len(offers) != 0 {
+		t.Fatalf("offers = %+v, want none for the timed-out load's replay", offers)
+	}
+}
+
+// Positive control: the same frames on the same real connection, after a load
+// that succeeded with no earlier failure, are live and tracked.
+func TestOMPLiveFramesAfterSuccessfulLoadAreTracked(t *testing.T) {
+	a, fake, conn := newHeldReplayAdapter(t)
+	fake.loads = 1 // Every load answers at once.
+	req := acpsdk.LoadSessionRequest{SessionId: "native-1", Cwd: t.TempDir(), McpServers: []acpsdk.McpServer{}}
+	if _, err := a.loadSessionWithReplay(t.Context(), conn, req); err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	turn := openOMPPrompt(a, 1)
+	_ = fake.conn.SessionUpdate(t.Context(), ompToolCall("call-l", map[string]any{"command": "new", "async": true}))
+	_ = fake.conn.SessionUpdate(t.Context(), ompToolUpdate("call-l", acpsdk.ToolCallStatusCompleted,
+		ompAsyncOutput("running", "bg_2", "bash", "", nil)))
+	waitForDelivered(t, a, fake, 2)
+	a.ompPromptClosed(true, false)
+	a.clearPromptTurn(turn)
+	if offers := a.InspectionOffers(); len(offers) != 1 {
+		t.Fatalf("offers = %+v, want the live job tracked", offers)
+	}
+}

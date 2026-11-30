@@ -37,6 +37,12 @@ func (t *ompJobTracker) observeLocked(f ompFrame) (ompRouting, bool) {
 	if b := scope.match(async, f.callID); b != nil {
 		return t.observeBoundLocked(b, inv, async, f)
 	}
+	if b := scope.taskAggregate(inv, async); b != nil {
+		// An unfamiliar job ID of a task invocation that already has an
+		// aggregate belongs to it, settled or not: card routing and rekeying
+		// follow the aggregate, never a fresh binding.
+		return t.observeBoundLocked(b, inv, async, f)
+	}
 	return t.observeUnboundLocked(scope, inv, async, f)
 }
 
@@ -133,15 +139,6 @@ func (t *ompJobTracker) observeUnboundLocked(scope *ompScope, inv *ompInvocation
 	if !owned {
 		return routing, false
 	}
-	if async.Type == ompTypeTask {
-		if b := scope.openTaskBinding(inv); b != nil {
-			b.jobIDs[async.JobID] = true
-			if async.terminal() {
-				return routing, t.settleLocked(b, async, f)
-			}
-			return routing, t.refreshRunningLocked(b, f)
-		}
-	}
 	triple := ompTriple{typ: async.Type, callID: f.callID, jobID: async.JobID}
 	if async.terminal() {
 		t.holdTerminalLocked(scope, triple, async, f)
@@ -150,9 +147,14 @@ func (t *ompJobTracker) observeUnboundLocked(scope *ompScope, inv *ompInvocation
 	return routing, t.bindLocked(scope, inv, triple, f)
 }
 
-func (s *ompScope) openTaskBinding(inv *ompInvocation) *ompBinding {
+// taskAggregate finds the task binding of the current invocation, including
+// its settled tombstone.
+func (s *ompScope) taskAggregate(inv *ompInvocation, async ompAsync) *ompBinding {
+	if inv == nil || async.Type != ompTypeTask {
+		return nil
+	}
 	for _, b := range s.bindings {
-		if b.inv == inv && b.triple.typ == ompTypeTask && !b.retired && !b.ambiguous {
+		if b.inv == inv && b.triple.typ == ompTypeTask {
 			return b
 		}
 	}

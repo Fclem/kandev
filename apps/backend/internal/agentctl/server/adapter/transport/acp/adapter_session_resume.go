@@ -56,10 +56,10 @@ func (a *Adapter) loadSessionWithReplay(
 	// replayed history. Only a successful return proves the replay ended.
 	a.ompBeginLoadReplay()
 	resp, err := conn.LoadSession(ctx, req)
+	a.ompEndLoadReplay(err == nil)
 	if err != nil {
 		span.RecordError(err)
 		return resp, err
 	}
-	a.ompEndLoadReplay()
 	return resp, nil
 }

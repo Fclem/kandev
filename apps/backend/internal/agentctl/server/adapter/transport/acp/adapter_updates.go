@@ -38,15 +38,12 @@ type notifWork struct {
 	sync             chan struct{}
 	afterBarrier     func()
 	promptGeneration uint64
-	// ompMode and attachEpoch are stamped at ingress for the OMP tracker;
-	// ompSeq numbers the frame in ingress order. ompReduced marks a frame
-	// whose inspection evidence is already reduced (or refused after the
-	// cutoff), with ompJobOnly as its card routing.
+	// ompMode and attachEpoch are stamped at ingress for the OMP tracker.
+	// ompEvidence carries the frame's inspection reduction, done by the
+	// worker or the cutoff.
 	ompMode     ompIngressMode
 	attachEpoch uint64
-	ompSeq      uint64
-	ompReduced  bool
-	ompJobOnly  bool
+	ompEvidence *ompEvidence
 }
 
 // enqueueACPUpdate is the SDK-facing notification handler. It pushes the
@@ -62,15 +59,8 @@ type notifWork struct {
 // means we're in a catastrophic stall and slowing the SDK is preferable to
 // silently losing notifications.
 func (a *Adapter) enqueueACPUpdate(n acp.SessionNotification) {
-	if a.omp != nil {
-		a.omp.intake.RLock()
-		defer a.omp.intake.RUnlock()
-	}
-	mode, epoch, seq, open := a.omp.stamp()
-	item := notifWork{
-		notif: n, promptGeneration: a.currentPromptGeneration(),
-		ompMode: mode, attachEpoch: epoch, ompSeq: seq, ompReduced: !open,
-	}
+	item := notifWork{notif: n, promptGeneration: a.currentPromptGeneration()}
+	a.omp.admit(&item)
 	select {
 	case <-a.lifetimeCtx.Done():
 		return
@@ -164,7 +154,6 @@ func (a *Adapter) startUpdateWorker() {
 // matching the SDK's own serial delivery contract.
 func (a *Adapter) runUpdateWorker() {
 	defer a.workerWg.Done()
-	defer a.ompWorkerExited()
 	defer a.discardShellSnapshot()
 	var snapshotTick <-chan time.Time
 	if a.shellSnapshotTimer != nil {

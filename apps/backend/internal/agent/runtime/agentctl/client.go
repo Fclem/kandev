@@ -419,6 +419,12 @@ func (c *Client) beginUpdatesStreamDial(ctx context.Context) (*updatesStreamDial
 	}
 
 	c.mu.Lock()
+	if !updatesStreamInstallAdmitted(ctx) {
+		c.mu.Unlock()
+		dialCancel()
+		streamCancel()
+		return nil, nil, ErrUpdatesStreamSuperseded
+	}
 	c.updatesDialSequence++
 	attempt.sequence = c.updatesDialSequence
 	previous := c.takeUpdatesStreamDialLocked()
@@ -512,6 +518,12 @@ func (c *Client) completeUpdatesStreamDial(
 		return rejectCompletedUpdatesStreamDial(stopStream, cleanup, conn, err)
 	}
 
+	if !updatesStreamInstallAdmitted(attempt.ctx) {
+		c.updatesDialSequence++
+		cleanup := c.takeUpdatesStreamDialLocked()
+		c.mu.Unlock()
+		return rejectCompletedUpdatesStreamDial(stopStream, cleanup, conn, ErrUpdatesStreamSuperseded)
+	}
 	stopConn := attempt.stopConn
 	if stopConn != nil && !stopConn() {
 		c.updatesDialSequence++

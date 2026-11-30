@@ -30,6 +30,12 @@ func (sm *StreamManager) beginInspectionReconnect(
 	ctx context.Context, execution *AgentExecution, delivery AgentDeliveryRepository,
 ) (uint64, error) {
 	generation := sm.inspectionReconnectGeneration.Add(1)
+	for {
+		latest := execution.inspectionReconnect.Load()
+		if latest >= generation || execution.inspectionReconnect.CompareAndSwap(latest, generation) {
+			break
+		}
+	}
 	err := sm.transitionInspectionTransportLoss(ctx, execution, delivery, execution.inspectionProducerSnapshot(), generation)
 	return generation, err
 }

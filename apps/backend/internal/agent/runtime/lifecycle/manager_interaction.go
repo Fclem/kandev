@@ -1367,7 +1367,8 @@ func (m *Manager) ResetAgentContext(ctx context.Context, executionID string) err
 	}
 
 	// Success — update execution state without restarting process
-	if err := m.executionStore.WithLock(executionID, func(exec *AgentExecution) {
+	execution.nativeBinding.Lock()
+	err = m.executionStore.WithLock(executionID, func(exec *AgentExecution) {
 		exec.ACPSessionID = newSessionID
 		exec.needsResumeContext = false
 		exec.resumeContextInjected = false
@@ -1380,7 +1381,9 @@ func (m *Manager) ResetAgentContext(ctx context.Context, executionID string) err
 		default:
 		}
 		exec.dispatchedPromptPending.Store(false)
-	}); err != nil {
+	})
+	execution.nativeBinding.Unlock()
+	if err != nil {
 		execution.failContextReset(true, err.Error())
 		return fmt.Errorf("commit reset session state: %w", err)
 	}
@@ -1519,14 +1522,10 @@ func (m *Manager) StopAgentWithReason(ctx context.Context, executionID string, r
 	if !exists && pendingRecovery == nil && scopedRow != nil &&
 		(scopedRow.Runtime == executor.NameDocker || scopedRow.Runtime == executor.NameRemoteDocker) {
 		claimed, err := m.claimDetachedDockerTeardown(ctx, identity, scopedRow)
-		switch {
-		case errors.Is(err, errLegacyDockerPeer):
-			// A proven pre-guarded peer keeps the legacy deletion path.
-		case err != nil || claimed == nil:
+		if err != nil || claimed == nil {
 			return err
-		default:
-			execution, exists = claimed, true
 		}
+		execution, exists = claimed, true
 	}
 	if !exists {
 		if pendingRecovery != nil {

@@ -466,7 +466,12 @@ func (sm *StreamManager) connectUpdatesStream(execution *AgentExecution, ready c
 	attachment := sm.startDeliveryHealthMonitor(monitorCtx, monitorCancel, execution, client)
 	// Processor failure cancels only this connection, including when no later
 	// frame arrives. Disconnect handling reports the original processing error.
-	err := client.StreamUpdatesFromWithOwner(processor.ctx, func(event agentctl.AgentEvent) {
+	// A claim superseded while this preflight stalled must not replace the
+	// newer stream; the client checks it under its install lock.
+	streamCtx := agentctl.WithUpdatesStreamInstallGate(processor.ctx, func() bool {
+		return execution.inspectionReconnect.Load() == inspectionGeneration
+	})
+	err := client.StreamUpdatesFromWithOwner(streamCtx, func(event agentctl.AgentEvent) {
 		processor.enqueue(event)
 	}, sm.mcpHandlerFor(execution), func(disconnectErr error) {
 		attachment.close()
@@ -531,6 +536,17 @@ func (sm *StreamManager) connectUpdatesStream(execution *AgentExecution, ready c
 		}
 		return err
 	})
+	if errors.Is(err, agentctl.ErrUpdatesStreamSuperseded) {
+		// The newer claim owns the stream and its startup outcome.
+		attachment.close()
+		monitorCancel()
+		releaseClient()
+		if ready != nil {
+			close(ready)
+		}
+		_ = processor.close()
+		return
+	}
 	execution.recordDeliveryStreamFailure(startupGeneration, err)
 	if err != nil {
 		attachment.close()

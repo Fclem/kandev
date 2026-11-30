@@ -65,6 +65,9 @@ func (sm *StreamManager) processInspectionDeliveryEvent(
 	prepared preparedAgentEvent,
 	startupGeneration uint64,
 ) error {
+	// The binding read and the projection commit run under the native binding
+	// gate, so a reset commits either before this read or after this commit.
+	execution.nativeBinding.RLock()
 	admission := models.InspectionAdmission{
 		LiveNativeSessionID: execution.ACPSessionID,
 		StaleOwner:          prepared.staleOwnerOrApplied,
@@ -73,6 +76,7 @@ func (sm *StreamManager) processInspectionDeliveryEvent(
 		InstanceID:          execution.ID,
 	}
 	pending, err := projectInspectionDeliveryEvent(ctx, delivery, prepared, admission)
+	execution.nativeBinding.RUnlock()
 	if err != nil {
 		return fmt.Errorf("%w: %w", ErrInspectionProjectionRetryable, err)
 	}

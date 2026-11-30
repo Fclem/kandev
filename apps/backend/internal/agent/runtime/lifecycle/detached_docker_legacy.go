@@ -9,15 +9,11 @@ import (
 	"github.com/kandev/kandev/internal/task/models"
 )
 
-// errLegacyDockerPeer reports positive evidence that a detached Docker row's
-// exact peer predates guarded disposal, so deletion takes the legacy path.
-var errLegacyDockerPeer = errors.New("detached Docker peer predates guarded disposal")
-
 // upgradedDockerOwnerProber probes a retained Docker row that carries neither
 // a teardown attempt nor producer evidence. It returns the authenticated
-// producer of a guarded peer, errLegacyDockerPeer for an old peer,
-// errDetachedDockerAbsent when the exact saved container is gone, or
-// ErrExecutionTeardownClosing when nothing is proven.
+// producer of a guarded peer, errDetachedDockerAbsent once the exact saved
+// container is gone (after disposing an old peer or an exited container),
+// or ErrExecutionTeardownClosing when nothing is proven.
 type upgradedDockerOwnerProber interface {
 	probeUpgradedDockerOwner(ctx context.Context, record *models.ExecutorRunning) (string, error)
 }
@@ -97,6 +93,8 @@ func (r *RemoteDockerExecutor) probeUpgradedDockerOwner(ctx context.Context, rec
 
 // probeUpgradedDockerPeer authenticates the exact saved container and its
 // agentctl instance, and classifies the peer from that authenticated record.
+// An old peer is disposed through its exact legacy instance and container,
+// and an exited exact container is removed; both then count as gone.
 func probeUpgradedDockerPeer(
 	ctx context.Context, client *docker.Client, req *ExecutorCreateRequest, record *models.ExecutorRunning,
 	containerID string, control func() (*agentctl.ControlClient, error),
@@ -105,6 +103,8 @@ func probeUpgradedDockerPeer(
 	case "":
 	case RecoveryOutcomeRecordedResourceAbsent:
 		return "", errDetachedDockerAbsent
+	case RecoveryOutcomeNoMatchingInstance:
+		return "", removeExactDockerContainer(ctx, client, containerID)
 	default:
 		return "", ErrExecutionTeardownClosing
 	}
@@ -121,8 +121,20 @@ func probeUpgradedDockerPeer(
 	case info.GuardedDispose && info.ProducerID != "":
 		return info.ProducerID, nil
 	case !info.GuardedDispose && info.ProducerID == "":
-		return "", errLegacyDockerPeer
+		if err := peer.DeleteInstance(ctx, info.ID); err != nil {
+			return "", errors.Join(ErrExecutionTeardownClosing, err)
+		}
+		return "", removeExactDockerContainer(ctx, client, containerID)
 	default:
 		return "", ErrExecutionTeardownClosing
 	}
+}
+
+// removeExactDockerContainer removes the saved container by its exact ID and
+// reports errDetachedDockerAbsent once it is gone.
+func removeExactDockerContainer(ctx context.Context, client *docker.Client, containerID string) error {
+	if err := client.RemoveContainer(ctx, containerID, true); err != nil {
+		return errors.Join(ErrExecutionTeardownClosing, err)
+	}
+	return errDetachedDockerAbsent
 }

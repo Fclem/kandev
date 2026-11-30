@@ -764,6 +764,10 @@ func (h *remoteDockerRecoveryHTTP) serveControl(
 		h.serveControlInstance(w, request, seen, refreshed)
 		return true
 	}
+	if request.Method == http.MethodDelete && strings.HasPrefix(request.URL.Path, "/api/v1/instances/") {
+		w.WriteHeader(http.StatusNoContent)
+		return true
+	}
 	if request.Method == http.MethodPost && request.URL.Path == "/api/v1/instances" {
 		w.WriteHeader(http.StatusCreated)
 		_ = json.NewEncoder(w).Encode(map[string]interface{}{"id": "execution-1", "port": 41001})
@@ -976,6 +980,12 @@ func isDockerEnginePing(request remoteDockerEngineRequest) bool {
 }
 
 func (f *remoteDockerRecoveryFixture) engineMutationCalls() int { return f.engine.mutationCalls() }
+
+func (f *remoteDockerRecoveryFixture) containerRemoved() bool {
+	f.engine.mu.Lock()
+	defer f.engine.mu.Unlock()
+	return f.engine.removed
+}
 
 func (e *remoteDockerRecoveryEngine) requests() []remoteDockerEngineRequest {
 	e.mu.Lock()

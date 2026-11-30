@@ -140,6 +140,13 @@ type AgentExecution struct {
 	deliveryBootstrap          atomic.Bool
 	deliveryStartup            atomic.Pointer[deliveryStartupAttempt]
 	deliveryStreamConnectError atomic.Pointer[deliveryStreamFailure]
+	// nativeBinding serializes an inspection projection's live native-session
+	// admission with a context reset or restart that replaces ACPSessionID, so
+	// a projection never commits against a binding the reset already retired.
+	nativeBinding sync.RWMutex
+	// inspectionReconnect is the newest updates-stream claim for this
+	// execution; only that claim may install its socket.
+	inspectionReconnect atomic.Uint64
 	// inspectionRetries counts consecutive refused inspection projections
 	// for the same-owner retry backoff.
 	inspectionRetries atomic.Int32

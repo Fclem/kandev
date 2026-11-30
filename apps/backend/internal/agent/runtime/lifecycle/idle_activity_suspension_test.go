@@ -65,12 +65,16 @@ func newIdleActivitySuspensionFixture(t *testing.T) (*Manager, *AgentExecution, 
 }
 
 func TestRestartedIdleSuspensionUsesPersistedDisposal(t *testing.T) {
-	t.Run("closing", func(t *testing.T) { testRestartedIdleSuspension(t, false) })
-	t.Run("disposed", func(t *testing.T) { testRestartedIdleSuspension(t, true) })
+	t.Run("closing", func(t *testing.T) { testRestartedIdleSuspension(t, types.TeardownTerminal, false) })
+	t.Run("disposed", func(t *testing.T) { testRestartedIdleSuspension(t, types.TeardownTerminal, true) })
+	t.Run("retained Docker", func(t *testing.T) { testRestartedIdleSuspension(t, types.TeardownRetained, true) })
 }
 
-func testRestartedIdleSuspension(t *testing.T, disposed bool) {
+func testRestartedIdleSuspension(t *testing.T, intent types.TeardownIntent, confirmed bool) {
 	mgr, e, backend, identity := newIdleActivitySuspensionFixture(t)
+	if intent == types.TeardownRetained {
+		e.RuntimeName, e.ContainerID = executor.NameDocker, "retained-container"
+	}
 	ctx := t.Context()
 	store := mgr.runningWriter.(idleSuspensionInventory)
 	row, err := store.GetExecutorRunningBySessionID(ctx, e.SessionID)
@@ -81,9 +85,9 @@ func testRestartedIdleSuspension(t *testing.T, disposed bool) {
 	require.NoError(t, err)
 	require.True(t, claimed)
 	e.teardownAttempt.Store(&executionTeardownAttempt{
-		Request: types.TeardownRequest{AttemptID: "idle-stop", ProducerID: "original-child", Intent: types.TeardownTerminal},
+		Request: types.TeardownRequest{AttemptID: "idle-stop", ProducerID: "original-child", Intent: intent},
 		Reason:  StopReasonIdleSuspension, HardDeadline: time.Now().Add(time.Minute), IdleSuspension: &identity,
-		Confirmed: disposed, Disposed: disposed,
+		Confirmed: confirmed, Disposed: confirmed && intent == types.TeardownTerminal,
 	})
 	require.NoError(t, mgr.persistExecutorRunningResult(ctx, e))
 	mgr.executionStore.Remove(e.ID)
@@ -96,9 +100,17 @@ func testRestartedIdleSuspension(t *testing.T, disposed bool) {
 	require.NoError(t, readErr)
 	require.Equal(t, "preserved-conversation", current.ResumeToken)
 	require.Empty(t, backend.stoppedID, "never issue a separate stop for an admitted guarded attempt")
-	if disposed {
+	if confirmed {
 		require.NoError(t, err)
 		require.Equal(t, models.ExecutorIdleSuspensionSuspended, current.IdleSuspensionState)
+		if intent == types.TeardownRetained {
+			require.Equal(t, e.ContainerID, current.ContainerID)
+			require.NoError(t, mgr.ensureDurableExecutionSelectionCompatible(ctx, e.SessionID, "", "", false))
+			mgr.executorRegistry.Register(&MockExecutor{name: executor.NameDocker})
+			closing, err := mgr.startupDockerTeardownRecords(ctx)
+			require.NoError(t, err)
+			require.Empty(t, closing, "a completed retained idle stop must not restore a teardown fence at the next startup")
+		}
 		return
 	}
 	require.ErrorIs(t, err, ErrExecutionTeardownClosing)

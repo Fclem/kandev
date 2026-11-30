@@ -106,7 +106,7 @@ func (m *Manager) startupDockerTeardownRecords(ctx context.Context) ([]*models.E
 	}
 	var records []*models.ExecutorRunning
 	for _, row := range rows {
-		if HasPersistedExecutionTeardown(row) && row.Runtime == executor.NameDocker && !remoteRecoveryOwnerUnsupported(row) {
+		if row != nil && row.Runtime == executor.NameDocker && !remoteRecoveryOwnerUnsupported(row) && dockerTeardownNeedsRecovery(row) {
 			records = append(records, row)
 		}
 	}

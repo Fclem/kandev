@@ -611,11 +611,7 @@ func remoteRuntimeRecoveryRequired(row *models.ExecutorRunning) bool {
 	if !isTerminalExecutorRunningStatus(row.Status) {
 		return true
 	}
-	if row.Runtime != agentruntime.RuntimeRemoteDocker || !HasPersistedExecutionTeardown(row) {
-		return false
-	}
-	attempt, err := loadExecutionTeardown(row)
-	return err != nil || !attempt.Disposed
+	return row.Runtime == agentruntime.RuntimeRemoteDocker && dockerTeardownNeedsRecovery(row)
 }
 
 type executorRunningCASWriter interface {

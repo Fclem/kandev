@@ -159,6 +159,12 @@ func recoverDockerTeardownClient(
 		if err == nil && inventory.GuardedDispose && inventory.ProducerID == attempt.Request.ProducerID {
 			return client, info, token
 		}
+		// The authenticated control inventory already pins the producer.
+		// With no completed stop to reuse, let its waiter retry the
+		// producer-qualified route instead of abandoning the attempt.
+		if ctx.Err() == nil && !attempt.Confirmed && teardownAttemptUnreported(err) {
+			return client, info, token
+		}
 		client.Close()
 		if pass != 0 || req.BootstrapNonce == "" || !isAgentctlAuthError(err) {
 			break

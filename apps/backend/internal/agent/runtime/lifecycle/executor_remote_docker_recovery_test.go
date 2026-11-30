@@ -258,13 +258,22 @@ func recoverRemoteDockerCandidates(
 }
 
 func TestRemoteDockerRecoversExactTeardownWithoutStatus(t *testing.T) {
-	for _, producer := range []string{"original", "replacement"} {
-		t.Run(producer, func(t *testing.T) {
+	for _, tc := range []struct {
+		name, producer string
+		unreported     bool
+	}{
+		{name: "original", producer: "original"},
+		{name: "replacement", producer: "replacement"},
+		{name: "unreachable instance", producer: "original", unreported: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			attempt := executionTeardownAttempt{
 				Request: types.TeardownRequest{AttemptID: "pending", ProducerID: "original", Intent: types.TeardownTerminal},
 				Reason:  StopReasonSessionDeleted, Force: true, HardDeadline: time.Now().Add(time.Minute),
 			}
-			fixture := newRemoteDockerRecoveryFixture(t, "running", remoteDockerRecoveryInstance{closing: &attempt, producer: producer})
+			fixture := newRemoteDockerRecoveryFixture(t, "running", remoteDockerRecoveryInstance{
+				closing: &attempt, producer: tc.producer, unreported: tc.unreported,
+			})
 			record := fixture.record("saved", "")
 			record.Metadata[executionTeardownMetadataKey] = attempt
 			record.Metadata[metadataAgentctlProducerID] = attempt.Request.ProducerID
@@ -273,7 +282,7 @@ func TestRemoteDockerRecoversExactTeardownWithoutStatus(t *testing.T) {
 			for _, req := range fixture.instance.snapshot() {
 				require.Equal(t, "/api/v1/agent/teardown", req.path, "closing owners cannot enter normal status recovery")
 			}
-			if producer != attempt.Request.ProducerID {
+			if tc.producer != attempt.Request.ProducerID {
 				require.Empty(t, instances)
 				require.Equal(t, RecoveryOutcomeUnknown, outcomes[record.SessionID])
 				return
@@ -448,6 +457,7 @@ type remoteDockerRecoveryInstance struct {
 	closing               *executionTeardownAttempt
 	producer              string
 	allowTerminalStop     bool
+	unreported            bool
 }
 
 type remoteDockerRecoveryFixture struct {
@@ -772,6 +782,10 @@ func (h *remoteDockerRecoveryHTTP) serveInstance(
 	}
 	if request.Method == http.MethodGet && request.URL.Path == "/api/v1/agent/teardown" && h.config.closing != nil {
 		if h.authorizedInstanceRequest(w, seen) {
+			if h.config.unreported {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return true
+			}
 			_ = json.NewEncoder(w).Encode(types.TeardownInventory{
 				ProducerID: h.config.producer, GuardedDispose: true,
 				TeardownAttempts: []types.TeardownResult{{TeardownRequest: h.config.closing.Request, State: types.TeardownClosing}},

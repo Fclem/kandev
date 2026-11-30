@@ -1726,3 +1726,22 @@ Sixteenth session (Docker teardown-only recovery):
   passed with `-race` (66.489 s). The Docker force test still uses a
   controlled daemon endpoint; there is not yet a single end-to-end test
   combining daemon removal, native OMP reap, and the blocked transaction.
+
+- Authenticated Docker control inventory can restore an unresolved
+  producer when its instance teardown endpoint returns 503. The restored
+  waiter retries only the qualified attempt. Recovery still refuses a
+  different producer. The remote regression failed before the fix and
+  passed with `-race`.
+- Restart can complete a verified retained Docker idle stop even if there
+  is no attachable client, without stopping the container or revalidating
+  current idle policy. A subsequent startup does not re-track the already
+  suspended attempt. The focused lifecycle tests passed with `-race`.
+- `go test -trimpath -ldflags='-s -w' -race ./internal/agentctl/journal
+  -run '^TestGuardedStopDuringBoltRemap$' -count=1 -timeout 100s` passed
+  (69.003 s). The terminal case now also restarts lifecycle with the
+  persisted attempt and exercises forced deletion against controlled
+  Docker Engine HTTP. Two retries while bbolt is blocked issue no kill
+  or removal. The waiter tries after release, keeps the exact owner and
+  does not fence the producer when removal fails, then succeeds and
+  leaves a durable disposition. The fixture does not launch a real OMP
+  child or use a live daemon.

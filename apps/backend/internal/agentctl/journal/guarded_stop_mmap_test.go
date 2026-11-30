@@ -2,6 +2,7 @@ package journal_test
 
 import (
 	"bytes"
+	"encoding/json"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -42,22 +43,37 @@ func testGuardedStopDuringBoltRemap(t *testing.T, intent types.TeardownIntent) {
 	require.NoError(t, err)
 	cfg := &config.InstanceConfig{
 		WorkDir: root, SessionID: "session", DeliveryStreamID: "stream", DeliveryIncarnationID: "incarnation",
+		AuthToken:                 forceToken,
 		DeliveryHarnessGeneration: 1, DurableJournalPath: filepath.Join(root, "delivery.bbolt"),
 	}
 	manager := process.NewManager(cfg, log)
 	store, err := manager.DeliveryJournal()
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, store.Close()) })
-	server := httptest.NewServer(api.NewServer(cfg, manager, nil, nil, log).Router())
+	mux := http.NewServeMux()
+	mux.Handle("/", api.NewServer(cfg, manager, nil, nil, log).Router())
+	mux.HandleFunc("GET /api/v1/instances/"+forceExecutionID, func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+forceToken {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(agentctl.InstanceInfo{
+			ID: forceExecutionID, SessionID: forceSessionID, TaskID: forceTaskID,
+			Port: 41001, TeardownInventory: manager.TeardownInventory(),
+		})
+	})
+	server := httptest.NewServer(mux)
 	t.Cleanup(server.Close)
 	host, portString, err := net.SplitHostPort(server.Listener.Addr().String())
 	require.NoError(t, err)
 	port, err := strconv.Atoi(portString)
 	require.NoError(t, err)
-	client := agentctl.NewClient(host, port, log)
+	client := agentctl.NewClient(host, port, log, agentctl.WithAuthToken(forceToken))
 	t.Cleanup(client.Close)
 	wsURL := "ws" + strings.TrimPrefix(server.URL, "http") + "/api/v1/agent/stream?inspection_attach=1"
-	conn, handshake, err := websocket.DefaultDialer.Dial(wsURL, http.Header{journal.DeliveryProtocolHeader: {"2"}})
+	conn, handshake, err := websocket.DefaultDialer.Dial(wsURL, http.Header{
+		journal.DeliveryProtocolHeader: {"2"}, "Authorization": {"Bearer " + forceToken},
+	})
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = conn.Close() })
 	require.Equal(t, "1", handshake.Header.Get(streams.InspectionAttachHeader))
@@ -94,6 +110,10 @@ func testGuardedStopDuringBoltRemap(t *testing.T, intent types.TeardownIntent) {
 		}
 		return len(inventory.TeardownAttempts) == 1 && inventory.TeardownAttempts[0].State == types.TeardownClosing
 	}, types.TeardownDrainBudget+time.Second, 10*time.Millisecond)
+	var waitForDisposal func()
+	if intent == types.TeardownTerminal {
+		waitForDisposal = startGuardedForceOwner(t, log, request, portString)
+	}
 	if intent == types.TeardownRetained {
 		require.Eventually(t, func() bool {
 			inventory, err := client.GetTeardownInventory(ctx)
@@ -126,6 +146,9 @@ func testGuardedStopDuringBoltRemap(t *testing.T, intent types.TeardownIntent) {
 	descriptor, err := store.GetStream(ctx, cfg.DeliveryStreamID)
 	require.NoError(t, err)
 	require.Equal(t, event.DeliverySequence, descriptor.Acknowledged)
+	if waitForDisposal != nil {
+		waitForDisposal()
+	}
 }
 
 func waitForBoltRemap() bool {

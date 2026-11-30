@@ -7,7 +7,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/kandev/kandev/internal/agent/executor"
 	agentctl "github.com/kandev/kandev/internal/agent/runtime/agentctl"
+	"github.com/kandev/kandev/internal/agentctl/types"
 	"github.com/kandev/kandev/internal/task/models"
 	v1 "github.com/kandev/kandev/pkg/api/v1"
 	"go.uber.org/zap"
@@ -529,14 +531,33 @@ func finishGuardedIdleSuspension(
 	if identity == nil || identity.SessionID != running.SessionID || identity.ExecutionID != running.AgentExecutionID {
 		return ErrIdleSuspensionRejected
 	}
-	if !attempt.Disposed {
+	if !attempt.Disposed && !verifiedRetainedDockerIdleStop(running, attempt) {
 		return ErrExecutionTeardownClosing
 	}
-	// Confirmed disposal can win after policy changes, but only for this row.
+	// Confirmed teardown can win after policy changes, but only for this row.
 	return store.CompareAndSetExecutorRunningIdleSuspension(
 		ctx, identity.SessionID, identity.ExecutionID, running.UpdatedAt,
 		running.IdleSuspensionState, models.ExecutorIdleSuspensionSuspended,
 	)
+}
+
+func verifiedRetainedDockerIdleStop(row *models.ExecutorRunning, attempt *executionTeardownAttempt) bool {
+	return (row.Runtime == executor.NameDocker || row.Runtime == executor.NameRemoteDocker) &&
+		attempt != nil && attempt.IdleSuspension != nil && attempt.IdleSuspension.ExecutionID == row.AgentExecutionID &&
+		attempt.IdleSuspension.SessionID == row.SessionID && attempt.Reason == StopReasonIdleSuspension &&
+		attempt.Confirmed && !attempt.AgentStopFailed && attempt.Request.Intent == types.TeardownRetained
+}
+
+func dockerTeardownNeedsRecovery(row *models.ExecutorRunning) bool {
+	if !HasPersistedExecutionTeardown(row) {
+		return false
+	}
+	attempt, err := loadExecutionTeardown(row)
+	if err != nil {
+		return true
+	}
+	return !attempt.Disposed && (row.IdleSuspensionState != models.ExecutorIdleSuspensionSuspended ||
+		!verifiedRetainedDockerIdleStop(row, attempt))
 }
 
 func validatePersistedIdleSuspensionPolicy(

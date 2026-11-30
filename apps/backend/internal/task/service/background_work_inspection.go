@@ -249,6 +249,11 @@ func applyInspectionState(work *models.BackgroundWorkload, obs streams.WorkloadR
 	if obs.Title != "" {
 		work.Title = obs.Title
 	}
+	// The size fallback flag is kept on every projection, with or without
+	// output, so a cut command stays visibly truncated while running.
+	if obs.OutputTruncated {
+		work.OutputTruncated = true
+	}
 	if !obs.State.IsTerminal() {
 		return
 	}

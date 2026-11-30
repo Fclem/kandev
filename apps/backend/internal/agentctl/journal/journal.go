@@ -551,18 +551,29 @@ func (j *Journal) Append(ctx context.Context, event Event) (Event, error) {
 // bbolt transaction. Sequence allocation, capacity checks, and terminal
 // submission evidence all roll back together when any member fails.
 func (j *Journal) AppendBatch(ctx context.Context, events []Event) ([]Event, error) {
-	return j.appendBatch(ctx, events, 0)
+	return j.appendBatch(ctx, events, false)
 }
 
 // AppendInspectionBatch is AppendBatch for inspection-only events. Admission
-// additionally keeps InspectionHeadroomMargin of free disk, so a stale
-// periodic headroom sample can never admit an inspection write inside the
-// margin.
+// re-samples free disk and additionally keeps InspectionHeadroomMargin above
+// the physical guard, so a stale periodic sample can never admit an
+// inspection write inside the margin.
 func (j *Journal) AppendInspectionBatch(ctx context.Context, events []Event) ([]Event, error) {
-	return j.appendBatch(ctx, events, InspectionHeadroomMargin)
+	return j.appendBatch(ctx, events, true)
 }
 
-func (j *Journal) appendBatch(ctx context.Context, events []Event, diskMargin int64) ([]Event, error) {
+func (j *Journal) admitAppendDisk(
+	ctx context.Context, db *bolt.DB, events []Event, writeBytes int64, inspection bool,
+) (diskCapacityReservation, error) {
+	if inspection {
+		if err := j.checkInspectionMargin(ctx, db); err != nil {
+			return diskCapacityReservation{}, err
+		}
+	}
+	return j.checkDiskCapacity(ctx, db, writeBytes, batchPreservesReserve(events))
+}
+
+func (j *Journal) appendBatch(ctx context.Context, events []Event, inspection bool) ([]Event, error) {
 	j.mu.RLock()
 	defer j.mu.RUnlock()
 	db, err := j.dbLocked()
@@ -582,7 +593,7 @@ func (j *Journal) appendBatch(ctx context.Context, events []Event, diskMargin in
 	if err != nil {
 		return nil, err
 	}
-	diskReservation, err := j.checkDiskCapacityAbove(ctx, db, writeBytes, batchPreservesReserve(events), diskMargin)
+	diskReservation, err := j.admitAppendDisk(ctx, db, events, writeBytes, inspection)
 	if err != nil {
 		recordAppendJournalError(err)
 		return nil, err

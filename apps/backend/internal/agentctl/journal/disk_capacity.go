@@ -67,12 +67,6 @@ type diskCapacityReservation struct {
 }
 
 func (j *Journal) checkDiskCapacity(ctx context.Context, db *bolt.DB, writeBytes int64, preserveReserve bool) (diskCapacityReservation, error) {
-	return j.checkDiskCapacityAbove(ctx, db, writeBytes, preserveReserve, 0)
-}
-
-// checkDiskCapacityAbove admits a write only when free disk stays margin bytes
-// above the ordinary requirement.
-func (j *Journal) checkDiskCapacityAbove(ctx context.Context, db *bolt.DB, writeBytes int64, preserveReserve bool, margin int64) (diskCapacityReservation, error) {
 	_, known, err := j.sampleDiskCapacity(ctx)
 	if err != nil {
 		return diskCapacityReservation{}, err
@@ -84,18 +78,38 @@ func (j *Journal) checkDiskCapacityAbove(ctx context.Context, db *bolt.DB, write
 	if statErr != nil {
 		return diskCapacityReservation{}, statErr
 	}
-	return j.reserveDiskCapacity(db, writeBytes, preserveReserve, margin, fileInfo.Size())
+	return j.reserveDiskCapacity(db, writeBytes, preserveReserve, fileInfo.Size())
 }
 
-func (j *Journal) reserveDiskCapacity(db *bolt.DB, writeBytes int64, preserveReserve bool, margin, fileSize int64) (diskCapacityReservation, error) {
+// checkInspectionMargin re-samples free disk space under the append claim and
+// refuses unless it stays InspectionHeadroomMargin above the physical guard
+// for a maximal write, with the same pending and reusable accounting as
+// SampleInspectionHeadroom. Unknown capacity admits, as the guard is off.
+func (j *Journal) checkInspectionMargin(ctx context.Context, db *bolt.DB) error {
+	j.diskCapacityMu.Lock()
+	j.diskCapacityAt = time.Time{}
+	j.diskCapacityMu.Unlock()
+	available, known, err := j.effectiveDiskCapacity(ctx)
+	if err != nil || !known {
+		return err
+	}
+	reusable := min(j.reusableJournalBytes(db), maxReusableWriteBytes(j.config.MaxEventBytes))
+	required := requiredDiskBytes(j.physicalGuardBytes(), InspectionHeadroomMargin, 0)
+	if required == math.MaxInt64 || requiredDiskBytes(available, reusable, 0) < required {
+		return NewStorageError(StorageReasonDiskSpaceLow, ErrJournalFull, WithDiskMeasurements(available, required))
+	}
+	return nil
+}
+
+func (j *Journal) reserveDiskCapacity(db *bolt.DB, writeBytes int64, preserveReserve bool, fileSize int64) (diskCapacityReservation, error) {
 	j.diskCapacityMu.Lock()
 	defer j.diskCapacityMu.Unlock()
 	if !j.diskCapacityKnown {
 		return diskCapacityReservation{}, nil
 	}
-	reserve := margin
+	reserve := int64(0)
 	if preserveReserve {
-		reserve = requiredDiskBytes(reserve, j.config.DiskReserveBytes, 0)
+		reserve = j.config.DiskReserveBytes
 	}
 	reusableBytes := reusableJournalPageBytes(db, j.pageSize)
 	if reusableBytes <= j.diskReusablePendingBytes {

@@ -71,17 +71,13 @@ func TestSampleInspectionHeadroomRequiresMarginAboveGuard(t *testing.T) {
 	}
 }
 
-// An inspection event must also fit a single-item replay page, or a cursor
-// parked behind it could never advance.
-func TestMaxInspectionEventBytesFitsReplayPage(t *testing.T) {
+// An inspection event's encoded record must also fit a single-item replay
+// page, or a cursor parked behind it could never advance.
+func TestInspectionReplayRecordBytesFitsReplayPage(t *testing.T) {
 	j := openBudgetJournal(t, Config{MaxEventBytes: 1 << 20, MaxReplayBytes: 64 << 10})
-	got := j.MaxInspectionEventBytes()
+	got := j.InspectionReplayRecordBytes()
 	if got <= 0 || got > replayPageBytes(Stream{StreamID: "stream-1"}, 64<<10) {
-		t.Fatalf("inspection event ceiling = %d, want within one replay page", got)
-	}
-	roomy := openBudgetJournal(t, Config{MaxEventBytes: 64 << 10})
-	if got := roomy.MaxInspectionEventBytes(); got != 64<<10 {
-		t.Fatalf("inspection event ceiling = %d, want the event limit when the page is larger", got)
+		t.Fatalf("inspection record ceiling = %d, want within one replay page", got)
 	}
 }
 

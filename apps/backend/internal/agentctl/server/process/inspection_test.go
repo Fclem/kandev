@@ -172,7 +172,7 @@ func TestFitInspectionEventDropsOutputThenCutsTitle(t *testing.T) {
 	obs.State = streams.RunStateCompleted
 	obs.Output = strings.Repeat("x", 8<<10)
 	event := adapter.AgentEvent{Type: streams.EventTypeBackgroundWorkUpdated, BackgroundWork: &obs}
-	fitted, _, ok := fitInspectionEvent(event, 4<<10)
+	fitted, _, ok := fitInspectionEvent(event, inspectionLimits{payload: 4 << 10, record: 4 << 10})
 	if !ok || fitted.BackgroundWork.Output != "" || !fitted.BackgroundWork.OutputTruncated ||
 		fitted.BackgroundWork.Title != "sleep 3" {
 		t.Fatalf("fitted = %+v, want output dropped and flagged", fitted.BackgroundWork)
@@ -180,7 +180,8 @@ func TestFitInspectionEventDropsOutputThenCutsTitle(t *testing.T) {
 
 	long := inspectionObservation("omp:b", 1)
 	long.Title = strings.Repeat("é", 4<<10)
-	fitted, size, ok := fitInspectionEvent(adapter.AgentEvent{Type: streams.EventTypeBackgroundWorkUpdated, BackgroundWork: &long}, 4<<10)
+	fitted, size, ok := fitInspectionEvent(adapter.AgentEvent{Type: streams.EventTypeBackgroundWorkUpdated, BackgroundWork: &long},
+		inspectionLimits{payload: 4 << 10, record: 4 << 10})
 	title := fitted.BackgroundWork.Title
 	if !ok || size > 4<<10 || !strings.HasSuffix(title, inspectionTitleMarker) || !utf8.ValidString(title) {
 		t.Fatalf("fitted title = %q (size %d, ok %v), want a UTF-8-safe cut with a marker", title, size, ok)

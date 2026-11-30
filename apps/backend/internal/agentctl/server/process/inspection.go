@@ -381,7 +381,7 @@ func (m *Manager) appendInspection(ctx context.Context, obs streams.WorkloadRunO
 		return false
 	}
 	occupancyLimit := inspectionOccupancyLimit(deliveryJournal.InspectionBudget(deliveryWriterBatchBytes))
-	event, size, fits := fitInspectionEvent(event, int(inspectionSizeCeiling(deliveryJournal, eventLimit, occupancyLimit)))
+	event, size, fits := fitInspectionEvent(event, inspectionSizeLimits(deliveryJournal, eventLimit, occupancyLimit))
 	if !fits {
 		m.logger.Warn("inspection observation cannot fit the journal size ceiling", zap.String("work_id", obs.WorkID))
 		return true
@@ -422,15 +422,23 @@ func inspectionOccupancyLimit(budget int64) int64 {
 	return budget
 }
 
-// inspectionSizeCeiling is the one size ceiling that governs trimming and
-// admission: the event limit, the single-item replay page, and the occupancy
-// room of an empty journal. An event within it can always be appended once
-// older inspection records are acknowledged.
-func inspectionSizeCeiling(deliveryJournal *journal.Journal, eventLimit, occupancyLimit int64) int64 {
+// inspectionLimits bounds one inspection event. payload bounds its JSON
+// payload by the journal's event limit; record bounds its encoded outer
+// record by the single-item replay page and the occupancy room of an empty
+// journal. An event within both can always be appended once older inspection
+// records are acknowledged.
+type inspectionLimits struct {
+	payload, record int
+}
+
+func inspectionSizeLimits(deliveryJournal *journal.Journal, eventLimit, occupancyLimit int64) inspectionLimits {
 	if eventLimit <= 0 {
 		eventLimit = deliverylimits.MaxEventBytes
 	}
-	return min(eventLimit, deliveryJournal.MaxInspectionEventBytes(), occupancyLimit)
+	return inspectionLimits{
+		payload: int(min(eventLimit, deliveryJournal.MaxEventBytes())),
+		record:  int(min(deliveryJournal.InspectionReplayRecordBytes(), occupancyLimit)),
+	}
 }
 
 // reserveInspectionOccupancy admits size bytes under limit.
@@ -483,43 +491,55 @@ func (m *Manager) recordInspectionOccupancy(streamID string, sequence uint64, si
 }
 
 // fitInspectionEvent applies the size fallback: drop the output and mark it
-// truncated, then cut the title UTF-8-safely with a visible marker.
-func fitInspectionEvent(event adapter.AgentEvent, limit int) (adapter.AgentEvent, int, bool) {
-	size := inspectionEventSize(event)
-	if size <= limit {
-		return event, size, true
+// truncated, then cut the title UTF-8-safely with a visible marker. It
+// returns the encoded record size.
+func fitInspectionEvent(event adapter.AgentEvent, limits inspectionLimits) (adapter.AgentEvent, int, bool) {
+	size := measureInspectionEvent(event)
+	if size.within(limits) {
+		return event, size.record, true
 	}
 	obs := *event.BackgroundWork
-	// The fallback is cumulative: an event over the ceiling never carries
+	// The fallback is cumulative: an event over a limit never carries
 	// output, and its flag stays set when the title is cut as well.
 	obs.Output = ""
 	obs.OutputTruncated = true
 	event.BackgroundWork = &obs
-	size = inspectionEventSize(event)
-	for size > limit && len(obs.Title) > len(inspectionTitleMarker) {
-		cut := len(obs.Title) - (size - limit) - len(inspectionTitleMarker)
-		if cut < 0 {
-			cut = 0
-		}
+	size = measureInspectionEvent(event)
+	for !size.within(limits) && len(obs.Title) > len(inspectionTitleMarker) {
+		cut := max(0, len(obs.Title)-size.overshoot(limits)-len(inspectionTitleMarker))
 		for cut > 0 && !utf8.RuneStart(obs.Title[cut]) {
 			cut--
 		}
 		obs.Title = obs.Title[:cut] + inspectionTitleMarker
 		event.BackgroundWork = &obs
-		size = inspectionEventSize(event)
+		size = measureInspectionEvent(event)
 		if cut == 0 {
 			break
 		}
 	}
-	return event, size, size <= limit
+	return event, size.record, size.within(limits)
 }
 
-// inspectionEventSize measures the journaled payload as base64, the encoding
-// the outer journal record uses.
-func inspectionEventSize(event adapter.AgentEvent) int {
+// inspectionSize is an event's JSON payload length and the size of the outer
+// journal record that carries it base64-encoded.
+type inspectionSize struct {
+	payload, record int
+}
+
+func measureInspectionEvent(event adapter.AgentEvent) inspectionSize {
 	payload, err := json.Marshal(event)
 	if err != nil {
-		return int(^uint(0) >> 1)
+		return inspectionSize{payload: int(^uint(0) >> 1), record: int(^uint(0) >> 1)}
 	}
-	return 4*((len(payload)+2)/3) + inspectionRecordAllowance
+	return inspectionSize{payload: len(payload), record: 4*((len(payload)+2)/3) + inspectionRecordAllowance}
+}
+
+func (s inspectionSize) within(limits inspectionLimits) bool {
+	return s.payload <= limits.payload && s.record <= limits.record
+}
+
+// overshoot is the payload bytes to remove so the event fits both limits; a
+// payload byte costs 4/3 of a byte in the encoded record.
+func (s inspectionSize) overshoot(limits inspectionLimits) int {
+	return max(s.payload-limits.payload, (3*(s.record-limits.record)+3)/4, 1)
 }

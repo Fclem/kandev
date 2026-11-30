@@ -127,11 +127,15 @@ func TestInspectionOnlyEqualRevisionOnlyFillsOrigin(t *testing.T) {
 }
 
 func TestInspectionOnlyTruncatedWithoutOutputKeepsFlag(t *testing.T) {
-	f := newInspectionFixture(t)
-	f.observe(t, streams.RunStateCompleted, 1, func(o *streams.WorkloadRunObservation) { o.OutputTruncated = true })
-	row := f.row(t)
-	require.True(t, row.OutputTruncated)
-	require.Empty(t, row.Output)
+	for _, state := range []streams.RunState{streams.RunStateCompleted, streams.RunStateRunning, streams.RunStateUnknown} {
+		t.Run(string(state), func(t *testing.T) {
+			f := newInspectionFixture(t)
+			f.observe(t, state, 1, func(o *streams.WorkloadRunObservation) { o.OutputTruncated = true })
+			row := f.row(t)
+			require.True(t, row.OutputTruncated, "the size fallback flag was dropped on a %s row", state)
+			require.Empty(t, row.Output)
+		})
+	}
 }
 
 func TestInspectionOnlyRowsAreNotCancellableWork(t *testing.T) {

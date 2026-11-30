@@ -36,6 +36,11 @@ type InspectionAdmission struct {
 	// supplied the attached stream or HTTP recovery descriptor.
 	ProducerID string
 	InstanceID string
+	// LiveOriginTurnID is the launch origin resolved from the receiving
+	// execution's own counter epoch at admission. An authorized effect
+	// persists it, so whichever applicator wins (live callback or sweeper)
+	// fills an unset origin with it; a settled launch submission still wins.
+	LiveOriginTurnID string
 }
 
 // BackgroundWorkObservationRef names one observation effect for an
@@ -82,11 +87,6 @@ type InspectionWriteFacts struct {
 	Historical bool
 
 	QueueIncarnationID string
-	// LiveOriginTurnID is the origin the live callback resolved from the
-	// same counter epoch. It may fill an unset origin even after the effect
-	// was completed from its retained payload, while the effect's session
-	// incarnation is current.
-	LiveOriginTurnID string
 }
 
 // InspectionWriteContext is what the applicator's transaction decided about

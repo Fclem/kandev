@@ -307,6 +307,21 @@ func TestAuthorizeSessionAccess(t *testing.T) {
 	}
 }
 
+func TestAuthorizeSessionAccessSnapshotReturnsOnlyAuthorizedRow(t *testing.T) {
+	svc, _, repo := createTestService(t)
+	seedScopedWorkspaces(t, repo)
+
+	if session, err := svc.AuthorizeSessionAccessSnapshot(ctxAs("user-a"), "sess-b"); !errors.Is(err, repoerrors.ErrTaskNotFound) || session != nil {
+		t.Fatalf("foreign session snapshot = %+v, %v; want not found and no row", session, err)
+	}
+	for _, ctx := range []context.Context{ctxAs("user-b"), context.Background()} {
+		session, err := svc.AuthorizeSessionAccessSnapshot(ctx, "sess-b")
+		if err != nil || session == nil || session.ID != "sess-b" {
+			t.Fatalf("authorized session snapshot = %+v, %v", session, err)
+		}
+	}
+}
+
 func TestAuthorizeTaskSessionAccessRejectsMismatchedPair(t *testing.T) {
 	svc, _, repo := createTestService(t)
 	seedScopedWorkspaces(t, repo)

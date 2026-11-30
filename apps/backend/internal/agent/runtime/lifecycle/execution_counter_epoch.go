@@ -6,6 +6,7 @@ import (
 	"github.com/google/uuid"
 
 	agentctl "github.com/kandev/kandev/internal/agent/runtime/agentctl"
+	"github.com/kandev/kandev/internal/agentctl/types/streams"
 )
 
 // executionCounterEpoch is a random identity for one AgentExecution object,
@@ -38,8 +39,15 @@ func resolveBackgroundWorkOrigin(execution *AgentExecution, event agentctl.Agent
 		work.OriginTurnID = execution.promptTurnIDForGeneration(event.PromptGeneration)
 		return
 	}
-	if work.LaunchCounterEpoch == "" || work.LaunchCounterEpoch != execution.CounterEpoch() {
-		return
+	work.OriginTurnID = inspectionLaunchOrigin(execution, work)
+}
+
+// inspectionLaunchOrigin resolves an inspection observation's launch turn
+// from its launch generation, only when the launch was stamped in this
+// execution object's counter epoch.
+func inspectionLaunchOrigin(execution *AgentExecution, work *streams.WorkloadRunObservation) string {
+	if work == nil || work.LaunchCounterEpoch == "" || work.LaunchCounterEpoch != execution.CounterEpoch() {
+		return ""
 	}
-	work.OriginTurnID = execution.promptTurnIDForGeneration(work.LaunchPromptGeneration)
+	return execution.promptTurnIDForGeneration(work.LaunchPromptGeneration)
 }

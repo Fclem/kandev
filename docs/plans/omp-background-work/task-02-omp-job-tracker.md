@@ -2013,16 +2013,27 @@ Each change has a regression test that failed before the fix.
 - Old Docker peers (finding 6): deleting an upgrade-shaped row whose
   authenticated peer predates guarded disposal stops that exact legacy
   instance and removes the exact container; an exited exact container is
-  removed. Both complete the deletion.
+  removed. Both complete the deletion; the test then deletes the session
+  row as the orchestrator does after a successful stop.
   `TestDetachedDockerDeletionResolvesUpgradeShapedRows`.
 - Reset race (finding 7): the inspection projection reads the live native
   session and commits under the execution's native binding gate, which a
   context reset holds while it replaces `ACPSessionID`.
   `TestInspectionProjectionSerializesWithContextResetCommit`.
-- Live origin (finding 10): when the sweeper already completed an effect
-  from its retained payload, the live callback's same-epoch origin fills an
-  unset origin while the effect's session incarnation is current.
-  `TestLiveOriginEnrichesEffectCompletedBySweeper`.
+- Live origin (finding 10): admission resolves the same-epoch launch origin
+  (`InspectionAdmission.LiveOriginTurnID`) and an authorized effect persists
+  it in its `turn_id`. Whichever applicator wins, live callback or sweeper,
+  fills an unset origin from it; a settled launch submission still takes
+  precedence and a stored origin is kept.
+  `TestSweeperAppliesAdmissionOriginPersistedWithEffect`.
+- Session deletion authorization: `DeleteSession` binds to the exact row
+  that authorization approved (`SetSessionAccessSnapshotChecker`, wired to
+  `AuthorizeSessionAccessSnapshot`), so a denied caller never reaches a
+  session read in the orchestrator and a replacement created after
+  authorization is never deleted.
+  `TestSessionKeyedEntryPointsDenyForeignResources`,
+  `TestDeleteSessionPreservesReplacementOfAuthorizedIncarnation`,
+  `TestAuthorizeSessionAccessSnapshotReturnsOnlyAuthorizedRow`.
 - Request owners (finding 4): a failed LoadSession whose request is
   cancelled (terminal teardown cancels owned operations) stops waiting for
   its FIFO cleanup barrier, so the stop's admission drain no longer waits on

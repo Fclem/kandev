@@ -873,10 +873,13 @@ type Service struct {
 
 	// sessionAccessCheck enforces per-user workspace scoping on the
 	// session-keyed WS actions. Nil = unscoped. See SetSessionAccessChecker.
-	sessionAccessCheck  func(ctx context.Context, sessionID string) error
-	sessionControlCheck func(ctx context.Context, sessionID string) error
-	sessionPromptCheck  func(ctx context.Context, sessionID string) error
-	taskPromptCheck     func(ctx context.Context, taskID string) error
+	sessionAccessCheck func(ctx context.Context, sessionID string) error
+	// sessionAccessSnapshot authorizes session read access and returns the
+	// exact row it authorized. See SetSessionAccessSnapshotChecker.
+	sessionAccessSnapshot func(ctx context.Context, sessionID string) (*models.TaskSession, error)
+	sessionControlCheck   func(ctx context.Context, sessionID string) error
+	sessionPromptCheck    func(ctx context.Context, sessionID string) error
+	taskPromptCheck       func(ctx context.Context, taskID string) error
 
 	// coordinatorStandingInstructions builds the Standing Instructions
 	// system-prompt content for a coordinator conversation's first turn
@@ -2395,6 +2398,26 @@ func (s *Service) SetBackgroundWorkObserver(observer BackgroundWorkObserver) {
 // session-keyed action unscoped, which is the pre-auth behavior.
 func (s *Service) SetSessionAccessChecker(check func(ctx context.Context, sessionID string) error) {
 	s.sessionAccessCheck = check
+}
+
+// SetSessionAccessSnapshotChecker installs the session read check that
+// returns the exact row it authorized. Destructive session operations bind to
+// that incarnation, so a replacement created after authorization is never
+// acted on, and a denied caller never reaches a session read here.
+func (s *Service) SetSessionAccessSnapshotChecker(check func(ctx context.Context, sessionID string) (*models.TaskSession, error)) {
+	s.sessionAccessSnapshot = check
+}
+
+// authorizedSessionSnapshot authorizes read access and returns the authorized
+// session row. Without a snapshot checker it authorizes before it reads.
+func (s *Service) authorizedSessionSnapshot(ctx context.Context, sessionID string) (*models.TaskSession, error) {
+	if s.sessionAccessSnapshot != nil {
+		return s.sessionAccessSnapshot(ctx, sessionID)
+	}
+	if err := s.authorizeSession(ctx, sessionID); err != nil {
+		return nil, err
+	}
+	return s.repo.GetTaskSession(ctx, sessionID)
 }
 
 // SetTaskAccessChecker installs the task-keyed sibling of

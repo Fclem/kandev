@@ -74,6 +74,7 @@ func (sm *StreamManager) processInspectionDeliveryEvent(
 		LiveAttach:          prepared.liveInspectionAttach && execution.ACPSessionID != "",
 		ProducerID:          prepared.inspectionPeerID,
 		InstanceID:          execution.ID,
+		LiveOriginTurnID:    inspectionLaunchOrigin(execution, prepared.event.BackgroundWork),
 	}
 	pending, err := projectInspectionDeliveryEvent(ctx, delivery, prepared, admission)
 	execution.nativeBinding.RUnlock()

@@ -265,7 +265,7 @@ func newExecutionLessStopBackgroundService(
 	t.Helper()
 	svc, repo, _, sessionID, _ := newExecutionLessStopService(t, state)
 	background := taskservice.NewService(
-		taskservice.Repos{BackgroundWork: repo}, nil, testLogger(), taskservice.RepositoryDiscoveryConfig{},
+		taskservice.Repos{BackgroundWork: repo, Sessions: repo}, nil, testLogger(), taskservice.RepositoryDiscoveryConfig{},
 	)
 	svc.SetBackgroundWorkObserver(background)
 	return svc, background, sessionID, svc.agentManager.(*mockAgentManager)

@@ -149,7 +149,14 @@ func TestDeleteSessionPreservesReplacementOfAuthorizedIncarnation(t *testing.T) 
 			svc := createTestServiceWithAgent(repo, newMockStepGetter(), newMockTaskRepo(), manager)
 			svc.executor = withTestCapabilities(executor.NewExecutor(manager, repo, testLogger(), executor.ExecutorConfig{}))
 			if stage == "authorization" {
-				svc.SetSessionAccessChecker(func(ctx context.Context, _ string) error { return replace(ctx) })
+				// The session is replaced after authorization read and approved A.
+				svc.SetSessionAccessSnapshotChecker(func(ctx context.Context, id string) (*models.TaskSession, error) {
+					authorized, err := repo.GetTaskSession(ctx, id)
+					if err != nil {
+						return nil, err
+					}
+					return authorized, replace(ctx)
+				})
 			}
 			require.ErrorIs(t, svc.DeleteSession(ctx, sessionID), models.ErrTaskSessionNotFound)
 			actual, err := repo.GetTaskSession(ctx, sessionID)

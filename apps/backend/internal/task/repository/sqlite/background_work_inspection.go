@@ -51,14 +51,13 @@ func (r *Repository) applyInspectionObservationTx(
 	ref *models.BackgroundWorkObservationRef, facts models.InspectionWriteFacts,
 	decide func(*models.BackgroundWorkload, models.InspectionWriteContext) (*models.BackgroundWorkload, *models.BackgroundRun, bool),
 ) (*models.BackgroundWorkload, bool, error) {
+	effectOrigin := ""
 	if ref != nil {
-		arrival, runnable, err := r.observationEffectRunnableTx(ctx, tx, *ref, sessionID, facts.ProducerID)
-		if err != nil {
+		arrival, origin, runnable, err := r.observationEffectRunnableTx(ctx, tx, *ref, sessionID, facts.ProducerID)
+		if err != nil || !runnable {
 			return nil, false, err
 		}
-		if !runnable {
-			return r.enrichCompletedEffectOriginTx(ctx, tx, *ref, sessionID, workID, facts.LiveOriginTurnID)
-		}
+		effectOrigin = origin
 		facts.Historical = facts.Historical || arrival == models.BackgroundWorkObservationArrivalHistorical
 		facts.QueueIncarnationID = "" // The effect already pinned the authoritative incarnation.
 	}
@@ -67,7 +66,12 @@ func (r *Repository) applyInspectionObservationTx(
 		return nil, false, err
 	}
 	work, changed, err := r.decideInspectionRowTx(ctx, tx, sessionID, workID, facts.QueueIncarnationID, func(existing *models.BackgroundWorkload) (*models.BackgroundWorkload, *models.BackgroundRun, bool) {
-		return decide(existing, writeCtx)
+		work, run, changed := decide(existing, writeCtx)
+		if changed && work != nil && work.OriginTurnID == "" && (existing == nil || existing.OriginTurnID == "") {
+			// The admission-time origin applies whichever applicator wins.
+			work.OriginTurnID = effectOrigin
+		}
+		return work, run, changed
 	})
 	if err != nil {
 		return nil, false, err
@@ -133,31 +137,32 @@ func writeInspectionRowTx(ctx context.Context, tx *sqlx.Tx, work *models.Backgro
 
 // observationEffectRunnableTx reports whether ref is a pending observation
 // effect whose recorded session incarnation is still the session's current
-// one, with its recorded arrival. Any other effect it completes as a no-op.
+// one, with its recorded arrival and admission-time origin. Any other effect
+// it completes as a no-op.
 func (r *Repository) observationEffectRunnableTx(
 	ctx context.Context, tx *sqlx.Tx, ref models.BackgroundWorkObservationRef, expectedSession, expectedProducer string,
-) (arrival string, runnable bool, err error) {
+) (arrival, origin string, runnable bool, err error) {
 	var state, sessionID, incarnation, producerID string
 	err = tx.QueryRowxContext(ctx, tx.Rebind(`
-		SELECT state, session_id, incarnation_id, outcome, producer_id FROM agent_delivery_effects WHERE effect_key = ?`),
-		models.BackgroundWorkObservationEffectKey(ref.StreamID, ref.Sequence)).Scan(&state, &sessionID, &incarnation, &arrival, &producerID)
+		SELECT state, session_id, incarnation_id, outcome, producer_id, turn_id FROM agent_delivery_effects WHERE effect_key = ?`),
+		models.BackgroundWorkObservationEffectKey(ref.StreamID, ref.Sequence)).Scan(&state, &sessionID, &incarnation, &arrival, &producerID, &origin)
 	if errors.Is(err, sql.ErrNoRows) {
-		return "", false, nil
+		return "", "", false, nil
 	}
 	if err != nil || state != models.DeliveryEffectPending {
-		return "", false, err
+		return "", "", false, err
 	}
 	if sessionID != expectedSession || producerID != expectedProducer {
-		return "", false, errors.New("inspection observation effect owner mismatch")
+		return "", "", false, errors.New("inspection observation effect owner mismatch")
 	}
 	current, found, err := r.sessionQueueIncarnationTx(ctx, tx, sessionID)
 	if err != nil {
-		return "", false, err
+		return "", "", false, err
 	}
 	if found && current == incarnation {
-		return arrival, true, nil
+		return arrival, origin, true, nil
 	}
-	return "", false, completeObservationEffectTx(ctx, tx, ref)
+	return "", "", false, completeObservationEffectTx(ctx, tx, ref)
 }
 
 func completeObservationEffectTx(ctx context.Context, tx *sqlx.Tx, ref models.BackgroundWorkObservationRef) error {
@@ -167,41 +172,6 @@ func completeObservationEffectTx(ctx context.Context, tx *sqlx.Tx, ref models.Ba
 		models.DeliveryEffectCompleted, time.Now().UTC(),
 		models.BackgroundWorkObservationEffectKey(ref.StreamID, ref.Sequence), models.DeliveryEffectPending)
 	return err
-}
-
-// enrichCompletedEffectOriginTx fills an unset origin from the live callback's
-// same-epoch resolution after the sweeper already completed the effect from
-// its retained payload, which never carries that origin. It writes only when
-// the effect's session incarnation is still current and the row has no
-// origin; a stored origin is kept.
-func (r *Repository) enrichCompletedEffectOriginTx(
-	ctx context.Context, tx *sqlx.Tx, ref models.BackgroundWorkObservationRef, sessionID, workID, originTurnID string,
-) (*models.BackgroundWorkload, bool, error) {
-	if originTurnID == "" {
-		return nil, false, nil
-	}
-	var state, effectSession, incarnation string
-	err := tx.QueryRowxContext(ctx, tx.Rebind(`
-		SELECT state, session_id, incarnation_id FROM agent_delivery_effects WHERE effect_key = ?`),
-		models.BackgroundWorkObservationEffectKey(ref.StreamID, ref.Sequence)).Scan(&state, &effectSession, &incarnation)
-	if errors.Is(err, sql.ErrNoRows) || (err == nil && (state != models.DeliveryEffectCompleted || effectSession != sessionID)) {
-		return nil, false, nil
-	}
-	if err != nil {
-		return nil, false, err
-	}
-	current, found, err := r.sessionQueueIncarnationTx(ctx, tx, sessionID)
-	if err != nil || !found || current != incarnation {
-		return nil, false, err
-	}
-	work, err := r.lockBackgroundWorkload(ctx, tx, sessionID, workID)
-	if err != nil || work == nil || work.OriginTurnID != "" {
-		return nil, false, err
-	}
-	work.OriginTurnID = originTurnID
-	work.Revision++
-	work.QueueIncarnationID = incarnation
-	return work, true, writeInspectionRowTx(ctx, tx, work, nil)
 }
 
 // fillOriginFromSubmissionTx resolves the origin turn from the settled launch

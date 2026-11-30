@@ -90,6 +90,7 @@ func (r *Repository) inspectionObservationEffectTx(
 		}
 		effect.State = models.DeliveryEffectPending
 		effect.CompletedAt = nil
+		effect.TurnID = admission.LiveOriginTurnID
 	}
 	return effect, nil
 }

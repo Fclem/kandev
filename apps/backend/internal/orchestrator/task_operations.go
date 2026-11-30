@@ -6067,12 +6067,9 @@ func (s *Service) deleteCapturedSessionAndPublishRemoval(ctx context.Context, se
 
 // DeleteSession deletes a session that is not currently running.
 func (s *Service) DeleteSession(ctx context.Context, sessionID string) error {
-	authorized, err := s.repo.GetTaskSession(ctx, sessionID)
+	authorized, err := s.authorizedSessionSnapshot(ctx, sessionID)
 	if err != nil {
 		return fmt.Errorf("session not found: %w", err)
-	}
-	if err := s.authorizeSession(ctx, sessionID); err != nil {
-		return err
 	}
 	guard := s.lockCancelInFlightGuard(sessionID)
 	defer guard.release()

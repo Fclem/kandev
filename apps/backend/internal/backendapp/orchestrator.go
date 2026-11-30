@@ -331,6 +331,7 @@ func provideOrchestrator(
 	// Per-user scoping for the session-keyed WS actions. The orchestrator
 	// resolves sessions through its own repo handle, so it does not inherit the
 	// task service's authorize* checks.
+	orchestratorSvc.SetSessionAccessSnapshotChecker(taskSvc.AuthorizeSessionAccessSnapshot)
 	orchestratorSvc.SetSessionAccessChecker(taskSvc.AuthorizeSessionAccess)
 	orchestratorSvc.SetSessionControlChecker(func(ctx context.Context, sessionID string) error {
 		return taskSvc.AuthorizeSessionScope(ctx, sessionID, authz.ScopeSessionControl)

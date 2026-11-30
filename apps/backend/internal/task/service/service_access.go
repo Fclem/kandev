@@ -499,6 +499,25 @@ func (s *Service) AuthorizeSessionAccess(ctx context.Context, sessionID string) 
 	return s.AuthorizeSessionScope(ctx, sessionID, authz.ScopeWorkspaceRead)
 }
 
+// AuthorizeSessionAccessSnapshot authorizes read access to a session and
+// returns the exact row it authorized, so a caller can bind later work to
+// that incarnation rather than re-reading a row that may have been replaced.
+func (s *Service) AuthorizeSessionAccessSnapshot(ctx context.Context, sessionID string) (*models.TaskSession, error) {
+	session, err := s.sessions.GetTaskSession(ctx, sessionID)
+	if err != nil {
+		return nil, err
+	}
+	if session == nil {
+		return nil, repoerrors.ErrTaskNotFound
+	}
+	if s.needsWorkspaceAuthorization(ctx) {
+		if err := s.authorizeTaskScope(ctx, session.TaskID, authz.ScopeWorkspaceRead); err != nil {
+			return nil, err
+		}
+	}
+	return session, nil
+}
+
 // AuthorizeBackgroundWorkSession binds read access to the authorized task,
 // workspace, and exact queue incarnation, not merely the textual session ID.
 func (s *Service) AuthorizeBackgroundWorkSession(ctx context.Context, sessionID, expectedIncarnation string) (models.BackgroundWorkSessionAccess, error) {

@@ -13,6 +13,7 @@ import (
 	"github.com/kandev/kandev/internal/agent/executor"
 	"github.com/kandev/kandev/internal/secrets"
 	"github.com/kandev/kandev/internal/task/models"
+	tasksqlite "github.com/kandev/kandev/internal/task/repository/sqlite"
 )
 
 // A Docker row stopped before the upgrade carries neither a teardown attempt
@@ -31,8 +32,7 @@ func TestDetachedDockerDeletionResolvesUpgradeShapedRows(t *testing.T) {
 		})
 		t.Run(string(name)+"/old peer", func(t *testing.T) {
 			manager, deleteCtx, record, fixture, dead := upgradeShapedDockerDeletion(t, name, "", "running")
-			require.NoError(t, manager.StopAgentWithReason(deleteCtx, record.AgentExecutionID, StopReasonSessionDeleted, true),
-				"an authenticated old peer is disposed by its exact legacy instance and container")
+			requireSessionDeletionSucceeds(t, manager, deleteCtx, record)
 			require.Empty(t, *dead)
 			require.True(t, slices.ContainsFunc(fixture.controlRequests(), func(r remoteDockerHTTPRequest) bool {
 				return r.method == http.MethodDelete && strings.HasPrefix(r.path, "/api/v1/instances/")
@@ -41,7 +41,7 @@ func TestDetachedDockerDeletionResolvesUpgradeShapedRows(t *testing.T) {
 		})
 		t.Run(string(name)+"/exited container", func(t *testing.T) {
 			manager, deleteCtx, record, fixture, dead := upgradeShapedDockerDeletion(t, name, "", "exited")
-			require.NoError(t, manager.StopAgentWithReason(deleteCtx, record.AgentExecutionID, StopReasonSessionDeleted, true))
+			requireSessionDeletionSucceeds(t, manager, deleteCtx, record)
 			require.Empty(t, *dead)
 			require.True(t, fixture.containerRemoved(), "the exact exited container must be removed")
 		})
@@ -51,6 +51,22 @@ func TestDetachedDockerDeletionResolvesUpgradeShapedRows(t *testing.T) {
 			require.Empty(t, *dead)
 		})
 	}
+}
+
+// requireSessionDeletionSucceeds runs the session deletion's runtime stop and
+// then removes the session as the orchestrator does after a successful stop.
+func requireSessionDeletionSucceeds(t *testing.T, manager *Manager, deleteCtx context.Context, record *models.ExecutorRunning) {
+	t.Helper()
+	require.NoError(t, manager.StopAgentWithReason(deleteCtx, record.AgentExecutionID, StopReasonSessionDeleted, true),
+		"the deletion's runtime stop must succeed")
+	identity, ok := deleteCtx.Value(sessionDeletionContextKey{}).(sessionDeletionIdentity)
+	require.True(t, ok)
+	repo := manager.runningWriter.(*tasksqlite.Repository)
+	session, err := repo.GetTaskSession(deleteCtx, identity.sessionID)
+	require.NoError(t, err)
+	require.NoError(t, repo.DeleteTaskSession(deleteCtx, session), "the session row must be deletable after the stop")
+	_, err = repo.GetTaskSession(deleteCtx, identity.sessionID)
+	require.ErrorIs(t, err, models.ErrTaskSessionNotFound)
 }
 
 // upgradeShapedDockerDeletion builds a detached Docker row with no teardown

@@ -52,7 +52,7 @@ func (s *Service) applyInspectionObservation(
 	workID := strings.TrimSpace(obs.WorkID)
 	facts := models.InspectionWriteFacts{
 		ProducerID: obs.ProducerID, AttachEpoch: obs.AttachEpoch, Nonterminal: !obs.State.IsTerminal(),
-		QueueIncarnationID: obs.QueueIncarnationID, LiveOriginTurnID: obs.OriginTurnID,
+		QueueIncarnationID: obs.QueueIncarnationID,
 	}
 	work, _, err := s.backgroundWork.ApplyInspectionObservation(ctx, sessionID, workID, ref, facts,
 		func(existing *models.BackgroundWorkload, writeCtx models.InspectionWriteContext) (*models.BackgroundWorkload, *models.BackgroundRun, bool) {

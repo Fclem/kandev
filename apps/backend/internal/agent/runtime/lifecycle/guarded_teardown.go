@@ -41,6 +41,10 @@ type executionTeardownAttempt struct {
 	StopReport      retainedStopReport      `json:"stop_report,omitempty"`
 	ControlOffline  bool                    `json:"-"`
 	IdleSuspension  *IdleSuspensionIdentity `json:"idle_suspension,omitempty"`
+	// ControlDisposal records that the attempt was dispatched as an exact
+	// control-plane instance disposal, not a process stop, so recovery
+	// resumes that disposal and its receipt.
+	ControlDisposal bool `json:"control_disposal,omitempty"`
 }
 
 type retainedStopReport uint8

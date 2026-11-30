@@ -16,6 +16,7 @@ import (
 	"github.com/kandev/kandev/internal/agentruntime"
 	"github.com/kandev/kandev/internal/task/models"
 	v1 "github.com/kandev/kandev/pkg/api/v1"
+	"go.uber.org/zap"
 )
 
 type persistedStandaloneCleanupStore interface {
@@ -106,6 +107,19 @@ func buildExecutionTeardownContinuation(instance *ExecutorInstance) (*AgentExecu
 }
 
 func (m *Manager) restoreStandaloneExecutionTeardown(instance *ExecutorInstance) error {
+	attempt, err := loadExecutionTeardown(&models.ExecutorRunning{Metadata: instance.Metadata})
+	if err != nil {
+		return err
+	}
+	if attempt != nil && attempt.ControlDisposal {
+		// The dispatched operation was the exact control disposal; resume it
+		// and its receipt, never the process stop and seal path.
+		if instance.Client != nil {
+			instance.Client.Close()
+		}
+		m.armDetachedStandaloneDisposalWaiter(instance.InstanceID, attempt)
+		return nil
+	}
 	execution, err := buildExecutionTeardownContinuation(instance)
 	if err != nil {
 		return err
@@ -115,6 +129,38 @@ func (m *Manager) restoreStandaloneExecutionTeardown(instance *ExecutorInstance)
 	}
 	m.armExecutionTeardownWaiter(execution)
 	return nil
+}
+
+// armDetachedStandaloneDisposalWaiter re-dispatches the persisted control
+// disposal of a detached standalone owner until its receipt is committed.
+// The dispatch is idempotent at agentctl for the same attempt.
+func (m *Manager) armDetachedStandaloneDisposalWaiter(executionID string, attempt *executionTeardownAttempt) {
+	if m.IsShuttingDown() {
+		return
+	}
+	m.wg.Add(1)
+	go func() {
+		defer m.wg.Done()
+		ticker := time.NewTicker(time.Second)
+		defer ticker.Stop()
+		for {
+			ctx, cancel := context.WithTimeout(context.Background(), types.TeardownDrainBudget)
+			_, err := m.stopPersistedStandaloneExecution(ctx, executionID, attempt.Reason, attempt.Force, nil)
+			cancel()
+			if err == nil || !errors.Is(err, ErrExecutionTeardownClosing) {
+				if err != nil {
+					m.logger.Warn("detached standalone disposal stopped retrying",
+						zap.String("execution_id", executionID), zap.Error(err))
+				}
+				return
+			}
+			select {
+			case <-m.stopCh:
+				return
+			case <-ticker.C:
+			}
+		}
+	}()
 }
 
 // liveStandaloneExecutionRow returns the authoritative standalone row for a
@@ -302,7 +348,7 @@ func (m *Manager) stageDetachedStandaloneTeardown(
 			AttemptID:  uuid.NewSHA1(uuid.NameSpaceOID, []byte(key)).String(),
 			ProducerID: producer, Intent: types.TeardownTerminal,
 		},
-		Reason: reason, Force: force, HardDeadline: row.UpdatedAt.Add(types.TeardownDrainBudget),
+		Reason: reason, Force: force, HardDeadline: row.UpdatedAt.Add(types.TeardownDrainBudget), ControlDisposal: true,
 	}
 	store, ok := m.runningWriter.(persistedTeardownCompletionStore)
 	if !ok {

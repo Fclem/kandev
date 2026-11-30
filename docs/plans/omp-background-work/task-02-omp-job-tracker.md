@@ -1925,21 +1925,45 @@ Each change below has a regression test that failed before the fix.
   and a container proven gone completes once the observed row is current.
   `TestDetachedDockerDeletionResolvesUpgradeShapedRows` covers all three
   for both runtimes with controlled Engine and agentctl HTTP.
-- Attach-crash ACK barrier (finding 14) is still open: no end-to-end test
-  yet holds the real store boundary with a buffered inspection event,
-  asserts no receipt, SQL projected cursor, or ACK before the disconnect,
-  and then proves the restarted HTTP replay crosses the boundary as
-  historical with the ACK after projection.
+- Attach-crash ACK barrier (finding 14):
+  `TestInspectionAttachCrashKeepsEventUnacknowledgedUntilHistoricalReplay`
+  runs the live stream against SQLite and a peer that buffers one sequenced
+  inspection event E behind the attach handshake while the boundary write
+  is held. Before and after the disconnect there is no inbox receipt, no
+  cursor movement, and no ACK. A restarted stream manager then replays the
+  retained journal over HTTP: E is stored as historical, the producer's K
+  is unchanged, and the peer sees the ACK only after SQL projection.
+  `TestInspectionAttachCommittedBoundaryReceivesAndAcknowledgesEvent` is
+  the positive control with a committed boundary. The test passes on the
+  current code; removing the dispatch barrier, or marking HTTP replay as
+  live, made it fail.
+- Finding 4 through lifecycle:
+  `TestRecoveryReplayAuthorizesInspectionByDeliveryOwnerBinding` replays
+  two retained observations through the real HTTP recovery route into
+  SQLite, with the owner's runtime row carrying a rotated resume token. It
+  failed when authorization read the runtime row again.
+- Branch regressions fixed in tests: since `b3c8652aab` the ACK sender caps
+  acknowledgements at the stream manager's SQL projected cursor.
+  `TestDurableDeliveryFallbackProjectionRetry`,
+  `TestBootstrapReplayIgnoresExitFromFailedPredecessorManager`,
+  `TestDurableRetentionBootstrapWaitsForCommittedGeneration`, and
+  `TestFreshStartBootstrapCancellationLeavesUncommittedStream` passed at
+  `8e0d003da8` but projected through a repository the stream manager did
+  not hold, so the cap never saw the projection. Production wires the same
+  repository into both (`manager.go`); the tests now do too. `git bisect`
+  identified `b3c8652aab`.
+- Pre-existing failures, each run alone without `-race` at `8e0d003da8`
+  (origin/main base) and on this branch, failing the same way on both:
+  `TestLaunchRepositoryReconciliationRejectsWrongRetainedIdentity`,
+  `TestVerifyRetainedLaunchWorkspaceAcceptsBranchWhenTagSharesName`,
+  `TestVerifyRetainedLaunchWorkspaceWaitsForGitAdmission`, the other four
+  `TestLaunchRepositoryReconciliation*` tests,
+  `TestRetainedProbeSurvivesRealProcessResultExpiry`,
+  `TestProcessRunnerCapturesOutput`, and
+  `TestProcessRunnerStopLogsSignalAttempts`.
 - Verification: the regression tests above passed with `-race` in
   `internal/agent/acpdbg`, `internal/agentctl/journal`,
-  `internal/agentctl/server/process`, the ACP transport, and
-  `internal/task/repository/sqlite` (PostgreSQL 18 configured). In
-  `internal/agent/runtime/lifecycle` they passed with `-race`; the same
-  run failed `TestDurableDeliveryFallbackProjectionRetry`,
-  `TestRetainedProbeSurvivesRealProcessResultExpiry`, and three tests in
-  `retained_repository_verification_test.go`. At `79523d099d` on this
-  host, without these changes and not `-race`, the first two, a fourth
-  test from that file, two bootstrap-ACK tests, and
-  `TestProcessRunnerCapturesOutput` fail the same way. The three listed
-  repository-verification tests were not run at `79523d099d`.
-  Changed-package `golangci-lint` reported 0 issues.
+  `internal/agentctl/server/process`, the ACP transport,
+  `internal/agent/runtime/lifecycle`, and `internal/task/repository/sqlite`
+  (PostgreSQL 18 configured). Changed-package `golangci-lint` reported 0
+  issues.

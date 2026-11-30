@@ -7,14 +7,15 @@ import (
 )
 
 // SetBackgroundWorkProducerInstanceResolved wires exact runtime evidence
-// before recovery and lifecycle workers start.
-func (m *Manager) SetBackgroundWorkProducerInstanceResolved(notify func(sessionID, instanceID string, absent bool)) {
+// before recovery and lifecycle workers start. producerID is the producer
+// captured on the resolved owner, or empty when the owner carried none.
+func (m *Manager) SetBackgroundWorkProducerInstanceResolved(notify func(sessionID, instanceID, producerID string, absent bool)) {
 	m.backgroundWorkProducerInstanceResolved = notify
 }
 
-func (m *Manager) notifyBackgroundWorkProducerInstanceResolved(sessionID, instanceID string, absent bool) {
+func (m *Manager) notifyBackgroundWorkProducerInstanceResolved(sessionID, instanceID string, metadata map[string]interface{}, absent bool) {
 	if notify := m.backgroundWorkProducerInstanceResolved; notify != nil {
-		notify(sessionID, instanceID, absent)
+		notify(sessionID, instanceID, getMetadataString(metadata, metadataAgentctlProducerID), absent)
 	}
 }
 

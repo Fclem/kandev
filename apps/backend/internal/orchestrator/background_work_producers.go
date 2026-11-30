@@ -47,7 +47,7 @@ type producerGates struct {
 	gates          map[models.BackgroundWorkProducerRef]producerGate
 	generation     uint64
 	startupPending bool
-	absent         map[string]struct{}
+	absent         map[models.BackgroundWorkProducerRef]struct{}
 }
 
 type producerGate struct {
@@ -179,17 +179,20 @@ func (s *Service) startBackgroundWorkProducerDecisions(sessionID string) {
 }
 
 // BackgroundWorkProducerInstanceResolved wakes producer classification on
-// remote recovery. Only verified instance absence is irreversible evidence.
-func (s *Service) BackgroundWorkProducerInstanceResolved(sessionID, instanceID string, absent bool) {
+// remote recovery. Only verified instance absence is irreversible evidence,
+// and only for the producer captured on the removed owner: an instance ID
+// can be reused by a successor. An owner without producer evidence wakes
+// classification without recording absence.
+func (s *Service) BackgroundWorkProducerInstanceResolved(sessionID, instanceID, producerID string, absent bool) {
 	if instanceID == "" {
 		return
 	}
-	if absent {
+	if absent && sessionID != "" && producerID != "" {
 		s.producerGates.mu.Lock()
 		if s.producerGates.absent == nil {
-			s.producerGates.absent = make(map[string]struct{})
+			s.producerGates.absent = make(map[models.BackgroundWorkProducerRef]struct{})
 		}
-		s.producerGates.absent[instanceID] = struct{}{}
+		s.producerGates.absent[models.BackgroundWorkProducerRef{SessionID: sessionID, ProducerID: producerID}] = struct{}{}
 		s.producerGates.mu.Unlock()
 	}
 	s.startBackgroundWorkProducerDecisions(sessionID)
@@ -288,11 +291,11 @@ func (s *Service) classifyBackgroundWorkProducer(
 	if producer != nil {
 		instanceID = producer.InstanceID
 	}
-	if s.producerGates.instanceAbsent(instanceID) {
+	if s.producerGates.producerAbsent(ref) {
 		return producerDead
 	}
 	if verdict, answered := s.probeBackgroundWorkProducerInstance(ctx, ref, instanceID); answered {
-		if s.producerGates.instanceAbsent(instanceID) {
+		if s.producerGates.producerAbsent(ref) {
 			return producerDead
 		}
 		return verdict
@@ -310,10 +313,11 @@ func (s *Service) classifyBackgroundWorkProducer(
 	return producerInconclusive
 }
 
-func (g *producerGates) instanceAbsent(instanceID string) bool {
+// producerAbsent reports verified absence of the exact producer's owner.
+func (g *producerGates) producerAbsent(ref models.BackgroundWorkProducerRef) bool {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	_, absent := g.absent[instanceID]
+	_, absent := g.absent[ref]
 	return absent
 }
 

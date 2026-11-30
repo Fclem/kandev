@@ -152,7 +152,7 @@ func (m *Manager) completeRemoteRecoveryAbsence(entry *remoteRecoveryRetry, ctx 
 	delete(m.remoteRecoveryPending, entry.record.SessionID)
 	m.recoveryGuard.Release(entry.record.SessionID)
 	m.remoteRecoveryMu.Unlock()
-	m.notifyBackgroundWorkProducerInstanceResolved(entry.record.SessionID, entry.record.AgentExecutionID, true)
+	m.notifyBackgroundWorkProducerInstanceResolved(entry.record.SessionID, entry.record.AgentExecutionID, entry.record.Metadata, true)
 }
 
 func (m *Manager) completeStoppedRemoteRecovery(entry *remoteRecoveryRetry, ctx context.Context) bool {

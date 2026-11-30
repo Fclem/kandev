@@ -108,9 +108,22 @@ func TestRecoveryAbsenceWinsHeldProducerProbe(t *testing.T) {
 	verdict := make(chan producerVerdict, 1)
 	go func() { verdict <- svc.classifyBackgroundWorkProducer(t.Context(), ref, producer) }()
 	<-entered
-	svc.BackgroundWorkProducerInstanceResolved("s", "execution-a", true)
+	svc.BackgroundWorkProducerInstanceResolved("s", "execution-a", "a", true)
 	close(release)
 	require.Equal(t, producerDead, <-verdict)
+}
+
+// A's verified Docker absence is evidence about producer A only. Producer B
+// that later reuses the same instance ID answers its own probe and stays live.
+func TestInstanceAbsenceDoesNotFenceSuccessorReusingInstanceID(t *testing.T) {
+	svc := &Service{agentManager: &probingAgentManager{prober: producerProberFake{alive: true}}}
+	svc.BackgroundWorkProducerInstanceResolved("s", "reused-execution", "a", true)
+	a := models.BackgroundWorkProducerRef{SessionID: "s", ProducerID: "a"}
+	b := models.BackgroundWorkProducerRef{SessionID: "s", ProducerID: "b"}
+	require.Equal(t, producerDead, svc.classifyBackgroundWorkProducer(t.Context(), a,
+		&models.BackgroundWorkProducer{SessionID: "s", ProducerID: "a", InstanceID: "reused-execution"}))
+	require.Equal(t, producerAlive, svc.classifyBackgroundWorkProducer(t.Context(), b,
+		&models.BackgroundWorkProducer{SessionID: "s", ProducerID: "b", InstanceID: "reused-execution"}))
 }
 
 // A positive probe lifts only the startup gate it was issued under; a death

@@ -1851,3 +1851,69 @@ Seventeenth session (native reap vs. journal drain):
   runtime artifacts must be kept on `/dev/sdd`. The blocked-bbolt tests
   used real journal, process, stream, and deletion code with controlled
   Engine HTTP. They do not establish the live-container result.
+
+### Code review round 1 fixes
+
+Each change below has a regression test that failed before the fix.
+
+- Teardown cutoff (finding 1): intake closure, frame admission, and
+  reduction share one short claim. Every admitted frame's evidence waits
+  in ingress order until the worker or the cutoff reduces it, so the cutoff
+  never waits for queue capacity, the worker, or foreground work, and no
+  frame leaves the queue. `TestOMPCutoffDoesNotDeadlockBehindBlockedSenderOnFullQueue`
+  fills the real queue, parks the worker, and blocks a sender on the job's
+  terminal.
+- Pressure-cancelled tail (finding 2): a capacity refusal of a nonterminal
+  batch from the pressure-cancelled submission returns
+  `errDeliveryCancelledTail` instead of waiting for an ACK. The writer
+  splits a mixed batch, refusing that submission's nonterminal output and
+  committing the rest alone. `TestPressureCancelledTailRefusedSoTerminalBehindCommits`
+  and `TestPressureCancelledMixedBatchCommitsTerminalAlone` use the real
+  writer at the stream and the journal limit, with no ACK.
+- Detached standalone deletion (finding 3): the exact attempt is staged with
+  a CAS on the observed row before the stop is dispatched. A stopping or
+  closing agentctl instance is not an adoption candidate.
+  `TestDetachedStandaloneDeletionPersistsAttemptBeforeDispatch` and
+  `TestRetainedTeardownCandidateRejectsStoppingAndClosingInstances`.
+- Replay authorization (finding 4): without a live native session, a
+  sequenced inspection event is checked against
+  `harness_session_generations` for its own incarnation and harness
+  generation, not against `executors_running`. Legacy unsequenced delivery
+  keeps the runtime row. `TestInspectionProjectorUsesDeliveryOwnerNativeBindingWithoutLiveExecution`
+  covers missing and rotated runtime rows on SQLite and PostgreSQL 18.
+- Unverified reap (finding 5): agentctl reruns an exact attempt that
+  completed without a verified reap, and lifecycle re-claims that attempt
+  instead of reading the stale completion. The instance stays fenced until
+  the reap is verified. `TestGuardedStopRetriesUnverifiedReapUnderSameAttempt`
+  and `TestUnverifiedReapIsRetriedUnderTheSameAttempt`.
+- Load replay fence (finding 6): a `session/load` that ends without a
+  response fences the adapter in load-replay for the transport's life; a
+  later successful load does not clear it. `TestOMPTimedOutLoadReplayStaysFencedAfterLaterLoadSucceeds`
+  uses two real SDK RPCs.
+- Task rekey (finding 7): an unfamiliar job ID of a task invocation follows
+  that invocation's aggregate, settled or not, for card routing and
+  rekeying. `TestOMPTaskRekeyUsesInvocationAggregateIncludingTombstone`.
+- Launch origin (finding 8): live application resolves an unset inspection
+  origin from `LaunchPromptGeneration` only when `LaunchCounterEpoch`
+  matches the execution's epoch. The store still prefers a settled
+  submission's turn and never replaces a stored origin.
+  `TestInspectionOriginFallsBackToSameEpochLaunchGeneration` and
+  `TestInspectionOriginPrefersSettledSubmissionAndKeepsStoredOrigin`
+  (SQLite and PostgreSQL 18).
+- Inspection size ceiling (finding 9): trimming uses the smallest of the
+  event limit, the single-item replay page, and the empty journal's
+  occupancy room. The size fallback always sets `OutputTruncated`.
+  `TestInspectionSlotFitsEmptyJournalOccupancyCeiling` appends a 1 MiB
+  title at a 16 MiB stream limit and replays it as the first item.
+- Physical margin (finding 10): `Journal.AppendInspectionBatch` admits an
+  inspection append only with `InspectionHeadroomMargin` above the ordinary
+  disk requirement; the periodic sample stays off the foreground lock.
+  `TestInspectionAppendRevalidatesMarginInsideJournalAdmission`.
+- acpdbg (findings 11 and 12): each response carries the read loop's queue
+  position, so a prompt's text ends at the notifications written before its
+  response. Text is scoped to the native session, and a prompt's text
+  starts after every earlier prompt's response. Run-wide invalidation
+  records are checked after every step, including the last.
+  `TestScriptReplyExcludesTextAfterResponseAndOtherSessions`,
+  `TestScriptAttributesOverlappingSameSessionPromptsByTurnOrder`, and
+  `TestScriptInvalidationRecordAfterLastWaitFailsRun`.

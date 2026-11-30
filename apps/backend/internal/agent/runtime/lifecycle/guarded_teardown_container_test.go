@@ -157,6 +157,77 @@ func TestRetainedDockerStopReleasesDurableResumeGateAfterRuntimeSucceeds(t *test
 	}
 }
 
+func TestUnreportedRetainedStopFencesUntilExactContainerFallback(t *testing.T) {
+	t.Run("unreported", func(t *testing.T) { testUnreportedRetainedStop(t, false) })
+	t.Run("replaced", func(t *testing.T) { testUnreportedRetainedStop(t, true) })
+}
+
+func testUnreportedRetainedStop(t *testing.T, replace bool) {
+	t.Helper()
+	ctx := t.Context()
+	var replaced atomic.Bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v1/agent/teardown" || r.Method != http.MethodGet {
+			t.Errorf("unreachable retained peer received %s %s", r.Method, r.URL.Path)
+		}
+		if replaced.Load() {
+			_ = json.NewEncoder(w).Encode(types.TeardownInventory{GuardedDispose: true, ProducerID: "replacement"})
+			return
+		}
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	t.Cleanup(server.Close)
+	host, rawPort, err := net.SplitHostPort(server.Listener.Addr().String())
+	require.NoError(t, err)
+	port, err := strconv.Atoi(rawPort)
+	require.NoError(t, err)
+	repo, _ := openRetentionLifecycleRepository(t, filepath.Join(t.TempDir(), "delivery.db"))
+	require.NoError(t, repo.CreateTask(ctx, &models.Task{ID: "task", Title: "Wait for retained stop evidence"}))
+	require.NoError(t, repo.CreateTaskSession(ctx, &models.TaskSession{ID: "session", TaskID: "task"}))
+	backend := &MockExecutor{name: executor.NameDocker}
+	manager, _ := newRuntimeSelectionManager(t, backend)
+	manager.closeStopCh()
+	manager.SetExecutorRunningWriter(repo)
+	execution := &AgentExecution{
+		ID: "execution", TaskID: "task", SessionID: "session", ContainerID: "exact-container",
+		RuntimeName: executor.NameDocker, Status: v1.AgentStatusRunning, agentctl: agentctl.NewClient(host, port, newTestLogger()),
+		metadata: map[string]interface{}{metadataAgentctlProducerID: "producer"},
+	}
+	require.NoError(t, manager.executionStore.Add(execution))
+	require.ErrorIs(t, manager.StopAgentWithReason(ctx, execution.ID, "", false), ErrExecutionTeardownClosing)
+	require.Empty(t, backend.stopInstanceCalls)
+	if replace {
+		replaced.Store(true)
+		require.ErrorIs(t, manager.StopAgentWithReason(ctx, execution.ID, "", false), errTeardownPeerChanged)
+		replaced.Store(false)
+	}
+	row, err := repo.GetExecutorRunningBySessionID(ctx, execution.SessionID)
+	require.NoError(t, err)
+	attempt, err := loadExecutionTeardown(row)
+	require.NoError(t, err)
+	require.NotNil(t, attempt, "an unavailable first probe still fences replacement and survives restart")
+	require.Equal(t, types.TeardownRetained, attempt.Request.Intent)
+	attempt.HardDeadline = time.Now().Add(-time.Second)
+	require.NoError(t, manager.persistExecutionTeardown(ctx, execution, attempt))
+	var producerDead string
+	manager.backgroundWorkProducerDisposed = func(_ context.Context, _, producer string) error {
+		producerDead = producer
+		return nil
+	}
+	if replace {
+		require.ErrorIs(t, manager.StopAgentWithReason(ctx, execution.ID, "", false), ErrExecutionTeardownClosing)
+		require.Empty(t, backend.stopInstanceCalls)
+		require.Empty(t, producerDead, "a temporary inventory outage cannot conceal known replacement evidence")
+		return
+	}
+	require.NoError(t, manager.StopAgentWithReason(ctx, execution.ID, "", false))
+	require.Len(t, backend.stopInstanceCalls, 1)
+	stop := backend.stopInstanceCalls[0]
+	require.Equal(t, execution.ContainerID, stop.ContainerID)
+	require.True(t, stop.AgentStopFailed && stop.verifyContainerTeardown)
+	require.Equal(t, "producer", producerDead)
+}
+
 func TestScopedStandaloneStopRejectsStaleInventoryBeforeRuntimeContact(t *testing.T) {
 	ctx := t.Context()
 	repo, _ := openRetentionLifecycleRepository(t, filepath.Join(t.TempDir(), "delivery.db"))

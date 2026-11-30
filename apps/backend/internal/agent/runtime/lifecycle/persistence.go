@@ -586,6 +586,7 @@ func (m *Manager) ListLivePluginExecutorsRunning(ctx context.Context) ([]*models
 // ListLiveRemoteExecutorsRunning returns supported remote runtime rows from a
 // single persisted inventory snapshot. Plugin rows keep their separate
 // lister because it intentionally includes terminal rows for plugin cleanup.
+// A stopped Remote Docker row can still own an unresolved guarded teardown.
 func (m *Manager) ListLiveRemoteExecutorsRunning(ctx context.Context) ([]*models.ExecutorRunning, error) {
 	lister, ok := m.runningWriter.(executorRunningInventoryLister)
 	if !ok {
@@ -598,12 +599,23 @@ func (m *Manager) ListLiveRemoteExecutorsRunning(ctx context.Context) ([]*models
 	remote := make([]*models.ExecutorRunning, 0, len(rows))
 	for _, row := range rows {
 		if row == nil || remoteRecoveryOwnerUnsupported(row) || !isRemoteRecoveryRuntime(row.Runtime) || row.Runtime == agentruntime.RuntimePluginRemote ||
-			row.SessionID == "" || row.AgentExecutionID == "" || isTerminalExecutorRunningStatus(row.Status) {
+			row.SessionID == "" || row.AgentExecutionID == "" || !remoteRuntimeRecoveryRequired(row) {
 			continue
 		}
 		remote = append(remote, cloneRemoteRecoveryRecord(row))
 	}
 	return remote, nil
+}
+
+func remoteRuntimeRecoveryRequired(row *models.ExecutorRunning) bool {
+	if !isTerminalExecutorRunningStatus(row.Status) {
+		return true
+	}
+	if row.Runtime != agentruntime.RuntimeRemoteDocker || !HasPersistedExecutionTeardown(row) {
+		return false
+	}
+	attempt, err := loadExecutionTeardown(row)
+	return err != nil || !attempt.Disposed
 }
 
 type executorRunningCASWriter interface {

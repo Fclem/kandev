@@ -289,7 +289,7 @@ func TestRemoteDockerRecoversExactTeardownWithoutStatus(t *testing.T) {
 			repo, _ := openRetentionLifecycleRepository(t, filepath.Join(t.TempDir(), "delivery.db"))
 			require.NoError(t, repo.CreateTask(ctx, &models.Task{ID: record.TaskID, Title: "Recover exact closing owner"}))
 			require.NoError(t, repo.CreateTaskSession(ctx, &models.TaskSession{ID: record.SessionID, TaskID: record.TaskID}))
-			record.Status = models.ExecutorRunningStatusRunning
+			record.Status = models.ExecutorRunningStatusStopped
 			require.NoError(t, repo.UpsertExecutorRunning(ctx, record))
 			manager, _ := newRuntimeSelectionManager(t, fixture.executor)
 			t.Cleanup(func() {
@@ -297,6 +297,10 @@ func TestRemoteDockerRecoversExactTeardownWithoutStatus(t *testing.T) {
 				manager.wg.Wait()
 			})
 			manager.SetExecutorRunningWriter(repo)
+			inventory, err := manager.ListLiveRemoteExecutorsRunning(ctx)
+			require.NoError(t, err)
+			require.Len(t, inventory, 1, "the terminal-at-rest row still owns an unresolved attempt")
+			record = inventory[0]
 			task08SetSnapshots(manager, []*models.ExecutorRunning{record})
 			entry := manager.queueRemoteRecovery(record, task08RemoteSnapshot(record))
 			require.NoError(t, manager.processRecoveredRemoteInstance(ctx, entry, instances[0]))

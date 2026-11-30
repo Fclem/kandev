@@ -1703,3 +1703,13 @@ Sixteenth session (Docker teardown-only recovery):
   lifecycle run passed with `-race` after it. The fixture runs real Docker
   client and agentctl HTTP routing against controlled peers, not a live
   daemon or negotiated delivery stream.
+
+- Startup keeps stopped Remote Docker rows eligible while a guarded attempt
+  still owns them. The test failed with the stopped row omitted before the
+  fix and passed with `-race` after it.
+- A retained stop publishes its gate and deadline before attempting to
+  read the child generation. When no attempt report was obtainable from
+  the start, it can fall back against the exact Docker container after the
+  hard limit. An authenticated producer mismatch prevents fallback even
+  if inventory later becomes unavailable. Focused lifecycle stop, idle,
+  and recovery tests passed with `-race`.

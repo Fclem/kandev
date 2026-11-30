@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"maps"
 	"net/http"
+	"net/url"
 	"time"
 
 	"github.com/google/uuid"
@@ -33,8 +34,18 @@ type executionTeardownAttempt struct {
 	Confirmed       bool                    `json:"confirmed,omitempty"`
 	AgentStopFailed bool                    `json:"agent_stop_failed,omitempty"`
 	Disposed        bool                    `json:"disposed,omitempty"`
+	CaptureChild    bool                    `json:"capture_child,omitempty"`
+	StopReport      retainedStopReport      `json:"stop_report,omitempty"`
 	IdleSuspension  *IdleSuspensionIdentity `json:"idle_suspension,omitempty"`
 }
+
+type retainedStopReport uint8
+
+const (
+	retainedStopUnobserved retainedStopReport = iota
+	retainedStopUnavailable
+	retainedStopAnswered
+)
 
 func (a *executionTeardownAttempt) disposalRequest() types.TeardownRequest {
 	return types.TeardownRequest{
@@ -166,25 +177,30 @@ func (m *Manager) stopAgentctlBeforeRuntime(
 	if client == nil {
 		return false, ErrExecutionTeardownClosing
 	}
-	callCtx, cancel := context.WithTimeout(ctx, types.TeardownDrainBudget)
-	defer cancel()
 	fresh := attempt == nil
 	if fresh {
 		var err error
-		attempt, err = m.beginExecutionTeardown(callCtx, execution, client, producer, reason, force, idle)
+		attempt, err = m.beginExecutionTeardown(ctx, execution, producer, reason, force, idle)
 		if err != nil {
 			return false, err
 		}
 	}
-	result, err := m.resolveExecutionTeardown(callCtx, client, attempt, fresh)
-	if err == nil && result.State == types.TeardownSealed {
-		return m.stopAfterSealedAttempt(ctx, execution, client, attempt)
+	callCtx, cancel := context.WithTimeout(ctx, types.TeardownDrainBudget)
+	defer cancel()
+	firstProbe := fresh
+	if attempt.CaptureChild {
+		captured, err := m.captureRetainedStopChild(ctx, callCtx, execution, client, attempt)
+		if err != nil {
+			return m.finishResolvedExecutionTeardown(ctx, execution, client, attempt, types.TeardownResult{}, err, firstProbe)
+		}
+		attempt, fresh = captured, true
 	}
-	return m.completeExecutionTeardown(ctx, execution, client, attempt, result, err)
+	result, err := m.resolveExecutionTeardown(callCtx, client, attempt, fresh)
+	return m.finishResolvedExecutionTeardown(ctx, execution, client, attempt, result, err, firstProbe)
 }
 
 func (m *Manager) beginExecutionTeardown(
-	ctx context.Context, execution *AgentExecution, client *agentctl.Client, producer, reason string, force bool,
+	ctx context.Context, execution *AgentExecution, producer, reason string, force bool,
 	idle *IdleSuspensionIdentity,
 ) (*executionTeardownAttempt, error) {
 	if m.runningWriter == nil {
@@ -192,19 +208,11 @@ func (m *Manager) beginExecutionTeardown(
 	}
 	request := types.TeardownRequest{ProducerID: producer, AttemptID: uuid.NewString(), Intent: types.TeardownTerminal}
 	if executionTeardownRetainsHelper(execution, reason, force) {
-		inventory, err := client.GetTeardownInventory(ctx)
-		if err != nil {
-			return nil, err
-		}
-		if inventory.ProducerID != producer {
-			return nil, errTeardownPeerChanged
-		}
 		request.Intent = types.TeardownRetained
-		request.ChildGeneration = inventory.ChildGeneration
 	}
 	attempt := &executionTeardownAttempt{
 		Request: request, Reason: reason, Force: force, HardDeadline: time.Now().Add(types.TeardownHardLimit),
-		IdleSuspension: idle,
+		IdleSuspension: idle, CaptureChild: request.Intent == types.TeardownRetained,
 	}
 	releaseAdmission, err := execution.acquireContextResetExclusive(ctx)
 	if err != nil {
@@ -215,6 +223,70 @@ func (m *Manager) beginExecutionTeardown(
 		return nil, err
 	}
 	return attempt, nil
+}
+
+func (m *Manager) captureRetainedStopChild(
+	ctx, callCtx context.Context, execution *AgentExecution, client *agentctl.Client, attempt *executionTeardownAttempt,
+) (*executionTeardownAttempt, error) {
+	inventory, err := client.GetTeardownInventory(callCtx)
+	if err != nil {
+		return nil, err
+	}
+	generation := client.ProcessGeneration()
+	if inventory.ProducerID != attempt.Request.ProducerID || (generation != 0 && generation != inventory.ChildGeneration) {
+		return nil, errTeardownPeerChanged
+	}
+	next := *attempt
+	next.Request.ChildGeneration = inventory.ChildGeneration
+	next.CaptureChild = false
+	if err := m.persistExecutionTeardown(ctx, execution, &next); err != nil {
+		return nil, err
+	}
+	return &next, nil
+}
+
+func (m *Manager) finishResolvedExecutionTeardown(
+	ctx context.Context, execution *AgentExecution, client *agentctl.Client, attempt *executionTeardownAttempt,
+	result types.TeardownResult, stopErr error, firstProbe bool,
+) (bool, error) {
+	if stopErr == nil && result.State == types.TeardownSealed {
+		return m.stopAfterSealedAttempt(ctx, execution, client, attempt)
+	}
+	if attempt.Request.Intent == types.TeardownRetained && exactDockerTeardownTarget(execution) {
+		report := retainedTeardownReport(attempt.StopReport, result, stopErr, firstProbe)
+		if report != attempt.StopReport {
+			next := *attempt
+			next.StopReport = report
+			if err := m.persistExecutionTeardown(ctx, execution, &next); err != nil {
+				m.armExecutionTeardownWaiter(execution)
+				return false, err
+			}
+			attempt = &next
+		}
+	}
+	return m.completeExecutionTeardown(ctx, execution, client, attempt, result, stopErr)
+}
+
+func retainedTeardownReport(prior retainedStopReport, result types.TeardownResult, err error, first bool) retainedStopReport {
+	if result.State == "" && teardownAttemptUnreported(err) {
+		if prior == retainedStopUnobserved && first {
+			return retainedStopUnavailable
+		}
+		return prior
+	}
+	if result.State != "" || (err != nil && !errors.Is(err, context.Canceled)) {
+		return retainedStopAnswered
+	}
+	return prior
+}
+
+func teardownAttemptUnreported(err error) bool {
+	var response *agentctl.TeardownHTTPError
+	if errors.As(err, &response) {
+		return response.Status == http.StatusNotFound || response.Status >= 500
+	}
+	var request *url.Error
+	return errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &request) && !errors.Is(err, context.Canceled))
 }
 
 func executionTeardownRetainsHelper(execution *AgentExecution, reason string, force bool) bool {
@@ -262,10 +334,11 @@ func (m *Manager) resolveExecutionTeardown(
 			return result, ctx.Err()
 		case <-timer.C:
 		}
-		result, err = readOrSealExecutionTeardown(ctx, client, attempt.Request)
+		next, err := readOrSealExecutionTeardown(ctx, client, attempt.Request)
 		if err != nil {
 			return result, err
 		}
+		result = next
 	}
 	return result, nil
 }
@@ -352,9 +425,15 @@ func executionTeardownCanForceContainer(execution *AgentExecution, attempt *exec
 	if errors.As(stopErr, &rejected) && rejected.Status == http.StatusConflict {
 		return false
 	}
-	return execution.ContainerID != "" && attempt.Request.Intent != types.TeardownRetained &&
-		(execution.RuntimeName == executor.NameDocker || execution.RuntimeName == executor.NameRemoteDocker) &&
-		!time.Now().Before(attempt.HardDeadline) && !errors.Is(stopErr, errTeardownPeerChanged)
+	if !exactDockerTeardownTarget(execution) || time.Now().Before(attempt.HardDeadline) || errors.Is(stopErr, errTeardownPeerChanged) {
+		return false
+	}
+	return attempt.Request.Intent != types.TeardownRetained ||
+		(attempt.StopReport == retainedStopUnavailable && teardownAttemptUnreported(stopErr))
+}
+
+func exactDockerTeardownTarget(execution *AgentExecution) bool {
+	return execution.ContainerID != "" && (execution.RuntimeName == executor.NameDocker || execution.RuntimeName == executor.NameRemoteDocker)
 }
 
 func (m *Manager) armExecutionTeardownWaiter(execution *AgentExecution) {

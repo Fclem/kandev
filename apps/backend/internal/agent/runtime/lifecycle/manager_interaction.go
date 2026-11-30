@@ -1728,7 +1728,7 @@ func (m *Manager) StopAgentWithReason(ctx context.Context, executionID string, r
 		return fmt.Errorf("stop runtime for execution %q: %w", executionID, err)
 	}
 	attempt := execution.teardownAttempt.Load()
-	retainedTeardown := attempt != nil && attempt.Request.Intent == agentctltypes.TeardownRetained
+	retainedTeardown := attempt != nil && attempt.Request.Intent == agentctltypes.TeardownRetained && !attempt.Disposed
 	if retainedTeardown {
 		if err := m.finishRetainedExecutionTeardown(stopCtx, execution, attempt); err != nil {
 			m.armExecutionTeardownWaiter(execution)
@@ -3645,9 +3645,8 @@ func (m *Manager) stopAgentViaBackend(ctx context.Context, executionID string, e
 		runtimeInstance.producerDisposed = func(ctx context.Context, sessionID string, result agentctltypes.TeardownResult) error {
 			return m.recordExecutionTeardownDisposal(ctx, execution, sessionID, result)
 		}
-		runtimeInstance.verifyContainerTeardown = attempt.Request.Intent != agentctltypes.TeardownRetained &&
-			execution.ContainerID != "" &&
-			(execution.RuntimeName == executor.NameDocker || execution.RuntimeName == executor.NameRemoteDocker)
+		runtimeInstance.verifyContainerTeardown = (attempt.Request.Intent != agentctltypes.TeardownRetained || attempt.AgentStopFailed) &&
+			exactDockerTeardownTarget(execution)
 	}
 	if execution.RuntimeName == executor.NameKubernetes {
 		metadata, resolveErr := m.currentKubernetesConnectionMetadata(ctx, runtimeInstance.Metadata)

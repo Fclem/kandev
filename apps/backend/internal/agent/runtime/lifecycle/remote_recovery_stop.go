@@ -120,7 +120,8 @@ func (m *Manager) stopAttachedRemoteOwner(
 	stopWatch *stopWaitWatch,
 ) (bool, error) {
 	if ri.RuntimeName != entry.record.Runtime || ri.SessionID != entry.record.SessionID ||
-		ri.InstanceID != entry.record.AgentExecutionID || ri.TaskID != entry.record.TaskID || ri.Client == nil {
+		ri.InstanceID != entry.record.AgentExecutionID || ri.TaskID != entry.record.TaskID ||
+		(ri.Client == nil && !ri.recoveredContainerAbsent) {
 		m.discardRemoteRecoveryInstance(ri)
 		return false, errors.New("runtime returned a different or unauthenticated remote execution")
 	}
@@ -128,6 +129,9 @@ func (m *Manager) stopAttachedRemoteOwner(
 		if err := m.restoreRemoteDockerTeardown(ctx, entry, ri); err != nil {
 			m.discardRemoteRecoveryInstance(ri)
 			return false, err
+		}
+		if ri.recoveredContainerAbsent {
+			return true, nil
 		}
 		return false, ErrExecutionTeardownClosing
 	}

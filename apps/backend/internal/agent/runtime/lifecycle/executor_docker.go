@@ -905,7 +905,14 @@ func (r *DockerExecutor) recoverDockerTeardown(ctx context.Context, record *mode
 		return nil
 	}
 	client, _, err := r.ensureClient()
-	if err != nil || verifyLiveRemoteDockerContainer(ctx, client, containerID) != "" {
+	if err != nil {
+		return nil
+	}
+	switch verifyLiveRemoteDockerContainer(ctx, client, containerID) {
+	case "":
+	case RecoveryOutcomeRecordedResourceAbsent:
+		return dockerTeardownAbsence(record, containerID)
+	default:
 		return nil
 	}
 	var containerIP string
@@ -915,6 +922,21 @@ func (r *DockerExecutor) recoverDockerTeardown(ctx context.Context, record *mode
 			return nil
 		}
 	}
+	peer := r.recoverDockerTeardownPeer(ctx, client, req, record, containerID, containerIP, attempt)
+	if peer == nil {
+		return nil
+	}
+	return &ExecutorInstance{
+		InstanceID: record.AgentExecutionID, TaskID: record.TaskID, SessionID: record.SessionID,
+		AgentProfileID: record.ExecutionProfileID, RuntimeName: r.Name(), Client: peer, ContainerID: containerID,
+		ContainerIP: containerIP, WorkspacePath: record.WorktreePath, Metadata: req.Metadata,
+	}
+}
+
+func (r *DockerExecutor) recoverDockerTeardownPeer(
+	ctx context.Context, client *docker.Client, req *ExecutorCreateRequest, record *models.ExecutorRunning,
+	containerID, containerIP string, attempt *executionTeardownAttempt,
+) *agentctl.Client {
 	controlHost, controlPort, err := r.resolveEndpoint(ctx, client, containerID, AgentCtlPort, containerIP)
 	if err != nil {
 		return nil
@@ -930,14 +952,7 @@ func (r *DockerExecutor) recoverDockerTeardown(ctx context.Context, record *mode
 		return nil
 	}
 	peer, _, _ := recoverDockerTeardownClient(ctx, r.logger, host, port, control, req, record, info, token, attempt)
-	if peer == nil {
-		return nil
-	}
-	return &ExecutorInstance{
-		InstanceID: record.AgentExecutionID, TaskID: record.TaskID, SessionID: record.SessionID,
-		AgentProfileID: record.ExecutionProfileID, RuntimeName: r.Name(), Client: peer, ContainerID: containerID,
-		ContainerIP: containerIP, WorkspacePath: record.WorktreePath, Metadata: req.Metadata,
-	}
+	return peer
 }
 
 // Close closes the Docker client if it was initialized.

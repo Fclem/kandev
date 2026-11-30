@@ -1520,7 +1520,7 @@ func (m *Manager) StopAgentWithReason(ctx context.Context, executionID string, r
 		(scopedRow.Runtime == executor.NameDocker || scopedRow.Runtime == executor.NameRemoteDocker) {
 		var err error
 		execution, err = m.claimDetachedDockerTeardown(ctx, identity, scopedRow)
-		if err != nil {
+		if err != nil || execution == nil {
 			return err
 		}
 		exists = true

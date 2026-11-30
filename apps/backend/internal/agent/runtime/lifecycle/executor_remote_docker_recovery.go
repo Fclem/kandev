@@ -76,6 +76,9 @@ func (r *RemoteDockerExecutor) recoverRemoteDockerRecord(
 	if outcome != "" {
 		return nil, outcome
 	}
+	if instance.recoveredContainerAbsent {
+		return instance, ""
+	}
 	session.setAgentctlClient(client)
 	if !r.trackRecoveredRemoteDocker(req, session, instance) {
 		return nil, RecoveryOutcomeUnknown
@@ -101,9 +104,12 @@ func (r *RemoteDockerExecutor) attachRemoteDockerRecord(
 	}
 	if outcome := verifyLiveRemoteDockerContainer(ctx, session.dockerClient, containerID); outcome != "" {
 		if attempt != nil {
+			if outcome == RecoveryOutcomeRecordedResourceAbsent {
+				return dockerTeardownAbsence(record, containerID), nil, ""
+			}
 			return nil, nil, RecoveryOutcomeUnknown
 		}
-		if outcome == RecoveryOutcomeNoMatchingInstance {
+		if outcome == RecoveryOutcomeNoMatchingInstance || outcome == RecoveryOutcomeRecordedResourceAbsent {
 			return nil, nil, RecoveryOutcomeRecordedResourceAbsent
 		}
 		return nil, nil, outcome
@@ -193,7 +199,7 @@ func verifyLiveRemoteDockerContainer(
 			return RecoveryOutcomeUnknown
 		}
 		if errdefs.IsNotFound(err) {
-			return RecoveryOutcomeNoMatchingInstance
+			return RecoveryOutcomeRecordedResourceAbsent
 		}
 		return RecoveryOutcomeUnknown
 	}

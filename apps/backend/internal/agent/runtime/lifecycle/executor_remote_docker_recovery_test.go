@@ -314,11 +314,20 @@ func TestRemoteDockerRecoversExactTeardownWithoutStatus(t *testing.T) {
 }
 
 func TestLocalDockerRecoversExactTeardownWithoutStartingContainer(t *testing.T) {
+	t.Run("closing", func(t *testing.T) { testLocalDockerTeardownRecovery(t, false) })
+	t.Run("already removed", func(t *testing.T) { testLocalDockerTeardownRecovery(t, true) })
+}
+
+func testLocalDockerTeardownRecovery(t *testing.T, removed bool) {
+	t.Helper()
 	attempt := executionTeardownAttempt{
 		Request: types.TeardownRequest{AttemptID: "pending", ProducerID: "producer", Intent: types.TeardownTerminal},
 		Reason:  StopReasonSessionDeleted, Force: true, HardDeadline: time.Now().Add(time.Minute),
 	}
 	fixture := newRemoteDockerRecoveryFixture(t, "running", remoteDockerRecoveryInstance{closing: &attempt, producer: "producer"})
+	fixture.engine.mu.Lock()
+	fixture.engine.removed = removed
+	fixture.engine.mu.Unlock()
 	runtime := &DockerExecutor{
 		docker: fixture.remoteSession.dockerClient, endpoints: fixture.remoteSession.endpoints,
 		initialized: true, logger: newTestLogger(),
@@ -344,8 +353,25 @@ func TestLocalDockerRecoversExactTeardownWithoutStartingContainer(t *testing.T) 
 	})
 	manager.SetExecutorRunningWriter(repo)
 	manager.SetSecretStore(store)
+	var disposed string
+	manager.SetBackgroundWorkProducerDisposed(func(_ context.Context, _, producer string) error {
+		disposed = producer
+		return nil
+	})
 	require.NoError(t, manager.StartDeferredRemoteRecovery(ctx))
 	recovered, exists := manager.executionStore.Get(record.AgentExecutionID)
+	if removed {
+		require.False(t, exists)
+		require.Equal(t, attempt.Request.ProducerID, disposed)
+		row, err := repo.GetExecutorRunningBySessionID(ctx, record.SessionID)
+		require.NoError(t, err)
+		done, err := hasPersistedDeletionDisposal(row)
+		require.NoError(t, err)
+		require.True(t, done)
+		require.Zero(t, fixture.engine.mutationCalls())
+		require.Empty(t, fixture.instance.snapshot())
+		return
+	}
 	require.True(t, exists)
 	require.Equal(t, record.ContainerID, recovered.ContainerID)
 	require.Equal(t, attempt.Request, recovered.teardownAttempt.Load().Request)

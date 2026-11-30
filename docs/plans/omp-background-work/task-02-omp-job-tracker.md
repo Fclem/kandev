@@ -1713,3 +1713,16 @@ Sixteenth session (Docker teardown-only recovery):
   hard limit. An authenticated producer mismatch prevents fallback even
   if inventory later becomes unavailable. Focused lifecycle stop, idle,
   and recovery tests passed with `-race`.
+
+- A daemon 404 for the exact persisted Docker container now recovers the
+  narrow crash window after removal but before the producer fence and SQL
+  disposition committed. It does not contact the agentctl endpoint or send
+  another stop. The restarted local-Docker regression failed before this
+  change; the focused local/remote lifecycle run passed with `-race`.
+  Unavailable or ambiguous daemon evidence still cannot complete deletion.
+- The blocked-bbolt test now sends both stop intents through the real
+  agentctl HTTP routes, keeps a negotiated WebSocket open across the stall,
+  reads the committed frame, and ACKs its sequence. The exact command above
+  passed with `-race` (66.489 s). The Docker force test still uses a
+  controlled daemon endpoint; there is not yet a single end-to-end test
+  combining daemon removal, native OMP reap, and the blocked transaction.

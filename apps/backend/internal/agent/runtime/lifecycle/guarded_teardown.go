@@ -580,6 +580,20 @@ func hasPersistedDeletionDisposal(row *models.ExecutorRunning) (bool, error) {
 }
 
 func buildDockerTeardownContinuation(row *models.ExecutorRunning, instance *ExecutorInstance) (*AgentExecution, error) {
+	current, err := validateDockerTeardownRecovery(row, instance)
+	if err != nil {
+		return nil, err
+	}
+	execution, err := buildExecutionTeardownContinuation(instance)
+	if err != nil {
+		return nil, err
+	}
+	execution.teardownAttempt.Store(current)
+	execution.AgentProfileID = row.ExecutionProfileID
+	return execution, nil
+}
+
+func validateDockerTeardownRecovery(row *models.ExecutorRunning, instance *ExecutorInstance) (*executionTeardownAttempt, error) {
 	_, containerID, validContainer := remoteDockerRecoveryRequest(row)
 	if !validContainer || row.SessionID != instance.SessionID || row.TaskID != instance.TaskID ||
 		row.AgentExecutionID != instance.InstanceID || row.Runtime != instance.RuntimeName || containerID != instance.ContainerID {
@@ -592,24 +606,50 @@ func buildDockerTeardownContinuation(row *models.ExecutorRunning, instance *Exec
 	if err != nil {
 		return nil, err
 	}
-	execution, err := buildExecutionTeardownContinuation(instance)
+	attached, err := loadExecutionTeardown(&models.ExecutorRunning{Metadata: instance.Metadata})
 	if err != nil {
 		return nil, err
 	}
-	attached := execution.teardownAttempt.Load()
-	if current == nil || current.Disposed || current.Request != attached.Request ||
+	if current == nil || attached == nil || current.Disposed || current.Request != attached.Request ||
 		!current.HardDeadline.Equal(attached.HardDeadline) {
 		return nil, models.ErrExecutionRotated
 	}
-	execution.teardownAttempt.Store(current)
-	execution.AgentProfileID = row.ExecutionProfileID
-	return execution, nil
+	return current, nil
+}
+
+func dockerTeardownAbsence(record *models.ExecutorRunning, containerID string) *ExecutorInstance {
+	return &ExecutorInstance{
+		InstanceID: record.AgentExecutionID, SessionID: record.SessionID, TaskID: record.TaskID,
+		RuntimeName: record.Runtime, ContainerID: containerID, Metadata: record.Metadata, recoveredContainerAbsent: true,
+	}
+}
+
+func (m *Manager) commitDockerTeardownAbsence(ctx context.Context, row *models.ExecutorRunning, instance *ExecutorInstance) error {
+	attempt, err := validateDockerTeardownRecovery(row, instance)
+	if err != nil {
+		return err
+	}
+	store, ok := m.runningWriter.(persistedTeardownCompletionStore)
+	if !ok || m.backgroundWorkProducerDisposed == nil {
+		return errors.New("cannot persist verified Docker producer absence")
+	}
+	if err := m.backgroundWorkProducerDisposed(ctx, row.SessionID, attempt.Request.ProducerID); err != nil {
+		return err
+	}
+	attempt.Disposed, attempt.Confirmed = true, true
+	observed := *row
+	observed.Metadata = maps.Clone(row.Metadata)
+	observed.Metadata[executionTeardownMetadataKey] = attempt
+	return store.CompleteExecutorRunningTeardownIfCurrent(ctx, &observed)
 }
 
 func (m *Manager) restoreLocalDockerTeardown(ctx context.Context, instance *ExecutorInstance) error {
 	row, _, err := m.readRetainedInventory(ctx, instance.SessionID)
 	if err != nil {
 		return err
+	}
+	if instance.recoveredContainerAbsent {
+		return m.commitDockerTeardownAbsence(ctx, row, instance)
 	}
 	execution, err := buildDockerTeardownContinuation(row, instance)
 	if err != nil {
@@ -698,16 +738,15 @@ func (m *Manager) claimDetachedDockerTeardown(
 func (m *Manager) registerDetachedDockerTeardown(
 	ctx context.Context, identity sessionDeletionIdentity, row, record *models.ExecutorRunning, instance *ExecutorInstance, stage bool,
 ) (*AgentExecution, error) {
-	execution, err := buildDockerTeardownContinuation(record, instance)
-	if err != nil {
-		return nil, err
-	}
 	current, err := m.deletionStopInventory(ctx, identity, row.AgentExecutionID)
 	if err != nil {
 		return nil, err
 	}
 	if current == nil || current.ID != row.ID || !current.UpdatedAt.Equal(row.UpdatedAt) {
 		return nil, models.ErrExecutionRotated
+	}
+	if instance.recoveredContainerAbsent {
+		return nil, m.commitDockerTeardownAbsence(ctx, record, instance)
 	}
 	if stage {
 		store, ok := m.runningWriter.(persistedTeardownCompletionStore)
@@ -717,6 +756,10 @@ func (m *Manager) registerDetachedDockerTeardown(
 		if err := store.CompleteExecutorRunningTeardownIfCurrent(ctx, record); err != nil {
 			return nil, err
 		}
+	}
+	execution, err := buildDockerTeardownContinuation(record, instance)
+	if err != nil {
+		return nil, err
 	}
 	if err := m.executionStore.Add(execution); err != nil {
 		return nil, err

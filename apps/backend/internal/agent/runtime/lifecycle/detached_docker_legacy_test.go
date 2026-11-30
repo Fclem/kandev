@@ -54,6 +54,36 @@ func TestDetachedDockerDeletionResolvesUpgradeShapedRows(t *testing.T) {
 	}
 }
 
+// retainedWorkspaceRepository reports every workspace resource as retained.
+type retainedWorkspaceRepository struct{ *tasksqlite.Repository }
+
+func (retainedWorkspaceRepository) HasRetainedWorkspaceResource(context.Context, string, ...string) (bool, error) {
+	return true, nil
+}
+
+// The old-peer and exited-container cleanup destroys the container, so it is
+// held to the same retention fence as every other provider stop: a retained
+// workspace keeps its container and the deletion fails.
+func TestDetachedDockerDeletionPreservesRetainedWorkspace(t *testing.T) {
+	for _, name := range []executor.Name{executor.NameDocker, executor.NameRemoteDocker} {
+		for _, state := range []string{"running", "exited"} {
+			t.Run(string(name)+"/"+state, func(t *testing.T) {
+				manager, deleteCtx, record, fixture, _, sessionRoot := upgradeShapedDockerDeletion(t, name, "", state)
+				manager.SetExecutorRunningWriter(retainedWorkspaceRepository{manager.runningWriter.(*tasksqlite.Repository)})
+				err := manager.StopAgentWithReason(deleteCtx, record.AgentExecutionID, StopReasonSessionDeleted, true)
+				require.Error(t, err)
+				require.False(t, fixture.containerRemoved(), "the retained workspace's container was removed")
+				require.False(t, slices.ContainsFunc(fixture.controlRequests(), func(r remoteDockerHTTPRequest) bool {
+					return r.method == http.MethodDelete
+				}), "the retained workspace's agentctl instance was stopped")
+				if sessionRoot != "" {
+					require.DirExists(t, sessionRoot)
+				}
+			})
+		}
+	}
+}
+
 // requireSessionDeletionSucceeds runs the session deletion's runtime stop and
 // then removes the session as the orchestrator does after a successful stop.
 // A local Docker deletion also removes the per-instance session dir.

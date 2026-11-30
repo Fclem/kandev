@@ -6,54 +6,136 @@ import (
 
 	"github.com/kandev/kandev/internal/agent/docker"
 	agentctl "github.com/kandev/kandev/internal/agent/runtime/agentctl"
+	"github.com/kandev/kandev/internal/common/logger"
 	"github.com/kandev/kandev/internal/task/models"
+	"github.com/kandev/kandev/internal/task/retention"
 )
 
-// upgradedDockerOwnerProber probes a retained Docker row that carries neither
-// a teardown attempt nor producer evidence. It returns the authenticated
-// producer of a guarded peer, errDetachedDockerAbsent once the exact saved
-// container is gone (after disposing an old peer or an exited container),
-// or ErrExecutionTeardownClosing when nothing is proven.
-type upgradedDockerOwnerProber interface {
-	probeUpgradedDockerOwner(ctx context.Context, record *models.ExecutorRunning) (string, error)
+// upgradedDockerPeerKind classifies the exact peer behind a retained Docker
+// row stopped before guarded disposal existed.
+type upgradedDockerPeerKind int
+
+const (
+	upgradedDockerGuarded upgradedDockerPeerKind = iota + 1
+	upgradedDockerLegacy
+	upgradedDockerExited
+	upgradedDockerAbsent
+)
+
+type upgradedDockerPeer struct {
+	kind       upgradedDockerPeerKind
+	producerID string
+	instanceID string
 }
 
-var errDetachedDockerAbsent = errors.New("detached Docker container is gone")
+// upgradedDockerPeerAccess is an authenticated route to one saved container
+// and its agentctl control endpoint.
+type upgradedDockerPeerAccess struct {
+	client      *docker.Client
+	req         *ExecutorCreateRequest
+	containerID string
+	control     func() (*agentctl.ControlClient, error)
+	// sessionRoot is the local per-instance session dir, empty for remote hosts.
+	sessionRoot string
+	logger      *logger.Logger
+}
+
+// upgradedDockerPeerOpener opens access to the exact saved container of a
+// retained Docker row. The returned close releases the access.
+type upgradedDockerPeerOpener interface {
+	openUpgradedDockerPeer(ctx context.Context, record *models.ExecutorRunning) (*upgradedDockerPeerAccess, func(), error)
+}
 
 // resolveUpgradedDockerOwner resolves the owner of a detached Docker row stopped
-// before guarded disposal existed. A container proven gone completes deletion
-// once the observed row is still current; it returns no producer and no error.
+// before guarded disposal existed. The probe is read-only. A guarded peer
+// returns its authenticated producer. An old peer, an exited container, or a
+// container already gone is cleaned up under the workspace retention fence,
+// after the deletion target is revalidated, and returns no producer.
 func (m *Manager) resolveUpgradedDockerOwner(
 	ctx context.Context, identity sessionDeletionIdentity, backend ExecutorBackend, row, record *models.ExecutorRunning,
 ) (string, error) {
-	prober, ok := backend.(upgradedDockerOwnerProber)
+	opener, ok := backend.(upgradedDockerPeerOpener)
 	if !ok {
 		return "", ErrExecutionTeardownClosing
 	}
-	producer, err := prober.probeUpgradedDockerOwner(ctx, record)
-	if !errors.Is(err, errDetachedDockerAbsent) {
-		return producer, err
+	access, closeAccess, err := opener.openUpgradedDockerPeer(ctx, record)
+	if err != nil {
+		return "", errors.Join(ErrExecutionTeardownClosing, err)
 	}
-	current, err := m.deletionStopInventory(ctx, identity, row.AgentExecutionID)
+	peer, control, err := classifyUpgradedDockerPeer(ctx, access, record)
+	if control != nil {
+		control.Close()
+	}
+	closeAccess()
 	if err != nil {
 		return "", err
 	}
-	if current == nil || current.ID != row.ID || !current.UpdatedAt.Equal(row.UpdatedAt) {
-		return "", models.ErrExecutionRotated
+	if peer.kind == upgradedDockerGuarded {
+		return peer.producerID, nil
 	}
-	return "", nil
+	return "", m.disposeUpgradedDockerPeer(ctx, identity, opener, row, record, peer)
 }
 
-func (r *DockerExecutor) probeUpgradedDockerOwner(ctx context.Context, record *models.ExecutorRunning) (string, error) {
+// disposeUpgradedDockerPeer runs the destructive cleanup of an old peer under
+// the same retention fence and resource check as every provider stop, after
+// confirming the deletion target and the authenticated peer are unchanged.
+func (m *Manager) disposeUpgradedDockerPeer(
+	ctx context.Context, identity sessionDeletionIdentity, opener upgradedDockerPeerOpener,
+	row, record *models.ExecutorRunning, expected upgradedDockerPeer,
+) error {
+	ctx, releaseRetention, err := retention.AcquireMutation(ctx)
+	if err != nil {
+		return err
+	}
+	defer releaseRetention()
+	resources := []string{row.AgentExecutionID, record.ContainerID}
+	if instanceID := getMetadataString(row.Metadata, MetadataKeyRemoteDockerAgentctlInstanceID); instanceID != "" {
+		resources = append(resources, instanceID)
+	}
+	if err := m.checkRetainedWorkspaceResource(ctx, row.TaskID, resources...); err != nil {
+		return err
+	}
+	current, err := m.deletionStopInventory(ctx, identity, row.AgentExecutionID)
+	if err != nil {
+		return err
+	}
+	if current == nil || current.ID != row.ID || !current.UpdatedAt.Equal(row.UpdatedAt) {
+		return models.ErrExecutionRotated
+	}
+	access, closeAccess, err := opener.openUpgradedDockerPeer(ctx, record)
+	if err != nil {
+		return errors.Join(ErrExecutionTeardownClosing, err)
+	}
+	defer closeAccess()
+	peer, control, err := classifyUpgradedDockerPeer(ctx, access, record)
+	if control != nil {
+		defer control.Close()
+	}
+	if err != nil {
+		return err
+	}
+	if peer.kind != upgradedDockerAbsent && peer != expected {
+		return ErrExecutionTeardownClosing
+	}
+	return destroyUpgradedDockerPeer(ctx, access, peer, control)
+}
+
+func (r *DockerExecutor) openUpgradedDockerPeer(
+	ctx context.Context, record *models.ExecutorRunning,
+) (*upgradedDockerPeerAccess, func(), error) {
 	req, containerID, ok := remoteDockerRecoveryRequest(record)
 	if !ok {
-		return "", ErrExecutionTeardownClosing
+		return nil, nil, errors.New("detached Docker row has no recovery identity")
 	}
 	client, _, err := r.ensureClient()
 	if err != nil {
-		return "", ErrExecutionTeardownClosing
+		return nil, nil, err
 	}
-	producer, err := probeUpgradedDockerPeer(ctx, client, req, record, containerID, func() (*agentctl.ControlClient, error) {
+	access := &upgradedDockerPeerAccess{client: client, req: req, containerID: containerID, logger: r.logger}
+	if r.kandevHomeDir != "" && req.InstanceID != "" {
+		access.sessionRoot = InstanceSessionRoot(r.kandevHomeDir, req.InstanceID)
+	}
+	access.control = func() (*agentctl.ControlClient, error) {
 		containerIP := ""
 		if r.endpoints == nil {
 			if containerIP, err = client.GetContainerIP(ctx, containerID); err != nil {
@@ -70,76 +152,82 @@ func (r *DockerExecutor) probeUpgradedDockerOwner(ctx context.Context, record *m
 			return nil, err
 		}
 		return control, nil
-	})
-	if errors.Is(err, errDetachedDockerAbsent) && r.kandevHomeDir != "" && req.InstanceID != "" {
-		// The exact container is gone, so deletion owns its session state.
-		CleanupAgentSessionDir(InstanceSessionRoot(r.kandevHomeDir, req.InstanceID), r.logger)
 	}
-	return producer, err
+	return access, func() {}, nil
 }
 
-func (r *RemoteDockerExecutor) probeUpgradedDockerOwner(ctx context.Context, record *models.ExecutorRunning) (string, error) {
+func (r *RemoteDockerExecutor) openUpgradedDockerPeer(
+	ctx context.Context, record *models.ExecutorRunning,
+) (*upgradedDockerPeerAccess, func(), error) {
 	req, containerID, ok := remoteDockerRecoveryRequest(record)
 	if !ok || r.connect == nil {
-		return "", ErrExecutionTeardownClosing
+		return nil, nil, errors.New("detached remote Docker row has no recovery identity")
 	}
 	session, err := r.connect(ctx, req)
 	if err != nil || session == nil || session.dockerClient == nil || session.endpoints == nil {
 		if session != nil {
 			_ = session.close()
 		}
-		return "", ErrExecutionTeardownClosing
+		return nil, nil, errors.Join(errors.New("remote Docker host unavailable"), err)
 	}
-	defer func() { _ = session.close() }()
-	return probeUpgradedDockerPeer(ctx, session.dockerClient, req, record, containerID, func() (*agentctl.ControlClient, error) {
-		return r.remoteDockerControl(ctx, req, record.SessionID, containerID, session.endpoints)
-	})
+	access := &upgradedDockerPeerAccess{
+		client: session.dockerClient, req: req, containerID: containerID, logger: r.logger,
+		control: func() (*agentctl.ControlClient, error) {
+			return r.remoteDockerControl(ctx, req, record.SessionID, containerID, session.endpoints)
+		},
+	}
+	return access, func() { _ = session.close() }, nil
 }
 
-// probeUpgradedDockerPeer authenticates the exact saved container and its
-// agentctl instance, and classifies the peer from that authenticated record.
-// An old peer is disposed through its exact legacy instance and container,
-// and an exited exact container is removed; both then count as gone.
-func probeUpgradedDockerPeer(
-	ctx context.Context, client *docker.Client, req *ExecutorCreateRequest, record *models.ExecutorRunning,
-	containerID string, control func() (*agentctl.ControlClient, error),
-) (string, error) {
-	switch verifyLiveRemoteDockerContainer(ctx, client, containerID) {
+// classifyUpgradedDockerPeer authenticates the exact saved container and its
+// agentctl instance without changing either. It returns the open control
+// client only for an old peer, whose exact instance a disposal must stop.
+func classifyUpgradedDockerPeer(
+	ctx context.Context, access *upgradedDockerPeerAccess, record *models.ExecutorRunning,
+) (upgradedDockerPeer, *agentctl.ControlClient, error) {
+	switch verifyLiveRemoteDockerContainer(ctx, access.client, access.containerID) {
 	case "":
 	case RecoveryOutcomeRecordedResourceAbsent:
-		return "", errDetachedDockerAbsent
+		return upgradedDockerPeer{kind: upgradedDockerAbsent}, nil, nil
 	case RecoveryOutcomeNoMatchingInstance:
-		return "", removeExactDockerContainer(ctx, client, containerID)
+		return upgradedDockerPeer{kind: upgradedDockerExited}, nil, nil
 	default:
-		return "", ErrExecutionTeardownClosing
+		return upgradedDockerPeer{}, nil, ErrExecutionTeardownClosing
 	}
-	peer, err := control()
+	control, err := access.control()
 	if err != nil {
-		return "", errors.Join(ErrExecutionTeardownClosing, err)
+		return upgradedDockerPeer{}, nil, errors.Join(ErrExecutionTeardownClosing, err)
 	}
-	defer peer.Close()
-	info, _, outcome := recoverRemoteDockerControlInstance(ctx, peer, req, record)
-	if outcome != "" || !validRemoteDockerInstance(info, req, record) {
-		return "", ErrExecutionTeardownClosing
-	}
+	info, _, outcome := recoverRemoteDockerControlInstance(ctx, control, access.req, record)
 	switch {
+	case outcome != "" || !validRemoteDockerInstance(info, access.req, record):
 	case info.GuardedDispose && info.ProducerID != "":
-		return info.ProducerID, nil
+		control.Close()
+		return upgradedDockerPeer{kind: upgradedDockerGuarded, producerID: info.ProducerID}, nil, nil
 	case !info.GuardedDispose && info.ProducerID == "":
-		if err := peer.DeleteInstance(ctx, info.ID); err != nil {
-			return "", errors.Join(ErrExecutionTeardownClosing, err)
-		}
-		return "", removeExactDockerContainer(ctx, client, containerID)
-	default:
-		return "", ErrExecutionTeardownClosing
+		return upgradedDockerPeer{kind: upgradedDockerLegacy, instanceID: info.ID}, control, nil
 	}
+	control.Close()
+	return upgradedDockerPeer{}, nil, ErrExecutionTeardownClosing
 }
 
-// removeExactDockerContainer removes the saved container by its exact ID and
-// reports errDetachedDockerAbsent once it is gone.
-func removeExactDockerContainer(ctx context.Context, client *docker.Client, containerID string) error {
-	if err := client.RemoveContainer(ctx, containerID, true); err != nil {
-		return errors.Join(ErrExecutionTeardownClosing, err)
+// destroyUpgradedDockerPeer stops an old peer's exact agentctl instance,
+// removes the exact container, and removes the local session dir.
+func destroyUpgradedDockerPeer(
+	ctx context.Context, access *upgradedDockerPeerAccess, peer upgradedDockerPeer, control *agentctl.ControlClient,
+) error {
+	if peer.kind == upgradedDockerLegacy {
+		if err := control.DeleteInstance(ctx, peer.instanceID); err != nil {
+			return errors.Join(ErrExecutionTeardownClosing, err)
+		}
 	}
-	return errDetachedDockerAbsent
+	if peer.kind != upgradedDockerAbsent {
+		if err := access.client.RemoveContainer(ctx, access.containerID, true); err != nil {
+			return errors.Join(ErrExecutionTeardownClosing, err)
+		}
+	}
+	if access.sessionRoot != "" {
+		CleanupAgentSessionDir(access.sessionRoot, access.logger)
+	}
+	return nil
 }

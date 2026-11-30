@@ -557,6 +557,10 @@ func (a *fakeScriptAgent) prompt(id any) {
 		a.writeFile(a.file, `{"toolCallId":"toolu_task"}`)
 		a.text("Inline child returned.")
 		a.pendingPrompt = id
+	case "late-text":
+		a.lateTextPrompt(id)
+	case "overlap":
+		a.overlapPrompt(id)
 	}
 }
 

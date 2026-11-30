@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 )
@@ -29,13 +30,15 @@ type ScriptResult struct {
 	Captures []string
 }
 
-// scriptPrompt is one session/prompt sent by the script.
+// scriptPrompt is one request sent by the script: a session/prompt or an
+// extension method.
 type scriptPrompt struct {
-	name     string
-	id       int
-	response chan Frame
-	// sentAt and doneAt are frame-log indexes. Text chunks in [sentAt, doneAt)
-	// belong to this prompt; doneAt is -1 while the prompt is open.
+	name string
+	id   int
+	call *pendingCall
+	// sentAt and doneAt are frame-log indexes. doneAt is the log length after
+	// every notification the child wrote before the response, and -1 while the
+	// request is open.
 	sentAt int
 	doneAt int
 	result Frame
@@ -56,8 +59,14 @@ type scriptRun struct {
 	captures map[string]string
 	saved    map[string]Frame
 	prompts  map[string]*scriptPrompt
-	open     []*scriptPrompt
-	failure  error
+	// turns lists session/prompt requests in send order. The session runs one
+	// turn at a time, so a prompt's text starts after every earlier prompt's
+	// response.
+	turns   []*scriptPrompt
+	open    []*scriptPrompt
+	failure error
+	// logSeq[i] is the read loop's queue position of log[i].
+	logSeq []uint64
 }
 
 // RunScript runs initialize and session/new, then every step in order. Every
@@ -79,6 +88,11 @@ func RunScript(ctx context.Context, r *Runner, script *Script, opts ScriptOption
 	result := &ScriptResult{ProbeResult: *probe}
 	for i, step := range script.Steps {
 		err := run.runStep(ctx, step)
+		if err == nil {
+			// The run-wide invalidation records must stay absent across every
+			// step boundary, including the final success.
+			err = run.checkFailureFiles(nil)
+		}
 		outcome := "passed"
 		if err != nil {
 			outcome = "failed"
@@ -168,11 +182,11 @@ func (s *scriptRun) send(frame Frame) error {
 // read loop can never deliver the response to nobody.
 func (s *scriptRun) sendRequest(method string, params map[string]any) (*scriptPrompt, error) {
 	frame, id := s.r.Framer().NewRequest(method, params)
-	ch, err := s.r.registerPending(id)
+	pending, err := s.r.registerPendingCall(id)
 	if err != nil {
 		return nil, err
 	}
-	call := &scriptPrompt{id: id, response: ch, sentAt: len(s.log), doneAt: -1}
+	call := &scriptPrompt{id: id, call: pending, sentAt: len(s.log), doneAt: -1}
 	if err := s.send(frame); err != nil {
 		s.r.mu.Lock()
 		delete(s.r.pending, id)
@@ -192,6 +206,7 @@ func (s *scriptRun) stepPrompt(ctx context.Context, step ScriptStep) error {
 		return err
 	}
 	prompt.name = step.Name
+	s.turns = append(s.turns, prompt)
 	if step.Name != "" {
 		s.prompts[step.Name] = prompt
 	}
@@ -304,7 +319,10 @@ func (s *scriptRun) stepAssertReply(step ScriptStep) error {
 		return err
 	}
 	prompt := s.prompts[step.Prompt]
-	reply := s.promptText(prompt, prompt.sentAt)
+	reply, attributable := s.promptText(prompt, prompt.sentAt)
+	if !attributable {
+		return fmt.Errorf("assert_reply_contains: reply of %q cannot be attributed while an earlier prompt is open", step.Prompt)
+	}
 	for _, want := range wants {
 		if !strings.Contains(reply, want) {
 			return fmt.Errorf("assert_reply_contains: reply of %q does not contain %q", step.Prompt, want)
@@ -335,7 +353,10 @@ func (s *scriptRun) stepAwaitText(ctx context.Context, step ScriptStep) error {
 		from = s.marks[step.Since]
 	}
 	return s.waitUntil(ctx, step.timeout(), step.FailIfFiles, func() (bool, error) {
-		text := s.promptText(prompt, from)
+		text, attributable := s.promptText(prompt, from)
+		if !attributable {
+			return false, nil
+		}
 		for _, want := range wants {
 			if !strings.Contains(text, want) {
 				if prompt.doneAt >= 0 {
@@ -360,18 +381,36 @@ func (s *scriptRun) resolveContains(values []string) ([]string, error) {
 	return out, nil
 }
 
-// promptText concatenates assistant text chunks logged in the prompt's window
-// starting at from.
-func (s *scriptRun) promptText(prompt *scriptPrompt, from int) string {
+// promptText concatenates the native session's assistant text chunks logged in
+// the prompt's turn, starting no earlier than from. The turn starts after every
+// earlier prompt's response; attributable is false while one of those is open.
+func (s *scriptRun) promptText(prompt *scriptPrompt, from int) (string, bool) {
+	for _, earlier := range s.turns {
+		if earlier == prompt {
+			break
+		}
+		if earlier.doneAt < 0 {
+			return "", false
+		}
+		from = max(from, earlier.doneAt)
+	}
 	end := len(s.log)
 	if prompt.doneAt >= 0 {
 		end = prompt.doneAt
 	}
 	var text strings.Builder
 	for i := from; i < end; i++ {
-		text.WriteString(extractTextChunk(s.log[i]))
+		if frameSessionID(s.log[i]) == s.sessionID {
+			text.WriteString(extractTextChunk(s.log[i]))
+		}
 	}
-	return text.String()
+	return text.String(), true
+}
+
+func frameSessionID(frame Frame) string {
+	params, _ := frame[keyParams].(map[string]any)
+	id, _ := params[keySessionID].(string)
+	return id
 }
 
 func (s *scriptRun) stepFile(ctx context.Context, step ScriptStep) error {
@@ -459,9 +498,9 @@ func (s *scriptRun) checkFailureFiles(stepFiles []string) error {
 }
 
 // drain moves every queued out-of-band frame into the log, answers agent
-// requests, and then collects any prompt or ext responses. The read loop
-// queues every notification before the response that follows it, so a
-// response observed after a drain closes its prompt's text window exactly.
+// requests, and then collects any prompt or ext responses. Each response
+// carries the read loop's queue position, so its window ends exactly at the
+// notifications written before it even when later frames are already logged.
 func (s *scriptRun) drain() error {
 	if s.failure != nil {
 		return s.failure
@@ -483,7 +522,7 @@ func (s *scriptRun) drain() error {
 
 func (s *scriptRun) drainFrames() error {
 	for {
-		frame, ok, _ := s.r.popOOB()
+		frame, seq, ok := s.r.popOOBSeq()
 		if !ok {
 			return nil
 		}
@@ -497,6 +536,7 @@ func (s *scriptRun) drainFrames() error {
 			continue
 		}
 		s.log = append(s.log, frame)
+		s.logSeq = append(s.logSeq, seq)
 	}
 }
 
@@ -504,15 +544,17 @@ func (s *scriptRun) drainFrames() error {
 // call is now complete.
 func (s *scriptRun) collect(call *scriptPrompt) bool {
 	select {
-	case resp, ok := <-call.response:
+	case resp, ok := <-call.call.ch:
 		if err := s.drainFrames(); err != nil && s.failure == nil {
 			s.failure = err
 		}
-		call.doneAt = len(s.log)
 		if !ok {
+			call.doneAt = len(s.log)
 			call.err = s.readLoopError()
 			return true
 		}
+		mark := call.call.oobMark
+		call.doneAt = sort.Search(len(s.logSeq), func(i int) bool { return s.logSeq[i] >= mark })
 		call.result = resp
 		return true
 	default:

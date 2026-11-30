@@ -25,13 +25,16 @@ type guardedDisposal struct {
 	done     chan struct{}
 	mu       sync.Mutex
 	result   types.TeardownResult
+	// internal marks an automatic disposal under a generated attempt that no
+	// caller can acknowledge.
+	internal bool
 }
 
 // DisposeGuarded obtains a stable claim on the exact producer. A completed
 // request returns its original receipt even when that instance ID has been
 // reused, rather than looking up and stopping the successor.
 func (m *Manager) DisposeGuarded(ctx context.Context, id string, request types.TeardownRequest) (types.TeardownResult, error) {
-	attempt, err := m.claimGuardedDisposal(ctx, id, request)
+	attempt, err := m.claimGuardedDisposal(ctx, id, request, false)
 	if err != nil {
 		return types.TeardownResult{}, err
 	}
@@ -59,7 +62,7 @@ func (m *Manager) stopCapturedInstance(ctx context.Context, id string, inst *Ins
 		var err error
 		existing, err = m.claimGuardedDisposal(ctx, id, types.TeardownRequest{
 			ProducerID: inst.producerID, AttemptID: uuid.NewString(), Intent: types.TeardownDrain,
-		})
+		}, true)
 		if err != nil {
 			return err
 		}
@@ -74,7 +77,7 @@ func (m *Manager) stopCapturedInstance(ctx context.Context, id string, inst *Ins
 	return process.ErrInspectionTeardownClosing
 }
 
-func (m *Manager) claimGuardedDisposal(ctx context.Context, id string, request types.TeardownRequest) (*guardedDisposal, error) {
+func (m *Manager) claimGuardedDisposal(ctx context.Context, id string, request types.TeardownRequest, internal bool) (*guardedDisposal, error) {
 	if !validGuardedDisposal(request) {
 		return nil, process.ErrTeardownInvalid
 	}
@@ -109,7 +112,8 @@ func (m *Manager) claimGuardedDisposal(ctx context.Context, id string, request t
 	}
 	attempt := &guardedDisposal{
 		request: request, instance: instance, deadline: time.Now().Add(types.TeardownDrainBudget), done: make(chan struct{}),
-		result: types.TeardownResult{TeardownRequest: request, InstanceID: id, State: types.TeardownRunning},
+		result:   types.TeardownResult{TeardownRequest: request, InstanceID: id, State: types.TeardownRunning},
+		internal: internal,
 	}
 	if m.disposals == nil {
 		m.disposals = make(map[disposalKey]*guardedDisposal)
@@ -142,6 +146,11 @@ func (m *Manager) runGuardedDisposal(ctx context.Context, attempt *guardedDispos
 	defer m.mu.Unlock()
 	attempt.mu.Lock()
 	defer attempt.mu.Unlock()
+	if attempt.internal {
+		// Nobody can acknowledge an automatic disposal, so its completed
+		// entry must not keep the stopped instance or grow the inventory.
+		defer delete(m.disposals, disposalKey{instanceID: inst.ID, attemptID: attempt.request.AttemptID})
+	}
 	if err == nil {
 		attempt.result.State = types.TeardownDisposed
 		attempt.result.Reaped = true

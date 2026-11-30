@@ -109,6 +109,26 @@ func TestTerminalContainerFallbackFencesProducerOnlyAfterExactStop(t *testing.T)
 		StopReasonSessionDeleted, true), models.ErrExecutionRotated)
 }
 
+func TestScopedStandaloneStopRejectsStaleInventoryBeforeRuntimeContact(t *testing.T) {
+	ctx := t.Context()
+	repo, _ := openRetentionLifecycleRepository(t, filepath.Join(t.TempDir(), "delivery.db"))
+	require.NoError(t, repo.CreateTask(ctx, &models.Task{ID: "task", Title: "Stop detached owner"}))
+	require.NoError(t, repo.CreateTaskSession(ctx, &models.TaskSession{ID: "session", TaskID: "task"}))
+	manager, _ := newRuntimeSelectionManager(t, &MockExecutor{name: executor.NameStandalone})
+	manager.SetExecutorRunningWriter(repo)
+	execution := &AgentExecution{ID: "execution", TaskID: "task", SessionID: "session",
+		RuntimeName: executor.NameStandalone, Status: v1.AgentStatusRunning}
+	require.NoError(t, manager.persistExecutorRunningResult(ctx, execution))
+	session, err := repo.GetTaskSession(ctx, execution.SessionID)
+	require.NoError(t, err)
+	stale, err := repo.GetExecutorRunningBySessionID(ctx, execution.SessionID)
+	require.NoError(t, err)
+	require.NotNil(t, stale)
+	stale.UpdatedAt = stale.UpdatedAt.Add(-time.Second)
+	require.ErrorIs(t, manager.stopPersistedStandaloneRecord(WithSessionDeletionIdentity(ctx, session),
+		stale, StopReasonSessionDeleted, true, nil), models.ErrExecutionRotated)
+}
+
 func TestGuardedDockerFallbackWaitsForRemovalAlreadyInProgress(t *testing.T) {
 	const exactID = "exact-container"
 	var absent atomic.Bool

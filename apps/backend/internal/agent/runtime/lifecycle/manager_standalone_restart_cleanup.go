@@ -166,6 +166,16 @@ func (m *Manager) stopPersistedStandaloneRecord(
 	if err := m.checkSessionDeletionAdmission(ctx, row.SessionID, row.AgentExecutionID, true); err != nil {
 		return err
 	}
+	if identity, scoped := ctx.Value(sessionDeletionContextKey{}).(sessionDeletionIdentity); scoped {
+		current, err := m.deletionStopInventory(ctx, identity, row.AgentExecutionID)
+		if err != nil {
+			return err
+		}
+		if current == nil || current.TaskID != row.TaskID || current.SessionID != row.SessionID ||
+			!current.UpdatedAt.Equal(row.UpdatedAt) {
+			return models.ErrExecutionRotated
+		}
+	}
 	stopWatch.advance(stopWaitActivity)
 	activityLease, err := m.acquireActivity(ctx, activity.KindExecutionStopping)
 	if err != nil {

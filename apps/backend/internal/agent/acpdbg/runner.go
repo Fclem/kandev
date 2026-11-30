@@ -74,12 +74,17 @@ type Runner struct {
 	oobMu     sync.Mutex
 	oobBuf    []Frame
 	oobClosed bool
+	// oobWire holds the wire sequence of each frame in oobBuf.
+	oobWire []uint64
 	// oobPushed and oobPopped count every frame queued and dequeued. A
 	// response records oobPushed when it is routed, so a consumer that has
 	// popped exactly that many frames has seen every notification the child
 	// wrote before the response and none written after it.
 	oobPushed uint64
 	oobPopped uint64
+	// wireSeq numbers every frame the read loop queues or routes to a
+	// waiter, in read order, giving one total order across both paths.
+	wireSeq uint64
 	// shutdownStarted is guarded by oobMu so signalShutdown and pushOOB have
 	// one ordering point. This prevents a frame from being appended after
 	// shutdown has completed its handoff to the read loop.
@@ -317,6 +322,8 @@ func (r *Runner) pushOOB(frame Frame) {
 		return
 	}
 	r.oobBuf = append(r.oobBuf, frame)
+	r.wireSeq++
+	r.oobWire = append(r.oobWire, r.wireSeq)
 	r.oobPushed++
 	r.oobMu.Unlock()
 	signal(r.oobWake)
@@ -334,15 +341,15 @@ func (r *Runner) popOOB() (frame Frame, ok bool, closed bool) {
 }
 
 // popOOBSeq removes the oldest queued frame and returns its zero-based queue
-// position, comparable with a pendingCall's oobMark.
-func (r *Runner) popOOBSeq() (Frame, uint64, bool) {
+// position, comparable with a pendingCall's oobMark, and its wire sequence.
+func (r *Runner) popOOBSeq() (frame Frame, seq, wire uint64, ok bool) {
 	r.oobMu.Lock()
 	defer r.oobMu.Unlock()
 	if len(r.oobBuf) == 0 {
-		return nil, 0, false
+		return nil, 0, 0, false
 	}
-	seq := r.oobPopped
-	return r.popOOBLocked(), seq, true
+	seq, wire = r.oobPopped, r.oobWire[0]
+	return r.popOOBLocked(), seq, wire, true
 }
 
 func (r *Runner) popOOBLocked() Frame {
@@ -352,8 +359,10 @@ func (r *Runner) popOOBLocked() Frame {
 	// lifetime; a channel receive used to zero the slot for us.
 	r.oobBuf[0] = nil
 	r.oobBuf = r.oobBuf[1:]
+	r.oobWire = r.oobWire[1:]
 	if len(r.oobBuf) == 0 {
 		r.oobBuf = nil
+		r.oobWire = nil
 	}
 	r.oobPopped++
 	return frame
@@ -507,6 +516,8 @@ func (r *Runner) routeResponse(frame Frame) bool {
 	}
 	r.oobMu.Lock()
 	call.oobMark = r.oobPushed
+	r.wireSeq++
+	call.wire = r.wireSeq
 	r.oobMu.Unlock()
 	call.ch <- frame
 	return true
@@ -557,6 +568,8 @@ var errShutdown = errors.New("runner shutting down")
 type pendingCall struct {
 	ch      chan Frame
 	oobMark uint64
+	// wire is the read-loop wire sequence of the response.
+	wire uint64
 }
 
 // registerPending claims the response channel for a request id, refusing once

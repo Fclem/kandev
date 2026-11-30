@@ -67,13 +67,13 @@ type scriptRun struct {
 	failure error
 	// logSeq[i] is the read loop's queue position of log[i].
 	logSeq []uint64
-	// frames is every received frame in logical order for await_frame:
-	// notifications, serviced agent requests, and RPC replies. A queued frame
-	// at position p has key 2p+1; a reply routed after p queued frames has
-	// key 2p, so it sorts after the notifications written before it.
+	// frames is every received frame for await_frame, ordered by its unique
+	// read-loop wire sequence: notifications, serviced agent requests, and
+	// RPC replies.
 	frames     []keyedFrame
 	frameMarks map[string]uint64
-	popped     uint64
+	// lastWire is the highest wire sequence recorded in frames.
+	lastWire uint64
 }
 
 type keyedFrame struct {
@@ -81,15 +81,17 @@ type keyedFrame struct {
 	frame Frame
 }
 
-func (s *scriptRun) recordFrame(key uint64, frame Frame) {
-	i := sort.Search(len(s.frames), func(i int) bool { return s.frames[i].key > key })
+func (s *scriptRun) recordFrame(wire uint64, frame Frame) {
+	i := sort.Search(len(s.frames), func(i int) bool { return s.frames[i].key > wire })
 	s.frames = append(s.frames, keyedFrame{})
 	copy(s.frames[i+1:], s.frames[i:])
-	s.frames[i] = keyedFrame{key: key, frame: frame}
+	s.frames[i] = keyedFrame{key: wire, frame: frame}
+	s.lastWire = max(s.lastWire, wire)
 }
 
-// frameMark is the key at which frames received from now on start.
-func (s *scriptRun) frameMark() uint64 { return 2 * s.popped }
+// frameMark is the wire sequence at which frames not yet recorded start: a
+// step without since never matches a frame an earlier step consumed.
+func (s *scriptRun) frameMark() uint64 { return s.lastWire + 1 }
 
 // RunScript runs initialize and session/new, then every step in order. Every
 // frame is written to the runner's JSONL recorder.
@@ -305,7 +307,8 @@ func (s *scriptRun) stepAwaitFrame(ctx context.Context, step ScriptStep) error {
 		since = s.frameMarks[step.Since]
 	}
 	return s.waitUntil(ctx, step.timeout(), step.FailIfFiles, func() (bool, error) {
-		// Replies can sort before frames already seen, so rescan from the mark.
+		// Replies are recorded when collected, possibly after later frames,
+		// so rescan from the mark.
 		start := sort.Search(len(s.frames), func(i int) bool { return s.frames[i].key >= since })
 		for _, keyed := range s.frames[start:] {
 			matched, err := frameMatches(keyed.frame, step.Match, s.captures)
@@ -545,12 +548,11 @@ func (s *scriptRun) drain() error {
 
 func (s *scriptRun) drainFrames() error {
 	for {
-		frame, seq, ok := s.r.popOOBSeq()
+		frame, seq, wire, ok := s.r.popOOBSeq()
 		if !ok {
 			return nil
 		}
-		s.popped = seq + 1
-		s.recordFrame(2*seq+1, frame)
+		s.recordFrame(wire, frame)
 		if isHumanQuestionFrame(s.r.cfg.AgentID, frame) {
 			return ErrHumanQuestionPending
 		}
@@ -581,7 +583,7 @@ func (s *scriptRun) collect(call *scriptPrompt) bool {
 		mark := call.call.oobMark
 		call.doneAt = sort.Search(len(s.logSeq), func(i int) bool { return s.logSeq[i] >= mark })
 		call.result = resp
-		s.recordFrame(2*mark, resp)
+		s.recordFrame(call.call.wire, resp)
 		return true
 	default:
 		return false

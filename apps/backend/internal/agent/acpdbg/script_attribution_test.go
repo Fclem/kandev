@@ -95,6 +95,41 @@ func TestScriptAwaitFrameMatchesRepliesAndServicedRequests(t *testing.T) {
 	}
 }
 
+// A step without since starts after every frame an earlier step consumed, so
+// it cannot match the reply its preceding prompt already collected.
+func TestScriptAwaitFrameStartsAfterConsumedReply(t *testing.T) {
+	steps := `{"steps": [
+    {"action": "prompt", "name": "a", "text": "Reply."},
+    {"action": "await_frame", "timeout": "150ms", "match": {"result.stopReason": "end_turn"}}
+  ]}`
+	if _, _, err := runScriptAgainstHelper(t, scriptHelper{scenario: "bash"}, steps); err == nil {
+		t.Fatal("await_frame matched a reply the previous step already consumed")
+	}
+}
+
+// Replies routed back to back keep their wire order in the frame history,
+// whatever order their waiters are collected in.
+func TestScriptFrameHistoryKeepsWireOrderOfAdjacentReplies(t *testing.T) {
+	r := &Runner{pending: make(map[int]*pendingCall)}
+	first, err := r.registerPendingCall(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := r.registerPendingCall(2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := &scriptRun{r: r, open: []*scriptPrompt{{call: first}, {call: second}}}
+	r.routeResponse(Frame{"id": float64(2), "result": map[string]any{"tag": "first on the wire"}})
+	r.routeResponse(Frame{"id": float64(1), "result": map[string]any{"tag": "second on the wire"}})
+	if err := s.drain(); err != nil {
+		t.Fatal(err)
+	}
+	if len(s.frames) != 2 || s.frames[0].frame.ID() != float64(2) || s.frames[1].frame.ID() != float64(1) {
+		t.Fatalf("frame history = %+v, want reply 2 then reply 1", s.frames)
+	}
+}
+
 func (a *fakeScriptAgent) lateTextPrompt(id any) {
 	a.text("EARLY")
 	a.write(map[string]any{

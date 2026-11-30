@@ -782,7 +782,10 @@ func (m *Manager) claimDetachedDockerTeardown(
 	if stage {
 		producer := getMetadataString(row.Metadata, metadataAgentctlProducerID)
 		if producer == "" {
-			return nil, ErrExecutionTeardownClosing
+			if producer, err = m.resolveUpgradedDockerOwner(ctx, identity, backend, row, record); err != nil || producer == "" {
+				return nil, err
+			}
+			record.Metadata[metadataAgentctlProducerID] = producer
 		}
 		record.Metadata[executionTeardownMetadataKey] = &executionTeardownAttempt{
 			Request: types.TeardownRequest{AttemptID: uuid.NewString(), ProducerID: producer, Intent: types.TeardownTerminal},

@@ -1518,12 +1518,15 @@ func (m *Manager) StopAgentWithReason(ctx context.Context, executionID string, r
 	execution, exists := m.executionStore.Get(executionID)
 	if !exists && pendingRecovery == nil && scopedRow != nil &&
 		(scopedRow.Runtime == executor.NameDocker || scopedRow.Runtime == executor.NameRemoteDocker) {
-		var err error
-		execution, err = m.claimDetachedDockerTeardown(ctx, identity, scopedRow)
-		if err != nil || execution == nil {
+		claimed, err := m.claimDetachedDockerTeardown(ctx, identity, scopedRow)
+		switch {
+		case errors.Is(err, errLegacyDockerPeer):
+			// A proven pre-guarded peer keeps the legacy deletion path.
+		case err != nil || claimed == nil:
 			return err
+		default:
+			execution, exists = claimed, true
 		}
-		exists = true
 	}
 	if !exists {
 		if pendingRecovery != nil {

@@ -1678,3 +1678,17 @@ Sixteenth session (Docker teardown-only recovery):
 - Endpoint failure and ambiguous absence still leave the durable attempt
   fenced; disconnected hard-limit disposition and the blocked-bbolt
   integration matrix remain open.
+
+- A retained runtime stop commits the stopped row and clears the teardown
+  marker only after runtime cleanup succeeds. It preserves the exact
+  container, producer, and resume data. The regression test failed with
+  `ErrExecutionTeardownClosing` after a successful stop before the fix;
+  it and the focused lifecycle stop/idle cases passed with `-race`.
+- `go test -trimpath -race ./internal/agentctl/journal -run
+  '^TestGuardedStopDuringBoltRemap$' -count=1 -timeout 90s` passed (66.293 s).
+  Both stop intents encounter an actual bbolt mmap remap blocked by a read
+  transaction. They report closing at the drain limit. The retained case
+  additionally exposes `journal_io_stalled` at the real hard limit. The
+  append commits and the same attempt finishes after the reader releases
+  the mapping. This test does not exercise Docker removal or the negotiated
+  stream; those integration cases remain open.

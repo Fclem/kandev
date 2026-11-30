@@ -109,6 +109,54 @@ func TestTerminalContainerFallbackFencesProducerOnlyAfterExactStop(t *testing.T)
 		StopReasonSessionDeleted, true), models.ErrExecutionRotated)
 }
 
+func TestRetainedDockerStopReleasesDurableResumeGateAfterRuntimeSucceeds(t *testing.T) {
+	ctx := t.Context()
+	request := types.TeardownRequest{AttemptID: "retained-stop", ProducerID: "producer", Intent: types.TeardownRetained}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v1/agent/teardown" {
+			t.Errorf("retained stop unexpectedly requested %s", r.URL.Path)
+			http.NotFound(w, r)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(types.TeardownInventory{
+			ProducerID: request.ProducerID, GuardedDispose: true,
+			TeardownAttempts: []types.TeardownResult{{TeardownRequest: request, State: types.TeardownRetainedState, Reaped: true, JournalIOStalled: true}},
+		})
+	}))
+	t.Cleanup(server.Close)
+	host, rawPort, err := net.SplitHostPort(server.Listener.Addr().String())
+	require.NoError(t, err)
+	port, err := strconv.Atoi(rawPort)
+	require.NoError(t, err)
+	repo, _ := openRetentionLifecycleRepository(t, filepath.Join(t.TempDir(), "delivery.db"))
+	require.NoError(t, repo.CreateTask(ctx, &models.Task{ID: "task", Title: "Keep retained Docker owner"}))
+	require.NoError(t, repo.CreateTaskSession(ctx, &models.TaskSession{ID: "session", TaskID: "task"}))
+	failure := errors.New("retained runtime cleanup failed")
+	backend := &MockExecutor{name: executor.NameDocker, stopInstanceErr: failure}
+	manager, _ := newRuntimeSelectionManager(t, backend)
+	manager.closeStopCh()
+	manager.SetExecutorRunningWriter(repo)
+	execution := &AgentExecution{
+		ID: "execution", TaskID: "task", SessionID: "session", ContainerID: "exact-container",
+		RuntimeName: executor.NameDocker, Status: v1.AgentStatusRunning, agentctl: agentctl.NewClient(host, port, newTestLogger()),
+	}
+	execution.teardownAttempt.Store(&executionTeardownAttempt{Request: request, HardDeadline: time.Now().Add(-time.Second)})
+	require.NoError(t, manager.executionStore.Add(execution))
+	require.NoError(t, manager.persistExecutorRunningResult(ctx, execution))
+	require.ErrorIs(t, manager.StopAgentWithReason(ctx, execution.ID, "", false), failure)
+	require.ErrorIs(t, manager.ensureDurableExecutionSelectionCompatible(ctx, execution.SessionID, "", "", false), ErrExecutionTeardownClosing)
+	backend.stopInstanceErr = nil
+	require.NoError(t, manager.StopAgentWithReason(ctx, execution.ID, "", false))
+	require.NoError(t, manager.ensureDurableExecutionSelectionCompatible(ctx, execution.SessionID, "", "", false))
+	row, err := repo.GetExecutorRunningBySessionID(ctx, execution.SessionID)
+	require.NoError(t, err)
+	require.Equal(t, models.ExecutorRunningStatusStopped, row.Status)
+	require.Equal(t, execution.ContainerID, row.ContainerID)
+	for _, stop := range backend.stopInstanceCalls {
+		require.False(t, stop.AgentStopFailed || stop.verifyContainerTeardown, "retained stall does not authorize stopping the container")
+	}
+}
+
 func TestScopedStandaloneStopRejectsStaleInventoryBeforeRuntimeContact(t *testing.T) {
 	ctx := t.Context()
 	repo, _ := openRetentionLifecycleRepository(t, filepath.Join(t.TempDir(), "delivery.db"))

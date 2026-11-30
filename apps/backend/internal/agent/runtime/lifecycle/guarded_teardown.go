@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"time"
 
@@ -539,4 +540,33 @@ func (m *Manager) restoreLocalDockerTeardown(ctx context.Context, instance *Exec
 	}
 	m.armExecutionTeardownWaiter(execution)
 	return nil
+}
+
+func (m *Manager) finishRetainedExecutionTeardown(ctx context.Context, execution *AgentExecution, attempt *executionTeardownAttempt) error {
+	row, _, err := m.readRetainedInventory(ctx, executionInventorySessionID(execution))
+	if err != nil {
+		return err
+	}
+	if row == nil || row.TaskID != execution.TaskID || row.AgentExecutionID != execution.ID || row.Runtime != execution.RuntimeName {
+		return models.ErrExecutionRotated
+	}
+	stored, err := loadExecutionTeardown(row)
+	if err != nil {
+		return err
+	}
+	if stored == nil && row.Status == models.ExecutorRunningStatusStopped &&
+		getMetadataString(row.Metadata, metadataAgentctlProducerID) == attempt.Request.ProducerID {
+		return nil
+	}
+	if stored == nil || stored.Request != attempt.Request || !stored.Confirmed || stored.Disposed {
+		return models.ErrExecutionRotated
+	}
+	store, ok := m.runningWriter.(persistedTeardownCompletionStore)
+	if !ok {
+		return errors.New("cannot persist retained runtime stop")
+	}
+	row.Metadata = maps.Clone(row.Metadata)
+	delete(row.Metadata, executionTeardownMetadataKey)
+	row.Metadata[metadataAgentctlProducerID] = stored.Request.ProducerID
+	return store.CompleteExecutorRunningTeardownIfCurrent(ctx, row)
 }

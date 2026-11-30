@@ -1925,3 +1925,21 @@ Each change below has a regression test that failed before the fix.
   and a container proven gone completes once the observed row is current.
   `TestDetachedDockerDeletionResolvesUpgradeShapedRows` covers all three
   for both runtimes with controlled Engine and agentctl HTTP.
+- Attach-crash ACK barrier (finding 14) is still open: no end-to-end test
+  yet holds the real store boundary with a buffered inspection event,
+  asserts no receipt, SQL projected cursor, or ACK before the disconnect,
+  and then proves the restarted HTTP replay crosses the boundary as
+  historical with the ACK after projection.
+- Verification: the regression tests above passed with `-race` in
+  `internal/agent/acpdbg`, `internal/agentctl/journal`,
+  `internal/agentctl/server/process`, the ACP transport, and
+  `internal/task/repository/sqlite` (PostgreSQL 18 configured). In
+  `internal/agent/runtime/lifecycle` they passed with `-race`; the same
+  run failed `TestDurableDeliveryFallbackProjectionRetry`,
+  `TestRetainedProbeSurvivesRealProcessResultExpiry`, and three tests in
+  `retained_repository_verification_test.go`. At `79523d099d` on this
+  host, without these changes and not `-race`, the first two, a fourth
+  test from that file, two bootstrap-ACK tests, and
+  `TestProcessRunnerCapturesOutput` fail the same way. The three listed
+  repository-verification tests were not run at `79523d099d`.
+  Changed-package `golangci-lint` reported 0 issues.

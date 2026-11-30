@@ -36,7 +36,7 @@ func TestInspectionTeardownKeepsJournalUntilTerminalACK(t *testing.T) {
 
 	// Production caps inspection occupancy even when the journal has no
 	// logical limit. A terminal disposal may drain additional evidence.
-	if !manager.reserveInspectionOccupancy(journal.InspectionBudgetUnlimited, inspectionOccupancyNoLimit) {
+	if !manager.reserveInspectionOccupancy(inspectionOccupancyNoLimit, inspectionOccupancyNoLimit) {
 		t.Fatal("could not fill inspection occupancy")
 	}
 	terminal := inspectionObservation("omp:held-terminal", 4)

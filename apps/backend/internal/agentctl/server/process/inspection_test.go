@@ -225,7 +225,7 @@ func TestInspectionACKBetweenRefusalAndParkingReoffersSlot(t *testing.T) {
 	})
 	source := newFakeInspectionSource(inspectionObservation("omp:a", 1))
 	manager.registerInspectionSource(source)
-	if !manager.reserveInspectionOccupancy(journal.InspectionBudgetUnlimited, inspectionOccupancyNoLimit) {
+	if !manager.reserveInspectionOccupancy(inspectionOccupancyNoLimit, inspectionOccupancyNoLimit) {
 		t.Fatal("could not fill inspection occupancy")
 	}
 	manager.recordInspectionOccupancy("stream-1", 7, inspectionOccupancyNoLimit)

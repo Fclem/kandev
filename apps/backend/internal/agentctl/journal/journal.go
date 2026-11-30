@@ -551,6 +551,18 @@ func (j *Journal) Append(ctx context.Context, event Event) (Event, error) {
 // bbolt transaction. Sequence allocation, capacity checks, and terminal
 // submission evidence all roll back together when any member fails.
 func (j *Journal) AppendBatch(ctx context.Context, events []Event) ([]Event, error) {
+	return j.appendBatch(ctx, events, 0)
+}
+
+// AppendInspectionBatch is AppendBatch for inspection-only events. Admission
+// additionally keeps InspectionHeadroomMargin of free disk, so a stale
+// periodic headroom sample can never admit an inspection write inside the
+// margin.
+func (j *Journal) AppendInspectionBatch(ctx context.Context, events []Event) ([]Event, error) {
+	return j.appendBatch(ctx, events, InspectionHeadroomMargin)
+}
+
+func (j *Journal) appendBatch(ctx context.Context, events []Event, diskMargin int64) ([]Event, error) {
 	j.mu.RLock()
 	defer j.mu.RUnlock()
 	db, err := j.dbLocked()
@@ -570,18 +582,9 @@ func (j *Journal) AppendBatch(ctx context.Context, events []Event) ([]Event, err
 	if err != nil {
 		return nil, err
 	}
-	preserveReserve := false
-	for _, event := range events {
-		if !event.Terminal {
-			preserveReserve = true
-			break
-		}
-	}
-	diskReservation, err := j.checkDiskCapacity(ctx, db, writeBytes, preserveReserve)
+	diskReservation, err := j.checkDiskCapacityAbove(ctx, db, writeBytes, batchPreservesReserve(events), diskMargin)
 	if err != nil {
-		if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
-			RecordJournalError(classifyJournalError(err))
-		}
+		recordAppendJournalError(err)
 		return nil, err
 	}
 	err = j.updateLocked(func(tx *bolt.Tx) error {
@@ -597,13 +600,28 @@ func (j *Journal) AppendBatch(ctx context.Context, events []Event) ([]Event, err
 		if errors.Is(err, ErrSequenceConflict) || errors.Is(err, ErrOwnerMismatch) {
 			RecordSequenceError(classifyJournalError(err))
 		}
-		if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
-			RecordJournalError(classifyJournalError(err))
-		}
+		recordAppendJournalError(err)
 		return nil, err
 	}
 	j.refreshMetricsLocked()
 	return events, nil
+}
+
+// batchPreservesReserve reports a batch with any nonterminal event, which must
+// leave the terminal reserve free.
+func batchPreservesReserve(events []Event) bool {
+	for _, event := range events {
+		if !event.Terminal {
+			return true
+		}
+	}
+	return false
+}
+
+func recordAppendJournalError(err error) {
+	if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+		RecordJournalError(classifyJournalError(err))
+	}
 }
 
 func prepareAppendEvents(events []Event, maxEventBytes int64) error {

@@ -67,6 +67,12 @@ type diskCapacityReservation struct {
 }
 
 func (j *Journal) checkDiskCapacity(ctx context.Context, db *bolt.DB, writeBytes int64, preserveReserve bool) (diskCapacityReservation, error) {
+	return j.checkDiskCapacityAbove(ctx, db, writeBytes, preserveReserve, 0)
+}
+
+// checkDiskCapacityAbove admits a write only when free disk stays margin bytes
+// above the ordinary requirement.
+func (j *Journal) checkDiskCapacityAbove(ctx context.Context, db *bolt.DB, writeBytes int64, preserveReserve bool, margin int64) (diskCapacityReservation, error) {
 	_, known, err := j.sampleDiskCapacity(ctx)
 	if err != nil {
 		return diskCapacityReservation{}, err
@@ -78,18 +84,18 @@ func (j *Journal) checkDiskCapacity(ctx context.Context, db *bolt.DB, writeBytes
 	if statErr != nil {
 		return diskCapacityReservation{}, statErr
 	}
-	return j.reserveDiskCapacity(db, writeBytes, preserveReserve, fileInfo.Size())
+	return j.reserveDiskCapacity(db, writeBytes, preserveReserve, margin, fileInfo.Size())
 }
 
-func (j *Journal) reserveDiskCapacity(db *bolt.DB, writeBytes int64, preserveReserve bool, fileSize int64) (diskCapacityReservation, error) {
+func (j *Journal) reserveDiskCapacity(db *bolt.DB, writeBytes int64, preserveReserve bool, margin, fileSize int64) (diskCapacityReservation, error) {
 	j.diskCapacityMu.Lock()
 	defer j.diskCapacityMu.Unlock()
 	if !j.diskCapacityKnown {
 		return diskCapacityReservation{}, nil
 	}
-	reserve := int64(0)
+	reserve := margin
 	if preserveReserve {
-		reserve = j.config.DiskReserveBytes
+		reserve = requiredDiskBytes(reserve, j.config.DiskReserveBytes, 0)
 	}
 	reusableBytes := reusableJournalPageBytes(db, j.pageSize)
 	if reusableBytes <= j.diskReusablePendingBytes {

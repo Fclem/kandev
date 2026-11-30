@@ -380,13 +380,10 @@ func (m *Manager) appendInspection(ctx context.Context, obs streams.WorkloadRunO
 	if deliveryJournal == nil {
 		return false
 	}
-	if eventLimit <= 0 {
-		eventLimit = deliverylimits.MaxEventBytes
-	}
-	eventLimit = min(eventLimit, deliveryJournal.MaxInspectionEventBytes())
-	event, size, fits := fitInspectionEvent(event, int(eventLimit))
+	occupancyLimit := inspectionOccupancyLimit(deliveryJournal.InspectionBudget(deliveryWriterBatchBytes))
+	event, size, fits := fitInspectionEvent(event, int(inspectionSizeCeiling(deliveryJournal, eventLimit, occupancyLimit)))
 	if !fits {
-		m.logger.Warn("inspection observation cannot fit the journal event limit", zap.String("work_id", obs.WorkID))
+		m.logger.Warn("inspection observation cannot fit the journal size ceiling", zap.String("work_id", obs.WorkID))
 		return true
 	}
 	if !m.inspection.headroomOK.Load() {
@@ -398,7 +395,7 @@ func (m *Manager) appendInspection(ctx context.Context, obs streams.WorkloadRunO
 		return false
 	}
 	defer release()
-	if !terminal && !m.reserveInspectionOccupancy(deliveryJournal.InspectionBudget(deliveryWriterBatchBytes), size) {
+	if !terminal && !m.reserveInspectionOccupancy(occupancyLimit, size) {
 		return false
 	}
 	committed, err := m.persistDeliveryBatchRaw(ctx, []adapter.AgentEvent{event})
@@ -415,14 +412,29 @@ func (m *Manager) appendInspection(ctx context.Context, obs streams.WorkloadRunO
 	return true
 }
 
-// reserveInspectionOccupancy admits size bytes under the journal's
-// inspection budget, or the fixed cap when no logical limit is set. A zero
-// budget disables inspection appends for this configuration.
-func (m *Manager) reserveInspectionOccupancy(budget int64, size int) bool {
-	limit := int64(inspectionOccupancyNoLimit)
-	if budget != journal.InspectionBudgetUnlimited {
-		limit = budget
+// inspectionOccupancyLimit is the cap on unacknowledged inspection bytes: the
+// journal's inspection budget, or the fixed cap when no logical limit is set.
+// A zero budget disables inspection appends for this configuration.
+func inspectionOccupancyLimit(budget int64) int64 {
+	if budget == journal.InspectionBudgetUnlimited {
+		return inspectionOccupancyNoLimit
 	}
+	return budget
+}
+
+// inspectionSizeCeiling is the one size ceiling that governs trimming and
+// admission: the event limit, the single-item replay page, and the occupancy
+// room of an empty journal. An event within it can always be appended once
+// older inspection records are acknowledged.
+func inspectionSizeCeiling(deliveryJournal *journal.Journal, eventLimit, occupancyLimit int64) int64 {
+	if eventLimit <= 0 {
+		eventLimit = deliverylimits.MaxEventBytes
+	}
+	return min(eventLimit, deliveryJournal.MaxInspectionEventBytes(), occupancyLimit)
+}
+
+// reserveInspectionOccupancy admits size bytes under limit.
+func (m *Manager) reserveInspectionOccupancy(limit int64, size int) bool {
 	state := &m.inspection
 	state.mu.Lock()
 	defer state.mu.Unlock()
@@ -478,10 +490,10 @@ func fitInspectionEvent(event adapter.AgentEvent, limit int) (adapter.AgentEvent
 		return event, size, true
 	}
 	obs := *event.BackgroundWork
-	if obs.Output != "" {
-		obs.Output = ""
-		obs.OutputTruncated = true
-	}
+	// The fallback is cumulative: an event over the ceiling never carries
+	// output, and its flag stays set when the title is cut as well.
+	obs.Output = ""
+	obs.OutputTruncated = true
 	event.BackgroundWork = &obs
 	size = inspectionEventSize(event)
 	for size > limit && len(obs.Title) > len(inspectionTitleMarker) {

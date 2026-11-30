@@ -3561,7 +3561,7 @@ func (m *Manager) persistDeliveryBatchRaw(ctx context.Context, updates []adapter
 	if len(updates) == 1 && updates[0].BackgroundWork != nil && updates[0].BackgroundWork.InspectionOnly {
 		// An inspection refusal parks the slot; it must not hold the
 		// foreground append lock or change foreground delivery pressure.
-		committed, err = deliveryJournal.AppendBatch(ctx, events)
+		committed, err = deliveryJournal.AppendInspectionBatch(ctx, events)
 	} else {
 		committed, err = m.appendDeliveryWithRecovery(ctx, deliveryJournal, events)
 	}

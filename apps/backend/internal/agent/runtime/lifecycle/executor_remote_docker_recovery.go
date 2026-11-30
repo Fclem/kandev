@@ -12,6 +12,7 @@ import (
 	"github.com/kandev/kandev/internal/agent/docker"
 	agentctl "github.com/kandev/kandev/internal/agent/runtime/agentctl"
 	"github.com/kandev/kandev/internal/agentruntime"
+	"github.com/kandev/kandev/internal/common/logger"
 	"github.com/kandev/kandev/internal/task/models"
 )
 
@@ -94,7 +95,14 @@ func (r *RemoteDockerExecutor) attachRemoteDockerRecord(
 	containerID string,
 	session *remoteDockerSession,
 ) (*ExecutorInstance, *agentctl.Client, RecoveryCandidateOutcome) {
+	attempt, err := loadExecutionTeardown(record)
+	if err != nil || (attempt != nil && attempt.Disposed) {
+		return nil, nil, RecoveryOutcomeUnknown
+	}
 	if outcome := verifyLiveRemoteDockerContainer(ctx, session.dockerClient, containerID); outcome != "" {
+		if attempt != nil {
+			return nil, nil, RecoveryOutcomeUnknown
+		}
 		if outcome == RecoveryOutcomeNoMatchingInstance {
 			return nil, nil, RecoveryOutcomeRecordedResourceAbsent
 		}
@@ -106,11 +114,17 @@ func (r *RemoteDockerExecutor) attachRemoteDockerRecord(
 	}
 	defer control.Close()
 	info, token, outcome := recoverRemoteDockerControlInstance(ctx, control, req, record)
-	if outcome != "" || !validRemoteDockerInstance(info, req, record) {
-		if outcome == "" {
+	if outcome != "" {
+		if attempt != nil {
 			outcome = RecoveryOutcomeUnknown
 		}
 		return nil, nil, outcome
+	}
+	if !validRemoteDockerInstance(info, req, record) {
+		return nil, nil, RecoveryOutcomeUnknown
+	}
+	if attempt != nil {
+		return r.attachRemoteDockerTeardown(ctx, req, record, session, control, info, token, attempt)
 	}
 	client, info, token, outcome := r.authenticateRemoteDockerInstance(ctx, session.endpoints, control, req, record, info, token)
 	if outcome != "" {
@@ -118,6 +132,51 @@ func (r *RemoteDockerExecutor) attachRemoteDockerRecord(
 	}
 	if err := ctx.Err(); err != nil {
 		client.Close()
+		return nil, nil, RecoveryOutcomeUnknown
+	}
+	return buildRemoteDockerRecoveredInstance(r, req, containerID, info, token, client), client, ""
+}
+
+func recoverDockerTeardownClient(
+	ctx context.Context, log *logger.Logger, host string, port int, control *agentctl.ControlClient,
+	req *ExecutorCreateRequest, record *models.ExecutorRunning, info *agentctl.InstanceInfo,
+	token string, attempt *executionTeardownAttempt,
+) (*agentctl.Client, *agentctl.InstanceInfo, string) {
+	for pass := range 2 {
+		if !info.GuardedDispose || info.ProducerID != attempt.Request.ProducerID {
+			break
+		}
+		client := agentctl.NewClient(host, port, log,
+			agentctl.WithExecutionID(info.ID), agentctl.WithSessionID(record.SessionID), agentctl.WithAuthToken(token),
+			agentctl.WithBuiltinMCPScopedRoutes(info.ScopedMCPRoutes))
+		inventory, err := client.GetTeardownInventory(ctx)
+		if err == nil && inventory.GuardedDispose && inventory.ProducerID == attempt.Request.ProducerID {
+			return client, info, token
+		}
+		client.Close()
+		if pass != 0 || req.BootstrapNonce == "" || !isAgentctlAuthError(err) {
+			break
+		}
+		newToken, refreshed, err := refreshRemoteDockerRecoveryToken(ctx, control, req, record)
+		if err != nil || refreshed.Port != info.Port {
+			break
+		}
+		info, token = refreshed, newToken
+	}
+	return nil, nil, ""
+}
+
+func (r *RemoteDockerExecutor) attachRemoteDockerTeardown(
+	ctx context.Context, req *ExecutorCreateRequest, record *models.ExecutorRunning, session *remoteDockerSession,
+	control *agentctl.ControlClient, info *agentctl.InstanceInfo, token string, attempt *executionTeardownAttempt,
+) (*ExecutorInstance, *agentctl.Client, RecoveryCandidateOutcome) {
+	containerID := getMetadataString(req.Metadata, MetadataKeyContainerID)
+	host, port, err := session.endpoints.Resolve(ctx, containerID, info.Port, "")
+	if err != nil {
+		return nil, nil, RecoveryOutcomeUnknown
+	}
+	client, info, token := recoverDockerTeardownClient(ctx, r.logger, host, port, control, req, record, info, token, attempt)
+	if client == nil {
 		return nil, nil, RecoveryOutcomeUnknown
 	}
 	return buildRemoteDockerRecoveredInstance(r, req, containerID, info, token, client), client, ""

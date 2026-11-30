@@ -81,26 +81,35 @@ func (m *Manager) persistStandaloneDisposal(
 	return store.CompleteExecutorRunningTeardownIfCurrent(ctx, &observed)
 }
 
-func (m *Manager) restoreStandaloneExecutionTeardown(instance *ExecutorInstance) error {
+func buildExecutionTeardownContinuation(instance *ExecutorInstance) (*AgentExecution, error) {
 	attempt, err := loadExecutionTeardown(&models.ExecutorRunning{Metadata: instance.Metadata})
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if attempt == nil || instance.Client == nil || instance.InstanceID == "" || instance.TaskID == "" ||
 		attempt.Request.ProducerID != getMetadataString(instance.Metadata, metadataAgentctlProducerID) {
-		return ErrExecutionTeardownClosing
+		return nil, ErrExecutionTeardownClosing
 	}
 	// This execution remains available to the teardown continuation only. It
 	// must not publish running, probe the journal, or initialize a new child.
 	execution := &AgentExecution{
 		ID: instance.InstanceID, TaskID: instance.TaskID, SessionID: instance.SessionID,
 		AgentProfileID: instance.AgentProfileID, RuntimeName: instance.RuntimeName, WorkspacePath: instance.WorkspacePath,
+		ContainerID: instance.ContainerID, ContainerIP: instance.ContainerIP,
 		ExecutorType: getMetadataString(instance.Metadata, MetadataKeyExecutorType),
 		Status:       v1.AgentStatusRunning, metadata: instance.Metadata, agentctl: instance.Client,
 		standaloneInstanceID: instance.StandaloneInstanceID, standalonePort: instance.StandalonePort,
 	}
 	execution.restoreIdleActivity(instance.Metadata)
 	execution.teardownAttempt.Store(attempt)
+	return execution, nil
+}
+
+func (m *Manager) restoreStandaloneExecutionTeardown(instance *ExecutorInstance) error {
+	execution, err := buildExecutionTeardownContinuation(instance)
+	if err != nil {
+		return err
+	}
 	if err := m.executionStore.Add(execution); err != nil {
 		return err
 	}

@@ -571,7 +571,8 @@ func (m *Manager) validateCurrentRemoteRecoveryOwner(ctx context.Context, entry 
 func (m *Manager) registerRecoveredRemoteExecution(entry *remoteRecoveryRetry, execution *AgentExecution) error {
 	m.remoteRecoveryMu.Lock()
 	defer m.remoteRecoveryMu.Unlock()
-	if m.remoteRecoveryPending[entry.record.SessionID] != entry || entry.stopRequested || m.shuttingDown.Load() {
+	if m.remoteRecoveryPending[entry.record.SessionID] != entry ||
+		(entry.stopRequested && execution.teardownAttempt.Load() == nil) || m.shuttingDown.Load() {
 		return errRemoteRecoveryFenced
 	}
 	select {

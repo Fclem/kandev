@@ -137,7 +137,7 @@ func (r *ExecutorRegistry) recoverDetailed(ctx context.Context, records []*model
 	r.mu.RLock()
 	backends := make(map[executor.Name]ExecutorBackend, len(r.backends))
 	for name, rt := range r.backends {
-		if localOnly && name != executor.NameStandalone {
+		if localOnly && name != executor.NameStandalone && name != executor.NameDocker {
 			continue
 		}
 		backends[name] = rt

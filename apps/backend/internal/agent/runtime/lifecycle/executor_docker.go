@@ -882,12 +882,62 @@ func dockerCleanupContext(ctx context.Context, agentStopFailed bool) (context.Co
 	return ctx, func() {}
 }
 
-func (r *DockerExecutor) RecoverInstances(_ context.Context, _ []*models.ExecutorRunning) ([]*ExecutorInstance, error) {
-	// No-op: Docker client is initialized lazily on first use.
-	// If no session has used Docker yet, there's nothing to recover.
-	// Running containers from a previous backend process will be detected
-	// when the user navigates to that session (via EnsureWorkspaceExecutionForSession).
-	return nil, nil
+func (r *DockerExecutor) RecoverInstances(ctx context.Context, records []*models.ExecutorRunning) ([]*ExecutorInstance, error) {
+	var instances []*ExecutorInstance
+	for _, record := range records {
+		if !HasPersistedExecutionTeardown(record) || record.Runtime != executor.NameDocker {
+			continue
+		}
+		if instance := r.recoverDockerTeardown(ctx, record); instance != nil {
+			instances = append(instances, instance)
+		}
+	}
+	return instances, nil
+}
+
+func (r *DockerExecutor) recoverDockerTeardown(ctx context.Context, record *models.ExecutorRunning) *ExecutorInstance {
+	attempt, err := loadExecutionTeardown(record)
+	if err != nil || attempt == nil || attempt.Disposed {
+		return nil
+	}
+	req, containerID, ok := remoteDockerRecoveryRequest(record)
+	if !ok {
+		return nil
+	}
+	client, _, err := r.ensureClient()
+	if err != nil || verifyLiveRemoteDockerContainer(ctx, client, containerID) != "" {
+		return nil
+	}
+	var containerIP string
+	if r.endpoints == nil {
+		containerIP, err = client.GetContainerIP(ctx, containerID)
+		if err != nil {
+			return nil
+		}
+	}
+	controlHost, controlPort, err := r.resolveEndpoint(ctx, client, containerID, AgentCtlPort, containerIP)
+	if err != nil {
+		return nil
+	}
+	control := agentctl.NewControlClient(controlHost, controlPort, r.logger, agentctl.WithControlAuthToken(req.AuthToken))
+	defer control.Close()
+	info, token, outcome := recoverRemoteDockerControlInstance(ctx, control, req, record)
+	if outcome != "" || !validRemoteDockerInstance(info, req, record) {
+		return nil
+	}
+	host, port, err := r.resolveEndpoint(ctx, client, containerID, info.Port, containerIP)
+	if err != nil {
+		return nil
+	}
+	peer, _, _ := recoverDockerTeardownClient(ctx, r.logger, host, port, control, req, record, info, token, attempt)
+	if peer == nil {
+		return nil
+	}
+	return &ExecutorInstance{
+		InstanceID: record.AgentExecutionID, TaskID: record.TaskID, SessionID: record.SessionID,
+		AgentProfileID: record.ExecutionProfileID, RuntimeName: r.Name(), Client: peer, ContainerID: containerID,
+		ContainerIP: containerIP, WorkspacePath: record.WorktreePath, Metadata: req.Metadata,
+	}
 }
 
 // Close closes the Docker client if it was initialized.

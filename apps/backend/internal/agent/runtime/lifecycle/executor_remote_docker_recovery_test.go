@@ -8,16 +8,21 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
 	"github.com/kandev/kandev/internal/agent/docker"
+	"github.com/kandev/kandev/internal/agent/executor"
 	agentctl "github.com/kandev/kandev/internal/agent/runtime/agentctl"
+	"github.com/kandev/kandev/internal/agentctl/types"
 	"github.com/kandev/kandev/internal/agentruntime"
+	"github.com/kandev/kandev/internal/secrets"
 	"github.com/kandev/kandev/internal/task/models"
 )
 
@@ -252,6 +257,102 @@ func recoverRemoteDockerCandidates(
 	return instances, outcomes
 }
 
+func TestRemoteDockerRecoversExactTeardownWithoutStatus(t *testing.T) {
+	for _, producer := range []string{"original", "replacement"} {
+		t.Run(producer, func(t *testing.T) {
+			attempt := executionTeardownAttempt{
+				Request: types.TeardownRequest{AttemptID: "pending", ProducerID: "original", Intent: types.TeardownTerminal},
+				Reason:  StopReasonSessionDeleted, Force: true, HardDeadline: time.Now().Add(time.Minute),
+			}
+			fixture := newRemoteDockerRecoveryFixture(t, "running", remoteDockerRecoveryInstance{closing: &attempt, producer: producer})
+			record := fixture.record("saved", "")
+			record.Metadata[executionTeardownMetadataKey] = attempt
+			record.Metadata[metadataAgentctlProducerID] = attempt.Request.ProducerID
+			instances, outcomes, err := fixture.executor.RecoverInstancesDetailed(t.Context(), []*models.ExecutorRunning{record})
+			require.NoError(t, err)
+			for _, req := range fixture.instance.snapshot() {
+				require.Equal(t, "/api/v1/agent/teardown", req.path, "closing owners cannot enter normal status recovery")
+			}
+			if producer != attempt.Request.ProducerID {
+				require.Empty(t, instances)
+				require.Equal(t, RecoveryOutcomeUnknown, outcomes[record.SessionID])
+				return
+			}
+			require.Len(t, instances, 1)
+			t.Cleanup(instances[0].DiscardRecovery)
+			stored, err := loadExecutionTeardown(&models.ExecutorRunning{Metadata: instances[0].Metadata})
+			require.NoError(t, err)
+			require.Equal(t, attempt.Request, stored.Request)
+			require.True(t, attempt.HardDeadline.Equal(stored.HardDeadline))
+
+			ctx := t.Context()
+			repo, _ := openRetentionLifecycleRepository(t, filepath.Join(t.TempDir(), "delivery.db"))
+			require.NoError(t, repo.CreateTask(ctx, &models.Task{ID: record.TaskID, Title: "Recover exact closing owner"}))
+			require.NoError(t, repo.CreateTaskSession(ctx, &models.TaskSession{ID: record.SessionID, TaskID: record.TaskID}))
+			record.Status = models.ExecutorRunningStatusRunning
+			require.NoError(t, repo.UpsertExecutorRunning(ctx, record))
+			manager, _ := newRuntimeSelectionManager(t, fixture.executor)
+			t.Cleanup(func() {
+				manager.closeStopCh()
+				manager.wg.Wait()
+			})
+			manager.SetExecutorRunningWriter(repo)
+			task08SetSnapshots(manager, []*models.ExecutorRunning{record})
+			entry := manager.queueRemoteRecovery(record, task08RemoteSnapshot(record))
+			require.NoError(t, manager.processRecoveredRemoteInstance(ctx, entry, instances[0]))
+			execution, exists := manager.executionStore.Get(record.AgentExecutionID)
+			require.True(t, exists)
+			require.Equal(t, attempt.Request, execution.teardownAttempt.Load().Request)
+			require.False(t, execution.isSessionInitialized(), "recovery is teardown-only")
+			require.ErrorIs(t, manager.ensureDurableExecutionSelectionCompatible(ctx, record.SessionID, "", "", false), ErrExecutionTeardownClosing)
+		})
+	}
+}
+
+func TestLocalDockerRecoversExactTeardownWithoutStartingContainer(t *testing.T) {
+	attempt := executionTeardownAttempt{
+		Request: types.TeardownRequest{AttemptID: "pending", ProducerID: "producer", Intent: types.TeardownTerminal},
+		Reason:  StopReasonSessionDeleted, Force: true, HardDeadline: time.Now().Add(time.Minute),
+	}
+	fixture := newRemoteDockerRecoveryFixture(t, "running", remoteDockerRecoveryInstance{closing: &attempt, producer: "producer"})
+	runtime := &DockerExecutor{
+		docker: fixture.remoteSession.dockerClient, endpoints: fixture.remoteSession.endpoints,
+		initialized: true, logger: newTestLogger(),
+	}
+	record := fixture.record("saved", "")
+	record.Runtime = executor.NameDocker
+	record.Metadata[executionTeardownMetadataKey] = attempt
+	record.Metadata[metadataAgentctlProducerID] = attempt.Request.ProducerID
+	ctx := t.Context()
+	repo, _ := openRetentionLifecycleRepository(t, filepath.Join(t.TempDir(), "delivery.db"))
+	require.NoError(t, repo.CreateTask(ctx, &models.Task{ID: record.TaskID, Title: "Restore Docker teardown before admission"}))
+	require.NoError(t, repo.CreateTaskSession(ctx, &models.TaskSession{ID: record.SessionID, TaskID: record.TaskID}))
+	store := newInMemorySecretStore()
+	secret := &secrets.SecretWithValue{Value: "saved"}
+	require.NoError(t, store.Create(ctx, secret))
+	record.Metadata[MetadataKeyAuthTokenSecret] = secret.ID
+	record.Status = models.ExecutorRunningStatusRunning
+	require.NoError(t, repo.UpsertExecutorRunning(ctx, record))
+	manager, _ := newRuntimeSelectionManager(t, runtime)
+	t.Cleanup(func() {
+		manager.closeStopCh()
+		manager.wg.Wait()
+	})
+	manager.SetExecutorRunningWriter(repo)
+	manager.SetSecretStore(store)
+	require.NoError(t, manager.StartDeferredRemoteRecovery(ctx))
+	recovered, exists := manager.executionStore.Get(record.AgentExecutionID)
+	require.True(t, exists)
+	require.Equal(t, record.ContainerID, recovered.ContainerID)
+	require.Equal(t, attempt.Request, recovered.teardownAttempt.Load().Request)
+	require.False(t, recovered.isSessionInitialized())
+	require.ErrorIs(t, manager.ensureDurableExecutionSelectionCompatible(ctx, record.SessionID, "", "", false), ErrExecutionTeardownClosing)
+	require.Zero(t, fixture.engine.mutationCalls())
+	for _, req := range fixture.instance.snapshot() {
+		require.Equal(t, "/api/v1/agent/teardown", req.path)
+	}
+}
+
 type remoteDockerRecoveryInstance struct {
 	missing               bool
 	agentStatus           string
@@ -259,6 +360,8 @@ type remoteDockerRecoveryInstance struct {
 	instanceRequiredToken string
 	refreshedPort         int
 	wrongOwner            bool
+	closing               *executionTeardownAttempt
+	producer              string
 }
 
 type remoteDockerRecoveryFixture struct {
@@ -554,6 +657,7 @@ func (h *remoteDockerRecoveryHTTP) serveControlInstance(
 	_ = json.NewEncoder(w).Encode(agentctl.InstanceInfo{
 		ID: id, Port: port, SessionID: ownerSession, TaskID: ownerTask,
 		CopilotNativeSessionEvents: true,
+		TeardownInventory:          types.TeardownInventory{ProducerID: h.config.producer, GuardedDispose: h.config.producer != ""},
 	})
 }
 
@@ -562,6 +666,15 @@ func (h *remoteDockerRecoveryHTTP) serveInstance(
 	request *http.Request,
 	seen remoteDockerHTTPRequest,
 ) bool {
+	if request.Method == http.MethodGet && request.URL.Path == "/api/v1/agent/teardown" && h.config.closing != nil {
+		if h.authorizedInstanceRequest(w, seen) {
+			_ = json.NewEncoder(w).Encode(types.TeardownInventory{
+				ProducerID: h.config.producer, GuardedDispose: true,
+				TeardownAttempts: []types.TeardownResult{{TeardownRequest: h.config.closing.Request, State: types.TeardownClosing}},
+			})
+		}
+		return true
+	}
 	if request.Method != http.MethodGet || request.URL.Path != "/api/v1/status" {
 		return false
 	}

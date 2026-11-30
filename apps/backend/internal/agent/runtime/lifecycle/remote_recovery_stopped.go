@@ -252,6 +252,9 @@ func (m *Manager) processRecoveredRemoteInstance(ctx context.Context, entry *rem
 	if err := m.validateAttachedRemoteRecoveryCheckpoint(ctx, entry, ri); err != nil {
 		return err
 	}
+	if ri.RuntimeName == agentruntime.RuntimeRemoteDocker && ri.Metadata[executionTeardownMetadataKey] != nil {
+		return m.restoreRemoteDockerTeardown(ctx, entry, ri)
+	}
 	if err := m.proveRecoveredRemoteInstance(ctx, entry, ri); err != nil {
 		return err
 	}
@@ -280,6 +283,34 @@ func (m *Manager) processRecoveredRemoteInstance(ctx context.Context, entry *rem
 		return fmt.Errorf("reconstruct recovered remote execution: %w", err)
 	}
 	return m.trackRecoveredRemoteExecution(ctx, entry, execution, ri)
+}
+
+func (m *Manager) restoreRemoteDockerTeardown(ctx context.Context, entry *remoteRecoveryRetry, instance *ExecutorInstance) error {
+	if !remoteRecoveryCandidateMatchesOwner(entry, instance) {
+		return errRemoteRecoveryFenced
+	}
+	if err := m.validateCurrentRemoteRecoveryOwner(ctx, entry); err != nil {
+		return err
+	}
+	row, present, err := m.remoteRecoveryAttemptRecord(ctx, entry)
+	if err != nil {
+		return err
+	}
+	if !present {
+		return errRemoteRecoveryFenced
+	}
+	execution, err := buildDockerTeardownContinuation(row, instance)
+	if err != nil {
+		return err
+	}
+	execution.WorkspaceID = entry.snapshot.TaskWorkspaceID
+	execution.TaskEnvironmentID = entry.snapshot.TaskEnvironmentID
+	if err := m.registerRecoveredRemoteExecution(entry, execution); err != nil {
+		return err
+	}
+	m.completeRemoteRecovery(entry)
+	m.armExecutionTeardownWaiter(execution)
+	return nil
 }
 
 func (m *Manager) validateAttachedRemoteRecoveryCheckpoint(

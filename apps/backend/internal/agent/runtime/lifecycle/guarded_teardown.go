@@ -497,3 +497,46 @@ func hasPersistedDeletionDisposal(row *models.ExecutorRunning) (bool, error) {
 	}
 	return attempt != nil && attempt.Disposed && attempt.Confirmed, nil
 }
+
+func buildDockerTeardownContinuation(row *models.ExecutorRunning, instance *ExecutorInstance) (*AgentExecution, error) {
+	_, containerID, validContainer := remoteDockerRecoveryRequest(row)
+	if !validContainer || row.SessionID != instance.SessionID || row.TaskID != instance.TaskID ||
+		row.AgentExecutionID != instance.InstanceID || row.Runtime != instance.RuntimeName || containerID != instance.ContainerID {
+		return nil, models.ErrExecutionRotated
+	}
+	if err := validateAttachedRemoteAgentctlIdentity(row, instance); err != nil {
+		return nil, err
+	}
+	current, err := loadExecutionTeardown(row)
+	if err != nil {
+		return nil, err
+	}
+	execution, err := buildExecutionTeardownContinuation(instance)
+	if err != nil {
+		return nil, err
+	}
+	attached := execution.teardownAttempt.Load()
+	if current == nil || current.Disposed || current.Request != attached.Request ||
+		!current.HardDeadline.Equal(attached.HardDeadline) {
+		return nil, models.ErrExecutionRotated
+	}
+	execution.teardownAttempt.Store(current)
+	execution.AgentProfileID = row.ExecutionProfileID
+	return execution, nil
+}
+
+func (m *Manager) restoreLocalDockerTeardown(ctx context.Context, instance *ExecutorInstance) error {
+	row, _, err := m.readRetainedInventory(ctx, instance.SessionID)
+	if err != nil {
+		return err
+	}
+	execution, err := buildDockerTeardownContinuation(row, instance)
+	if err != nil {
+		return err
+	}
+	if err := m.executionStore.Add(execution); err != nil {
+		return err
+	}
+	m.armExecutionTeardownWaiter(execution)
+	return nil
+}

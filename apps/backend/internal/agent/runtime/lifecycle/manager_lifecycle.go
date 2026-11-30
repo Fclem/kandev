@@ -121,6 +121,7 @@ func (m *Manager) Start(ctx context.Context) error {
 	standaloneRecords, listErr := m.ListLiveStandaloneExecutorsRunning(ctx)
 	pluginRecords, pluginListErr := m.ListLivePluginExecutorsRunning(ctx)
 	remoteRecords, remoteListErr := m.ListLiveRemoteExecutorsRunning(ctx)
+	dockerRecords, dockerListErr := m.startupDockerTeardownRecords(ctx)
 	if listErr == nil && pluginListErr != nil {
 		listErr = pluginListErr
 	}
@@ -128,16 +129,20 @@ func (m *Manager) Start(ctx context.Context) error {
 		m.logger.Warn("remote execution recovery inventory could not be read; remote owners remain untouched",
 			zap.Error(remoteListErr))
 	}
+	if dockerListErr != nil {
+		m.logger.Warn("Docker teardown recovery inventory could not be read", zap.Error(dockerListErr))
+	}
 	records := append([]*models.ExecutorRunning(nil), standaloneRecords...)
+	records = append(records, dockerRecords...)
 	remoteRecordsForRecovery := make([]*models.ExecutorRunning, 0, len(remoteRecords)+len(pluginRecords))
 	if listErr == nil && !deferRemote {
 		remoteRecordsForRecovery = m.initialRemoteRecoveryRecords(ctx, pluginRecords, remoteRecords)
 		records = append(records, remoteRecordsForRecovery...)
 	}
 
-	inventoryKnown := listErr == nil && remoteListErr == nil
+	inventoryKnown := listErr == nil && remoteListErr == nil && dockerListErr == nil
 	recoveryOutcome := recoveryOutcomeSummary{candidateCountKnown: inventoryKnown}
-	m.runRecoveryErr = errors.Join(listErr, remoteListErr)
+	m.runRecoveryErr = errors.Join(listErr, remoteListErr, dockerListErr)
 	if listErr != nil {
 		// A failed read leaves the record set unknown, which is not the same
 		// thing as empty. AC-EXECUTORS-SURVIVAL-002.6 stops a live instance
@@ -199,6 +204,9 @@ func (m *Manager) Start(ctx context.Context) error {
 	// only backend that reads them, so this narrows nothing else.
 	standaloneRecords = recoverableRecords(standaloneRecords, guardedSessions)
 	records = append(append([]*models.ExecutorRunning(nil), standaloneRecords...), remoteRecordsForRecovery...)
+	for _, row := range dockerRecords {
+		records = append(records, m.revealRemoteRecoveryCredentials(ctx, row))
+	}
 	progress := newRecoveryProgressLedger(records)
 	if inventoryKnown {
 		recoveryOutcome.candidateCount = len(records)
@@ -265,6 +273,16 @@ func (m *Manager) Start(ctx context.Context) error {
 					if err := m.completeRecoveredStandaloneDisposal(recoveryCtx, ri); err != nil {
 						m.logger.Warn("standalone disposal receipt remains unacknowledged",
 							zap.String("session_id", ri.SessionID), zap.Error(err))
+					} else {
+						progress.advance(ctx, ri.SessionID)
+					}
+					continue
+				}
+				if ri.RuntimeName == executor.NameDocker && ri.Metadata[executionTeardownMetadataKey] != nil {
+					if err := m.restoreLocalDockerTeardown(recoveryCtx, ri); err != nil {
+						m.logger.Warn("Docker teardown remains guarded after startup",
+							zap.String("session_id", ri.SessionID), zap.Error(err))
+						m.discardRemoteRecoveryInstance(ri)
 					} else {
 						progress.advance(ctx, ri.SessionID)
 					}

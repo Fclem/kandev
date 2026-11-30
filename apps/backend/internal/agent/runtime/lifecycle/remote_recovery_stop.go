@@ -124,6 +124,13 @@ func (m *Manager) stopAttachedRemoteOwner(
 		m.discardRemoteRecoveryInstance(ri)
 		return false, errors.New("runtime returned a different or unauthenticated remote execution")
 	}
+	if ri.RuntimeName == agentruntime.RuntimeRemoteDocker && ri.Metadata[executionTeardownMetadataKey] != nil {
+		if err := m.restoreRemoteDockerTeardown(ctx, entry, ri); err != nil {
+			m.discardRemoteRecoveryInstance(ri)
+			return false, err
+		}
+		return false, ErrExecutionTeardownClosing
+	}
 	if err := m.captureAuthenticatedAgentSessionEvidence(ctx, ri); err != nil {
 		m.discardRemoteRecoveryInstance(ri)
 		return false, fmt.Errorf("prove authenticated remote owner before stop: %w", err)

@@ -1659,3 +1659,22 @@ Fifteenth session (no-owner admission):
   but have no stop attempt, deletion reuses the same disposal identity on
   retry. The exact receipt fences the producer and commits the stopped row
   before acknowledgement. Focused lifecycle race tests passed.
+
+Sixteenth session (Docker teardown-only recovery):
+
+- Local Docker startup reads saved teardown attempts even when remote
+  recovery is deferred. Both Docker runtimes verify the recorded container,
+  task, session, agentctl instance, and producer before restoring the
+  original attempt and deadline. A closing owner enters the teardown waiter
+  without reading instance status, probing the journal, starting a
+  container, or admitting Resume.
+- `go test -trimpath -race ./internal/agent/runtime/lifecycle -run
+  'TestRemoteDockerRecoversExactTeardownWithoutStatus' -count=1 -timeout 4m`
+  failed before the fix: recovery reached the ordinary instance health
+  path. The local Docker test also failed with no restored owner before
+  startup wiring. Focused lifecycle tests covering local startup, remote
+  recovery, pending remote stops, and the standalone receipt path passed
+  with `-race`.
+- Endpoint failure and ambiguous absence still leave the durable attempt
+  fenced; disconnected hard-limit disposition and the blocked-bbolt
+  integration matrix remain open.

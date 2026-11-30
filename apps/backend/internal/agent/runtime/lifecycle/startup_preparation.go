@@ -92,6 +92,27 @@ func (m *Manager) initialRemoteRecoveryRecords(ctx context.Context, pluginRecord
 	return remoteRecordsForRecovery
 }
 
+func (m *Manager) startupDockerTeardownRecords(ctx context.Context) ([]*models.ExecutorRunning, error) {
+	if _, err := m.executorRegistry.GetBackend(executor.NameDocker); err != nil {
+		return nil, nil
+	}
+	lister, ok := m.runningWriter.(executorRunningInventoryLister)
+	if !ok {
+		return nil, nil
+	}
+	rows, err := lister.ListExecutorsRunning(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var records []*models.ExecutorRunning
+	for _, row := range rows {
+		if HasPersistedExecutionTeardown(row) && row.Runtime == executor.NameDocker && !remoteRecoveryOwnerUnsupported(row) {
+			records = append(records, row)
+		}
+	}
+	return records, nil
+}
+
 // ReconcileStartupPluginInventory repairs unfinished terminal operations after plugin boot.
 // Stable stopped environments remain available for explicit resumption without a probe.
 func (m *Manager) ReconcileStartupPluginInventory(ctx context.Context) error {

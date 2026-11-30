@@ -17,13 +17,23 @@ func (t *ompJobTracker) observeLocked(f ompFrame) (ompRouting, bool) {
 	if t.frozen || f.callID == "" {
 		return ompRouteOrdinary, false
 	}
-	scope := t.scopeLocked(f.nativeSessionID)
+	// Only an installed native session owns evidence: a handle that was
+	// never bound creates no scope, binding, or retirement.
+	scope := t.scopes[f.nativeSessionID]
+	if scope == nil {
+		return ompRouteOrdinary, false
+	}
 	if f.toolCall {
 		t.startInvocationLocked(scope, f)
 		return ompRouteOrdinary, false
 	}
 	async, ok := readOMPAsync(f.rawOutput)
 	if !ok {
+		// An ordinary terminal result still closes the invocation's card; it
+		// is not workload evidence.
+		if f.mode != ompIngressLoadReplay {
+			t.recordOrdinaryCardTerminalLocked(scope.currentInvocation(f.callID), f)
+		}
 		return ompRouteOrdinary, false
 	}
 	if f.mode == ompIngressLoadReplay {
@@ -44,6 +54,12 @@ func (t *ompJobTracker) observeLocked(f ompFrame) (ompRouting, bool) {
 		return t.observeBoundLocked(b, inv, async, f)
 	}
 	return t.observeUnboundLocked(scope, inv, async, f)
+}
+
+func (t *ompJobTracker) recordOrdinaryCardTerminalLocked(inv *ompInvocation, f ompFrame) {
+	if inv != nil && inv.live && t.launchPromptOpenLocked(inv) && (f.status == ompStatusDone || f.status == ompStatusError) {
+		inv.cardTerminal = true
+	}
 }
 
 // startInvocationLocked makes a new tool_call current for its raw call ID.

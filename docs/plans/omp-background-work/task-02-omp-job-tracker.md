@@ -1967,3 +1967,45 @@ Each change below has a regression test that failed before the fix.
   `internal/agent/runtime/lifecycle`, and `internal/task/repository/sqlite`
   (PostgreSQL 18 configured). Changed-package `golangci-lint` reported 0
   issues.
+
+### Code review round 2 fixes
+
+Each change has a regression test that failed before the fix.
+
+- Guarded stop retry (finding 1): a retry of an attempt that completed
+  without a verified reap is admitted only while the child generation the
+  claim was taken on is current and no other teardown owns the manager;
+  otherwise it reads the old receipt.
+  `TestGuardedStopRetryNeverStopsSuccessorGeneration`.
+- Detached standalone restart (finding 2): the staged deletion attempt
+  records that it was dispatched as a control disposal. Startup resumes
+  that exact disposal and receipt instead of the process stop and seal
+  path. `TestRestartedDetachedStandaloneDeletionResumesExactControlDisposal`.
+- Producer absence (finding 5): verified instance absence carries the
+  producer captured on the removed owner and is evidence only for that
+  producer. `TestInstanceAbsenceDoesNotFenceSuccessorReusingInstanceID`.
+- Uninstalled handles (finding 8): frames on a native handle that was never
+  installed create no scope, binding, or reap retirement.
+  `TestOMPUninstalledHandleCreatesNoWorkloadOrRetirement`.
+- Card close (finding 9): an ordinary terminal tool result closes the
+  invocation's card, so a later job terminal stays job-only.
+  `TestOMPOrdinaryTerminalFrameClosesCard`.
+- Disk margin (finding 11): inspection admission re-samples free disk under
+  the append claim and applies the physical guard's maximal-write formula
+  plus the margin. `TestInspectionAppendMarginUsesFreshSampleAndPhysicalGuard`.
+- Size fallback (finding 12): the payload is checked against the event
+  limit and the encoded record against the replay page and occupancy room;
+  nonterminal rows keep `OutputTruncated`.
+  `TestInspectionSlotAppendsCommandThatFitsEachLimitUncut`,
+  `TestInspectionOnlyTruncatedWithoutOutputKeepsFlag`.
+- Internal disposals (finding 13): completed automatic disposals leave the
+  receipt ledger. `TestInternalDisposalsLeaveNoRetainedLedgerEntries`.
+- Origin recovery (finding 14): a sweep pass drains every page of sessions
+  with a resolvable origin. `TestBackgroundWorkSweepFillsOriginsBeyondOnePage`.
+- acpdbg (finding 15): `await_frame` scans a logically ordered view of every
+  received frame, including replies and serviced agent requests.
+  `TestScriptAwaitFrameMatchesRepliesAndServicedRequests`.
+- Open: findings 3 (late preflight replacing a newer socket), 4 (native
+  reap behind WS request owners), 6 (old-peer Docker deletion success and
+  exited exact containers), 7 (live native authorization racing a reset),
+  and 10 (sweeper discarding a same-epoch live origin).

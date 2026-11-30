@@ -400,9 +400,15 @@ func readOrSealExecutionTeardown(ctx context.Context, client *agentctl.Client, r
 		return types.TeardownResult{}, errTeardownPeerChanged
 	}
 	for _, attempt := range inventory.TeardownAttempts {
-		if attempt.TeardownRequest == request {
-			return attempt, nil
+		if attempt.TeardownRequest != request {
+			continue
 		}
+		if attempt.State == types.TeardownRetainedState && !attempt.Reaped {
+			// A completion without a verified native reap stays fenced and is
+			// retried under the same exact claim, so agentctl reaps again.
+			return client.StopGuarded(ctx, request)
+		}
+		return attempt, nil
 	}
 	return client.SealGuardedStop(ctx, request)
 }

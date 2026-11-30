@@ -77,13 +77,7 @@ func (m *Manager) claimGuardedStop(ctx context.Context, request types.TeardownRe
 	}
 	ledger := &m.guardedStops
 	if existing := ledger.attempts[request.AttemptID]; existing != nil {
-		if existing.request != request {
-			return nil, ErrTeardownTargetMismatch
-		}
-		if !seal && existing.snapshot().State == types.TeardownSealed {
-			return existing, ErrTeardownSealed
-		}
-		return existing, nil
+		return m.reclaimGuardedStop(ctx, existing, request, seal)
 	}
 	if (request.Intent == types.TeardownRetained || request.ChildGeneration != 0) &&
 		request.ChildGeneration != m.ProcessGeneration() {
@@ -92,24 +86,73 @@ func (m *Manager) claimGuardedStop(ctx context.Context, request types.TeardownRe
 	if !seal && m.guardedStopAdmissionClosed(ledger) {
 		return nil, ErrManagerStopping
 	}
-	if ledger.attempts == nil {
-		ledger.attempts = make(map[string]*guardedStop)
+	if seal {
+		attempt := newGuardedStop(request)
+		attempt.result.State = types.TeardownSealed
+		close(attempt.flushed)
+		close(attempt.done)
+		m.registerGuardedStop(attempt)
+		return attempt, nil
 	}
-	attempt := &guardedStop{
+	return m.startGuardedStop(ctx, request), nil
+}
+
+// reclaimGuardedStop answers a claim for an attempt already in the ledger;
+// the caller holds startMu.
+func (m *Manager) reclaimGuardedStop(
+	ctx context.Context, existing *guardedStop, request types.TeardownRequest, seal bool,
+) (*guardedStop, error) {
+	if existing.request != request {
+		return nil, ErrTeardownTargetMismatch
+	}
+	if seal {
+		return existing, nil
+	}
+	if existing.snapshot().State == types.TeardownSealed {
+		return existing, ErrTeardownSealed
+	}
+	if m.guardedStops.active == nil && existing.completedWithoutReap() {
+		// The exact attempt completed without a verified native reap. A
+		// retry under the same producer and child claim reaps again instead
+		// of repeating a completion that can never become terminal; the
+		// instance stays fenced meanwhile.
+		return m.startGuardedStop(ctx, request), nil
+	}
+	return existing, nil
+}
+
+func newGuardedStop(request types.TeardownRequest) *guardedStop {
+	return &guardedStop{
 		request: request, deadline: time.Now().Add(types.TeardownDrainBudget),
 		flushed: make(chan struct{}), done: make(chan struct{}),
 		result: types.TeardownResult{TeardownRequest: request, State: types.TeardownRunning},
 	}
-	ledger.attempts[request.AttemptID] = attempt
-	if seal {
-		attempt.result.State = types.TeardownSealed
-		close(attempt.flushed)
-		close(attempt.done)
-		return attempt, nil
+}
+
+// registerGuardedStop indexes an attempt; the caller holds startMu.
+func (m *Manager) registerGuardedStop(attempt *guardedStop) {
+	ledger := &m.guardedStops
+	if ledger.attempts == nil {
+		ledger.attempts = make(map[string]*guardedStop)
 	}
-	ledger.active = attempt
+	ledger.attempts[attempt.request.AttemptID] = attempt
+}
+
+// startGuardedStop admits and runs an attempt; the caller holds startMu.
+func (m *Manager) startGuardedStop(ctx context.Context, request types.TeardownRequest) *guardedStop {
+	attempt := newGuardedStop(request)
+	m.registerGuardedStop(attempt)
+	m.guardedStops.active = attempt
 	go m.runGuardedStop(context.WithoutCancel(ctx), attempt)
-	return attempt, nil
+	return attempt
+}
+
+// completedWithoutReap reports a finished attempt whose native reap was not
+// verified. The caller holds startMu, which finishGuardedStop also holds.
+func (a *guardedStop) completedWithoutReap() bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.result.State == types.TeardownRetainedState && !a.result.Reaped
 }
 
 func (m *Manager) guardedStopAdmissionClosed(ledger *guardedStopLedger) bool {

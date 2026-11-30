@@ -433,27 +433,28 @@ func WithSessionDeletionIdentity(ctx context.Context, session *models.TaskSessio
 
 func (m *Manager) checkScopedDeletionStop(
 	ctx context.Context, identity sessionDeletionIdentity, executionID, reason string, force bool,
-) (bool, error) {
+) (*models.ExecutorRunning, bool, error) {
 	if reason != StopReasonSessionDeleted || !force {
-		return false, errors.New("deletion identity is restricted to forced session deletion")
+		return nil, false, errors.New("deletion identity is restricted to forced session deletion")
 	}
 	if err := m.checkSessionDeletionAdmission(ctx, identity.sessionID, executionID, true); err != nil {
-		return false, err
+		return nil, false, err
 	}
 	row, err := m.deletionStopInventory(ctx, identity, executionID)
 	if err != nil {
-		return false, err
+		return nil, false, err
 	}
 	if tracked, exists := m.executionStore.Get(executionID); exists {
 		if tracked.TaskID != identity.taskID || tracked.SessionID != identity.sessionID {
-			return false, models.ErrExecutionRotated
+			return nil, false, models.ErrExecutionRotated
 		}
-		return false, nil
+		return row, false, nil
 	}
 	if row == nil {
-		return false, ErrExecutionNotFound
+		return nil, false, ErrExecutionNotFound
 	}
-	return hasPersistedDeletionDisposal(row)
+	disposed, err := hasPersistedDeletionDisposal(row)
+	return row, disposed, err
 }
 
 func (m *Manager) deletionStopInventory(ctx context.Context, identity sessionDeletionIdentity, executionID string) (*models.ExecutorRunning, error) {
@@ -569,4 +570,78 @@ func (m *Manager) finishRetainedExecutionTeardown(ctx context.Context, execution
 	delete(row.Metadata, executionTeardownMetadataKey)
 	row.Metadata[metadataAgentctlProducerID] = stored.Request.ProducerID
 	return store.CompleteExecutorRunningTeardownIfCurrent(ctx, row)
+}
+
+func (m *Manager) claimDetachedDockerTeardown(
+	ctx context.Context, identity sessionDeletionIdentity, row *models.ExecutorRunning,
+) (*AgentExecution, error) {
+	if row.Status != models.ExecutorRunningStatusStopped || m.executorRegistry == nil {
+		return nil, ErrExecutionTeardownClosing
+	}
+	backend, err := m.executorRegistry.GetBackend(row.Runtime)
+	if err != nil {
+		return nil, err
+	}
+	attempt, err := loadExecutionTeardown(row)
+	if err != nil {
+		return nil, err
+	}
+	record := m.revealRemoteRecoveryCredentials(ctx, row)
+	stage := attempt == nil
+	if stage {
+		producer := getMetadataString(row.Metadata, metadataAgentctlProducerID)
+		if producer == "" {
+			return nil, ErrExecutionTeardownClosing
+		}
+		record.Metadata[executionTeardownMetadataKey] = &executionTeardownAttempt{
+			Request: types.TeardownRequest{AttemptID: uuid.NewString(), ProducerID: producer, Intent: types.TeardownTerminal},
+			Reason:  StopReasonSessionDeleted, Force: true, HardDeadline: time.Now().Add(types.TeardownHardLimit),
+		}
+	}
+	recovered, err := backend.RecoverInstances(ctx, []*models.ExecutorRunning{record})
+	instance := exactRecoveredRemoteInstance(recovered, record)
+	for _, candidate := range recovered {
+		if candidate != instance {
+			m.discardRemoteRecoveryInstance(candidate)
+		}
+	}
+	if err != nil || instance == nil {
+		m.discardRemoteRecoveryInstance(instance)
+		return nil, errors.Join(ErrExecutionTeardownClosing, err)
+	}
+	execution, err := m.registerDetachedDockerTeardown(ctx, identity, row, record, instance, stage)
+	if err != nil {
+		m.discardRemoteRecoveryInstance(instance)
+	}
+	return execution, err
+}
+
+func (m *Manager) registerDetachedDockerTeardown(
+	ctx context.Context, identity sessionDeletionIdentity, row, record *models.ExecutorRunning, instance *ExecutorInstance, stage bool,
+) (*AgentExecution, error) {
+	execution, err := buildDockerTeardownContinuation(record, instance)
+	if err != nil {
+		return nil, err
+	}
+	current, err := m.deletionStopInventory(ctx, identity, row.AgentExecutionID)
+	if err != nil {
+		return nil, err
+	}
+	if current == nil || current.ID != row.ID || !current.UpdatedAt.Equal(row.UpdatedAt) {
+		return nil, models.ErrExecutionRotated
+	}
+	if stage {
+		store, ok := m.runningWriter.(persistedTeardownCompletionStore)
+		if !ok {
+			return nil, errors.New("cannot persist detached Docker teardown")
+		}
+		if err := store.CompleteExecutorRunningTeardownIfCurrent(ctx, record); err != nil {
+			return nil, err
+		}
+	}
+	if err := m.executionStore.Add(execution); err != nil {
+		return nil, err
+	}
+	m.armExecutionTeardownWaiter(execution)
+	return execution, nil
 }

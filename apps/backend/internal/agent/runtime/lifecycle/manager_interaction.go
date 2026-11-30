@@ -1490,11 +1490,13 @@ func (m *Manager) StopAgentWithReason(ctx context.Context, executionID string, r
 	})
 	defer stopWatch.finish()
 	identity, scopedDeletion := ctx.Value(sessionDeletionContextKey{}).(sessionDeletionIdentity)
+	var scopedRow *models.ExecutorRunning
 	if scopedDeletion {
-		done, err := m.checkScopedDeletionStop(ctx, identity, executionID, reason, force)
+		row, done, err := m.checkScopedDeletionStop(ctx, identity, executionID, reason, force)
 		if done || err != nil {
 			return err
 		}
+		scopedRow = row
 	}
 	if err := m.checkStopDeletionAdmission(ctx, executionID); err != nil {
 		return err
@@ -1514,6 +1516,15 @@ func (m *Manager) StopAgentWithReason(ctx context.Context, executionID string, r
 		}
 	}
 	execution, exists := m.executionStore.Get(executionID)
+	if !exists && pendingRecovery == nil && scopedRow != nil &&
+		(scopedRow.Runtime == executor.NameDocker || scopedRow.Runtime == executor.NameRemoteDocker) {
+		var err error
+		execution, err = m.claimDetachedDockerTeardown(ctx, identity, scopedRow)
+		if err != nil {
+			return err
+		}
+		exists = true
+	}
 	if !exists {
 		if pendingRecovery != nil {
 			if reason == StopReasonBackendShutdown {

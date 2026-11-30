@@ -353,6 +353,61 @@ func TestLocalDockerRecoversExactTeardownWithoutStartingContainer(t *testing.T) 
 	}
 }
 
+func TestDetachedDockerDeletionRequiresExactTerminalDisposition(t *testing.T) {
+	for _, name := range []executor.Name{executor.NameDocker, executor.NameRemoteDocker} {
+		t.Run(string(name), func(t *testing.T) {
+			testDetachedDockerDeletion(t, name)
+		})
+	}
+}
+
+func testDetachedDockerDeletion(t *testing.T, name executor.Name) {
+	ctx := t.Context()
+	fixture := newRemoteDockerRecoveryFixture(t, "running", remoteDockerRecoveryInstance{producer: "producer", allowTerminalStop: true})
+	fixture.engine.mu.Lock()
+	fixture.engine.allowRemoval = true
+	fixture.engine.mu.Unlock()
+	var backend ExecutorBackend = fixture.executor
+	if name == executor.NameDocker {
+		backend = &DockerExecutor{
+			docker: fixture.remoteSession.dockerClient, endpoints: fixture.remoteSession.endpoints,
+			initialized: true, logger: newTestLogger(),
+		}
+	}
+	manager, _ := newRuntimeSelectionManager(t, backend)
+	repo, _ := openRetentionLifecycleRepository(t, filepath.Join(t.TempDir(), "delivery.db"))
+	record := fixture.record("saved", "")
+	record.Runtime, record.Status = name, models.ExecutorRunningStatusStopped
+	record.Metadata[metadataAgentctlProducerID] = "producer"
+	require.NoError(t, repo.CreateTask(ctx, &models.Task{ID: record.TaskID, Title: "Delete detached Docker owner"}))
+	require.NoError(t, repo.CreateTaskSession(ctx, &models.TaskSession{ID: record.SessionID, TaskID: record.TaskID}))
+	store := newInMemorySecretStore()
+	secret := &secrets.SecretWithValue{Value: "saved"}
+	require.NoError(t, store.Create(ctx, secret))
+	record.Metadata[MetadataKeyAuthTokenSecret] = secret.ID
+	require.NoError(t, repo.UpsertExecutorRunning(ctx, record))
+	manager.SetExecutorRunningWriter(repo)
+	manager.SetSecretStore(store)
+	var dead []string
+	manager.backgroundWorkProducerDisposed = func(_ context.Context, _, producer string) error {
+		dead = append(dead, producer)
+		return nil
+	}
+	session, err := repo.GetTaskSession(ctx, record.SessionID)
+	require.NoError(t, err)
+	deleteCtx := WithSessionDeletionIdentity(ctx, session)
+	require.NoError(t, manager.StopAgentWithReason(deleteCtx, record.AgentExecutionID, StopReasonSessionDeleted, true))
+	require.Equal(t, []string{"producer"}, dead)
+	removed := fixture.engine.mutationCalls()
+	require.Greater(t, removed, 0, "disposition must reach the exact container")
+	for _, req := range fixture.instance.snapshot() {
+		require.NotEqual(t, "/api/v1/status", req.path)
+		require.NotEqual(t, "/api/v1/stop", req.path)
+	}
+	require.NoError(t, manager.StopAgentWithReason(deleteCtx, record.AgentExecutionID, StopReasonSessionDeleted, true))
+	require.Equal(t, removed, fixture.engine.mutationCalls(), "persisted exact disposal is sufficient on a fresh deletion retry")
+}
+
 type remoteDockerRecoveryInstance struct {
 	missing               bool
 	agentStatus           string
@@ -362,6 +417,7 @@ type remoteDockerRecoveryInstance struct {
 	wrongOwner            bool
 	closing               *executionTeardownAttempt
 	producer              string
+	allowTerminalStop     bool
 }
 
 type remoteDockerRecoveryFixture struct {
@@ -463,9 +519,11 @@ func (e remoteDockerRecoveryEndpoints) Resolve(
 func (remoteDockerRecoveryEndpoints) Close() error { return nil }
 
 type remoteDockerRecoveryEngine struct {
-	server *httptest.Server
-	mu     sync.Mutex
-	seen   []remoteDockerEngineRequest
+	server       *httptest.Server
+	mu           sync.Mutex
+	seen         []remoteDockerEngineRequest
+	allowRemoval bool
+	removed      bool
 }
 
 type remoteDockerEngineRequest struct {
@@ -480,7 +538,19 @@ func newRemoteDockerRecoveryEngine(t *testing.T, state string) *remoteDockerReco
 	mux.HandleFunc("/", func(w http.ResponseWriter, request *http.Request) {
 		engine.mu.Lock()
 		engine.seen = append(engine.seen, remoteDockerEngineRequest{method: request.Method, path: request.URL.Path})
+		path := request.URL.Path
+		allowRemoval, removed := engine.allowRemoval, engine.removed
+		if allowRemoval && request.Method == http.MethodDelete && strings.HasSuffix(path, "/containers/container-preserved") {
+			engine.removed = true
+			engine.mu.Unlock()
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
 		engine.mu.Unlock()
+		if allowRemoval && request.Method == http.MethodPost && strings.HasSuffix(path, "/containers/container-preserved/kill") {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
 		w.Header().Set("Api-Version", "1.51")
 		w.Header().Set("Ostype", "linux")
 		if request.Method == http.MethodHead && strings.HasSuffix(request.URL.Path, "/_ping") {
@@ -492,7 +562,7 @@ func newRemoteDockerRecoveryEngine(t *testing.T, state string) *remoteDockerReco
 			_, _ = w.Write([]byte(`{"ApiVersion":"1.51","Arch":"amd64"}`))
 			return
 		}
-		if strings.HasSuffix(request.URL.Path, "/containers/container-preserved/json") && request.Method == http.MethodGet {
+		if !removed && strings.HasSuffix(request.URL.Path, "/containers/container-preserved/json") && request.Method == http.MethodGet {
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(map[string]interface{}{
 				"Id": "container-preserved", "Name": "/kandev-preserved",
@@ -666,6 +736,10 @@ func (h *remoteDockerRecoveryHTTP) serveInstance(
 	request *http.Request,
 	seen remoteDockerHTTPRequest,
 ) bool {
+	if h.config.allowTerminalStop && strings.HasPrefix(request.URL.Path, "/api/v1/agent/teardown") {
+		h.serveTerminalStop(w, request, seen)
+		return true
+	}
 	if request.Method == http.MethodGet && request.URL.Path == "/api/v1/agent/teardown" && h.config.closing != nil {
 		if h.authorizedInstanceRequest(w, seen) {
 			_ = json.NewEncoder(w).Encode(types.TeardownInventory{
@@ -687,6 +761,27 @@ func (h *remoteDockerRecoveryHTTP) serveInstance(
 	}
 	_ = json.NewEncoder(w).Encode(map[string]string{"agent_status": status})
 	return true
+}
+
+func (h *remoteDockerRecoveryHTTP) serveTerminalStop(w http.ResponseWriter, r *http.Request, seen remoteDockerHTTPRequest) {
+	if !h.authorizedInstanceRequest(w, seen) {
+		return
+	}
+	if r.Method == http.MethodGet && r.URL.Path == "/api/v1/agent/teardown" {
+		_ = json.NewEncoder(w).Encode(types.TeardownInventory{ProducerID: h.config.producer, GuardedDispose: true})
+		return
+	}
+	var request types.TeardownRequest
+	if r.Method != http.MethodPost || json.NewDecoder(r.Body).Decode(&request) != nil ||
+		request.Intent != types.TeardownTerminal || request.ProducerID != h.config.producer {
+		w.WriteHeader(http.StatusConflict)
+		return
+	}
+	result := types.TeardownResult{TeardownRequest: request, State: types.TeardownRetainedState, Reaped: true}
+	if r.URL.Path == "/api/v1/agent/teardown/seal" {
+		result.State, result.Reaped = types.TeardownSealed, false
+	}
+	_ = json.NewEncoder(w).Encode(result)
 }
 
 func (h *remoteDockerRecoveryHTTP) authorizedInstanceRequest(

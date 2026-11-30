@@ -1692,3 +1692,14 @@ Sixteenth session (Docker teardown-only recovery):
   append commits and the same attempt finishes after the reader releases
   the mapping. This test does not exercise Docker removal or the negotiated
   stream; those integration cases remain open.
+
+- Deletion of a stopped, detached Docker or Remote Docker execution
+  validates the exact producer using teardown inventory. It stages a
+  terminal attempt on the same stopped row by CAS, then continues through
+  guarded stop and daemon-verified removal. A subsequent deletion can use
+  the committed exact disposal without contacting Docker again.
+  `TestDetachedDockerDeletionRequiresExactTerminalDisposition` failed
+  with `ErrExecutionNotFound` on both backends before the fix. The focused
+  lifecycle run passed with `-race` after it. The fixture runs real Docker
+  client and agentctl HTTP routing against controlled peers, not a live
+  daemon or negotiated delivery stream.

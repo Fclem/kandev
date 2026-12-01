@@ -47,10 +47,15 @@ func TestCheckpointExecutorRunningMetadataRejectsRotatedOwner(t *testing.T) {
 }
 
 func TestRecoveredDockerProducerCheckpointRejectsStaleDelivery(t *testing.T) {
+	const dockerProducerMetadataKey = "agentctl_producer_id"
 	for _, engine := range []string{"SQLite", "Postgres"} {
 		t.Run(engine, func(t *testing.T) {
 			ctx := t.Context()
 			repo, _, observed := seedRemoteRecoveryOwnerCASIn(t, newRetentionTestRepo(t, engine))
+			observed.Metadata = map[string]interface{}{dockerProducerMetadataKey: "displaced-producer"}
+			require.NoError(t, repo.UpsertExecutorRunning(ctx, observed))
+			observed, err := repo.GetExecutorRunningBySessionID(ctx, observed.SessionID)
+			require.NoError(t, err)
 			session, err := repo.GetTaskSession(ctx, observed.SessionID)
 			require.NoError(t, err)
 			proof := &models.HarnessSessionGeneration{
@@ -59,7 +64,7 @@ func TestRecoveredDockerProducerCheckpointRejectsStaleDelivery(t *testing.T) {
 			}
 			require.NoError(t, repo.CreateHarnessSessionGeneration(ctx, proof))
 			checkpoint := *observed
-			checkpoint.Metadata = map[string]interface{}{"agentctl_producer_id": "new-producer"}
+			checkpoint.Metadata = map[string]interface{}{dockerProducerMetadataKey: "new-producer"}
 			received, err := repo.ReceiveAgentDeliveryEvent(ctx, &models.AgentDeliveryEvent{
 				SessionID: session.ID, IncarnationID: session.QueueIncarnationID, HarnessGeneration: 19,
 				StreamID: "obsolete-stream", Sequence: 1, EventType: "ignored", Payload: []byte(`{}`),
@@ -73,7 +78,44 @@ func TestRecoveredDockerProducerCheckpointRejectsStaleDelivery(t *testing.T) {
 			require.NoError(t, repo.CreateHarnessSessionGeneration(ctx, &next))
 			require.ErrorIs(t, repo.CheckpointRecoveredDockerProducerIfCurrent(ctx, &checkpoint, proof, "current-stream"), models.ErrExecutionRotated)
 			require.ErrorIs(t, repo.CheckpointRecoveredDockerProducerIfCurrent(ctx, &checkpoint, &next, "unbound-stream"), models.ErrExecutionRotated)
+			prior, err := repo.GetBackgroundWorkProducer(ctx, session.ID, "displaced-producer")
+			require.NoError(t, err)
+			require.Nil(t, prior, "refused CAS must not leave the displaced producer fenced")
+			active, err := repo.GetExecutorRunningBySessionID(ctx, session.ID)
+			require.NoError(t, err)
+			require.Equal(t, "displaced-producer", active.Metadata[dockerProducerMetadataKey])
+			assertDockerProducerFenceWriteRollsBack(t, repo, &checkpoint, &next)
 			require.NoError(t, repo.CheckpointRecoveredDockerProducerIfCurrent(ctx, &checkpoint, &next, session.QueueIncarnationID+":g21"))
+			prior, err = repo.GetBackgroundWorkProducer(ctx, session.ID, "displaced-producer")
+			require.NoError(t, err)
+			require.NotNil(t, prior)
+			require.NotNil(t, prior.SettledAt)
+			active, err = repo.GetExecutorRunningBySessionID(ctx, session.ID)
+			require.NoError(t, err)
+			require.Equal(t, "new-producer", active.Metadata[dockerProducerMetadataKey])
 		})
 	}
+}
+
+func assertDockerProducerFenceWriteRollsBack(t *testing.T, repo *Repository,
+	checkpoint *models.ExecutorRunning, generation *models.HarnessSessionGeneration,
+) {
+	t.Helper()
+	ctx := t.Context()
+	require.NoError(t, repo.InstallBackgroundWorkOwnerFenceForIncarnation(ctx, checkpoint.SessionID, "unrelated-dead", generation.IncarnationID))
+	// Refuse a second producer's fence at the write, after the row CAS.
+	_, err := repo.db.ExecContext(ctx, `CREATE UNIQUE INDEX reject_second_fence
+		ON task_session_background_producers ((1)) WHERE settled_at IS NOT NULL`)
+	require.NoError(t, err)
+	err = repo.CheckpointRecoveredDockerProducerIfCurrent(ctx, checkpoint, generation, generation.IncarnationID+":g21")
+	require.ErrorContains(t, err, "reject_second_fence")
+	current, err := repo.GetExecutorRunningBySessionID(ctx, checkpoint.SessionID)
+	require.NoError(t, err)
+	require.Equal(t, "displaced-producer", current.Metadata["agentctl_producer_id"])
+	require.True(t, current.UpdatedAt.Equal(checkpoint.UpdatedAt))
+	displaced, err := repo.GetBackgroundWorkProducer(ctx, checkpoint.SessionID, "displaced-producer")
+	require.NoError(t, err)
+	require.Nil(t, displaced)
+	_, err = repo.db.ExecContext(ctx, `DROP INDEX reject_second_fence`)
+	require.NoError(t, err)
 }

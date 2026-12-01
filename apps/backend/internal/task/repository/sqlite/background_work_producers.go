@@ -291,9 +291,8 @@ func (r *Repository) installBackgroundWorkOwnerFence(ctx context.Context, sessio
 	if err := lockAgentDeliveryWrites(ctx, tx, r.db.DriverName(), []string{sessionID}, nil); err != nil {
 		return err
 	}
-	var streams []string
-	if err := tx.SelectContext(ctx, &streams, tx.Rebind(`SELECT stream_id FROM task_session_background_producer_streams
-		WHERE session_id = ? AND producer_id = ?`), sessionID, producerID); err != nil {
+	streams, err := loadBackgroundWorkProducerStreamsTx(ctx, tx, sessionID, producerID)
+	if err != nil {
 		return err
 	}
 	if err := lockAgentDeliveryWrites(ctx, tx, r.db.DriverName(), nil, streams); err != nil {
@@ -312,7 +311,20 @@ func (r *Repository) installBackgroundWorkOwnerFence(ctx context.Context, sessio
 	if !found {
 		return nil
 	}
-	now := time.Now().UTC()
+	if err := writeBackgroundWorkOwnerFenceTx(ctx, tx, sessionID, incarnation, producerID, streams, time.Now().UTC()); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func loadBackgroundWorkProducerStreamsTx(ctx context.Context, tx *sqlx.Tx, sessionID, producerID string) ([]string, error) {
+	var streams []string
+	err := tx.SelectContext(ctx, &streams, tx.Rebind(`SELECT stream_id FROM task_session_background_producer_streams
+		WHERE session_id = ? AND producer_id = ?`), sessionID, producerID)
+	return streams, err
+}
+
+func writeBackgroundWorkOwnerFenceTx(ctx context.Context, tx *sqlx.Tx, sessionID, incarnation, producerID string, streams []string, now time.Time) error {
 	if err := upsertBackgroundWorkOwnerFenceTx(ctx, tx, sessionID, producerID, now); err != nil {
 		return err
 	}
@@ -321,7 +333,7 @@ func (r *Repository) installBackgroundWorkOwnerFence(ctx context.Context, sessio
 			return err
 		}
 	}
-	return tx.Commit()
+	return nil
 }
 
 // A producer's first receipt inherits a settled placeholder when death was

@@ -53,6 +53,51 @@ func TestStartupSweepsAcknowledgedRunningLocalDockerObservationWithoutResume(t *
 	}
 }
 
+func TestFencedDockerProducerSettlesOnlyDisplacedEffects(t *testing.T) {
+	ctx := t.Context()
+	repo := setupTestRepo(t)
+	event := seedAcknowledgedDockerObservation(t, repo, agentruntime.RuntimeRemoteDocker, models.ExecutorRunningStatusStopped, nil)
+	const successor = "successor-producer"
+	var update streams.AgentEvent
+	require.NoError(t, json.Unmarshal(event.Payload, &update))
+	update.BackgroundWork.ProducerID = successor
+	update.BackgroundWork.WorkID, update.BackgroundWork.RunID = "omp:successor", "omp:successor"
+	next := *event
+	next.Sequence++
+	var err error
+	next.Payload, err = json.Marshal(update)
+	require.NoError(t, err)
+	received, err := repo.ReceiveAgentDeliveryEvent(ctx, &next, 0)
+	require.NoError(t, err)
+	require.True(t, received)
+	pending, err := repo.ProjectInspectionDeliveryEvent(ctx, &next, nil, models.InspectionAdmission{
+		ProducerID: successor, InstanceID: retainedDockerInstance,
+	})
+	require.NoError(t, err)
+	require.True(t, pending)
+	require.NoError(t, repo.InstallBackgroundWorkOwnerFenceForIncarnation(ctx, event.SessionID, retainedDockerProducer, event.IncarnationID))
+
+	svc := createTestServiceWithAgent(repo, newMockStepGetter(), newMockTaskRepo(), &mockAgentManager{})
+	svc.backgroundWorkObserver = taskservice.NewService(taskservice.Repos{BackgroundWork: repo}, nil, testLogger(), taskservice.RepositoryDiscoveryConfig{})
+	t.Cleanup(svc.stopBackgroundWorkSettleWorkers)
+	svc.producerGates.gate(models.BackgroundWorkProducerRef{SessionID: event.SessionID, ProducerID: retainedDockerProducer}, false)
+	svc.BackgroundWorkProducerFenced(event.SessionID, retainedDockerProducer)
+	require.Eventually(t, func() bool {
+		effect, err := repo.GetAgentDeliveryEffect(ctx, models.BackgroundWorkObservationEffectKey(event.StreamID, event.Sequence))
+		return err == nil && effect.State == models.DeliveryEffectCompleted
+	}, 5*time.Second, 5*time.Millisecond)
+	work, err := repo.GetBackgroundWorkload(ctx, event.SessionID, "omp:retained")
+	require.NoError(t, err)
+	require.Equal(t, string(streams.RunStateEnded), work.State)
+	effect, err := repo.GetAgentDeliveryEffect(ctx, models.BackgroundWorkObservationEffectKey(next.StreamID, next.Sequence))
+	require.NoError(t, err)
+	require.Equal(t, models.DeliveryEffectPending, effect.State)
+	producer, err := repo.GetBackgroundWorkProducer(ctx, event.SessionID, successor)
+	require.NoError(t, err)
+	require.NotNil(t, producer)
+	require.Nil(t, producer.SettledAt)
+}
+
 func testStartupRetainedDockerProducer(t *testing.T, runtime agentruntime.Runtime, status, scenario string) {
 	t.Helper()
 	ctx := t.Context()

@@ -21,6 +21,7 @@ import (
 	"github.com/kandev/kandev/internal/agent/docker"
 	"github.com/kandev/kandev/internal/agent/executor"
 	agentctl "github.com/kandev/kandev/internal/agent/runtime/agentctl"
+	"github.com/kandev/kandev/internal/agentctl/journal"
 	"github.com/kandev/kandev/internal/agentctl/types"
 	"github.com/kandev/kandev/internal/agentruntime"
 	"github.com/kandev/kandev/internal/secrets"
@@ -500,6 +501,7 @@ type remoteDockerRecoveryInstance struct {
 	delivery              *agentctl.DeliveryStatus
 	loseGuardedStopReply  bool
 	recoveryUpdatesStream bool
+	controlInventory      types.TeardownInventory
 }
 
 type remoteDockerRecoveryFixture struct {
@@ -629,6 +631,13 @@ func newRemoteDockerRecoveryEngine(t *testing.T, state string) *remoteDockerReco
 		beforeInspect := engine.beforeInspect
 		legacyMount := engine.legacyMount
 		allowCreate := engine.allowCreate
+		containerState := state
+		if allowRemoval && request.Method == http.MethodPost && strings.HasSuffix(path, "/containers/container-preserved/stop") {
+			state = "exited"
+			engine.mu.Unlock()
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
 		if engine.removalReply != 0 && request.Method == http.MethodDelete && strings.HasSuffix(path, "/containers/container-preserved") {
 			status := engine.removalReply
 			engine.mu.Unlock()
@@ -682,7 +691,7 @@ func newRemoteDockerRecoveryEngine(t *testing.T, state string) *remoteDockerReco
 			_ = json.NewEncoder(w).Encode(map[string]interface{}{
 				"Id": "container-preserved", "Name": "/kandev-preserved",
 				"Config": map[string]interface{}{"Image": "example.test/agent:latest"},
-				"State":  map[string]interface{}{"Status": state},
+				"State":  map[string]interface{}{"Status": containerState},
 				"Mounts": []map[string]string{{"Type": "bind", "Source": legacyMount}},
 			})
 			return
@@ -894,10 +903,16 @@ func (h *remoteDockerRecoveryHTTP) serveControlInstance(
 		ID: id, Port: port, SessionID: ownerSession, TaskID: ownerTask,
 		CopilotNativeSessionEvents: true,
 		QueueIncarnationID:         h.config.queueIncarnation,
-		TeardownInventory: types.TeardownInventory{
-			ProducerID: h.config.producer, GuardedDispose: h.config.producer != "", JournalIOStalled: h.config.journalIOStalled,
-		},
+		TeardownInventory:          h.controlTeardownInventory(),
 	})
+}
+
+func (h *remoteDockerRecoveryHTTP) controlTeardownInventory() types.TeardownInventory {
+	inventory := h.config.controlInventory
+	inventory.ProducerID = h.config.producer
+	inventory.GuardedDispose = h.config.producer != ""
+	inventory.JournalIOStalled = h.config.journalIOStalled
+	return inventory
 }
 
 func (h *remoteDockerRecoveryHTTP) serveInstance(
@@ -967,6 +982,8 @@ func (h *remoteDockerRecoveryHTTP) serveSessionEvidence(w http.ResponseWriter, r
 	}
 	var response any
 	switch {
+	case r.URL.Path == "/api/v1/agent/submissions" && h.config.agentStatus == "stopped":
+		response = []journal.Submission{}
 	case r.URL.Path == "/api/v1/agent/session" && h.config.association != nil:
 		response = h.config.association
 	case r.URL.Path == "/api/v1/agent/delivery" && h.config.delivery != nil:

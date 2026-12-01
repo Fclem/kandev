@@ -95,6 +95,7 @@ type Manager struct {
 
 	backgroundWorkProducerInstanceResolved func(sessionID, incarnationID, instanceID, producerID string, absent bool)
 	backgroundWorkProducerDisposed         func(context.Context, string, string) error
+	backgroundWorkProducerFenced           func(sessionID, producerID string)
 	sessionDeletionAdmission               func(context.Context, string, string, bool) error
 
 	runtimeAvailabilityMu           sync.Mutex

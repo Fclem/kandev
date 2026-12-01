@@ -51,7 +51,14 @@ func (m *Manager) checkpointAuthenticatedRecoveryProducer(ctx context.Context, r
 	}
 	next := *row
 	next.Metadata = capturedAgentctlProducer(maps.Clone(row.Metadata), true, producer)
-	return writer.CheckpointRecoveredDockerProducerIfCurrent(ctx, &next, generation, status.StreamID)
+	if err := writer.CheckpointRecoveredDockerProducerIfCurrent(ctx, &next, generation, status.StreamID); err != nil {
+		return err
+	}
+	if displaced := getMetadataString(row.Metadata, metadataAgentctlProducerID); displaced != "" &&
+		displaced != producer && m.backgroundWorkProducerFenced != nil {
+		m.backgroundWorkProducerFenced(row.SessionID, displaced)
+	}
+	return nil
 }
 
 func (m *Manager) checkpointDockerInspectionProducer(ctx context.Context, execution *AgentExecution, producer string) error {

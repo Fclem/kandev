@@ -307,6 +307,9 @@ func (m *Manager) restoreRemoteDockerTeardown(ctx context.Context, entry *remote
 	}
 	if instance.recoveredContainerAbsent {
 		defer m.discardRemoteRecoveryInstance(instance)
+		ctx = context.WithValue(ctx, sessionDeletionContextKey{}, sessionDeletionIdentity{
+			taskID: row.TaskID, sessionID: row.SessionID, incarnationID: entry.snapshot.SessionIncarnationID,
+		})
 		if err := m.commitDockerTeardownAbsence(ctx, row, instance); err != nil {
 			return err
 		}
@@ -316,6 +319,9 @@ func (m *Manager) restoreRemoteDockerTeardown(ctx context.Context, entry *remote
 	execution, err := buildDockerTeardownContinuation(row, instance)
 	if err != nil {
 		return err
+	}
+	if incarnation := execution.DeliveryIncarnationID; incarnation != "" && incarnation != entry.snapshot.SessionIncarnationID {
+		return models.ErrExecutionRotated
 	}
 	execution.WorkspaceID = entry.snapshot.TaskWorkspaceID
 	execution.TaskEnvironmentID = entry.snapshot.TaskEnvironmentID

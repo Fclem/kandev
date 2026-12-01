@@ -236,14 +236,26 @@ func (s *Service) BackgroundWorkProducerDisposed(ctx context.Context, sessionID,
 	if err != nil {
 		return err
 	}
-	s.producerGates.liftFenced(ref)
+	s.settleFencedBackgroundWorkProducer(ref, settler)
 	s.armBackgroundWorkSweeper()
+	return nil
+}
+
+// BackgroundWorkProducerFenced schedules settlement after an owner replacement
+// transaction has already committed the producer's durable fence.
+func (s *Service) BackgroundWorkProducerFenced(sessionID, producerID string) {
+	if settler, ok := s.backgroundWorkProducerSettler(); ok {
+		s.settleFencedBackgroundWorkProducer(models.BackgroundWorkProducerRef{SessionID: sessionID, ProducerID: producerID}, settler)
+	}
+}
+
+func (s *Service) settleFencedBackgroundWorkProducer(ref models.BackgroundWorkProducerRef, settler BackgroundWorkProducerSettler) {
+	s.producerGates.liftFenced(ref)
 	s.launchBackgroundWorkSettleWorker(func(ctx context.Context) {
 		if s.settleBackgroundWorkProducerPages(ctx, ref, settler.SettleBackgroundWorkProducerEffects) {
 			s.settleBackgroundWorkProducerPages(ctx, ref, settler.SettleBackgroundWorkProducerPage)
 		}
 	})
-	return nil
 }
 
 // decideBackgroundWorkProducersForSession classifies every producer of a

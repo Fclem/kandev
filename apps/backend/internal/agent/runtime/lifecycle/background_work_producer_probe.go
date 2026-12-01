@@ -22,6 +22,12 @@ func (m *Manager) notifyBackgroundWorkProducerInstanceResolved(sessionID, incarn
 	}
 }
 
+// SetBackgroundWorkProducerFenced schedules settlement after a producer fence
+// commits with a replacement runtime owner.
+func (m *Manager) SetBackgroundWorkProducerFenced(notify func(sessionID, producerID string)) {
+	m.backgroundWorkProducerFenced = notify
+}
+
 // SetBackgroundWorkProducerDisposed installs the durable exact-producer
 // fence writer used before acknowledging disposal receipts.
 func (m *Manager) SetBackgroundWorkProducerDisposed(notify func(context.Context, string, string) error) {

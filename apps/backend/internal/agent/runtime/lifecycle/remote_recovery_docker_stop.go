@@ -3,6 +3,7 @@ package lifecycle
 import (
 	"context"
 	"errors"
+	"maps"
 	"time"
 
 	"github.com/google/uuid"
@@ -181,6 +182,9 @@ func (m *Manager) continuePendingDockerStop(ctx context.Context, entry *remoteRe
 		return false, models.ErrExecutionRotated
 	}
 	if stage {
+		if instance.recoveredControlOffline && attempt.Request.Intent == types.TeardownRetained && attempt.CaptureChild {
+			attempt.StopReport = retainedStopUnavailable
+		}
 		if err := m.checkpointPendingDockerTeardown(ctx, record, owner.IncarnationID); err != nil {
 			return false, err
 		}
@@ -257,22 +261,56 @@ func (m *Manager) checkPendingDockerDispatch(ctx context.Context, attempt *execu
 }
 
 func (m *Manager) completeRecoveredPendingDockerAbsence(ctx context.Context, attempt *executionTeardownAttempt, instance *ExecutorInstance) error {
-	if instance.cleanupRecoveredDockerAbsence != nil {
-		ctx, release, err := retention.AcquireMutation(ctx)
-		if err != nil {
-			return err
-		}
-		defer release()
-		if err := m.checkRetainedWorkspaceResource(ctx, instance.TaskID, instance.InstanceID, instance.ContainerID); err != nil {
-			return err
-		}
-		if err := instance.cleanupRecoveredDockerAbsence(ctx, func(ctx context.Context) error {
-			return m.checkPendingDockerDispatch(ctx, attempt)
-		}); err != nil {
-			return err
-		}
+	if err := m.cleanupRecoveredDockerAbsence(ctx, instance, func(ctx context.Context) error {
+		return m.checkPendingDockerDispatch(ctx, attempt)
+	}); err != nil {
+		return err
 	}
 	return m.completePendingDockerAbsence(ctx, attempt)
+}
+
+func (m *Manager) completeRecoveredTrackedRemoteDockerAbsence(ctx context.Context, row *models.ExecutorRunning,
+	instance *ExecutorInstance, attempt *executionTeardownAttempt,
+) error {
+	identity, _ := ctx.Value(sessionDeletionContextKey{}).(sessionDeletionIdentity)
+	if identity.sessionID != row.SessionID || identity.taskID != row.TaskID || identity.incarnationID == "" ||
+		(attempt.ControlIncarnationID != "" && attempt.ControlIncarnationID != identity.incarnationID) ||
+		getMetadataString(row.Metadata, metadataAgentctlProducerID) != attempt.Request.ProducerID {
+		return models.ErrExecutionRotated
+	}
+	if m.backgroundWorkProducerDisposed == nil {
+		return errors.New("cannot fence the disposed Docker producer")
+	}
+	validate := func(ctx context.Context) error { return m.validateObservedDockerRow(ctx, identity, row) }
+	if err := m.cleanupRecoveredDockerAbsence(ctx, instance, validate); err != nil {
+		return err
+	}
+	if err := validate(ctx); err != nil {
+		return err
+	}
+	if err := m.backgroundWorkProducerDisposed(ctx, row.SessionID, attempt.Request.ProducerID); err != nil {
+		return err
+	}
+	attempt.Disposed, attempt.Confirmed = true, true
+	observed := *row
+	observed.Metadata = maps.Clone(row.Metadata)
+	observed.Metadata[executionTeardownMetadataKey] = attempt
+	return m.completePendingDockerRow(ctx, &observed, identity.incarnationID)
+}
+
+func (m *Manager) cleanupRecoveredDockerAbsence(ctx context.Context, instance *ExecutorInstance, validate func(context.Context) error) error {
+	if instance.cleanupRecoveredDockerAbsence == nil {
+		return nil
+	}
+	ctx, release, err := retention.AcquireMutation(ctx)
+	if err != nil {
+		return err
+	}
+	defer release()
+	if err := m.checkRetainedWorkspaceResource(ctx, instance.TaskID, instance.InstanceID, instance.ContainerID); err != nil {
+		return err
+	}
+	return instance.cleanupRecoveredDockerAbsence(ctx, validate)
 }
 
 func (m *Manager) completePendingDockerAbsence(ctx context.Context, attempt *executionTeardownAttempt) error {
@@ -369,7 +407,7 @@ func (m *Manager) stopLegacyPendingDockerChild(ctx context.Context, entry *remot
 	if instance.agentSessionAssociation.IncarnationID != identity.incarnationID {
 		return models.ErrExecutionRotated
 	}
-	if err := m.validateLegacyPendingDockerRow(ctx, identity, row); err != nil {
+	if err := m.validateObservedDockerRow(ctx, identity, row); err != nil {
 		return err
 	}
 	if err := instance.Client.Stop(ctx); err != nil {
@@ -379,13 +417,13 @@ func (m *Manager) stopLegacyPendingDockerChild(ctx context.Context, entry *remot
 }
 
 func (m *Manager) finishLegacyPendingDockerStop(ctx context.Context, identity sessionDeletionIdentity, row *models.ExecutorRunning) error {
-	if err := m.validateLegacyPendingDockerRow(ctx, identity, row); err != nil {
+	if err := m.validateObservedDockerRow(ctx, identity, row); err != nil {
 		return err
 	}
 	return m.completePendingDockerRow(ctx, row, identity.incarnationID)
 }
 
-func (m *Manager) validateLegacyPendingDockerRow(ctx context.Context, identity sessionDeletionIdentity, row *models.ExecutorRunning) error {
+func (m *Manager) validateObservedDockerRow(ctx context.Context, identity sessionDeletionIdentity, row *models.ExecutorRunning) error {
 	current, err := m.deletionStopInventory(ctx, identity, row.AgentExecutionID)
 	if err != nil {
 		return err

@@ -163,7 +163,7 @@ func (r *RemoteDockerExecutor) attachRemoteDockerControl(ctx context.Context, re
 	containerID := getMetadataString(req.Metadata, MetadataKeyContainerID)
 	info, token, outcome := recoverRemoteDockerControlInstance(ctx, control, req, record)
 	if outcome != "" {
-		if outcome == RecoveryOutcomeNoMatchingInstance && attempt != nil && attempt.Request.Intent == types.TeardownTerminal {
+		if outcome == RecoveryOutcomeNoMatchingInstance && attempt != nil {
 			if instance := recoverMissingRemoteDockerTeardown(ctx, control, req, record, containerID, attempt); instance != nil {
 				return instance, nil, ""
 			}
@@ -196,25 +196,44 @@ func (r *RemoteDockerExecutor) attachRemoteDockerControl(ctx context.Context, re
 func recoverMissingRemoteDockerTeardown(ctx context.Context, control *agentctl.ControlClient, req *ExecutorCreateRequest,
 	record *models.ExecutorRunning, containerID string, attempt *executionTeardownAttempt,
 ) *ExecutorInstance {
-	instance := dockerTeardownControlOffline(record, containerID, attempt, errDockerTeardownControlOffline)
+	retained := attempt.Request.Intent == types.TeardownRetained
+	if !retained && attempt.Request.Intent != types.TeardownTerminal {
+		return nil
+	}
 	inventory, err := control.ListTeardownInventory(ctx)
 	if err != nil {
-		return instance
+		if retained {
+			return nil
+		}
+		return dockerTeardownControlOffline(record, containerID, attempt, errDockerTeardownControlOffline)
 	}
-	id := remoteDockerAgentctlInstanceID(req)
 	if len(inventory.Instances) != 0 {
 		return nil
 	}
+	if retained {
+		if attempt.PendingDockerOwner == nil ||
+			(attempt.StopReport != retainedStopUnavailable && (attempt.StopReport != retainedStopUnobserved || !attempt.CaptureChild)) {
+			return nil
+		}
+		return dockerTeardownOfflineCandidate(record, containerID)
+	}
+	instance := dockerTeardownOfflineCandidate(record, containerID)
+	instance.recoveredDisposal = remoteDockerDetachedDisposal(inventory, remoteDockerAgentctlInstanceID(req), attempt)
+	return instance
+}
+
+func remoteDockerDetachedDisposal(inventory *agentctl.ControlInventory, instanceID string, attempt *executionTeardownAttempt) *types.TeardownResult {
+	if !inventory.GuardedDispose {
+		return nil
+	}
 	for _, receipt := range inventory.TeardownReceipts {
-		if inventory.GuardedDispose && receipt.InstanceID == id &&
+		if receipt.InstanceID == instanceID &&
 			((receipt.TeardownRequest == attempt.Request && receipt.State == types.TeardownRetainedState && receipt.Reaped) ||
 				(receipt.TeardownRequest == attempt.disposalRequest() && receipt.State == types.TeardownDisposed)) {
-			disposed := receipt
-			instance.recoveredDisposal = &disposed
-			break
+			return &receipt
 		}
 	}
-	return instance
+	return nil
 }
 
 func classifyRemoteDockerEngineRecovery(record *models.ExecutorRunning, containerID string, attempt *executionTeardownAttempt,
@@ -273,8 +292,26 @@ func recoverDockerTeardownClient(
 }
 
 func matchesDockerTeardownInventory(info *agentctl.InstanceInfo, attempt *executionTeardownAttempt) bool {
+	incarnation := dockerTeardownIncarnation(attempt)
 	return info.GuardedDispose && info.ProducerID == attempt.Request.ProducerID &&
-		(attempt.PendingDockerOwner == nil || info.QueueIncarnationID == attempt.PendingDockerOwner.IncarnationID)
+		(incarnation == "" || info.QueueIncarnationID == incarnation ||
+			(attempt.PendingDockerOwner == nil && info.QueueIncarnationID == "")) &&
+		(attempt.Request.ChildGeneration == 0 || info.ChildGeneration == 0 || info.ChildGeneration == attempt.Request.ChildGeneration)
+}
+
+func completedDockerStopFromControl(info *agentctl.InstanceInfo, attempt *executionTeardownAttempt) *types.TeardownResult {
+	if info.QueueIncarnationID == "" || attempt.CaptureChild ||
+		(attempt.Request.ChildGeneration != 0 && info.ChildGeneration != attempt.Request.ChildGeneration) {
+		return nil
+	}
+	for _, result := range info.TeardownAttempts {
+		if result.TeardownRequest == attempt.Request && (result.InstanceID == "" || result.InstanceID == info.ID) &&
+			result.State == types.TeardownRetainedState && result.Reaped &&
+			(attempt.Request.Intent != types.TeardownRetained || result.CleanupError == "") {
+			return &result
+		}
+	}
+	return nil
 }
 
 func (r *RemoteDockerExecutor) attachRemoteDockerTeardown(
@@ -282,6 +319,15 @@ func (r *RemoteDockerExecutor) attachRemoteDockerTeardown(
 	control *agentctl.ControlClient, info *agentctl.InstanceInfo, token string, attempt *executionTeardownAttempt,
 ) (*ExecutorInstance, *agentctl.Client, RecoveryCandidateOutcome) {
 	containerID := getMetadataString(req.Metadata, MetadataKeyContainerID)
+	if !matchesDockerTeardownInventory(info, attempt) {
+		return nil, nil, RecoveryOutcomeUnknown
+	}
+	if result := completedDockerStopFromControl(info, attempt); result != nil {
+		instance := dockerTeardownOfflineCandidate(record, containerID)
+		instance.recoveredDockerStop = result
+		instance.recoveredDockerIncarnation = info.QueueIncarnationID
+		return instance, nil, ""
+	}
 	host, port, err := session.endpoints.Resolve(ctx, containerID, info.Port, "")
 	if err != nil {
 		return nil, nil, RecoveryOutcomeUnknown

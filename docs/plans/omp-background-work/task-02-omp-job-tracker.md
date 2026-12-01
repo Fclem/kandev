@@ -2484,3 +2484,68 @@ The final focused race matrix passed all three packages. The first normal
 commit attempt passed gofmt and architecture lint but its Go hook timed
 out during package loading. Changed-package lint with the 25-minute
 deadline then completed with zero issues.
+
+### Code review round 9
+
+Base: `27d8cb8be8a6fd853aa00219e2e3d8299cbfc5d1`. All four regressions
+cover AC-AGENTS-BACKGROUND-WORK-012.6.
+
+1. `TestRound9ControlInventoryReceiptWhenInstanceForwardIsUnavailable`:
+   authenticated control inventory can confirm the saved producer, incarnation,
+   child and attempt without a per-instance forward. The confirmation still
+   requires a separate Engine disposition before disposal. The exact case
+   was RED because the forward error prevented confirmation; receipt and
+   owner rotation controls do not authorize any Engine mutation.
+2. `TestRound9PendingOrdinaryRemoteStopStagesUnreportableExactOwner`: an
+   authenticated 404 with no reported replacement stages one retained stop
+   and its first unavailable report. Keep its absolute deadline across
+   restart. A later exact stop keeps the helper; an expired unreportable
+   attempt needs exact Engine readback. The first call was RED because no
+   attempt was persisted. Mismatch and target rotation cannot authorize
+   fallback.
+3. `TestRound9StoppedReplacementDoesNotStrandOldProducer` and
+   `TestRecoveredDockerProducerCheckpointRejectsStaleDelivery`: replacement
+   fences the displaced producer in the same SQL transaction, then schedules
+   only its pending effects and open rows for settlement. The stopped child
+   does not need to attach again. Before the fix a successful replacement
+   had no fence on either SQLite or PostgreSQL. Rejected ownership proof
+   and a failed fence write cannot partially commit replacement.
+4. `TestRound9RestartAfterEngineRemovalCleansTrackedRemoteLegacyBindSource`:
+   exact Engine absence permits the missing SSH cleanup before recording
+   disposal. The retention gate, exact row and incarnation checks also apply
+   to tracked and detached STOPPED attempts. The real SSH command was
+   missing in the RED cases; the pre-fix path also completed through target
+   rotation and retention instead of leaving disposal unresolved.
+
+The focused storage race run passed the exact-row and delivery-owner CAS
+tests on real SQLite and disposable PostgreSQL 18.6. A unique-index
+constraint rejected the death-fence write after the metadata update;
+both databases preserved the old metadata and version, and a subsequent
+unobstructed CAS committed both changes. `go run -trimpath ./cmd/sqlguard
+./internal` passed.
+
+Focused GREEN verification, from `apps/backend` with the disposable PostgreSQL
+DSN set:
+
+```bash
+cases='Round9|RemoteDockerRecoversExactTeardown|RemoteDockerRecoveryRefreshesAuthenticatedProducer|PendingRemoteDocker|DeleteSessionWaitsForPendingRemoteDockerDisposal|StartupSweepsAcknowledged.*DockerObservationWithoutResume|RemoteDockerLegacyDirWaits|Detached.*Docker|GuardedDockerFallback|RecoveredDockerProducerCheckpoint|CheckpointExecutorRunningMetadata|ProducerFenceSettlesPendingOwner|FencedDockerProducerSettles'
+go test -trimpath -race -p=12 -count=1 -tags fts5 \
+  ./internal/agent/runtime/lifecycle ./internal/task/repository/sqlite \
+  ./internal/orchestrator -run "^Test($cases)" -v
+```
+
+All three packages passed the selected cases. `gofmt` on the changed Go
+files, `git diff --check`, and `python3 -B scripts/lint-architecture.py --all`
+also passed.
+After extracting linter-flagged branches and enforcing the saved incarnation
+when resuming a tracked receipt, the focused lifecycle race rerun passed
+all four round-9 tests plus pending stops, detached Docker, exact Engine
+fallback, and legacy bind cleanup.
+The first normal hook run hit the Go lint package-loading deadline. The
+retry uses the same installed hooks, rule set and package selection; a
+worktree-local launcher raises only the Go lint timeout from 5m to 25m.
+
+No schema or migration changes. Tests use authenticated HTTP, a recording
+Engine and SSH server, and actual SQLite and bbolt state. No browser,
+Playwright, provider capture, live Docker/SSH runtime, or broad conformance
+claim.

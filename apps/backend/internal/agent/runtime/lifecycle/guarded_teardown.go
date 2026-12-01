@@ -30,17 +30,18 @@ var (
 var errDockerTeardownControlOffline = errors.New("saved Docker control listener is unreachable")
 
 type executionTeardownAttempt struct {
-	Request         types.TeardownRequest   `json:"request"`
-	Reason          string                  `json:"reason"`
-	Force           bool                    `json:"force"`
-	HardDeadline    time.Time               `json:"hard_deadline"`
-	Confirmed       bool                    `json:"confirmed,omitempty"`
-	AgentStopFailed bool                    `json:"agent_stop_failed,omitempty"`
-	Disposed        bool                    `json:"disposed,omitempty"`
-	CaptureChild    bool                    `json:"capture_child,omitempty"`
-	StopReport      retainedStopReport      `json:"stop_report,omitempty"`
-	ControlOffline  bool                    `json:"-"`
-	IdleSuspension  *IdleSuspensionIdentity `json:"idle_suspension,omitempty"`
+	Request           types.TeardownRequest `json:"request"`
+	Reason            string                `json:"reason"`
+	Force             bool                  `json:"force"`
+	HardDeadline      time.Time             `json:"hard_deadline"`
+	Confirmed         bool                  `json:"confirmed,omitempty"`
+	AgentStopFailed   bool                  `json:"agent_stop_failed,omitempty"`
+	Disposed          bool                  `json:"disposed,omitempty"`
+	CaptureChild      bool                  `json:"capture_child,omitempty"`
+	StopReport        retainedStopReport    `json:"stop_report,omitempty"`
+	ControlOffline    bool                  `json:"-"`
+	controlStopResult *types.TeardownResult
+	IdleSuspension    *IdleSuspensionIdentity `json:"idle_suspension,omitempty"`
 	// ControlDisposal records that the attempt was dispatched as an exact
 	// control-plane instance disposal, not a process stop, so recovery
 	// resumes that disposal and its receipt.
@@ -214,8 +215,13 @@ func (m *Manager) stopAgentctlBeforeRuntime(
 	if err := m.checkPendingDockerDispatch(ctx, attempt); err != nil {
 		return false, err
 	}
-	if attempt != nil && attempt.Confirmed {
-		return attempt.AgentStopFailed, nil
+	if attempt != nil {
+		if attempt.Confirmed {
+			return attempt.AgentStopFailed, nil
+		}
+		if attempt.controlStopResult != nil {
+			return m.confirmRecoveredDockerStop(ctx, execution, attempt, *attempt.controlStopResult, execution.DeliveryIncarnationID)
+		}
 	}
 	// The runtime claim prevents a replacement. Only the short capture and
 	// close phases need the agentctl write lock; replay and ACK take readers.
@@ -275,6 +281,12 @@ func (m *Manager) beginExecutionTeardown(
 	attempt := &executionTeardownAttempt{
 		Request: request, Reason: reason, Force: force, HardDeadline: time.Now().Add(types.TeardownHardLimit),
 		IdleSuspension: idle, CaptureChild: request.Intent == types.TeardownRetained,
+	}
+	if execution.RuntimeName == executor.NameRemoteDocker {
+		attempt.ControlIncarnationID = execution.DeliveryIncarnationID
+		if attempt.ControlIncarnationID == "" {
+			attempt.ControlIncarnationID = BackgroundWorkDisposalIncarnation(ctx, execution.SessionID)
+		}
 	}
 	releaseAdmission, err := execution.acquireContextResetExclusive(ctx)
 	if err != nil {
@@ -571,12 +583,17 @@ func (m *Manager) recordExecutionTeardownDisposal(
 func (m *Manager) recordExecutionTeardownEvidence(
 	ctx context.Context, execution *AgentExecution, sessionID, producerID string, disposed bool,
 ) error {
+	attempt := execution.teardownAttempt.Load()
+	if execution.RuntimeName == executor.NameRemoteDocker && attempt != nil && attempt.ControlIncarnationID != "" {
+		ctx = context.WithValue(ctx, sessionDeletionContextKey{}, sessionDeletionIdentity{
+			taskID: execution.TaskID, sessionID: sessionID, incarnationID: attempt.ControlIncarnationID,
+		})
+	}
 	if m.backgroundWorkProducerDisposed != nil && execution.Owner.Kind != ExecutionOwnerRun {
 		if err := m.backgroundWorkProducerDisposed(ctx, sessionID, producerID); err != nil {
 			return err
 		}
 	}
-	attempt := execution.teardownAttempt.Load()
 	if attempt == nil || !disposed {
 		return nil
 	}
@@ -675,6 +692,9 @@ func hasPersistedDeletionDisposal(row *models.ExecutorRunning, incarnation strin
 	if err != nil {
 		return false, err
 	}
+	if attempt != nil && attempt.ControlIncarnationID != "" && attempt.ControlIncarnationID != incarnation {
+		return false, models.ErrExecutionRotated
+	}
 	if attempt != nil && attempt.PendingDockerOwner != nil {
 		owner := attempt.PendingDockerOwner
 		if !owner.matches(row) || attempt.Request.ProducerID != getMetadataString(row.Metadata, metadataAgentctlProducerID) ||
@@ -693,6 +713,7 @@ func buildDockerTeardownContinuation(row *models.ExecutorRunning, instance *Exec
 	var execution *AgentExecution
 	if instance.recoveredControlOffline {
 		current.ControlOffline = true
+		current.controlStopResult = instance.recoveredDockerStop
 		execution = &AgentExecution{
 			ID: row.AgentExecutionID, TaskID: row.TaskID, SessionID: row.SessionID, RuntimeName: row.Runtime,
 			ContainerID: instance.ContainerID, WorkspacePath: row.WorktreePath, Status: v1.AgentStatusRunning, metadata: row.Metadata,
@@ -706,8 +727,9 @@ func buildDockerTeardownContinuation(row *models.ExecutorRunning, instance *Exec
 	}
 	execution.teardownAttempt.Store(current)
 	execution.AgentProfileID = row.ExecutionProfileID
-	if current.PendingDockerOwner != nil {
-		execution.DeliveryIncarnationID = current.PendingDockerOwner.IncarnationID
+	execution.DeliveryIncarnationID = dockerTeardownIncarnation(current)
+	if execution.DeliveryIncarnationID == "" && instance.recoveredDockerStop != nil {
+		execution.DeliveryIncarnationID = instance.recoveredDockerIncarnation
 	}
 	return execution, nil
 }
@@ -748,6 +770,17 @@ func dockerTeardownControlOffline(record *models.ExecutorRunning, containerID st
 		(attempt.Request.Intent == types.TeardownRetained && attempt.StopReport != retainedStopUnavailable) {
 		return nil
 	}
+	return dockerTeardownOfflineCandidate(record, containerID)
+}
+
+func dockerTeardownIncarnation(attempt *executionTeardownAttempt) string {
+	if attempt.PendingDockerOwner != nil {
+		return attempt.PendingDockerOwner.IncarnationID
+	}
+	return attempt.ControlIncarnationID
+}
+
+func dockerTeardownOfflineCandidate(record *models.ExecutorRunning, containerID string) *ExecutorInstance {
 	return &ExecutorInstance{
 		InstanceID: record.AgentExecutionID, SessionID: record.SessionID, TaskID: record.TaskID,
 		RuntimeName: record.Runtime, ContainerID: containerID, Metadata: record.Metadata, recoveredControlOffline: true,
@@ -761,6 +794,9 @@ func (m *Manager) commitDockerTeardownAbsence(ctx context.Context, row *models.E
 	}
 	if attempt.PendingDockerOwner != nil {
 		return m.completeRecoveredPendingDockerAbsence(ctx, attempt, instance)
+	}
+	if row.Runtime == executor.NameRemoteDocker {
+		return m.completeRecoveredTrackedRemoteDockerAbsence(ctx, row, instance, attempt)
 	}
 	store, ok := m.runningWriter.(persistedTeardownCompletionStore)
 	if !ok || m.backgroundWorkProducerDisposed == nil {

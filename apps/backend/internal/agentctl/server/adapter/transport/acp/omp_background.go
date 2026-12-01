@@ -207,10 +207,9 @@ type ompScope struct {
 }
 
 type ompHeld struct {
-	scope  *ompScope
-	triple ompTriple
-	frame  ompFrame
-	async  ompAsync
+	scope    *ompScope
+	triple   ompTriple
+	terminal ompTerminal
 }
 
 // ompClock abstracts time for the grace timer.

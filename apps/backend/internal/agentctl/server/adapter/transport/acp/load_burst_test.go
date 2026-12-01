@@ -12,6 +12,7 @@ import (
 
 	acp "github.com/coder/acp-go-sdk"
 	"github.com/kandev/kandev/internal/agentctl/types/streams"
+	"github.com/stretchr/testify/require"
 )
 
 const (
@@ -526,6 +527,39 @@ func TestLoadSession_FailureBarrierUnblocksOnClose(t *testing.T) {
 		}
 	case <-ctx.Done():
 		t.Fatal("Close did not finish after blocked worker was released")
+	}
+}
+
+func TestLoadSession_SuccessfulRPCDoesNotBindAfterClose(t *testing.T) {
+	a, _, ctx := setupReplayLoadTest(t)
+	blocked, release := blockReplayWorker(t, a)
+	defer release()
+	loadDone := make(chan error, 1)
+	go func() { loadDone <- a.LoadSession(ctx, "late-native", nil) }()
+	select {
+	case <-blocked:
+	case <-ctx.Done():
+		t.Fatal("provider replay did not reach the worker")
+	}
+	// The provider queues an update behind the parked one. The next item is
+	// the barrier reached only after the SDK returns a successful RPC reply.
+	require.Eventually(t, func() bool { return len(a.notifQueue) >= 2 }, 3*time.Second, time.Millisecond)
+	closed := make(chan struct{})
+	go func() {
+		defer close(closed)
+		_ = a.Close()
+	}()
+	defer func() {
+		release()
+		<-closed
+	}()
+
+	select {
+	case err := <-loadDone:
+		require.Error(t, err)
+		require.Empty(t, a.GetSessionID())
+	case <-ctx.Done():
+		t.Fatal("Close did not release the successful RPC's binding wait")
 	}
 }
 

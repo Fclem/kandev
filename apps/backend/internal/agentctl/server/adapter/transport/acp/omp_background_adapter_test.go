@@ -100,12 +100,12 @@ func TestOMPAdapterTracksLiveJobAndKeepsJobFramesOffTerminalCard(t *testing.T) {
 
 func TestOMPAdapterLoadReplayFramesStayUntracked(t *testing.T) {
 	a := newOMPTestAdapter(t, true)
-	a.ompBeginLoadReplay()
+	a.ompBeginLoadReplay("native-1")
 	a.enqueueACPUpdate(ompToolCall("call-r", map[string]any{"command": "old", "async": true}))
 	a.enqueueACPUpdate(ompToolUpdate("call-r", acp.ToolCallStatusCompleted, ompAsyncOutput("running", "bg_1", "bash", "", nil)))
 	// The flip happens after the replay frames were stamped but possibly
 	// before the worker processed them; their stamp still holds.
-	a.ompEndLoadReplay(true)
+	a.ompEndLoadReplay("native-1", true)
 	turn := openOMPPrompt(a, 1)
 	a.enqueueACPUpdate(ompToolCall("call-r", map[string]any{"command": "new", "async": true}))
 	a.enqueueACPUpdate(ompToolUpdate("call-r", acp.ToolCallStatusCompleted, ompAsyncOutput("running", "bg_2", "bash", "", nil)))

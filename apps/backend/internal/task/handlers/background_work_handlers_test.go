@@ -291,6 +291,10 @@ func (r *bgWorkMockRepo) InstallBackgroundWorkOwnerFence(context.Context, string
 	return nil
 }
 
+func (r *bgWorkMockRepo) InstallBackgroundWorkOwnerFenceForIncarnation(context.Context, string, string, string) error {
+	return nil
+}
+
 func (r *bgWorkMockRepo) SettleBackgroundWorkProducerPage(context.Context, string, string, time.Time) ([]*models.BackgroundWorkload, bool, error) {
 	return nil, false, nil
 }

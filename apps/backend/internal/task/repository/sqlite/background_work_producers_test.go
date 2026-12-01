@@ -2,6 +2,7 @@ package sqlite
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -172,6 +173,24 @@ func TestProducerFenceSettlesPendingOwnerAcrossStreams(t *testing.T) {
 	}
 }
 
+func TestTransportLossFencesLateFirstAttach(t *testing.T) {
+	for _, engine := range []string{"SQLite", "Postgres"} {
+		t.Run(engine, func(t *testing.T) {
+			repo := newObservationRepoFor(t, engine)
+			ctx := t.Context()
+			if _, err := repo.BeginBackgroundWorkProducerTransportLoss(ctx, observationSessionID, observationProducerID, 2); err != nil {
+				t.Fatal(err)
+			}
+			if commitBoundary(t, repo, 4, 1) {
+				t.Fatal("late first attach made the superseded epoch fresh")
+			}
+			if !commitBoundary(t, repo, 5, 2) {
+				t.Fatal("the current attach could not establish freshness")
+			}
+		})
+	}
+}
+
 // A verified death can be decided before the producer's first observation
 // reaches SQL. The fence must still commit, so the first authenticated
 // observation inherits it and cannot leave a live workload for a dead owner.
@@ -180,7 +199,13 @@ func TestVerifiedDeathBeforeFirstReceiptFencesProducer(t *testing.T) {
 		t.Run(engine, func(t *testing.T) {
 			repo := newObservationRepoFor(t, engine)
 			ctx := t.Context()
-			if err := repo.InstallBackgroundWorkOwnerFence(ctx, observationSessionID, observationProducerID); err != nil {
+			if err := repo.InstallBackgroundWorkOwnerFenceForIncarnation(ctx, observationSessionID, observationProducerID, "old-incarnation"); !errors.Is(err, models.ErrExecutionRotated) {
+				t.Fatalf("refusal for old session incarnation: %v", err)
+			}
+			if producer, err := repo.GetBackgroundWorkProducer(ctx, observationSessionID, observationProducerID); err != nil || producer != nil {
+				t.Fatalf("old absence installed a producer on the replacement: %+v, %v", producer, err)
+			}
+			if err := repo.InstallBackgroundWorkOwnerFenceForIncarnation(ctx, observationSessionID, observationProducerID, observationIncarnation); err != nil {
 				t.Fatal(err)
 			}
 			obs := producerObservation(streams.RunStateRunning, 1, 1)

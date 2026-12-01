@@ -146,7 +146,11 @@ type AgentExecution struct {
 	nativeBinding sync.RWMutex
 	// inspectionReconnect is the newest updates-stream claim for this
 	// execution; only that claim may install its socket.
-	inspectionReconnect atomic.Uint64
+	inspectionReconnect       atomic.Uint64
+	inspectionClaimMu         sync.Mutex
+	inspectionClaimDone       context.Context
+	inspectionClaimCancel     context.CancelFunc
+	inspectionAttachCandidate string
 	// inspectionRetries counts consecutive refused inspection projections
 	// for the same-owner retry backoff.
 	inspectionRetries atomic.Int32

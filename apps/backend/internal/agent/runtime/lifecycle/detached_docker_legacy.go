@@ -43,7 +43,7 @@ type upgradedDockerPeerAccess struct {
 // upgradedDockerPeerOpener opens access to the exact saved container of a
 // retained Docker row. The returned close releases the access.
 type upgradedDockerPeerOpener interface {
-	openUpgradedDockerPeer(ctx context.Context, record *models.ExecutorRunning) (*upgradedDockerPeerAccess, func(), error)
+	openUpgradedDockerPeer(ctx context.Context, req *ExecutorCreateRequest, containerID string) (*upgradedDockerPeerAccess, func(), error)
 }
 
 // resolveUpgradedDockerOwner resolves the owner of a detached Docker row stopped
@@ -58,7 +58,11 @@ func (m *Manager) resolveUpgradedDockerOwner(
 	if !ok {
 		return "", ErrExecutionTeardownClosing
 	}
-	access, closeAccess, err := opener.openUpgradedDockerPeer(ctx, record)
+	req, containerID, ok := remoteDockerRecoveryRequest(record)
+	if !ok {
+		return "", errors.Join(ErrExecutionTeardownClosing, errors.New("detached Docker row has no recovery identity"))
+	}
+	access, closeAccess, err := opener.openUpgradedDockerPeer(ctx, req, containerID)
 	if err != nil {
 		return "", errors.Join(ErrExecutionTeardownClosing, err)
 	}
@@ -73,7 +77,7 @@ func (m *Manager) resolveUpgradedDockerOwner(
 	if peer.kind == upgradedDockerGuarded {
 		return peer.producerID, nil
 	}
-	return "", m.disposeUpgradedDockerPeer(ctx, identity, opener, row, record, peer)
+	return "", m.disposeUpgradedDockerPeer(ctx, identity, opener, row, record, req, containerID, peer)
 }
 
 // disposeUpgradedDockerPeer runs the destructive cleanup of an old peer under
@@ -81,14 +85,14 @@ func (m *Manager) resolveUpgradedDockerOwner(
 // confirming the deletion target and the authenticated peer are unchanged.
 func (m *Manager) disposeUpgradedDockerPeer(
 	ctx context.Context, identity sessionDeletionIdentity, opener upgradedDockerPeerOpener,
-	row, record *models.ExecutorRunning, expected upgradedDockerPeer,
+	row, record *models.ExecutorRunning, req *ExecutorCreateRequest, containerID string, expected upgradedDockerPeer,
 ) error {
 	ctx, releaseRetention, err := retention.AcquireMutation(ctx)
 	if err != nil {
 		return err
 	}
 	defer releaseRetention()
-	resources := []string{row.AgentExecutionID, record.ContainerID}
+	resources := []string{row.AgentExecutionID, containerID}
 	if instanceID := getMetadataString(row.Metadata, MetadataKeyRemoteDockerAgentctlInstanceID); instanceID != "" {
 		resources = append(resources, instanceID)
 	}
@@ -102,7 +106,7 @@ func (m *Manager) disposeUpgradedDockerPeer(
 	if current == nil || current.ID != row.ID || !current.UpdatedAt.Equal(row.UpdatedAt) {
 		return models.ErrExecutionRotated
 	}
-	access, closeAccess, err := opener.openUpgradedDockerPeer(ctx, record)
+	access, closeAccess, err := opener.openUpgradedDockerPeer(ctx, req, containerID)
 	if err != nil {
 		return errors.Join(ErrExecutionTeardownClosing, err)
 	}
@@ -121,12 +125,8 @@ func (m *Manager) disposeUpgradedDockerPeer(
 }
 
 func (r *DockerExecutor) openUpgradedDockerPeer(
-	ctx context.Context, record *models.ExecutorRunning,
+	ctx context.Context, req *ExecutorCreateRequest, containerID string,
 ) (*upgradedDockerPeerAccess, func(), error) {
-	req, containerID, ok := remoteDockerRecoveryRequest(record)
-	if !ok {
-		return nil, nil, errors.New("detached Docker row has no recovery identity")
-	}
 	client, _, err := r.ensureClient()
 	if err != nil {
 		return nil, nil, err
@@ -157,10 +157,9 @@ func (r *DockerExecutor) openUpgradedDockerPeer(
 }
 
 func (r *RemoteDockerExecutor) openUpgradedDockerPeer(
-	ctx context.Context, record *models.ExecutorRunning,
+	ctx context.Context, req *ExecutorCreateRequest, containerID string,
 ) (*upgradedDockerPeerAccess, func(), error) {
-	req, containerID, ok := remoteDockerRecoveryRequest(record)
-	if !ok || r.connect == nil {
+	if r.connect == nil {
 		return nil, nil, errors.New("detached remote Docker row has no recovery identity")
 	}
 	session, err := r.connect(ctx, req)
@@ -173,7 +172,7 @@ func (r *RemoteDockerExecutor) openUpgradedDockerPeer(
 	access := &upgradedDockerPeerAccess{
 		client: session.dockerClient, req: req, containerID: containerID, logger: r.logger,
 		control: func() (*agentctl.ControlClient, error) {
-			return r.remoteDockerControl(ctx, req, record.SessionID, containerID, session.endpoints)
+			return r.remoteDockerControl(ctx, req, req.SessionID, containerID, session.endpoints)
 		},
 	}
 	return access, func() { _ = session.close() }, nil

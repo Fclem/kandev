@@ -3629,15 +3629,16 @@ func (m *Manager) stopAgentViaBackend(ctx context.Context, executionID string, e
 	}
 	m.stopPassthroughProcess(ctx, executionID, execution, rt)
 	runtimeInstance := &ExecutorInstance{
-		InstanceID:           execution.ID,
-		TaskID:               execution.TaskID,
-		SessionID:            executionInventorySessionID(execution),
-		ContainerID:          execution.ContainerID,
-		StandaloneInstanceID: execution.standaloneInstanceID,
-		StandalonePort:       execution.standalonePort,
-		Metadata:             execution.MetadataSnapshot(),
-		StopReason:           reason,
-		AgentStopFailed:      agentStopFailed,
+		InstanceID:            execution.ID,
+		TaskID:                execution.TaskID,
+		SessionID:             executionInventorySessionID(execution),
+		ContainerID:           execution.ContainerID,
+		StandaloneInstanceID:  execution.standaloneInstanceID,
+		StandalonePort:        execution.standalonePort,
+		Metadata:              execution.MetadataSnapshot(),
+		StopReason:            reason,
+		AgentStopFailed:       agentStopFailed,
+		deliveryIncarnationID: execution.DeliveryIncarnationID,
 	}
 	client, releaseClient := execution.AcquireAgentCtlClient()
 	runtimeInstance.Client = client

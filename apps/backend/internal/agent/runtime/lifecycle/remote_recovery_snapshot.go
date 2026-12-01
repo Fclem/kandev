@@ -14,6 +14,7 @@ import (
 type RemoteRecoverySnapshot struct {
 	TaskID                         string
 	SessionID                      string
+	SessionIncarnationID           string
 	SessionState                   models.TaskSessionState
 	AgentExecutionID               string
 	Runtime                        string
@@ -162,6 +163,7 @@ func sameRemoteRecoveryOwner(initial, current *RemoteRecoverySnapshot, record *m
 
 func sameRemoteRecoveryIdentity(initial, current *RemoteRecoverySnapshot) bool {
 	return initial.TaskID == current.TaskID && initial.SessionID == current.SessionID &&
+		initial.SessionIncarnationID == current.SessionIncarnationID &&
 		initial.AgentExecutionID == current.AgentExecutionID && initial.Runtime == current.Runtime &&
 		initial.SessionState == current.SessionState
 }

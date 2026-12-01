@@ -54,6 +54,34 @@ func (r *heldBoundaryRepository) CommitBackgroundWorkAttachBoundary(
 	return r.Repository.CommitBackgroundWorkAttachBoundary(ctx, boundary)
 }
 
+type delayedFirstBoundaryRepository struct {
+	*tasksqlite.Repository
+	started          chan struct{}
+	release          chan struct{}
+	written          chan struct{}
+	cancelled        chan struct{}
+	commitBeforeWait bool
+}
+
+func (r *delayedFirstBoundaryRepository) CommitBackgroundWorkAttachBoundary(
+	ctx context.Context, boundary models.BackgroundWorkAttachBoundary,
+) (bool, error) {
+	stop := context.AfterFunc(ctx, func() { close(r.cancelled) })
+	defer stop()
+	if r.commitBeforeWait {
+		committed, err := r.Repository.CommitBackgroundWorkAttachBoundary(ctx, boundary)
+		close(r.started)
+		<-r.release
+		close(r.written)
+		return committed, err
+	}
+	close(r.started)
+	defer close(r.written)
+	<-r.release
+	// Model an already submitted write whose completion cannot be cancelled.
+	return r.Repository.CommitBackgroundWorkAttachBoundary(context.WithoutCancel(ctx), boundary)
+}
+
 // attachCrashPeer is an agentctl peer with one retained inspection event at
 // sequence 1. While live, it sends the attach handshake and that event on the
 // socket; the HTTP descriptor reports the journal high-water at the time.
@@ -68,6 +96,7 @@ type attachCrashPeer struct {
 	ackBeforeProjection atomic.Bool
 	closeOnce           sync.Once
 	client              *agentctl.Client
+	beforeDescriptor    func(context.Context)
 }
 
 func newAttachCrashPeer(t *testing.T, database *sqlx.DB) *attachCrashPeer {
@@ -87,7 +116,10 @@ func newAttachCrashPeer(t *testing.T, database *sqlx.DB) *attachCrashPeer {
 		},
 	}
 	mux := http.NewServeMux()
-	mux.HandleFunc("/api/v1/agent/delivery", func(w http.ResponseWriter, _ *http.Request) {
+	mux.HandleFunc("/api/v1/agent/delivery", func(w http.ResponseWriter, r *http.Request) {
+		if peer.beforeDescriptor != nil {
+			peer.beforeDescriptor(r.Context())
+		}
 		_ = json.NewEncoder(w).Encode(peer.descriptor())
 	})
 	mux.HandleFunc("/api/v1/agent/delivery/stream", func(w http.ResponseWriter, _ *http.Request) {
@@ -273,6 +305,75 @@ func TestInspectionAttachCommittedBoundaryReceivesAndAcknowledgesEvent(t *testin
 	effect, err := repo.GetAgentDeliveryEffect(t.Context(), models.BackgroundWorkObservationEffectKey(crashStreamID, 1))
 	require.NoError(t, err)
 	require.Equal(t, models.BackgroundWorkObservationArrivalLive, effect.Outcome)
+}
+
+func TestInspectionAttachSupersededWhileSuccessorInPreflight(t *testing.T) {
+	t.Run("SQL write follows reservation", func(t *testing.T) { testSupersededFirstInspectionAttach(t, false) })
+	t.Run("SQL success returns after reservation", func(t *testing.T) { testSupersededFirstInspectionAttach(t, true) })
+}
+
+func testSupersededFirstInspectionAttach(t *testing.T, commitBeforeWait bool) {
+	t.Helper()
+	repo, database := newAttachCrashStore(t)
+	peer := newAttachCrashPeer(t, database)
+	preflight := make(chan struct{})
+	var descriptors atomic.Int32
+	peer.beforeDescriptor = func(ctx context.Context) {
+		if descriptors.Add(1) == 2 {
+			close(preflight)
+			<-ctx.Done()
+		}
+	}
+	store := &delayedFirstBoundaryRepository{
+		Repository: repo, started: make(chan struct{}), release: make(chan struct{}), written: make(chan struct{}),
+		cancelled: make(chan struct{}), commitBeforeWait: commitBeforeWait,
+	}
+	sm := NewStreamManager(newTestLogger(), StreamCallbacks{}, nil, nil)
+	sm.setAgentDeliveryRepository(store)
+	execution := attachCrashExecution(peer.client)
+	release := sync.OnceFunc(func() { close(store.release) })
+	t.Cleanup(func() {
+		release()
+		peer.drop()
+		sm.Wait()
+	})
+	require.True(t, sm.start(func() { sm.connectUpdatesStream(execution, nil) }))
+	waitInspectionAttachSignal(t, store.started)
+	peer.highWater.Store(1)
+	require.Eventually(t, func() bool {
+		stage, ok := peer.client.UpdateStreamStage()
+		return ok && stage.ReadCount >= 1
+	}, 5*time.Second, 5*time.Millisecond, "first socket did not read the inspection event")
+
+	require.True(t, sm.start(func() { sm.connectUpdatesStream(execution, nil) }))
+	waitInspectionAttachSignal(t, preflight)
+	waitInspectionAttachSignal(t, store.cancelled)
+	release()
+	waitInspectionAttachSignal(t, store.written)
+	require.Eventually(t, func() bool {
+		stage, ok := peer.client.UpdateStreamStage()
+		return !ok || !stage.Connected || len(peer.acks) != 0
+	}, 5*time.Second, 5*time.Millisecond, "first socket neither closed nor dispatched")
+	requireNoInboxReceipt(t, database, "superseded first socket wrote a receipt or advanced delivery cursors")
+	require.Empty(t, peer.acks, "superseded first socket acknowledged the event")
+	owner, err := repo.GetBackgroundWorkProducer(t.Context(), crashSessionID, crashProducerID)
+	require.NoError(t, err)
+	require.NotNil(t, owner)
+	require.EqualValues(t, 1, owner.BoundaryPending)
+	var expectedEpoch uint64
+	if commitBeforeWait {
+		expectedEpoch = crashAttachEpoch
+	}
+	require.Equal(t, expectedEpoch, owner.LastEpoch, "transport loss must preserve only an already committed epoch")
+}
+
+func waitInspectionAttachSignal(t *testing.T, signal <-chan struct{}) {
+	t.Helper()
+	select {
+	case <-signal:
+	case <-time.After(5 * time.Second):
+		t.Fatal("inspection attach did not reach its expected boundary")
+	}
 }
 
 // readerQueueSettle gives the client reader time to queue the frame the peer

@@ -8,8 +8,10 @@ import (
 	"time"
 
 	acpsdk "github.com/coder/acp-go-sdk"
+	"github.com/stretchr/testify/require"
 
 	acpclient "github.com/kandev/kandev/internal/agentctl/server/acp"
+	"github.com/kandev/kandev/internal/agentctl/types/streams"
 )
 
 // heldReplayAgent holds its first session/load past the caller's deadline and
@@ -18,6 +20,7 @@ type heldReplayAgent struct {
 	sessionRequestCaptureAgent
 	conn     *acpsdk.AgentSideConnection
 	loads    int
+	entered  chan struct{}
 	release  chan struct{}
 	replayed chan struct{}
 	// delivered counts notifications the client handed to the adapter.
@@ -32,10 +35,13 @@ func (a *heldReplayAgent) LoadSession(ctx context.Context, req acpsdk.LoadSessio
 	if !first {
 		return acpsdk.LoadSessionResponse{}, nil
 	}
+	close(a.entered)
 	<-a.release
-	_ = a.conn.SessionUpdate(context.Background(), ompToolCall("call-r", map[string]any{"command": "old", "async": true}))
-	_ = a.conn.SessionUpdate(context.Background(), ompToolUpdate("call-r", acpsdk.ToolCallStatusCompleted,
-		ompAsyncOutput("running", "bg_1", "bash", "", nil)))
+	call := ompToolCall("call-r", map[string]any{"command": "old", "async": true})
+	running := ompToolUpdate("call-r", acpsdk.ToolCallStatusCompleted, ompAsyncOutput("running", "bg_1", "bash", "", nil))
+	call.SessionId, running.SessionId = req.SessionId, req.SessionId
+	_ = a.conn.SessionUpdate(context.Background(), call)
+	_ = a.conn.SessionUpdate(context.Background(), running)
 	close(a.replayed)
 	return acpsdk.LoadSessionResponse{}, nil
 }
@@ -51,7 +57,14 @@ func newHeldReplayAdapter(t *testing.T) (*Adapter, *heldReplayAgent, *acpsdk.Cli
 		_ = toClient.Close()
 		_ = fromAgent.Close()
 	})
-	fake := &heldReplayAgent{release: make(chan struct{}), replayed: make(chan struct{})}
+	fake := &heldReplayAgent{entered: make(chan struct{}), release: make(chan struct{}), replayed: make(chan struct{})}
+	t.Cleanup(func() {
+		select {
+		case <-fake.release:
+		default:
+			close(fake.release)
+		}
+	})
 	client := acpclient.NewClient(acpclient.WithUpdateHandler(func(n acpsdk.SessionNotification) {
 		a.enqueueACPUpdate(n)
 		fake.delivered.Add(1)
@@ -122,5 +135,59 @@ func TestOMPLiveFramesAfterSuccessfulLoadAreTracked(t *testing.T) {
 	a.clearPromptTurn(turn)
 	if offers := a.InspectionOffers(); len(offers) != 1 {
 		t.Fatalf("offers = %+v, want the live job tracked", offers)
+	}
+}
+
+func TestOMPForeignLoadAndItsFailureDoNotSwallowCurrentTerminals(t *testing.T) {
+	a, fake, conn := newHeldReplayAdapter(t)
+	ctx, stop := context.WithTimeout(t.Context(), 5*time.Second)
+	defer stop()
+	turn := openOMPPrompt(a, 1)
+	for _, call := range []string{"during", "after"} {
+		require.NoError(t, fake.conn.SessionUpdate(ctx, ompToolCall(call, map[string]any{"command": call, "async": true})))
+		require.NoError(t, fake.conn.SessionUpdate(ctx, ompToolUpdate(call, acpsdk.ToolCallStatusCompleted,
+			ompAsyncOutput("running", "job-"+call, "bash", "", nil))))
+	}
+	waitForDelivered(t, a, fake, 4)
+	require.Len(t, a.InspectionOffers(), 2)
+
+	loadCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, err := a.loadSessionWithReplay(loadCtx, conn, acpsdk.LoadSessionRequest{SessionId: "native-other", Cwd: t.TempDir()})
+		done <- err
+	}()
+	select {
+	case <-fake.entered:
+	case <-ctx.Done():
+		t.Fatal("foreign session/load did not reach provider")
+	}
+	sendTerminal := func(call string) {
+		t.Helper()
+		require.NoError(t, fake.conn.SessionUpdate(ctx, ompToolUpdate(call, acpsdk.ToolCallStatusCompleted,
+			ompAsyncOutput("completed", "job-"+call, "bash", "done-"+call, nil))))
+	}
+	sendTerminal("during")
+	waitForDelivered(t, a, fake, 5)
+	cancel()
+	select {
+	case err := <-done:
+		require.Error(t, err)
+	case <-ctx.Done():
+		t.Fatal("failed load did not return")
+	}
+	close(fake.release)
+	sendTerminal("after")
+	waitForDelivered(t, a, fake, 8)
+	a.ompPromptClosed(true, false)
+	a.clearPromptTurn(turn)
+
+	offers := a.InspectionOffers()
+	require.Len(t, offers, 2, "the failed load's uninstalled handle owns no workload")
+	for _, offer := range offers {
+		require.Equal(t, streams.RunStateCompleted, offer.State, offer.SourceCallID)
+		require.Equal(t, "done-"+offer.SourceCallID, offer.Output)
+		require.Equal(t, "native-1", offer.NativeSessionID)
 	}
 }

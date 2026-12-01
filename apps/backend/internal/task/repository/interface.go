@@ -1286,6 +1286,7 @@ type BackgroundWorkRepository interface {
 	// InstallBackgroundWorkOwnerFence writes a verified-dead producer's
 	// irreversible death fence.
 	InstallBackgroundWorkOwnerFence(ctx context.Context, sessionID, producerID string) error
+	InstallBackgroundWorkOwnerFenceForIncarnation(ctx context.Context, sessionID, producerID, incarnationID string) error
 	// SettleBackgroundWorkProducerPage settles one page of a fenced
 	// producer's open rows.
 	SettleBackgroundWorkProducerPage(ctx context.Context, sessionID, producerID string, finishedAt time.Time) ([]*models.BackgroundWorkload, bool, error)

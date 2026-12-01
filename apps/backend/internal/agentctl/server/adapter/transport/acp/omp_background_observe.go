@@ -1,6 +1,10 @@
 package acp
 
-import "github.com/kandev/kandev/internal/agentctl/types/streams"
+import (
+	"slices"
+
+	"github.com/kandev/kandev/internal/agentctl/types/streams"
+)
 
 // observe reduces one frame into the tracker and returns its card routing.
 // The tracker evaluates every frame independently of card status; routing
@@ -168,7 +172,7 @@ func (t *ompJobTracker) observeBoundLocked(b *ompBinding, inv *ompInvocation, as
 	}
 	b.jobIDs[async.JobID] = true
 	if async.terminal() {
-		return routing, t.settleLocked(b, async, f)
+		return routing, t.settleLocked(b, readOMPTerminal(async, f))
 	}
 	return routing, t.refreshRunningLocked(b, f)
 }
@@ -188,7 +192,7 @@ func (t *ompJobTracker) observeUnboundLocked(scope *ompScope, inv *ompInvocation
 	}
 	triple := ompTriple{typ: async.Type, callID: f.callID, jobID: async.JobID}
 	if async.terminal() {
-		t.holdTerminalLocked(scope, triple, async, f)
+		t.holdTerminalLocked(scope, triple, readOMPTerminal(async, f))
 		return routing, false
 	}
 	return routing, t.bindLocked(scope, inv, triple, f)
@@ -226,7 +230,7 @@ func (t *ompJobTracker) bindLocked(scope *ompScope, inv *ompInvocation, triple o
 	b.state = streams.RunStateRunning
 	t.emitLocked(b, t.observationLocked(b, streams.RunStateRunning, nil))
 	if held, ok := t.takeHeldLocked(scope, triple); ok {
-		t.settleLocked(b, held.async, held.frame)
+		t.settleLocked(b, held.terminal)
 		return true
 	}
 	if !t.promptOpen {
@@ -253,12 +257,11 @@ func (t *ompJobTracker) refreshRunningLocked(b *ompBinding, f ompFrame) bool {
 }
 
 // settleLocked emits one terminal observation and retires the binding.
-func (t *ompJobTracker) settleLocked(b *ompBinding, async ompAsync, f ompFrame) bool {
-	state := ompRunState(async.State)
-	obs := t.observationLocked(b, state, &f)
+func (t *ompJobTracker) settleLocked(b *ompBinding, result ompTerminal) bool {
+	obs := t.observationLocked(b, result.state, &result)
 	finished := t.clock.Now()
 	obs.FinishedAt = &finished
-	b.state = state
+	b.state = result.state
 	b.retired = true
 	b.deadline = timeZero
 	terminal := obs
@@ -283,11 +286,11 @@ func ompRunState(state string) streams.RunState {
 // holdTerminalLocked keeps a terminal that arrived before its launch. The
 // connection-wide cap discards the oldest; no terminal is ever synthesized
 // for it.
-func (t *ompJobTracker) holdTerminalLocked(scope *ompScope, triple ompTriple, async ompAsync, f ompFrame) {
-	f.rawInput = nil // A held terminal is matched by its triple; its input is not kept.
+func (t *ompJobTracker) holdTerminalLocked(scope *ompScope, triple ompTriple, result ompTerminal) {
+	entry := ompHeld{scope: scope, triple: triple, terminal: result}
 	for i, held := range t.held {
 		if held.scope == scope && held.triple == triple {
-			t.held[i] = ompHeld{scope: scope, triple: triple, frame: f, async: async}
+			t.held[i] = entry
 			return
 		}
 	}
@@ -295,13 +298,13 @@ func (t *ompJobTracker) holdTerminalLocked(scope *ompScope, triple ompTriple, as
 		t.held[0] = ompHeld{}
 		t.held = t.held[1:]
 	}
-	t.held = append(t.held, ompHeld{scope: scope, triple: triple, frame: f, async: async})
+	t.held = append(t.held, entry)
 }
 
 func (t *ompJobTracker) takeHeldLocked(scope *ompScope, triple ompTriple) (ompHeld, bool) {
 	for i, held := range t.held {
 		if held.scope == scope && held.triple == triple {
-			t.held = append(t.held[:i], t.held[i+1:]...)
+			t.held = slices.Delete(t.held, i, i+1)
 			return held, true
 		}
 	}
@@ -315,5 +318,6 @@ func (t *ompJobTracker) dropHeldLocked(scope *ompScope, callID string) {
 			kept = append(kept, held)
 		}
 	}
+	clear(t.held[len(kept):])
 	t.held = kept
 }

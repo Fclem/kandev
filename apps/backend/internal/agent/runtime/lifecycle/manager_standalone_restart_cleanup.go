@@ -12,6 +12,7 @@ import (
 
 	"github.com/kandev/kandev/internal/agent/executor"
 	"github.com/kandev/kandev/internal/agent/runtime/activity"
+	agentctl "github.com/kandev/kandev/internal/agent/runtime/agentctl"
 	"github.com/kandev/kandev/internal/agentctl/types"
 	"github.com/kandev/kandev/internal/agentruntime"
 	"github.com/kandev/kandev/internal/task/models"
@@ -156,13 +157,15 @@ func (m *Manager) armDetachedStandaloneDisposalWaiter(sessionID string, attempt 
 				}
 			}
 			err := m.continueDetachedStandaloneDisposal(sessionID, attempt)
-			if err == nil || !errors.Is(err, ErrExecutionTeardownClosing) {
+			if err == nil || terminalDetachedDisposalError(err) {
 				if err != nil {
 					m.logger.Warn("detached standalone disposal stopped retrying",
 						zap.String("session_id", sessionID), zap.Error(err))
 				}
 				return
 			}
+			m.logger.Debug("retrying unresolved detached standalone disposal",
+				zap.String("session_id", sessionID), zap.Error(err))
 		}
 	}()
 }
@@ -324,7 +327,9 @@ func (m *Manager) stopPersistedStandaloneRecord(
 	}
 	stopWatch.advance(stopWaitRuntime)
 	if err := m.stopWorkspaceRuntime(ctx, backend, instance, force); err != nil {
-		m.continueUnresolvedControlDisposal(row, attempt)
+		if !terminalDetachedDisposalError(err) {
+			m.continueUnresolvedControlDisposal(row, attempt)
+		}
 		return fmt.Errorf("stop persisted standalone runtime: %w", err)
 	}
 	stopWatch.advance(stopWaitPersistence)
@@ -338,6 +343,10 @@ func (m *Manager) stopPersistedStandaloneRecord(
 	}
 	m.clearRemoteStatus(row.SessionID)
 	return nil
+}
+
+func terminalDetachedDisposalError(err error) bool {
+	return errors.Is(err, models.ErrExecutionRotated) || errors.Is(err, agentctl.ErrTeardownTargetMismatch)
 }
 
 // continueUnresolvedControlDisposal keeps an exact control disposal that

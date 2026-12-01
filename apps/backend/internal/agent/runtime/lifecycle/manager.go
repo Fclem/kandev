@@ -93,7 +93,7 @@ type Manager struct {
 	historyManager *SessionHistoryManager // Stores session history for context injection (fork_session pattern)
 	runtimeOwner   *agentctl.RuntimeOwner // Owns the local standalone agentctl binding
 
-	backgroundWorkProducerInstanceResolved func(sessionID, instanceID, producerID string, absent bool)
+	backgroundWorkProducerInstanceResolved func(sessionID, incarnationID, instanceID, producerID string, absent bool)
 	backgroundWorkProducerDisposed         func(context.Context, string, string) error
 	sessionDeletionAdmission               func(context.Context, string, string, bool) error
 

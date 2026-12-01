@@ -2094,3 +2094,66 @@ Each change has a regression test that failed before the fix.
   carries the same-epoch launch turn, and none for another epoch.
   `TestInspectionAdmissionCarriesSameEpochLaunchOrigin`; removing the
   admission assignment makes it fail.
+
+### Code review round 4
+
+1. Both Docker executors reuse the same canonical recovery target for retention,
+   revalidation, and removal. SQLite-backed tests cover metadata-only IDs
+   retained by another task, with unrelated retention as a positive control.
+2. ACP adapter shutdown refuses a native bind under the adapter mutex and
+   propagates the refusal to the restore owner. The successful-RPC/parked-worker
+   regression complements the process-level reap-before-append test.
+3. A reserved reconnect cancels the predecessor's attach wait and fences the
+   reported producer even if its first boundary row does not exist yet. The
+   superseded socket cannot dispatch to SQL or ACK while the successor is
+   still in preflight.
+4. OMP load replay and unsuccessful-load poison belong to the requested native
+   handle, not to the transport's other handles. Another handle's in-flight or
+   failed load cannot suppress the installed handle's live job terminals.
+5. Detached standalone waiters keep polling the identical guarded attempt
+   after repeated response loss or receipt-persistence refusal. An explicit
+   guarded target mismatch ends the waiter without establishing absence.
+6. Exact engine absence gates application immediately and schedules an
+   incarnation-checked durable fence even without a producer row. The first
+   observation received after orchestrator restart inherits that fence.
+7. Scripted debugger ordering and evidence are recorded in [work order 01](task-01-scripted-capture.md#code-review-round-4).
+8. Clipping copies only the retained output/title bytes; an early terminal
+   keeps its compact result rather than the provider frame.
+9. A first-open Background Work outage renders the shared localized error and
+   retry instead of indefinite loading. Automatic reconnect still waits for the
+   matching session subscription before fetching a snapshot.
+
+Round 4 verification:
+
+- The focused lifecycle and ACP race run passed, including SQLite-backed Docker
+  retention, the successor held in preflight (both store-write orderings), the
+  current attach ACK control, and the OMP replay, attribution, and compact
+  output cases. The ACP restore and process reap-before-append race checks
+  also passed.
+- Standalone waiter tests passed with two connection resets and a separate
+  completion-store refusal. The guarded HTTP client distinguished the exact
+  terminal mismatch from other 409 responses and a missing route.
+- The focused SQLite and PostgreSQL 18 race run passed the late first-attach
+  fence, verified absence before the first receipt, and settlement across
+  producer streams. The broader store conformance run reached its deadline.
+- The orchestrator race tests passed for a first receipt after restart, a
+  refused fence write, an older held probe, and a live successor reusing the
+  execution ID.
+  A cache-only overlay reverting to the candidate scan failed the restart
+  regression because no producer fence was written.
+- Five focused Vitest files passed (55 tests), including first-open recovery,
+  same-ID reuse, and early B. TypeScript, touched-file Oxlint, and the SQL
+  architecture guard passed. The new Playwright outage tests passed against
+  the real backend and SPA in desktop Chromium and on an emulated phone.
+- Changed-package Go lint against the reviewed round-4 HEAD passed with zero
+  findings. The normal Go lint hook exceeded its initial five-minute deadline
+  and passed with a worktree-local extension. No tracked hooks were changed.
+- The same-ID Playwright fixture had a 35-second wait against the default
+  one-minute retirement interval. It now scopes the worker to 10 seconds
+  and observes the real cleanup job before recreating the session. A
+  reviewed-backend comparison with the round-4 SPA showed that a missing
+  filter for terminal conversation notifications also blocked replacement
+  hydration. The fixed fixture withholds those notifications and observes
+  the exact replacement subscribe ACK and snapshot before delivering the
+  stale frames. Desktop Chromium and the emulated phone both passed with
+  no retries. A fully unmodified baseline SPA was not rebuilt.

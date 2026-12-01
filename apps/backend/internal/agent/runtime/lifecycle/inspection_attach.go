@@ -34,14 +34,26 @@ func (sm *StreamManager) beginInspectionReconnect(
 	ctx context.Context, execution *AgentExecution, delivery AgentDeliveryRepository,
 ) (uint64, error) {
 	generation := sm.inspectionReconnectGeneration.Add(1)
-	for {
-		latest := execution.inspectionReconnect.Load()
-		if latest >= generation || execution.inspectionReconnect.CompareAndSwap(latest, generation) {
-			break
+	execution.inspectionClaimMu.Lock()
+	if execution.inspectionReconnect.Load() >= generation {
+		execution.inspectionClaimMu.Unlock()
+		return generation, errInspectionReconnectSuperseded
+	}
+	execution.inspectionReconnect.Store(generation)
+	if execution.inspectionClaimCancel != nil {
+		execution.inspectionClaimCancel()
+	}
+	execution.inspectionClaimDone, execution.inspectionClaimCancel = context.WithCancel(context.Background())
+	candidate := execution.inspectionAttachCandidate
+	previous := execution.inspectionProducerSnapshot()
+	execution.inspectionClaimMu.Unlock()
+
+	if candidate != previous {
+		if err := sm.transitionInspectionTransportLoss(ctx, execution, delivery, candidate, generation); err != nil {
+			return generation, err
 		}
 	}
-	err := sm.transitionInspectionTransportLoss(ctx, execution, delivery, execution.inspectionProducerSnapshot(), generation)
-	return generation, err
+	return generation, sm.transitionInspectionTransportLoss(ctx, execution, delivery, previous, generation)
 }
 
 // transitionInspectionTransportLoss retries a refused transition against the
@@ -55,11 +67,19 @@ func (sm *StreamManager) transitionInspectionTransportLoss(
 	if !ok || producerID == "" || execution.SessionID == "" {
 		return nil
 	}
+	ctx, cancel, current := execution.inspectionClaimContext(ctx, generation, "")
+	defer cancel()
+	if !current {
+		return errInspectionReconnectSuperseded
+	}
 	for attempt := int32(1); ; attempt++ {
 		if !sm.inspectionReconnectCurrent(execution, generation) {
 			return errInspectionReconnectSuperseded
 		}
 		_, err := store.BeginBackgroundWorkProducerTransportLoss(ctx, execution.SessionID, producerID, generation)
+		if !sm.inspectionReconnectCurrent(execution, generation) {
+			return errInspectionReconnectSuperseded
+		}
 		if err == nil {
 			return nil
 		}
@@ -68,6 +88,9 @@ func (sm *StreamManager) transitionInspectionTransportLoss(
 			zap.String("execution_id", execution.ID), zap.Duration("delay", delay), zap.Error(err))
 		select {
 		case <-ctx.Done():
+			if !sm.inspectionReconnectCurrent(execution, generation) {
+				return errInspectionReconnectSuperseded
+			}
 			return ctx.Err()
 		case <-time.After(delay):
 		}
@@ -81,6 +104,28 @@ func (sm *StreamManager) inspectionReconnectCurrent(execution *AgentExecution, g
 		(sm.isExecutionCurrent == nil || sm.isExecutionCurrent(execution))
 }
 
+// inspectionClaimContext links an in-flight write or retry to the reservation.
+// Registering a handshake candidate and taking the loss snapshot share a
+// lock, so a reconnect knows which first attach might still commit.
+func (e *AgentExecution) inspectionClaimContext(
+	parent context.Context, generation uint64, candidate string,
+) (context.Context, func(), bool) {
+	e.inspectionClaimMu.Lock()
+	defer e.inspectionClaimMu.Unlock()
+	if e.inspectionReconnect.Load() != generation {
+		return parent, func() {}, false
+	}
+	if candidate != "" {
+		e.inspectionAttachCandidate = candidate
+	}
+	ctx, cancel := context.WithCancel(parent)
+	stop := context.AfterFunc(e.inspectionClaimDone, cancel)
+	return ctx, func() {
+		stop()
+		cancel()
+	}, true
+}
+
 // commitInspectionAttachBoundary is the ordered dispatch barrier. The
 // bounded reader queue may accept events, but none reach SQL until the
 // boundary commits. A refused write is retried on this same attachment.
@@ -92,14 +137,25 @@ func (sm *StreamManager) commitInspectionAttachBoundary(
 	if !ok || stage.ProducerID == "" || stage.AttachEpoch == 0 || execution.SessionID == "" || execution.DeliveryStreamID == "" {
 		return false, nil
 	}
+	ctx, cancel, current := execution.inspectionClaimContext(ctx, generation, stage.ProducerID)
+	defer cancel()
+	if !current {
+		return false, errInspectionAttachSuperseded
+	}
 	boundary := models.BackgroundWorkAttachBoundary{
 		SessionID: execution.SessionID, ProducerID: stage.ProducerID, InstanceID: execution.ID,
 		StreamID: execution.DeliveryStreamID, Epoch: stage.AttachEpoch, Generation: generation,
 	}
 	for attempt := int32(1); ; attempt++ {
+		if !sm.inspectionReconnectCurrent(execution, generation) {
+			return false, errInspectionAttachSuperseded
+		}
 		committed, err := store.CommitBackgroundWorkAttachBoundary(ctx, boundary)
+		if !sm.inspectionReconnectCurrent(execution, generation) {
+			return false, errInspectionAttachSuperseded
+		}
 		if err == nil {
-			if !committed || !execution.setInspectionProducer(stage.ProducerID, generation) {
+			if !committed || !execution.commitInspectionProducer(stage.ProducerID, generation) {
 				return false, errInspectionAttachSuperseded
 			}
 			return true, nil
@@ -118,6 +174,16 @@ func (sm *StreamManager) commitInspectionAttachBoundary(
 type inspectionAttachmentOwner struct {
 	producerID string
 	generation uint64
+}
+
+func (e *AgentExecution) commitInspectionProducer(producerID string, generation uint64) bool {
+	e.inspectionClaimMu.Lock()
+	defer e.inspectionClaimMu.Unlock()
+	if e.inspectionReconnect.Load() != generation || !e.setInspectionProducer(producerID, generation) {
+		return false
+	}
+	e.inspectionAttachCandidate = ""
+	return true
 }
 
 func (e *AgentExecution) setInspectionProducer(producerID string, generation uint64) bool {

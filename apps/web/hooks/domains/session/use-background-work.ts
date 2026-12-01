@@ -193,12 +193,11 @@ function useBackgroundWorkSubscription(
 ) {
   const client = useWebSocketClient();
   const connectionStatus = useAppStore((state) => state.connection.status);
+  const connected = client !== null && connectionStatus === "connected";
   const readyScope = useRef<{ sessionId: string; incarnation: string } | null>(null);
 
   useEffect(() => {
-    if (!active || !sessionId || !incarnation || !client || connectionStatus !== "connected") {
-      return;
-    }
+    if (!active || !sessionId || !incarnation || !connected) return;
     const subscription = client.subscribeSessionWithReady(sessionId, incarnation);
     let attached = true;
     void subscription.ready.then(
@@ -216,12 +215,15 @@ function useBackgroundWorkSubscription(
       readyScope.current = null;
       subscription.unsubscribe();
     };
-  }, [active, client, connectionStatus, fail, incarnation, read, sessionId]);
+  }, [active, client, connected, fail, incarnation, read, sessionId]);
 
-  return useCallback(async () => {
-    if (!active || !sessionId || !incarnation || !client || connectionStatus !== "connected") {
+  const refresh = useCallback(async () => {
+    if (!active || !sessionId) return;
+    if (!connected) {
+      client?.connect();
       return;
     }
+    if (!incarnation) return;
     const ready = readyScope.current;
     if (ready?.sessionId === sessionId && ready.incarnation === incarnation) return read();
 
@@ -234,7 +236,8 @@ function useBackgroundWorkSubscription(
     } finally {
       subscription.unsubscribe();
     }
-  }, [active, client, connectionStatus, fail, incarnation, read, sessionId]);
+  }, [active, client, connected, fail, incarnation, read, sessionId]);
+  return { refresh, connected };
 }
 
 function useBackgroundWorkReadFailure(
@@ -273,7 +276,7 @@ export function useBackgroundWork(
     if (sessionId && incarnation) await readBackgroundWorkloads(store, sessionId, incarnation);
   }, [incarnation, sessionId, store]);
   const fail = useBackgroundWorkReadFailure(store, sessionId, incarnation);
-  const fetchWorkloads = useBackgroundWorkSubscription(
+  const { refresh: fetchWorkloads, connected } = useBackgroundWorkSubscription(
     sessionId,
     incarnation,
     detailActive && enabled,
@@ -325,6 +328,10 @@ export function useBackgroundWork(
     [sessionId, incarnation, store],
   );
 
+  const detailRequested = Boolean(sessionId && detailActive && enabled);
+  const noWorkloads = workloads.length === 0;
+  const unavailable = detailRequested && noWorkloads && !connected;
+
   return {
     queueIncarnationId: incarnation,
     workloads,
@@ -332,13 +339,8 @@ export function useBackgroundWork(
     activeWorkload,
     activeWorkId,
     isLoading,
-    isInitialLoading: Boolean(
-      sessionId &&
-      detailActive &&
-      enabled &&
-      (!readStatus || (isLoading && workloads.length === 0)),
-    ),
-    loadError: readStatus === "error",
+    isInitialLoading: detailRequested && connected && (!readStatus || (isLoading && noWorkloads)),
+    loadError: unavailable || readStatus === "error",
     executeAction,
     setActiveWorkload,
     fetchWorkloads,

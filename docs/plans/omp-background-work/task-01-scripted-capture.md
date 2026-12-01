@@ -244,3 +244,13 @@ outer-content markers and for object paths, split-delta matching and
 pre-start text exclusion, exact one-shot permission approval and
 out-of-scope failure, and the committed `task-mixed` steps failing when the
 inline child returns without its entry record.
+
+### Code review round 4
+
+Scripted RPC replies use the same reader-ordered queue as notifications and
+agent requests. `await_frame` sees a complete prefix, and the reply closes the
+prompt's text window at its wire position. An exclusive step mark still skips
+already consumed frames. `TestScriptFramePrefixIncludesRoutedReplyBeforeLaterNotification`
+failed with the split drains, then passed with the full `acpdbg` race suites:
+`go test -trimpath -race ./cmd/acpdbg ./internal/agent/acpdbg -count=1`.
+Real OMP capture and the isolated-container dry runs remain blocked as above.

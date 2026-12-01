@@ -795,7 +795,7 @@ func (m *Manager) completeRemoteRecovery(entry *remoteRecoveryRetry) bool {
 	delete(m.remoteRecoveryPending, entry.record.SessionID)
 	m.recoveryGuard.Release(entry.record.SessionID)
 	m.remoteRecoveryMu.Unlock()
-	m.notifyBackgroundWorkProducerInstanceResolved(entry.record.SessionID, entry.record.AgentExecutionID, entry.record.Metadata, false)
+	m.notifyBackgroundWorkProducerInstanceResolved(entry.record.SessionID, "", entry.record.AgentExecutionID, entry.record.Metadata, false)
 	return true
 }
 

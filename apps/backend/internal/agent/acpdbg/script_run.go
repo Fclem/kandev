@@ -7,7 +7,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"sort"
 	"strings"
 	"time"
 )
@@ -35,7 +34,6 @@ type ScriptResult struct {
 type scriptPrompt struct {
 	name string
 	id   int
-	call *pendingCall
 	// sentAt and doneAt are frame-log indexes. doneAt is the log length after
 	// every notification the child wrote before the response, and -1 while the
 	// request is open.
@@ -63,35 +61,16 @@ type scriptRun struct {
 	// turn at a time, so a prompt's text starts after every earlier prompt's
 	// response.
 	turns   []*scriptPrompt
-	open    []*scriptPrompt
+	open    map[int]*scriptPrompt
 	failure error
-	// logSeq[i] is the read loop's queue position of log[i].
-	logSeq []uint64
-	// frames is every received frame for await_frame, ordered by its unique
-	// read-loop wire sequence: notifications, serviced agent requests, and
-	// RPC replies.
-	frames     []keyedFrame
-	frameMarks map[string]uint64
-	// lastWire is the highest wire sequence recorded in frames.
-	lastWire uint64
+	// frames is the prefix already consumed from the reader-ordered queue,
+	// including scripted replies and serviced agent requests.
+	frames     []Frame
+	frameMarks map[string]int
 }
 
-type keyedFrame struct {
-	key   uint64
-	frame Frame
-}
-
-func (s *scriptRun) recordFrame(wire uint64, frame Frame) {
-	i := sort.Search(len(s.frames), func(i int) bool { return s.frames[i].key > wire })
-	s.frames = append(s.frames, keyedFrame{})
-	copy(s.frames[i+1:], s.frames[i:])
-	s.frames[i] = keyedFrame{key: wire, frame: frame}
-	s.lastWire = max(s.lastWire, wire)
-}
-
-// frameMark is the wire sequence at which frames not yet recorded start: a
-// step without since never matches a frame an earlier step consumed.
-func (s *scriptRun) frameMark() uint64 { return s.lastWire + 1 }
+// frameMark excludes all frames prior steps already consumed.
+func (s *scriptRun) frameMark() int { return len(s.frames) }
 
 // RunScript runs initialize and session/new, then every step in order. Every
 // frame is written to the runner's JSONL recorder.
@@ -106,7 +85,7 @@ func RunScript(ctx context.Context, r *Runner, script *Script, opts ScriptOption
 	_ = r.rec.Meta("agent_info", map[string]any{"agent_name": probe.AgentName, keyVersion: probe.AgentVersion})
 	run := &scriptRun{
 		r: r, script: script, scratch: opts.Scratch, sessionID: probe.SessionID,
-		marks: map[string]int{}, frameMarks: map[string]uint64{}, captures: map[string]string{},
+		marks: map[string]int{}, frameMarks: map[string]int{}, captures: map[string]string{},
 		saved: map[string]Frame{}, prompts: map[string]*scriptPrompt{},
 	}
 	result := &ScriptResult{ProbeResult: *probe}
@@ -203,22 +182,23 @@ func (s *scriptRun) send(frame Frame) error {
 	return s.r.framer.Write(frame)
 }
 
-// sendRequest registers a response waiter before writing the request so the
-// read loop can never deliver the response to nobody.
+// sendRequest routes its response into the same reader queue as notifications.
 func (s *scriptRun) sendRequest(method string, params map[string]any) (*scriptPrompt, error) {
 	frame, id := s.r.Framer().NewRequest(method, params)
-	pending, err := s.r.registerPendingCall(id)
-	if err != nil {
+	if err := s.r.registerResponse(id, nil); err != nil {
 		return nil, err
 	}
-	call := &scriptPrompt{id: id, call: pending, sentAt: len(s.log), doneAt: -1}
+	call := &scriptPrompt{id: id, sentAt: len(s.log), doneAt: -1}
 	if err := s.send(frame); err != nil {
 		s.r.mu.Lock()
 		delete(s.r.pending, id)
 		s.r.mu.Unlock()
 		return nil, err
 	}
-	s.open = append(s.open, call)
+	if s.open == nil {
+		s.open = make(map[int]*scriptPrompt)
+	}
+	s.open[id] = call
 	return call, nil
 }
 
@@ -307,16 +287,13 @@ func (s *scriptRun) stepAwaitFrame(ctx context.Context, step ScriptStep) error {
 		since = s.frameMarks[step.Since]
 	}
 	return s.waitUntil(ctx, step.timeout(), step.FailIfFiles, func() (bool, error) {
-		// Replies are recorded when collected, possibly after later frames,
-		// so rescan from the mark.
-		start := sort.Search(len(s.frames), func(i int) bool { return s.frames[i].key >= since })
-		for _, keyed := range s.frames[start:] {
-			matched, err := frameMatches(keyed.frame, step.Match, s.captures)
+		for _, frame := range s.frames[since:] {
+			matched, err := frameMatches(frame, step.Match, s.captures)
 			if err != nil {
 				return false, err
 			}
 			if matched {
-				return true, s.captureFrame(step, keyed.frame)
+				return true, s.captureFrame(step, frame)
 			}
 		}
 		return false, nil
@@ -523,10 +500,8 @@ func (s *scriptRun) checkFailureFiles(stepFiles []string) error {
 	return nil
 }
 
-// drain moves every queued out-of-band frame into the log, answers agent
-// requests, and then collects any prompt or ext responses. Each response
-// carries the read loop's queue position, so its window ends exactly at the
-// notifications written before it even when later frames are already logged.
+// drain consumes the reader's ordered prefix, servicing requests and ending
+// each script call's text window at its own reply.
 func (s *scriptRun) drain() error {
 	if s.failure != nil {
 		return s.failure
@@ -535,24 +510,26 @@ func (s *scriptRun) drain() error {
 		s.failure = err
 		return err
 	}
-	for i := 0; i < len(s.open); {
-		call := s.open[i]
-		if !s.collect(call) {
-			i++
-			continue
+	if len(s.open) != 0 && s.r.oobFinished() {
+		err := s.readLoopError()
+		for id, call := range s.open {
+			call.doneAt, call.err = len(s.log), err
+			delete(s.open, id)
 		}
-		s.open = append(s.open[:i], s.open[i+1:]...)
 	}
-	return s.drainFrames()
+	return nil
 }
 
 func (s *scriptRun) drainFrames() error {
 	for {
-		frame, seq, wire, ok := s.r.popOOBSeq()
+		frame, ok, _ := s.r.popOOB()
 		if !ok {
 			return nil
 		}
-		s.recordFrame(wire, frame)
+		s.frames = append(s.frames, frame)
+		if frame.IsResponse() && s.finishResponse(frame) {
+			continue
+		}
 		if isHumanQuestionFrame(s.r.cfg.AgentID, frame) {
 			return ErrHumanQuestionPending
 		}
@@ -563,31 +540,21 @@ func (s *scriptRun) drainFrames() error {
 			continue
 		}
 		s.log = append(s.log, frame)
-		s.logSeq = append(s.logSeq, seq)
 	}
 }
 
-// collect records a response that arrived for call. It reports whether the
-// call is now complete.
-func (s *scriptRun) collect(call *scriptPrompt) bool {
-	select {
-	case resp, ok := <-call.call.ch:
-		if err := s.drainFrames(); err != nil && s.failure == nil {
-			s.failure = err
-		}
-		if !ok {
-			call.doneAt = len(s.log)
-			call.err = s.readLoopError()
-			return true
-		}
-		mark := call.call.oobMark
-		call.doneAt = sort.Search(len(s.logSeq), func(i int) bool { return s.logSeq[i] >= mark })
-		call.result = resp
-		s.recordFrame(call.call.wire, resp)
-		return true
-	default:
+func (s *scriptRun) finishResponse(frame Frame) bool {
+	id, ok := frame.ID().(float64)
+	if !ok {
 		return false
 	}
+	call := s.open[int(id)]
+	if call == nil {
+		return false
+	}
+	delete(s.open, int(id))
+	call.result, call.doneAt = frame, len(s.log)
+	return true
 }
 
 func (s *scriptRun) readLoopError() error {

@@ -1,9 +1,11 @@
 package acp
 
 import (
+	"strings"
 	"sync"
 	"testing"
 	"time"
+	"unsafe"
 
 	"github.com/kandev/kandev/internal/agentctl/types/streams"
 )
@@ -263,6 +265,29 @@ func TestOMPJobTrackerReplay(t *testing.T) {
 		h.closePrompt()
 		requireOMPStates(t, h.emitted, streams.RunStateRunning, streams.RunStateUnknown)
 	})
+}
+
+func TestOMPClippedResultAndEvalTitleReleaseLargeBackingStrings(t *testing.T) {
+	h := newOMPHarness(t)
+	h.openPrompt()
+	code := "first line\n" + strings.Repeat("x", 4*ompOutputCap)
+	h.toolCall("call-eval", map[string]any{"code": code})
+	want := strings.Repeat("z", ompOutputCap-1)
+	text := strings.Repeat("x", 4*ompOutputCap) + "é" + want
+	h.update("call-eval", ompStatusDone, ompAsyncOutput("completed", "bg_1", "eval", text, nil))
+	h.update("call-eval", ompStatusDone, ompAsyncOutput("running", "bg_1", "eval", "", nil))
+	h.closePrompt()
+	requireOMPStates(t, h.emitted, streams.RunStateCompleted)
+	done := h.emitted[0]
+	if done.Title != "first line" || done.Output != want || !done.OutputTruncated {
+		t.Fatalf("unexpected title %q, output len %d, truncated %t", done.Title, len(done.Output), done.OutputTruncated)
+	}
+	if unsafe.StringData(done.Title) == unsafe.StringData(code) {
+		t.Error("stored eval title still references the entire cell")
+	}
+	if unsafe.StringData(done.Output) == unsafe.StringData(text[len(text)-len(want):]) {
+		t.Error("stored output tail still references the entire result")
+	}
 }
 
 func TestOMPJobTrackerCoalescesPendingSlot(t *testing.T) {

@@ -155,6 +155,18 @@ func (r *Repository) BeginBackgroundWorkProducerTransportLoss(
 	if err != nil {
 		return nil, err
 	}
+	if existing == nil && generation != 0 {
+		// The superseded handshake may not have written its first row yet.
+		// Install the newer loss generation so a late commit cannot win.
+		if _, err := tx.ExecContext(ctx, tx.Rebind(`
+			INSERT INTO task_session_background_producers
+				(session_id, producer_id, boundary_pending, transition_generation, updated_at)
+			VALUES (?, ?, 1, ?, ?)`),
+			sessionID, producerID, generation, time.Now().UTC()); err != nil {
+			return nil, err
+		}
+		return nil, tx.Commit()
+	}
 	if existing == nil || existing.SettledAt != nil || (generation != 0 && existing.TransitionGeneration > generation) {
 		return nil, tx.Commit()
 	}
@@ -260,6 +272,17 @@ func (r *Repository) inspectionWriteContextTx(
 // 0 of its delivery stream. Death is final: an installed fence is never
 // removed.
 func (r *Repository) InstallBackgroundWorkOwnerFence(ctx context.Context, sessionID, producerID string) error {
+	return r.installBackgroundWorkOwnerFence(ctx, sessionID, producerID, "")
+}
+
+func (r *Repository) InstallBackgroundWorkOwnerFenceForIncarnation(ctx context.Context, sessionID, producerID, incarnationID string) error {
+	if incarnationID == "" {
+		return models.ErrExecutionRotated
+	}
+	return r.installBackgroundWorkOwnerFence(ctx, sessionID, producerID, incarnationID)
+}
+
+func (r *Repository) installBackgroundWorkOwnerFence(ctx context.Context, sessionID, producerID, incarnationID string) error {
 	tx, err := r.db.BeginTxx(ctx, nil)
 	if err != nil {
 		return err
@@ -280,26 +303,24 @@ func (r *Repository) InstallBackgroundWorkOwnerFence(ctx context.Context, sessio
 		return err
 	}
 	incarnation, found, err := r.sessionQueueIncarnationTx(ctx, tx, sessionID)
-	if err != nil || !found {
-		return err
-	}
-	producer, err := r.getBackgroundWorkProducerTx(ctx, tx, sessionID, producerID)
 	if err != nil {
 		return err
+	}
+	if incarnationID != "" && (!found || incarnationID != incarnation) {
+		return models.ErrExecutionRotated
+	}
+	if !found {
+		return nil
 	}
 	now := time.Now().UTC()
-	if producer == nil {
-		// The death was verified before the producer's first receipt. A settled
-		// placeholder makes that receipt inherit the fence for its stream.
-		_, err = tx.ExecContext(ctx, tx.Rebind(`
-			INSERT INTO task_session_background_producers (session_id, producer_id, settled_at, updated_at)
-			VALUES (?, ?, ?, ?) ON CONFLICT (session_id, producer_id) DO NOTHING`), sessionID, producerID, now, now)
-	} else {
-		_, err = tx.ExecContext(ctx, tx.Rebind(`
-			UPDATE task_session_background_producers SET settled_at = COALESCE(settled_at, ?)
-			WHERE session_id = ? AND producer_id = ?`), now, sessionID, producerID)
-	}
-	if err != nil {
+	// A producer's first receipt inherits a settled placeholder when death was
+	// verified before the producer registered.
+	if _, err := tx.ExecContext(ctx, tx.Rebind(`
+		INSERT INTO task_session_background_producers (session_id, producer_id, settled_at, updated_at)
+		VALUES (?, ?, ?, ?)
+		ON CONFLICT (session_id, producer_id) DO UPDATE SET
+			settled_at = COALESCE(task_session_background_producers.settled_at, excluded.settled_at)`),
+		sessionID, producerID, now, now); err != nil {
 		return err
 	}
 	for _, streamID := range streams {

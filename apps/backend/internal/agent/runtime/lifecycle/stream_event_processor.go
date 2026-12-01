@@ -25,18 +25,19 @@ var errStreamEventProcessorQueueFull = fmt.Errorf(
 // ordered lifecycle delivery. Compatible canonical chunks can accumulate until
 // the byte or timer bound and commit through one repository transaction.
 type streamEventProcessor struct {
-	manager           *StreamManager
-	ctx               context.Context
-	cancel            context.CancelFunc
-	execution         *AgentExecution
-	client            *agentctl.Client
-	delivery          AgentDeliveryRepository
-	startupGeneration uint64
-	attempt           *deliveryStartupAttempt
-	progress          *streamProjectionProgress
-	inspectionAttach  streams.InspectionAttach
-	events            chan streamEventAdmission
-	done              chan struct{}
+	manager              *StreamManager
+	ctx                  context.Context
+	cancel               context.CancelFunc
+	execution            *AgentExecution
+	client               *agentctl.Client
+	delivery             AgentDeliveryRepository
+	startupGeneration    uint64
+	attempt              *deliveryStartupAttempt
+	progress             *streamProjectionProgress
+	inspectionAttach     streams.InspectionAttach
+	inspectionGeneration uint64
+	events               chan streamEventAdmission
+	done                 chan struct{}
 
 	closeOnce sync.Once
 	errMu     sync.Mutex
@@ -158,6 +159,9 @@ func (p *streamEventProcessor) run() {
 
 func (p *streamEventProcessor) handleEvent(batch *streamEventBatch, event agentctl.AgentEvent) error {
 	attach := p.inspectionAttach
+	if p.inspectionClaimSuperseded() {
+		return errInspectionAttachSuperseded
+	}
 	obs := event.BackgroundWork
 	// An overlapping predecessor cannot project an observation stamped
 	// for its successor before that successor's boundary commits.
@@ -231,6 +235,9 @@ func (p *streamEventProcessor) flushBatch(batch *streamEventBatch) error {
 	if len(batch.items) == 0 {
 		return nil
 	}
+	if p.inspectionClaimSuperseded() {
+		return errInspectionAttachSuperseded
+	}
 	count := len(batch.items)
 	err := p.manager.commitPreparedAgentEvents(
 		p.ctx, p.execution, batch.items, p.delivery, p.client, p.startupGeneration, p.attempt,
@@ -249,6 +256,10 @@ func (p *streamEventProcessor) flushBatch(batch *streamEventBatch) error {
 	batch.timer = nil
 	batch.timerCh = nil
 	return err
+}
+
+func (p *streamEventProcessor) inspectionClaimSuperseded() bool {
+	return p.inspectionGeneration != 0 && !p.manager.inspectionReconnectCurrent(p.execution, p.inspectionGeneration)
 }
 
 // batchableEvent reports whether preparation should defer this event's inbox

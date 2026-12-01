@@ -53,13 +53,17 @@ func (f *producerStoreFake) AuthorizeInspectionObservation(
 // later generation.
 func TestInspectionAttachBoundaryRetriesThenReconnectTransitions(t *testing.T) {
 	sm := NewStreamManager(newTestLogger(), StreamCallbacks{}, nil, nil)
-	sm.inspectionReconnectGeneration.Store(7)
+	sm.inspectionReconnectGeneration.Store(6)
 	store := &producerStoreFake{refusals: 1}
 	execution := &AgentExecution{ID: "execution-1", SessionID: "session-1", DeliveryStreamID: "stream-1"}
 	stage := agentctl.UpdateStreamStageSnapshot{AttachEpoch: 4, ProducerID: "producer-a"}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
+	generation, err := sm.beginInspectionReconnect(ctx, execution, store)
+	if err != nil || generation != 7 {
+		t.Fatalf("first inspection claim = %d, %v", generation, err)
+	}
 	if committed, err := sm.commitInspectionAttachBoundary(ctx, execution, store, stage, 7); err != nil || !committed {
 		t.Fatalf("attach boundary committed=%t: %v", committed, err)
 	}
@@ -68,7 +72,7 @@ func TestInspectionAttachBoundaryRetriesThenReconnectTransitions(t *testing.T) {
 		t.Fatalf("boundaries = %+v, want one commit of epoch 4 under generation 7", store.boundaries)
 	}
 
-	generation, err := sm.beginInspectionReconnect(ctx, execution, store)
+	generation, err = sm.beginInspectionReconnect(ctx, execution, store)
 	if err != nil {
 		t.Fatal(err)
 	}

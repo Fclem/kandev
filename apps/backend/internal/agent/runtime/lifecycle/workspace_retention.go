@@ -41,7 +41,8 @@ func (m *Manager) stopWorkspaceRuntime(ctx context.Context, backend ExecutorBack
 	}
 	if backend.Name() == executor.NameDocker && instance.ContainerID != "" &&
 		(force || instance.AgentStopFailed || shouldTeardownDockerContainer(instance.StopReason)) {
-		m.notifyBackgroundWorkProducerInstanceResolved(instance.SessionID, instance.InstanceID, instance.Metadata, true)
+		m.notifyBackgroundWorkProducerInstanceResolved(instance.SessionID, instance.deliveryIncarnationID,
+			instance.InstanceID, instance.Metadata, instance.verifyContainerTeardown)
 	}
 	return nil
 }

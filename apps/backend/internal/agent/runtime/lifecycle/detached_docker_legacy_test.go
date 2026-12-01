@@ -2,6 +2,7 @@ package lifecycle
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -33,6 +34,7 @@ func TestDetachedDockerDeletionResolvesUpgradeShapedRows(t *testing.T) {
 		})
 		t.Run(string(name)+"/old peer", func(t *testing.T) {
 			manager, deleteCtx, record, fixture, dead, sessionRoot := upgradeShapedDockerDeletion(t, name, "", "running")
+			useMetadataOnlyDockerTarget(t, manager, deleteCtx, record)
 			requireSessionDeletionSucceeds(t, manager, deleteCtx, record, sessionRoot)
 			require.Empty(t, *dead)
 			require.True(t, slices.ContainsFunc(fixture.controlRequests(), func(r remoteDockerHTTPRequest) bool {
@@ -42,6 +44,7 @@ func TestDetachedDockerDeletionResolvesUpgradeShapedRows(t *testing.T) {
 		})
 		t.Run(string(name)+"/exited container", func(t *testing.T) {
 			manager, deleteCtx, record, fixture, dead, sessionRoot := upgradeShapedDockerDeletion(t, name, "", "exited")
+			useMetadataOnlyDockerTarget(t, manager, deleteCtx, record)
 			requireSessionDeletionSucceeds(t, manager, deleteCtx, record, sessionRoot)
 			require.Empty(t, *dead)
 			require.True(t, fixture.containerRemoved(), "the exact exited container must be removed")
@@ -54,11 +57,14 @@ func TestDetachedDockerDeletionResolvesUpgradeShapedRows(t *testing.T) {
 	}
 }
 
-// retainedWorkspaceRepository reports every workspace resource as retained.
-type retainedWorkspaceRepository struct{ *tasksqlite.Repository }
-
-func (retainedWorkspaceRepository) HasRetainedWorkspaceResource(context.Context, string, ...string) (bool, error) {
-	return true, nil
+func useMetadataOnlyDockerTarget(t *testing.T, manager *Manager, ctx context.Context, record *models.ExecutorRunning) {
+	t.Helper()
+	repo := manager.runningWriter.(*tasksqlite.Repository)
+	require.NotEmpty(t, record.ContainerID)
+	record.Metadata[MetadataKeyContainerID] = record.ContainerID
+	record.ContainerID = ""
+	require.NoError(t, repo.UpsertExecutorRunning(ctx, record))
+	retainDockerContainer(t, repo, "unrelated-task", "unrelated-container")
 }
 
 // The old-peer and exited-container cleanup destroys the container, so it is
@@ -69,10 +75,13 @@ func TestDetachedDockerDeletionPreservesRetainedWorkspace(t *testing.T) {
 		for _, state := range []string{"running", "exited"} {
 			t.Run(string(name)+"/"+state, func(t *testing.T) {
 				manager, deleteCtx, record, fixture, _, sessionRoot := upgradeShapedDockerDeletion(t, name, "", state)
-				manager.SetExecutorRunningWriter(retainedWorkspaceRepository{manager.runningWriter.(*tasksqlite.Repository)})
+				repo := manager.runningWriter.(*tasksqlite.Repository)
+				exact := record.ContainerID
+				useMetadataOnlyDockerTarget(t, manager, deleteCtx, record)
+				retainDockerContainer(t, repo, "retaining-task", exact)
 				err := manager.StopAgentWithReason(deleteCtx, record.AgentExecutionID, StopReasonSessionDeleted, true)
-				require.Error(t, err)
-				require.False(t, fixture.containerRemoved(), "the retained workspace's container was removed")
+				require.False(t, fixture.containerRemoved(), "the retained workspace's container was removed: %v", err)
+				require.ErrorContains(t, err, "workspace retained")
 				require.False(t, slices.ContainsFunc(fixture.controlRequests(), func(r remoteDockerHTTPRequest) bool {
 					return r.method == http.MethodDelete
 				}), "the retained workspace's agentctl instance was stopped")
@@ -82,6 +91,21 @@ func TestDetachedDockerDeletionPreservesRetainedWorkspace(t *testing.T) {
 			})
 		}
 	}
+}
+
+func retainDockerContainer(t *testing.T, repo *tasksqlite.Repository, taskID, containerID string) {
+	t.Helper()
+	ctx := t.Context()
+	require.NoError(t, repo.CreateTask(ctx, &models.Task{ID: taskID, Title: taskID}))
+	snapshot, err := json.Marshal(map[string]any{
+		"workspace_cleanup": "retain", "retention_inventory_captured": true,
+		"task_environment": &models.TaskEnvironment{ContainerID: containerID},
+	})
+	require.NoError(t, err)
+	require.NoError(t, repo.CreateTaskResourceCleanupJob(ctx, &models.TaskResourceCleanupJob{
+		OperationID: taskID, TaskID: taskID, Trigger: models.TaskResourceCleanupTriggerDelete,
+		ResourceSnapshot: string(snapshot),
+	}))
 }
 
 // requireSessionDeletionSucceeds runs the session deletion's runtime stop and

@@ -15,7 +15,7 @@ var timeZero time.Time
 // observationLocked builds the inspection observation for a binding. A
 // terminal frame supplies output and exit code; every observation carries
 // the immutable launch association and the scope's native session.
-func (t *ompJobTracker) observationLocked(b *ompBinding, state streams.RunState, f *ompFrame) streams.WorkloadRunObservation {
+func (t *ompJobTracker) observationLocked(b *ompBinding, state streams.RunState, terminal *ompTerminal) streams.WorkloadRunObservation {
 	started := b.startedAt
 	obs := streams.WorkloadRunObservation{
 		WorkID:                       b.workID,
@@ -34,12 +34,10 @@ func (t *ompJobTracker) observationLocked(b *ompBinding, state streams.RunState,
 		LaunchCounterEpoch:           b.inv.launch.Epoch,
 		AttachEpoch:                  b.lastEpoch,
 	}
-	if f != nil && state.IsTerminal() {
-		obs.AttachEpoch = f.attachEpoch
-		obs.ExitCode = ompExitCode(f.rawOutput)
-		if b.triple.typ != ompTypeTask {
-			obs.Output, obs.OutputTruncated = ompSnapshotOutput(f.rawOutput)
-		}
+	if terminal != nil {
+		obs.AttachEpoch = terminal.attachEpoch
+		obs.ExitCode = terminal.exitCode
+		obs.Output, obs.OutputTruncated = terminal.output, terminal.truncated
 	}
 	return obs
 }
@@ -97,6 +95,24 @@ func ompCapabilities(typ string) streams.WorkloadCapabilities {
 	return streams.WorkloadCapabilities{Discovery: ompDiscoveryEventsOnly, Output: output}
 }
 
+// ompTerminal is the compact result of a terminal notification, including
+// one that must wait for its launch evidence.
+type ompTerminal struct {
+	state       streams.RunState
+	attachEpoch uint64
+	exitCode    *int
+	output      string
+	truncated   bool
+}
+
+func readOMPTerminal(async ompAsync, f ompFrame) ompTerminal {
+	result := ompTerminal{state: ompRunState(async.State), attachEpoch: f.attachEpoch, exitCode: ompExitCode(f.rawOutput)}
+	if async.Type != ompTypeTask {
+		result.output, result.truncated = ompSnapshotOutput(f.rawOutput)
+	}
+	return result
+}
+
 // ompExitCode returns details.exitCode only when it is an integer.
 func ompExitCode(raw any) *int {
 	details, ok := ompDetails(raw)
@@ -120,7 +136,9 @@ func ompSnapshotOutput(raw any) (string, bool) {
 		return "", false
 	}
 	blocks, _ := result["content"].([]any)
-	parts := make([]string, 0, len(blocks))
+	var single [1]string
+	parts := single[:0]
+	size := -1 // One fewer separator than text blocks.
 	for _, block := range blocks {
 		entry, _ := block.(map[string]any)
 		if entry["type"] != contentTypeText {
@@ -128,18 +146,34 @@ func ompSnapshotOutput(raw any) (string, bool) {
 		}
 		if text, ok := entry[contentTypeText].(string); ok {
 			parts = append(parts, text)
+			size += len(text) + 1
 		}
 	}
-	output := strings.Join(parts, "\n")
-	truncated := ompStructuredTruncation(result)
-	if len(output) > ompOutputCap {
-		output = output[len(output)-ompOutputCap:]
-		for len(output) > 0 && !utf8.RuneStart(output[0]) {
-			output = output[1:]
-		}
-		truncated = true
+	if size <= ompOutputCap {
+		return strings.Join(parts, "\n"), ompStructuredTruncation(result)
 	}
-	return output, truncated
+	return ompClippedOutput(parts, size-ompOutputCap), true
+}
+
+// ompClippedOutput skips the discarded prefix before joining, and copies a
+// clipped single part because Join would return its original backing storage.
+func ompClippedOutput(parts []string, skip int) string {
+	for i, part := range parts {
+		if skip > len(part) {
+			skip -= len(part) + 1
+			continue
+		}
+		tail := part[skip:]
+		for len(tail) > 0 && !utf8.RuneStart(tail[0]) {
+			tail = tail[1:]
+		}
+		if i == len(parts)-1 && len(tail) != len(part) {
+			return strings.Clone(tail)
+		}
+		parts[i] = tail
+		return strings.Join(parts[i:], "\n")
+	}
+	return ""
 }
 
 func ompStructuredTruncation(result map[string]any) bool {
@@ -207,6 +241,9 @@ func ompEvalTitle(input map[string]any) string {
 		return ""
 	}
 	if language == "" {
+		if len(first) != len(code) {
+			return strings.Clone(first)
+		}
 		return first
 	}
 	return fmt.Sprintf("%s: %s", language, first)

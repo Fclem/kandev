@@ -225,6 +225,7 @@ func assembleRemoteRecoverySnapshot(
 	return &agentruntime.RemoteRecoverySnapshot{
 		TaskID:                         task.ID,
 		SessionID:                      session.ID,
+		SessionIncarnationID:           session.QueueIncarnationID,
 		SessionState:                   session.State,
 		AgentExecutionID:               inputs.running.AgentExecutionID,
 		Runtime:                        string(inputs.running.Runtime),

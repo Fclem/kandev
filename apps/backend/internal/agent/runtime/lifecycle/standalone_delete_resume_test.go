@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"strconv"
 	"sync"
+	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -17,6 +19,7 @@ import (
 	agentctl "github.com/kandev/kandev/internal/agent/runtime/agentctl"
 	"github.com/kandev/kandev/internal/agentctl/types"
 	"github.com/kandev/kandev/internal/task/models"
+	tasksqlite "github.com/kandev/kandev/internal/task/repository/sqlite"
 )
 
 // A backend restarts while a detached standalone DELETE is still closing at
@@ -99,25 +102,43 @@ func TestRestartedDetachedStandaloneDeletionResumesExactControlDisposal(t *testi
 	})
 }
 
-// closingOnceStandalone answers the first exact control disposal as still
-// closing and completes it with its receipt on the next dispatch.
-type closingOnceStandalone struct {
+// detachedDisposalPeer returns its matching receipt only after the scripted
+// initial responses have been exhausted.
+type detachedDisposalPeer struct {
 	*MockExecutor
 	mu       sync.Mutex
 	requests []types.TeardownRequest
+	failures []error
 }
 
-func (b *closingOnceStandalone) StopInstance(ctx context.Context, instance *ExecutorInstance, _ bool) error {
+func (b *detachedDisposalPeer) StopInstance(ctx context.Context, instance *ExecutorInstance, _ bool) error {
 	b.mu.Lock()
 	b.requests = append(b.requests, instance.teardownRequest)
-	first := len(b.requests) == 1
+	call := len(b.requests) - 1
 	b.mu.Unlock()
-	if first {
-		return ErrExecutionTeardownClosing
+	if call < len(b.failures) {
+		return b.failures[call]
 	}
 	return instance.producerDisposed(ctx, instance.SessionID, types.TeardownResult{
 		InstanceID: instance.InstanceID, TeardownRequest: instance.teardownRequest, State: types.TeardownDisposed, Reaped: true,
 	})
+}
+
+type detachedDisposalReceiptStore struct {
+	*tasksqlite.Repository
+	refusal error
+	refused atomic.Bool
+}
+
+func (s *detachedDisposalReceiptStore) CompleteExecutorRunningTeardownIfCurrent(ctx context.Context, row *models.ExecutorRunning) error {
+	attempt, err := loadExecutionTeardown(row)
+	if err != nil {
+		return err
+	}
+	if attempt.Disposed && s.refusal != nil && s.refused.CompareAndSwap(false, true) {
+		return s.refusal
+	}
+	return s.Repository.CompleteExecutorRunningTeardownIfCurrent(ctx, row)
 }
 
 // A detached standalone deletion whose control disposal is still closing when
@@ -125,6 +146,20 @@ func (b *closingOnceStandalone) StopInstance(ctx context.Context, instance *Exec
 // same persisted attempt until its receipt commits, with no restart and no
 // further user request.
 func TestDetachedStandaloneClosingDisposalContinuesWithoutRestart(t *testing.T) {
+	testDetachedStandaloneDisposalWaiter(t, []error{ErrExecutionTeardownClosing}, nil)
+}
+
+func TestDetachedStandaloneDisposalSurvivesConsecutiveConnectionResets(t *testing.T) {
+	reset := &url.Error{Op: http.MethodPost, URL: "http://loopback", Err: syscall.ECONNRESET}
+	testDetachedStandaloneDisposalWaiter(t, []error{reset, reset}, nil)
+}
+
+func TestDetachedStandaloneDisposalRetriesRefusedReceipt(t *testing.T) {
+	testDetachedStandaloneDisposalWaiter(t, []error{ErrExecutionTeardownClosing}, syscall.EBUSY)
+}
+
+func testDetachedStandaloneDisposalWaiter(t *testing.T, failures []error, receiptError error) {
+	t.Helper()
 	ctx := t.Context()
 	repo, _ := openRetentionLifecycleRepository(t, filepath.Join(t.TempDir(), "delivery.db"))
 	require.NoError(t, repo.CreateTask(ctx, &models.Task{ID: "task", Title: "Delete detached owner"}))
@@ -133,14 +168,14 @@ func TestDetachedStandaloneClosingDisposalContinuesWithoutRestart(t *testing.T) 
 		SessionID: "session", TaskID: "task", AgentExecutionID: "execution", Runtime: executor.NameStandalone,
 		Status: models.ExecutorRunningStatusRunning, Metadata: map[string]interface{}{metadataAgentctlProducerID: "producer"},
 	}))
-	backend := &closingOnceStandalone{MockExecutor: &MockExecutor{name: executor.NameStandalone}}
+	backend := &detachedDisposalPeer{MockExecutor: &MockExecutor{name: executor.NameStandalone}, failures: failures}
 	manager, _ := newRuntimeSelectionManager(t, backend)
-	manager.SetExecutorRunningWriter(repo)
+	manager.SetExecutorRunningWriter(&detachedDisposalReceiptStore{Repository: repo, refusal: receiptError})
 	manager.backgroundWorkProducerDisposed = func(context.Context, string, string) error { return nil }
 	session, err := repo.GetTaskSession(ctx, "session")
 	require.NoError(t, err)
 	require.ErrorIs(t, manager.StopAgentWithReason(WithSessionDeletionIdentity(ctx, session), "execution",
-		StopReasonSessionDeleted, true), ErrExecutionTeardownClosing)
+		StopReasonSessionDeleted, true), failures[0])
 
 	require.Eventually(t, func() bool {
 		row, err := repo.GetExecutorRunningBySessionID(ctx, "session")
@@ -152,6 +187,12 @@ func TestDetachedStandaloneClosingDisposalContinuesWithoutRestart(t *testing.T) 
 	}, 5*time.Second, 20*time.Millisecond, "the closing disposal was not continued after its request returned")
 	backend.mu.Lock()
 	defer backend.mu.Unlock()
-	require.Len(t, backend.requests, 2)
-	require.Equal(t, backend.requests[0], backend.requests[1], "the continuation must re-dispatch the persisted attempt")
+	wantCalls := len(failures) + 1
+	if receiptError != nil {
+		wantCalls++
+	}
+	require.Len(t, backend.requests, wantCalls)
+	for _, request := range backend.requests[1:] {
+		require.Equal(t, backend.requests[0], request, "the continuation must re-dispatch the persisted attempt")
+	}
 }

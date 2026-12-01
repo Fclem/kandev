@@ -4,6 +4,7 @@ import { firstSessionId } from "../../helpers/session";
 import { SessionPage } from "../../pages/session-page";
 import { expectLiveJobSurvivesSnapshot } from "./background-work-snapshot.helpers";
 import { expectBackgroundWorkIncarnationIsolation } from "./background-work-incarnation.helpers";
+import { expectBackgroundWorkRecoversFromFirstOpenOutage } from "./background-work-outage.helpers";
 
 test("a live background job survives an older empty snapshot", async ({
   testPage,
@@ -14,11 +15,28 @@ test("a live background job survives an older empty snapshot", async ({
 });
 
 test("a replacement session rejects delayed background work", async ({
+  backend,
   testPage,
   apiClient,
   seedData,
 }) => {
-  await expectBackgroundWorkIncarnationIsolation(testPage, apiClient, seedData);
+  await expectBackgroundWorkIncarnationIsolation(backend, testPage, apiClient, seedData);
+});
+
+test("first-open background work outage recovers without closing the panel", async ({
+  testPage,
+  apiClient,
+  seedData,
+}) => {
+  await expectBackgroundWorkRecoversFromFirstOpenOutage(
+    testPage,
+    apiClient,
+    seedData,
+    async (page) => {
+      await openBackgroundWorkFromPanelMenu(page);
+      return page.getByTestId("background-work-overview");
+    },
+  );
 });
 
 const RUNNING_ID = "bg-running";

@@ -63,9 +63,8 @@ type Runner struct {
 
 	stderrWG sync.WaitGroup
 
-	// Frames received that aren't responses to our outstanding request:
-	// notifications and agent-initiated requests. The queue is unbounded
-	// because nothing drains it while Request waits for a response, and a
+	// The reader-ordered queue holds notifications, agent requests, and
+	// scripted replies. It is unbounded because Request does not drain it and
 	// session/load replay emits one notification per history entry. With a
 	// bounded queue the read loop blocks on the first frame past the limit
 	// and never reaches the response that follows the replay, so the request
@@ -74,26 +73,15 @@ type Runner struct {
 	oobMu     sync.Mutex
 	oobBuf    []Frame
 	oobClosed bool
-	// oobWire holds the wire sequence of each frame in oobBuf.
-	oobWire []uint64
-	// oobPushed and oobPopped count every frame queued and dequeued. A
-	// response records oobPushed when it is routed, so a consumer that has
-	// popped exactly that many frames has seen every notification the child
-	// wrote before the response and none written after it.
-	oobPushed uint64
-	oobPopped uint64
-	// wireSeq numbers every frame the read loop queues or routes to a
-	// waiter, in read order, giving one total order across both paths.
-	wireSeq uint64
 	// shutdownStarted is guarded by oobMu so signalShutdown and pushOOB have
 	// one ordering point. This prevents a frame from being appended after
 	// shutdown has completed its handoff to the read loop.
 	shutdownStarted bool
 	oobWake         chan struct{}
-	// pending maps request ids to waiters; the read loop removes the entry
-	// and sends the response on its channel.
+	// A nil response channel routes a scripted reply through the same
+	// reader queue as notifications instead of a separate waiter.
 	mu         sync.Mutex
-	pending    map[int]*pendingCall
+	pending    map[int]chan Frame
 	readLoopWG sync.WaitGroup
 	readLoopEr error
 
@@ -173,7 +161,7 @@ func NewRunner(ctx context.Context, jsonlPath string, cfg RunConfig) (*Runner, e
 		stdout:      stdout,
 		framer:      NewFramer(stdin, stdout),
 		oobWake:     make(chan struct{}, 1),
-		pending:     map[int]*pendingCall{},
+		pending:     map[int]chan Frame{},
 		shutdownCh:  make(chan struct{}),
 		watchStopCh: make(chan struct{}),
 	}
@@ -322,9 +310,6 @@ func (r *Runner) pushOOB(frame Frame) {
 		return
 	}
 	r.oobBuf = append(r.oobBuf, frame)
-	r.wireSeq++
-	r.oobWire = append(r.oobWire, r.wireSeq)
-	r.oobPushed++
 	r.oobMu.Unlock()
 	signal(r.oobWake)
 }
@@ -340,18 +325,6 @@ func (r *Runner) popOOB() (frame Frame, ok bool, closed bool) {
 	return r.popOOBLocked(), true, false
 }
 
-// popOOBSeq removes the oldest queued frame and returns its zero-based queue
-// position, comparable with a pendingCall's oobMark, and its wire sequence.
-func (r *Runner) popOOBSeq() (frame Frame, seq, wire uint64, ok bool) {
-	r.oobMu.Lock()
-	defer r.oobMu.Unlock()
-	if len(r.oobBuf) == 0 {
-		return nil, 0, 0, false
-	}
-	seq, wire = r.oobPopped, r.oobWire[0]
-	return r.popOOBLocked(), seq, wire, true
-}
-
 func (r *Runner) popOOBLocked() Frame {
 	frame := r.oobBuf[0]
 	// Release the popped slot. Re-slicing alone keeps the whole backing array
@@ -359,12 +332,9 @@ func (r *Runner) popOOBLocked() Frame {
 	// lifetime; a channel receive used to zero the slot for us.
 	r.oobBuf[0] = nil
 	r.oobBuf = r.oobBuf[1:]
-	r.oobWire = r.oobWire[1:]
 	if len(r.oobBuf) == 0 {
 		r.oobBuf = nil
-		r.oobWire = nil
 	}
-	r.oobPopped++
 	return frame
 }
 
@@ -514,12 +484,11 @@ func (r *Runner) routeResponse(frame Frame) bool {
 	if !found {
 		return false
 	}
-	r.oobMu.Lock()
-	call.oobMark = r.oobPushed
-	r.wireSeq++
-	call.wire = r.wireSeq
-	r.oobMu.Unlock()
-	call.ch <- frame
+	if call == nil {
+		r.pushOOB(frame)
+	} else {
+		call <- frame
+	}
 	return true
 }
 
@@ -563,15 +532,6 @@ func (r *Runner) readLoop() {
 // the runner is shutting down rather than because the child died.
 var errShutdown = errors.New("runner shutting down")
 
-// pendingCall is one request waiter. oobMark is written by the read loop before
-// the response is sent on ch, so a receiver may read it after the receive.
-type pendingCall struct {
-	ch      chan Frame
-	oobMark uint64
-	// wire is the read-loop wire sequence of the response.
-	wire uint64
-}
-
 // registerPending claims the response channel for a request id, refusing once
 // the read loop is terminal. failPending only closes the waiters that exist
 // when it runs, so a registration racing past it would never be woken: writing
@@ -579,22 +539,18 @@ type pendingCall struct {
 // caller would then block until its deadline. The check shares r.mu with
 // failPending so the two cannot interleave.
 func (r *Runner) registerPending(id int) (chan Frame, error) {
-	call, err := r.registerPendingCall(id)
-	if err != nil {
-		return nil, err
-	}
-	return call.ch, nil
+	reply := make(chan Frame, 1)
+	return reply, r.registerResponse(id, reply)
 }
 
-func (r *Runner) registerPendingCall(id int) (*pendingCall, error) {
-	call := &pendingCall{ch: make(chan Frame, 1)}
+func (r *Runner) registerResponse(id int, reply chan Frame) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.readLoopEr != nil {
-		return nil, fmt.Errorf("read loop exited: %w", r.readLoopEr)
+		return fmt.Errorf("read loop exited: %w", r.readLoopEr)
 	}
-	r.pending[id] = call
-	return call, nil
+	r.pending[id] = reply
+	return nil
 }
 
 // failPending closes every outstanding request waiter so callers return instead
@@ -605,7 +561,9 @@ func (r *Runner) failPending(err error) {
 		r.readLoopEr = err
 	}
 	for id, call := range r.pending {
-		close(call.ch)
+		if call != nil {
+			close(call)
+		}
 		delete(r.pending, id)
 	}
 	r.mu.Unlock()

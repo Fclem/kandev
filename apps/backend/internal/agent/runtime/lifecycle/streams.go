@@ -489,7 +489,8 @@ func (sm *StreamManager) connectUpdatesStream(execution *AgentExecution, ready c
 				disconnectErr = errors.Join(disconnectErr, processErr)
 			}
 		}
-		if errors.Is(disconnectErr, errInspectionAttachSuperseded) {
+		if errors.Is(disconnectErr, errInspectionAttachSuperseded) ||
+			execution.inspectionReconnect.Load() != inspectionGeneration {
 			return
 		}
 		if disconnectErr != nil {
@@ -532,6 +533,7 @@ func (sm *StreamManager) connectUpdatesStream(execution *AgentExecution, ready c
 	}, func(attachCtx context.Context, stage agentctl.UpdateStreamStageSnapshot) error {
 		committed, err := sm.commitInspectionAttachBoundary(attachCtx, execution, delivery, stage, inspectionGeneration)
 		if committed {
+			processor.inspectionGeneration = inspectionGeneration
 			processor.inspectionAttach = streams.InspectionAttach{Epoch: stage.AttachEpoch, ProducerID: stage.ProducerID}
 		}
 		return err

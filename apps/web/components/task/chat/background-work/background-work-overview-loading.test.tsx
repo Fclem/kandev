@@ -1,12 +1,20 @@
 import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { StateProvider } from "@/components/state-provider";
 import { defaultFeaturesState } from "@/lib/state/slices/features/features-slice";
 import type { WorkloadRunObservation } from "@/lib/types/background-work";
+import { defaultState } from "@/lib/state/default-state";
+import type { WebSocketClient } from "@/lib/ws/client";
+import { getWebSocketClient, setWebSocketClient } from "@/lib/ws/connection";
 import { BackgroundWorkPanel } from "./background-work-panel";
 
+const SESSION_ID = "session-initial-load";
+const INCARNATION_ID = "session-incarnation";
+
 const backgroundWorkApi = vi.hoisted(() => {
-  let resolveList: ((value: { workloads: unknown[] }) => void) | undefined;
+  let resolveList:
+    | ((value: { queue_incarnation_id: string; workloads: unknown[] }) => void)
+    | undefined;
   let rejectList: ((reason: Error) => void) | undefined;
   return {
     listBackgroundWorkloads: vi.fn(
@@ -17,7 +25,7 @@ const backgroundWorkApi = vi.hoisted(() => {
         }),
     ),
     resolveList: (workloads: unknown[]) => {
-      resolveList?.({ workloads });
+      resolveList?.({ queue_incarnation_id: INCARNATION_ID, workloads });
     },
     rejectList: (reason: Error) => {
       rejectList?.(reason);
@@ -29,8 +37,6 @@ vi.mock("@/lib/api/domains/background-work-api", () => ({
   listBackgroundWorkloads: backgroundWorkApi.listBackgroundWorkloads,
   executeBackgroundAction: vi.fn(),
 }));
-
-const SESSION_ID = "session-initial-load";
 
 function workload(workId: string, state: WorkloadRunObservation["state"]): WorkloadRunObservation {
   return {
@@ -53,14 +59,33 @@ function workload(workId: string, state: WorkloadRunObservation["state"]): Workl
 function renderPanel() {
   return render(
     <StateProvider
-      initialState={{ features: { ...defaultFeaturesState.features, agentBackgroundWork: true } }}
+      initialState={{
+        features: { ...defaultFeaturesState.features, agentBackgroundWork: true },
+        connection: { ...defaultState.connection, status: "connected" },
+        taskSessions: {
+          ...defaultState.taskSessions,
+          items: {
+            [SESSION_ID]: { id: SESSION_ID, queue_incarnation_id: INCARNATION_ID } as never,
+          },
+        },
+      }}
     >
       <BackgroundWorkPanel panelId="background-work" params={{ sessionId: SESSION_ID }} />
     </StateProvider>,
   );
 }
 
-afterEach(() => cleanup());
+const originalClient = getWebSocketClient();
+beforeEach(() => {
+  backgroundWorkApi.listBackgroundWorkloads.mockClear();
+  setWebSocketClient({
+    subscribeSessionWithReady: () => ({ ready: Promise.resolve(), unsubscribe: vi.fn() }),
+  } as unknown as WebSocketClient);
+});
+afterEach(() => {
+  cleanup();
+  setWebSocketClient(originalClient);
+});
 
 describe("BackgroundWorkPanel initial tab readiness", () => {
   it.each(["running", "waiting"] as const)(
@@ -71,6 +96,7 @@ describe("BackgroundWorkPanel initial tab readiness", () => {
       expect(screen.getByText("Loading background work...")).toBeTruthy();
       expect(screen.queryByTestId("background-work-tab-active")).toBeNull();
 
+      await waitFor(() => expect(backgroundWorkApi.listBackgroundWorkloads).toHaveBeenCalled());
       act(() => backgroundWorkApi.resolveList([workload("active-work", state)]));
 
       await waitFor(() => {
@@ -86,6 +112,7 @@ describe("BackgroundWorkPanel initial tab readiness", () => {
     renderPanel();
 
     expect(screen.getByText("Loading background work...")).toBeTruthy();
+    await waitFor(() => expect(backgroundWorkApi.listBackgroundWorkloads).toHaveBeenCalled());
     act(() => backgroundWorkApi.rejectList(new Error("read failed")));
 
     await waitFor(() => {
@@ -99,6 +126,7 @@ describe("BackgroundWorkPanel initial tab readiness", () => {
     renderPanel();
 
     expect(screen.getByText("Loading background work...")).toBeTruthy();
+    await waitFor(() => expect(backgroundWorkApi.listBackgroundWorkloads).toHaveBeenCalled());
     act(() => backgroundWorkApi.resolveList([workload("completed", "completed")]));
 
     await waitFor(() => {

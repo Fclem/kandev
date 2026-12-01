@@ -103,7 +103,11 @@ export function BackgroundWorkOverview({
         <OverviewTopBar onClose={onClose} closeLabel={closeLabel} touchTargets={touchTargets} />
       )}
       {showOverviewPlaceholder(loadError, workloads.length, tab) ? (
-        <OverviewPlaceholder loadError={loadError && workloads.length === 0} onRetry={onRetry} />
+        <OverviewPlaceholder
+          loadError={loadError && workloads.length === 0}
+          onRetry={onRetry}
+          touchTargets={touchTargets}
+        />
       ) : (
         <Tabs
           value={tab ?? "active"}
@@ -159,7 +163,15 @@ function showOverviewPlaceholder(
   return tab === null || (loadError && workloadCount === 0);
 }
 
-function OverviewPlaceholder({ loadError, onRetry }: { loadError: boolean; onRetry?: () => void }) {
+function OverviewPlaceholder({
+  loadError,
+  onRetry,
+  touchTargets,
+}: {
+  loadError: boolean;
+  onRetry?: () => void;
+  touchTargets: boolean;
+}) {
   const { t } = useTranslation();
   if (!loadError) {
     return (
@@ -183,7 +195,7 @@ function OverviewPlaceholder({ loadError, onRetry }: { loadError: boolean; onRet
           variant="outline"
           size="sm"
           onClick={onRetry}
-          className="h-7 cursor-pointer text-xs"
+          className={cn("h-7 cursor-pointer text-xs", touchTargets && "h-12")}
           data-testid="background-work-retry"
         >
           {t("task:retry")}

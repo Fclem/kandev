@@ -11,7 +11,7 @@ import (
 )
 
 var (
-	ErrTeardownTargetMismatch = errors.New("teardown target no longer owns the instance")
+	ErrTeardownTargetMismatch = errors.New(types.TeardownTargetMismatch)
 	ErrTeardownSealed         = errors.New("teardown attempt was sealed before admission")
 	ErrTeardownInvalid        = errors.New("invalid guarded teardown request")
 )

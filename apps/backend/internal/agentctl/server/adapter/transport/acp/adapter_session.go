@@ -330,11 +330,7 @@ func (a *Adapter) newSession(ctx context.Context, mcpServers []types.McpServer) 
 	a.invalidatePromptTurnOwnership(priorPromptTurn)
 	if !a.installNativeBindingBarrier(sessionID, false, a.copilotNativeSessionEvents) {
 		a.discardPendingSessionStartupWarnings()
-		barrierErr := context.Cause(a.lifetimeCtx)
-		if barrierErr == nil {
-			barrierErr = context.Canceled
-		}
-		return "", fmt.Errorf("failed to bind new session notifications: %w", barrierErr)
+		return "", fmt.Errorf("failed to bind new session notifications: %w", a.sessionBindingShutdown())
 	}
 	for _, event := range retiredWatches {
 		a.sendUpdate(event)
@@ -797,9 +793,15 @@ func (a *Adapter) LoadSession(ctx context.Context, sessionID string, mcpServers 
 	// queued in the adapter worker. Keep suppression active until a FIFO barrier
 	// proves every replay frame has been processed, then mark replayed cumulative
 	// usage/cost as the baseline for the first new prompt.
-	a.syncNotifQueue()
+	if !a.syncNotifQueue() {
+		return a.loadSessionBindingFailure()
+	}
 
 	a.mu.Lock()
+	if a.closed {
+		a.mu.Unlock()
+		return a.loadSessionBindingFailure()
+	}
 	retiredWatches := a.advanceNativeGenerationLocked(sessionID)
 	a.sessionSettingsPolicy = providerRestoredPolicy(settingsPolicy)
 	a.configGeneration++
@@ -828,7 +830,9 @@ func (a *Adapter) LoadSession(ctx context.Context, sessionID string, mcpServers 
 		a.resetPromptSuggestionOrigin(priorPromptTurn)
 	}
 	a.invalidatePromptTurnOwnership(priorPromptTurn)
-	a.installNativeBindingBarrier(sessionID, true, a.copilotNativeSessionEvents)
+	if !a.installNativeBindingBarrier(sessionID, true, a.copilotNativeSessionEvents) {
+		return a.loadSessionBindingFailure()
+	}
 	for _, event := range retiredWatches {
 		a.sendUpdate(event)
 	}
@@ -877,6 +881,18 @@ func (a *Adapter) LoadSession(ctx context.Context, sessionID string, mcpServers 
 	})
 
 	return nil
+}
+
+func (a *Adapter) loadSessionBindingFailure() error {
+	err := a.sessionBindingShutdown()
+	return &SessionRestoreError{Reason: sessionRestoreReason(err), Cause: err}
+}
+
+func (a *Adapter) sessionBindingShutdown() error {
+	if cause := context.Cause(a.lifetimeCtx); cause != nil {
+		return cause
+	}
+	return context.Canceled
 }
 
 // ResumeSession reconnects an existing ACP session without requesting history
@@ -937,6 +953,10 @@ func (a *Adapter) ResumeSession(ctx context.Context, sessionID string, mcpServer
 	}
 	a.emitProjectMCPSessionAccepted(ctx, projectAccepted)
 	a.mu.Lock()
+	if a.closed {
+		a.mu.Unlock()
+		return fmt.Errorf("failed to bind resumed session: %w", a.sessionBindingShutdown())
+	}
 	currentSessionID := a.sessionID
 	if currentSessionID != "" && currentSessionID != sessionID {
 		a.mu.Unlock()
@@ -948,7 +968,9 @@ func (a *Adapter) ResumeSession(ctx context.Context, sessionID string, mcpServer
 	a.rebindClaudeMonitorReaderGenerationLocked(sessionID, a.nativeGeneration)
 	a.configGeneration++
 	a.mu.Unlock()
-	a.installNativeBindingBarrier(sessionID, false, a.copilotNativeSessionEvents)
+	if !a.installNativeBindingBarrier(sessionID, false, a.copilotNativeSessionEvents) {
+		return fmt.Errorf("failed to bind resumed session: %w", a.sessionBindingShutdown())
+	}
 	for _, event := range retiredWatches {
 		a.sendUpdate(event)
 	}

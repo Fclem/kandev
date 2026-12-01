@@ -26,14 +26,8 @@ type ompAdapterState struct {
 	wake    chan struct{}
 
 	// mu guards the ingress mode and the restore and inspection-host state.
-	mu   sync.Mutex
-	mode ompIngressMode
-	// loadsOpen counts session/load requests without a successful response;
-	// replayFenced records a load that ended without one, whose replay may
-	// still arrive. Ingress returns to live only when no load is open and
-	// none failed, so a later load's response never ends an earlier replay.
-	loadsOpen    int
-	replayFenced bool
+	mu           sync.Mutex
+	replays      map[string]ompLoadReplay
 	responseSeen bool
 	host         shared.InspectionHost
 
@@ -45,6 +39,13 @@ type ompAdapterState struct {
 	claim        sync.Mutex
 	intakeClosed bool
 	unreduced    []*ompEvidence
+}
+
+// An abandoned load can still emit replay on this transport. Only the exact
+// target is fenced; a successful later load cannot clear an earlier failure.
+type ompLoadReplay struct {
+	open   int
+	fenced bool
 }
 
 // ompEvidence is one admitted frame's inspection evidence. reduced and
@@ -91,7 +92,9 @@ func (s *ompAdapterState) admit(item *notifWork) {
 		return
 	}
 	s.mu.Lock()
-	item.ompMode = s.mode
+	if replay, ok := s.replays[string(item.notif.SessionId)]; ok && (replay.open != 0 || replay.fenced) {
+		item.ompMode = ompIngressLoadReplay
+	}
 	if s.host != nil {
 		item.attachEpoch = s.host.AttachEpoch()
 	}
@@ -201,33 +204,34 @@ func (a *Adapter) ompBindScope(previousSessionID, sessionID string) {
 	a.omp.tracker.setCurrentScope(sessionID)
 }
 
-// ompBeginLoadReplay marks frames enqueued from now on as replayed history.
-func (a *Adapter) ompBeginLoadReplay() {
+// ompBeginLoadReplay marks this target's frames as replayed history.
+func (a *Adapter) ompBeginLoadReplay(sessionID string) {
 	if a.omp == nil {
 		return
 	}
 	a.omp.mu.Lock()
-	a.omp.loadsOpen++
-	a.omp.mode = ompIngressLoadReplay
+	if a.omp.replays == nil {
+		a.omp.replays = make(map[string]ompLoadReplay)
+	}
+	replay := a.omp.replays[sessionID]
+	replay.open++
+	a.omp.replays[sessionID] = replay
 	a.omp.mu.Unlock()
 }
 
-// ompEndLoadReplay closes one load. A load that ended by local timeout or
-// error fences the handle in load-replay for the transport's life, whatever
-// later loads do; a successful load returns ingress to live only when no
-// other load is open and none failed.
-func (a *Adapter) ompEndLoadReplay(succeeded bool) {
+func (a *Adapter) ompEndLoadReplay(sessionID string, succeeded bool) {
 	if a.omp == nil {
 		return
 	}
 	a.omp.mu.Lock()
 	defer a.omp.mu.Unlock()
-	a.omp.loadsOpen--
-	if !succeeded {
-		a.omp.replayFenced = true
-	}
-	if a.omp.loadsOpen == 0 && !a.omp.replayFenced {
-		a.omp.mode = ompIngressLive
+	replay := a.omp.replays[sessionID]
+	replay.open--
+	replay.fenced = replay.fenced || !succeeded
+	if replay.open == 0 && !replay.fenced {
+		delete(a.omp.replays, sessionID)
+	} else {
+		a.omp.replays[sessionID] = replay
 	}
 }
 

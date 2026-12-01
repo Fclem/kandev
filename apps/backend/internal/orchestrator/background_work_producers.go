@@ -2,6 +2,7 @@ package orchestrator
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"time"
 
@@ -16,6 +17,7 @@ import (
 type BackgroundWorkProducerSettler interface {
 	MarkBackgroundWorkProducersPendingOnStartup(ctx context.Context) ([]streams.WorkloadRunObservation, error)
 	InstallBackgroundWorkOwnerFence(ctx context.Context, sessionID, producerID string) error
+	InstallBackgroundWorkOwnerFenceForIncarnation(ctx context.Context, sessionID, producerID, incarnationID string) error
 	SettleBackgroundWorkProducerEffects(ctx context.Context, sessionID, producerID string) ([]streams.WorkloadRunObservation, bool, error)
 	SettleBackgroundWorkProducerPage(ctx context.Context, sessionID, producerID string) ([]streams.WorkloadRunObservation, bool, error)
 	ListBackgroundWorkProducerCandidates(ctx context.Context) ([]models.BackgroundWorkProducerRef, error)
@@ -47,7 +49,6 @@ type producerGates struct {
 	gates          map[models.BackgroundWorkProducerRef]producerGate
 	generation     uint64
 	startupPending bool
-	absent         map[models.BackgroundWorkProducerRef]struct{}
 }
 
 type producerGate struct {
@@ -90,6 +91,18 @@ func (g *producerGates) currentProbe(ref models.BackgroundWorkProducerRef, gener
 	defer g.mu.Unlock()
 	gate := g.gates[ref]
 	return generation != 0 && gate.generation == generation && !gate.dead
+}
+
+func (g *producerGates) decideProbeDeath(ref models.BackgroundWorkProducerRef, generation uint64) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	gate := g.gates[ref]
+	if generation == 0 || gate.generation != generation || gate.dead {
+		return false
+	}
+	gate.dead = true
+	g.gates[ref] = gate
+	return true
 }
 
 // liftAlive lifts an unresolved startup gate on a positive probe issued
@@ -183,17 +196,19 @@ func (s *Service) startBackgroundWorkProducerDecisions(sessionID string) {
 // and only for the producer captured on the removed owner: an instance ID
 // can be reused by a successor. An owner without producer evidence wakes
 // classification without recording absence.
-func (s *Service) BackgroundWorkProducerInstanceResolved(sessionID, instanceID, producerID string, absent bool) {
+func (s *Service) BackgroundWorkProducerInstanceResolved(sessionID, incarnationID, instanceID, producerID string, absent bool) {
 	if instanceID == "" {
 		return
 	}
-	if absent && sessionID != "" && producerID != "" {
-		s.producerGates.mu.Lock()
-		if s.producerGates.absent == nil {
-			s.producerGates.absent = make(map[models.BackgroundWorkProducerRef]struct{})
+	if absent && sessionID != "" && incarnationID != "" && producerID != "" {
+		ref := models.BackgroundWorkProducerRef{SessionID: sessionID, ProducerID: producerID}
+		s.producerGates.gate(ref, true)
+		if _, ok := s.backgroundWorkProducerSettler(); ok {
+			s.launchBackgroundWorkSettleWorker(func(ctx context.Context) {
+				s.fenceAndSettleBackgroundWorkProducer(ctx, ref, incarnationID)
+			})
 		}
-		s.producerGates.absent[models.BackgroundWorkProducerRef{SessionID: sessionID, ProducerID: producerID}] = struct{}{}
-		s.producerGates.mu.Unlock()
+		return
 	}
 	s.startBackgroundWorkProducerDecisions(sessionID)
 }
@@ -257,8 +272,9 @@ func (s *Service) decideBackgroundWorkProducer(
 		producer, err := settler.GetBackgroundWorkProducer(ctx, ref.SessionID, ref.ProducerID)
 		if err == nil && producer != nil && producer.SettledAt != nil {
 			// Death is final: resume the settlement of a fenced producer.
-			s.producerGates.gate(ref, true)
-			s.fenceAndSettleBackgroundWorkProducer(ctx, ref)
+			if s.producerGates.decideProbeDeath(ref, startupGeneration) {
+				s.fenceAndSettleBackgroundWorkProducer(ctx, ref, "")
+			}
 			return
 		}
 		verdict := producerInconclusive
@@ -267,8 +283,9 @@ func (s *Service) decideBackgroundWorkProducer(
 		}
 		switch verdict {
 		case producerDead:
-			s.producerGates.gate(ref, true)
-			s.fenceAndSettleBackgroundWorkProducer(ctx, ref)
+			if s.producerGates.decideProbeDeath(ref, startupGeneration) {
+				s.fenceAndSettleBackgroundWorkProducer(ctx, ref, "")
+			}
 			return
 		case producerAlive:
 			if startupGeneration != 0 && s.producerGates.liftAlive(ref, startupGeneration) {
@@ -291,11 +308,11 @@ func (s *Service) classifyBackgroundWorkProducer(
 	if producer != nil {
 		instanceID = producer.InstanceID
 	}
-	if s.producerGates.producerAbsent(ref) {
+	if s.producerGates.deathDecided(ref) {
 		return producerDead
 	}
 	if verdict, answered := s.probeBackgroundWorkProducerInstance(ctx, ref, instanceID); answered {
-		if s.producerGates.producerAbsent(ref) {
+		if s.producerGates.deathDecided(ref) {
 			return producerDead
 		}
 		return verdict
@@ -313,12 +330,10 @@ func (s *Service) classifyBackgroundWorkProducer(
 	return producerInconclusive
 }
 
-// producerAbsent reports verified absence of the exact producer's owner.
-func (g *producerGates) producerAbsent(ref models.BackgroundWorkProducerRef) bool {
+func (g *producerGates) deathDecided(ref models.BackgroundWorkProducerRef) bool {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	_, absent := g.absent[ref]
-	return absent
+	return g.gates[ref].dead
 }
 
 // probeBackgroundWorkProducerInstance asks the producer's own tracked
@@ -347,13 +362,23 @@ func (s *Service) probeBackgroundWorkProducerInstance(
 // fence, retrying with backoff while the gate holds its pending effects, then
 // lifts the gate, arms the sweeper to apply those effects under the fence,
 // and settles the producer's open rows page by page. Nothing cancels it.
-func (s *Service) fenceAndSettleBackgroundWorkProducer(ctx context.Context, ref models.BackgroundWorkProducerRef) {
+func (s *Service) fenceAndSettleBackgroundWorkProducer(ctx context.Context, ref models.BackgroundWorkProducerRef, incarnationID string) {
 	settler, ok := s.backgroundWorkProducerSettler()
 	if !ok {
 		return
 	}
+	install := settler.InstallBackgroundWorkOwnerFence
+	if incarnationID != "" {
+		install = func(ctx context.Context, sessionID, producerID string) error {
+			return settler.InstallBackgroundWorkOwnerFenceForIncarnation(ctx, sessionID, producerID, incarnationID)
+		}
+	}
 	for attempt := 1; ; attempt++ {
-		err := settler.InstallBackgroundWorkOwnerFence(ctx, ref.SessionID, ref.ProducerID)
+		err := install(ctx, ref.SessionID, ref.ProducerID)
+		if errors.Is(err, models.ErrExecutionRotated) {
+			s.producerGates.liftFenced(ref)
+			return
+		}
 		if err == nil {
 			break
 		}

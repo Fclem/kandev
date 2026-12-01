@@ -866,6 +866,7 @@ type ExecutorInstance struct {
 	producerDisposed producerDisposalNotifier
 
 	recoveredDisposal        *agentctltypes.TeardownResult
+	deliveryIncarnationID    string
 	recoveredContainerAbsent bool
 	recoveredControlOffline  bool
 	verifyContainerTeardown  bool

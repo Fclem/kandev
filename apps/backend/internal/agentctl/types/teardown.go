@@ -2,6 +2,10 @@ package types
 
 import "time"
 
+// TeardownTargetMismatch is the guarded endpoint's terminal identity refusal.
+// Other conflicts can still be resolved by polling for the exact receipt.
+const TeardownTargetMismatch = "teardown target no longer owns the instance"
+
 // TeardownIntent describes what can happen to the captured producer. A
 // retained stop names one child; it cannot close the producer's journal.
 type TeardownIntent string

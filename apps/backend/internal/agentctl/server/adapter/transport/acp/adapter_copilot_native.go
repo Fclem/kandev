@@ -267,13 +267,19 @@ func (a *Adapter) installNativeBindingBarrier(
 	emitAvailableReporting bool,
 ) bool {
 	var startupWarnings []AgentEvent
+	bound := false
 	bind := func() {
 		a.mu.Lock()
+		if a.closed {
+			a.mu.Unlock()
+			return
+		}
 		previousSessionID := a.sessionID
 		if a.sessionID != sessionID {
 			a.clearVerifiedClaudeShellBindingsLocked()
 		}
 		a.sessionID = sessionID
+		bound = true
 		a.bindingCopilotNative = false
 		if a.sessionCreationPending {
 			for _, event := range a.pendingSessionStartupWarnings {
@@ -303,23 +309,5 @@ func (a *Adapter) installNativeBindingBarrier(
 		}
 		a.flushPendingCopilotNative()
 	}
-	if a.syncNotifQueueThen(bind) {
-		return true
-	}
-	a.mu.Lock()
-	if a.sessionID != sessionID {
-		a.clearVerifiedClaudeShellBindingsLocked()
-	}
-	a.sessionID = sessionID
-	a.bindingCopilotNative = false
-	if clearLoading {
-		a.isLoadingSession = false
-		a.loadingSessionID = ""
-	}
-	a.sessionCreationPending = false
-	a.pendingSessionStartupWarnings = nil
-	a.pendingCopilotNative = nil
-	a.pendingCopilotNativeDropped = false
-	a.mu.Unlock()
-	return false
+	return a.syncNotifQueueThen(bind) && bound
 }

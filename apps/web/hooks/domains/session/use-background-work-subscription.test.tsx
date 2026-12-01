@@ -9,6 +9,7 @@ import type { WorkloadRunObservation } from "@/lib/types/background-work";
 import { registerBackgroundWorkHandlers } from "@/lib/ws/handlers/background-work";
 import type { ListBackgroundWorkloadsResponse } from "@/lib/api/domains/background-work-api";
 import type { HydrationState } from "@/lib/state/store";
+import type { ConnectionStatus } from "@/lib/types/connection";
 
 const { listBackgroundWorkloads } = vi.hoisted(() => ({
   listBackgroundWorkloads: vi.fn(),
@@ -48,9 +49,9 @@ function sessionRow(incarnation: string) {
   return { id: SESSION_ID, task_id: TASK_ID, queue_incarnation_id: incarnation } as never;
 }
 
-function makeWrapper(incarnation = INCARNATION_A) {
+function makeWrapper(incarnation = INCARNATION_A, status: ConnectionStatus = "connected") {
   const initialState: HydrationState = {
-    connection: { ...defaultState.connection, status: "connected" as const },
+    connection: { ...defaultState.connection, status },
     taskSessions: {
       ...defaultState.taskSessions,
       items: incarnation ? { [SESSION_ID]: sessionRow(incarnation) } : {},
@@ -73,6 +74,41 @@ afterEach(() => {
 });
 
 describe("useBackgroundWork session subscription reconciliation", () => {
+  it("does not spin on first-open outage and recovers after matching subscription readiness", async () => {
+    const ready = Promise.withResolvers<void>();
+    const connect = vi.fn();
+    const subscribeSessionWithReady = vi.fn(() => ({ ready: ready.promise, unsubscribe: vi.fn() }));
+    setWebSocketClient(null);
+    listBackgroundWorkloads.mockResolvedValue({
+      workloads: [runningWorkload],
+      queue_incarnation_id: INCARNATION_A,
+    });
+    const { result } = renderHook(
+      () => ({ backgroundWork: useBackgroundWork(SESSION_ID), store: useAppStoreApi() }),
+      { wrapper: makeWrapper(INCARNATION_A, "reconnecting") },
+    );
+
+    expect(result.current.backgroundWork.isInitialLoading).toBe(false);
+    expect(result.current.backgroundWork.loadError).toBe(true);
+    expect(listBackgroundWorkloads).not.toHaveBeenCalled();
+
+    act(() => {
+      setWebSocketClient({ connect, subscribeSessionWithReady } as unknown as WebSocketClient);
+      result.current.store.getState().setConnectionStatus("error");
+    });
+    expect(result.current.backgroundWork.loadError).toBe(true);
+    await act(() => result.current.backgroundWork.fetchWorkloads());
+    expect(connect).toHaveBeenCalledOnce();
+    expect(listBackgroundWorkloads).not.toHaveBeenCalled();
+
+    act(() => result.current.store.getState().setConnectionStatus("connected"));
+    expect(subscribeSessionWithReady).toHaveBeenCalledWith(SESSION_ID, INCARNATION_A);
+    expect(listBackgroundWorkloads).not.toHaveBeenCalled();
+    await act(async () => ready.resolve());
+    expect(result.current.backgroundWork.runningWorkloads).toEqual([runningWorkload]);
+    expect(result.current.backgroundWork.loadError).toBe(false);
+  });
+
   it("waits for the acknowledged incarnation before reading its snapshot", async () => {
     const ready = Promise.withResolvers<void>();
     const subscribeSessionWithReady = vi.fn(() => ({

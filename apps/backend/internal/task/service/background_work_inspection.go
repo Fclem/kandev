@@ -114,6 +114,11 @@ func (s *Service) InstallBackgroundWorkOwnerFence(ctx context.Context, sessionID
 	return s.backgroundWork.InstallBackgroundWorkOwnerFence(ctx, sessionID, producerID)
 }
 
+// InstallBackgroundWorkOwnerFenceForIncarnation rejects evidence from a replaced session.
+func (s *Service) InstallBackgroundWorkOwnerFenceForIncarnation(ctx context.Context, sessionID, producerID, incarnationID string) error {
+	return s.backgroundWork.InstallBackgroundWorkOwnerFenceForIncarnation(ctx, sessionID, producerID, incarnationID)
+}
+
 // SettleBackgroundWorkProducerPage settles one page of a fenced producer's
 // open rows and returns the committed projections.
 func (s *Service) SettleBackgroundWorkProducerPage(

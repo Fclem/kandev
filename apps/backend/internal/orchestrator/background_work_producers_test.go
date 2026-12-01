@@ -2,6 +2,7 @@ package orchestrator
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"sync"
 	"testing"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/kandev/kandev/internal/agentctl/types/streams"
 	"github.com/kandev/kandev/internal/task/models"
+	taskservice "github.com/kandev/kandev/internal/task/service"
 )
 
 // producerSettlerFake records fence installs and settlement pages.
@@ -36,6 +38,10 @@ func (f *producerSettlerFake) InstallBackgroundWorkOwnerFence(context.Context, s
 	}
 	f.fences++
 	return nil
+}
+
+func (f *producerSettlerFake) InstallBackgroundWorkOwnerFenceForIncarnation(ctx context.Context, sessionID, producerID, _ string) error {
+	return f.InstallBackgroundWorkOwnerFence(ctx, sessionID, producerID)
 }
 
 func (f *producerSettlerFake) SettleBackgroundWorkProducerPage(context.Context, string, string) ([]streams.WorkloadRunObservation, bool, error) {
@@ -108,7 +114,7 @@ func TestRecoveryAbsenceWinsHeldProducerProbe(t *testing.T) {
 	verdict := make(chan producerVerdict, 1)
 	go func() { verdict <- svc.classifyBackgroundWorkProducer(t.Context(), ref, producer) }()
 	<-entered
-	svc.BackgroundWorkProducerInstanceResolved("s", "execution-a", "a", true)
+	svc.BackgroundWorkProducerInstanceResolved("s", "incarnation", "execution-a", "a", true)
 	close(release)
 	require.Equal(t, producerDead, <-verdict)
 }
@@ -117,13 +123,109 @@ func TestRecoveryAbsenceWinsHeldProducerProbe(t *testing.T) {
 // that later reuses the same instance ID answers its own probe and stays live.
 func TestInstanceAbsenceDoesNotFenceSuccessorReusingInstanceID(t *testing.T) {
 	svc := &Service{agentManager: &probingAgentManager{prober: producerProberFake{alive: true}}}
-	svc.BackgroundWorkProducerInstanceResolved("s", "reused-execution", "a", true)
+	svc.BackgroundWorkProducerInstanceResolved("s", "incarnation", "reused-execution", "a", true)
 	a := models.BackgroundWorkProducerRef{SessionID: "s", ProducerID: "a"}
 	b := models.BackgroundWorkProducerRef{SessionID: "s", ProducerID: "b"}
 	require.Equal(t, producerDead, svc.classifyBackgroundWorkProducer(t.Context(), a,
 		&models.BackgroundWorkProducer{SessionID: "s", ProducerID: "a", InstanceID: "reused-execution"}))
 	require.Equal(t, producerAlive, svc.classifyBackgroundWorkProducer(t.Context(), b,
 		&models.BackgroundWorkProducer{SessionID: "s", ProducerID: "b", InstanceID: "reused-execution"}))
+}
+
+func TestExactRuntimeAbsenceFencesBeforeFirstObservationAcrossRestart(t *testing.T) {
+	const taskID, sessionID, incarnation, producerID = "task", "session", "incarnation", "absent-producer"
+	ctx := t.Context()
+	repo := setupTestRepo(t)
+	seedSession(t, repo, taskID, sessionID, "step1", incarnation)
+	require.NoError(t, repo.CreateHarnessSessionGeneration(ctx, &models.HarnessSessionGeneration{
+		SessionID: sessionID, IncarnationID: incarnation, Generation: 1, NativeSessionID: "native",
+		CreationReason: "native_started",
+	}))
+	taskSvc := taskservice.NewService(taskservice.Repos{BackgroundWork: repo}, nil, testLogger(), taskservice.RepositoryDiscoveryConfig{})
+	svc := &Service{logger: testLogger(), backgroundWorkObserver: taskSvc, recoveryLifecycleCtx: ctx}
+	t.Cleanup(svc.stopBackgroundWorkSettleWorkers)
+	svc.BackgroundWorkProducerInstanceResolved(sessionID, incarnation, "disposed-container", producerID, true)
+	require.Eventually(t, func() bool {
+		producer, err := repo.GetBackgroundWorkProducer(ctx, sessionID, producerID)
+		return err == nil && producer != nil && producer.SettledAt != nil
+	}, 3*time.Second, 5*time.Millisecond, "runtime absence without a candidate did not persist a producer fence")
+	svc.stopBackgroundWorkSettleWorkers()
+
+	// A restarted orchestrator has no memory of the absence and receives the
+	// producer's first observation. SQL must adjudicate it as ended.
+	restarted := createTestService(repo, newMockStepGetter(), newMockTaskRepo())
+	restarted.backgroundWorkObserver = taskSvc
+	obs := streams.WorkloadRunObservation{
+		WorkID: "omp:late", RunID: "omp:late", Kind: streams.WorkloadKindShell, State: streams.RunStateRunning,
+		ProducerID: producerID, NativeSessionID: "native", InspectionOnly: true, Revision: 1,
+		RequiresCurrentNativeSession: true, AttachEpoch: 1,
+	}
+	payload, err := json.Marshal(streams.AgentEvent{Type: streams.EventTypeBackgroundWorkUpdated, BackgroundWork: &obs})
+	require.NoError(t, err)
+	event := &models.AgentDeliveryEvent{
+		SessionID: sessionID, IncarnationID: incarnation, HarnessGeneration: 1, StreamID: "stream", Sequence: 1,
+		EventType: streams.EventTypeBackgroundWorkUpdated, Payload: payload,
+	}
+	received, err := repo.ReceiveAgentDeliveryEvent(ctx, event, 0)
+	require.NoError(t, err)
+	require.True(t, received)
+	pending, err := repo.ProjectInspectionDeliveryEvent(ctx, event, nil, models.InspectionAdmission{LiveNativeSessionID: "native"})
+	require.NoError(t, err)
+	require.True(t, pending)
+	require.NoError(t, restarted.sweepBackgroundWorkObservations(ctx))
+	work, err := repo.GetBackgroundWorkload(ctx, sessionID, obs.WorkID)
+	require.NoError(t, err)
+	require.NotNil(t, work)
+	require.Equal(t, string(streams.RunStateEnded), work.State)
+}
+
+type refusingAbsenceFence struct {
+	*producerSettlerFake
+	refused, release chan struct{}
+	once             sync.Once
+}
+
+func (f *refusingAbsenceFence) InstallBackgroundWorkOwnerFenceForIncarnation(ctx context.Context, sessionID, producerID, _ string) error {
+	refused := false
+	f.once.Do(func() {
+		close(f.refused)
+		refused = true
+	})
+	if refused {
+		return errors.New("database refused the absence fence")
+	}
+	select {
+	case <-f.release:
+		return f.InstallBackgroundWorkOwnerFence(ctx, sessionID, producerID)
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func TestExactRuntimeAbsenceGatesFirstEffectWhileFenceWriteRefused(t *testing.T) {
+	settler := &refusingAbsenceFence{
+		producerSettlerFake: &producerSettlerFake{effectApplier: effectApplier{completed: make(map[models.BackgroundWorkObservationRef]bool)}},
+		refused:             make(chan struct{}), release: make(chan struct{}),
+	}
+	svc, _ := newEffectService(t, &settler.effectApplier, "s")
+	svc.backgroundWorkObserver = settler
+	t.Cleanup(svc.stopBackgroundWorkSettleWorkers)
+	svc.BackgroundWorkProducerInstanceResolved("s", "incarnation", "absent-execution", "a", true)
+	select {
+	case <-settler.refused:
+	case <-time.After(5 * time.Second):
+		t.Fatal("absence never attempted its fence write")
+	}
+	obs := streams.WorkloadRunObservation{WorkID: "omp:a", State: streams.RunStateRunning, InspectionOnly: true, ProducerID: "a"}
+	require.NoError(t, svc.applyBackgroundWorkObservationEffect(t.Context(), obs, "task", "s",
+		models.BackgroundWorkObservationRef{StreamID: "stream", Sequence: 1}))
+	require.Empty(t, settler.applied, "first effect applied without the durable fence")
+	close(settler.release)
+	require.Eventually(t, func() bool {
+		settler.mu.Lock()
+		defer settler.mu.Unlock()
+		return len(settler.pages) == 2
+	}, 5*time.Second, 5*time.Millisecond)
 }
 
 // A positive probe lifts only the startup gate it was issued under; a death
@@ -165,7 +267,7 @@ func TestProducerDeathFencesThenSettlesPages(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	svc.fenceAndSettleBackgroundWorkProducer(ctx, ref)
+	svc.fenceAndSettleBackgroundWorkProducer(ctx, ref, "")
 	require.Equal(t, 1, settler.fences)
 	require.Equal(t, []bool{true, false}, settler.pages, "settlement must continue until a short page")
 	require.False(t, svc.producerGates.gated("s", "a"))

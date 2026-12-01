@@ -169,6 +169,7 @@ func (t *ompJobTracker) dropScopeHeldLocked(scope *ompScope) {
 			kept = append(kept, held)
 		}
 	}
+	clear(t.held[len(kept):])
 	t.held = kept
 }
 

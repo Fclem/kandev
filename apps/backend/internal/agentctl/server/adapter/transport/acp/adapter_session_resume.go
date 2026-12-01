@@ -52,11 +52,12 @@ func (a *Adapter) loadSessionWithReplay(
 	ctx, span := shared.TraceProtocolRequest(ctx, shared.ProtocolACP, a.agentID, "session.load")
 	defer span.End()
 	span.SetAttributes(attribute.String("session_id", string(req.SessionId)))
-	// Every notification enqueued until this load's response watermark is
-	// replayed history. Only a successful return proves the replay ended.
-	a.ompBeginLoadReplay()
+	// Only the target handle replays history. Other handles can still emit
+	// live job updates while this RPC is open.
+	sessionID := string(req.SessionId)
+	a.ompBeginLoadReplay(sessionID)
 	resp, err := conn.LoadSession(ctx, req)
-	a.ompEndLoadReplay(err == nil)
+	a.ompEndLoadReplay(sessionID, err == nil)
 	if err != nil {
 		span.RecordError(err)
 		return resp, err

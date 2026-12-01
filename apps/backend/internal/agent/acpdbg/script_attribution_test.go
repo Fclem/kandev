@@ -3,6 +3,8 @@
 package acpdbg
 
 import (
+	"io"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -107,26 +109,58 @@ func TestScriptAwaitFrameStartsAfterConsumedReply(t *testing.T) {
 	}
 }
 
-// Replies routed back to back keep their wire order in the frame history,
-// whatever order their waiters are collected in.
+// Adjacent replies keep their reader order independently of request order.
 func TestScriptFrameHistoryKeepsWireOrderOfAdjacentReplies(t *testing.T) {
-	r := &Runner{pending: make(map[int]*pendingCall)}
-	first, err := r.registerPendingCall(1)
-	if err != nil {
-		t.Fatal(err)
+	r := &Runner{pending: make(map[int]chan Frame)}
+	for _, id := range []int{1, 2} {
+		if err := r.registerResponse(id, nil); err != nil {
+			t.Fatal(err)
+		}
 	}
-	second, err := r.registerPendingCall(2)
-	if err != nil {
-		t.Fatal(err)
-	}
-	s := &scriptRun{r: r, open: []*scriptPrompt{{call: first}, {call: second}}}
+	s := &scriptRun{r: r, open: map[int]*scriptPrompt{1: {}, 2: {}}}
 	r.routeResponse(Frame{"id": float64(2), "result": map[string]any{"tag": "first on the wire"}})
 	r.routeResponse(Frame{"id": float64(1), "result": map[string]any{"tag": "second on the wire"}})
 	if err := s.drain(); err != nil {
 		t.Fatal(err)
 	}
-	if len(s.frames) != 2 || s.frames[0].frame.ID() != float64(2) || s.frames[1].frame.ID() != float64(1) {
+	if len(s.frames) != 2 || s.frames[0].ID() != float64(2) || s.frames[1].ID() != float64(1) {
 		t.Fatalf("frame history = %+v, want reply 2 then reply 1", s.frames)
+	}
+}
+
+func TestScriptFramePrefixIncludesRoutedReplyBeforeLaterNotification(t *testing.T) {
+	rec, err := NewRecorder(filepath.Join(t.TempDir(), "frames.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = rec.Close() })
+	r := &Runner{rec: rec, framer: NewFramer(io.Discard, strings.NewReader("")), pending: make(map[int]chan Frame)}
+	s := &scriptRun{r: r, script: &Script{}, saved: map[string]Frame{}, frameMarks: map[string]int{}}
+	r.pushOOB(Frame{"method": "already-consumed", "jsonrpc": "2.0"})
+	if err := s.drain(); err != nil {
+		t.Fatal(err)
+	}
+	s.frameMarks["exclusive"] = s.frameMark()
+	call, err := s.sendRequest("session/prompt", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// No reply was available at the last drain. The next reader prefix
+	// includes both routes, with the reply before the new notification.
+	r.routeResponse(Frame{"id": float64(call.id), "jsonrpc": "2.0", "result": map[string]any{"stopReason": "end_turn"}})
+	r.pushOOB(Frame{"method": "arrived-later", "jsonrpc": "2.0"})
+	if err := s.drainFrames(); err != nil {
+		t.Fatal(err)
+	}
+	if len(s.frames) != 3 || s.frames[1].ID() != float64(call.id) {
+		t.Fatalf("reader prefix omitted or reordered reply: %+v", s.frames)
+	}
+	step := ScriptStep{Since: "exclusive", Save: "match", Match: map[string]any{"jsonrpc": "2.0"}}
+	if err := s.stepAwaitFrame(t.Context(), step); err != nil {
+		t.Fatal(err)
+	}
+	if got := s.saved["match"].ID(); got != float64(call.id) {
+		t.Fatalf("matched frame %v, want the first reply after the exclusive mark", s.saved["match"])
 	}
 }
 

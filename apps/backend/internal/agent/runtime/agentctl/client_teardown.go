@@ -22,6 +22,9 @@ func (e *TeardownHTTPError) Error() string {
 	return fmt.Sprintf("guarded teardown returned HTTP %d", e.Status)
 }
 
+// ErrTeardownTargetMismatch is a definitive refusal, never proof of absence.
+var ErrTeardownTargetMismatch = errors.New(types.TeardownTargetMismatch)
+
 func (c *Client) GetTeardownInventory(ctx context.Context) (types.TeardownInventory, error) {
 	var result types.TeardownInventory
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+"/api/v1/agent/teardown", nil)
@@ -102,11 +105,20 @@ func postTeardown(ctx context.Context, client *http.Client, endpoint string, att
 	if response.StatusCode != http.StatusOK && response.StatusCode != http.StatusConflict {
 		return result, &TeardownHTTPError{Status: response.StatusCode}
 	}
-	if err := json.NewDecoder(response.Body).Decode(&result); err != nil {
+	var body struct {
+		types.TeardownResult
+		Error string `json:"error"`
+	}
+	if err := json.NewDecoder(response.Body).Decode(&body); err != nil {
 		return result, err
 	}
+	result = body.TeardownResult
 	if response.StatusCode == http.StatusConflict && result.State != types.TeardownSealed {
-		return types.TeardownResult{}, &TeardownHTTPError{Status: response.StatusCode}
+		httpErr := &TeardownHTTPError{Status: response.StatusCode}
+		if body.Error == types.TeardownTargetMismatch {
+			return types.TeardownResult{}, errors.Join(httpErr, ErrTeardownTargetMismatch)
+		}
+		return types.TeardownResult{}, httpErr
 	}
 	if result.State == "" || result.TeardownRequest != attempt {
 		return types.TeardownResult{}, errors.New("guarded teardown response did not identify the exact attempt")

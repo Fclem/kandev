@@ -11,11 +11,19 @@ import (
 
 func (m *Manager) checkpointRecoveredDockerProducer(ctx context.Context, entry *remoteRecoveryRetry, row *models.ExecutorRunning, instance *ExecutorInstance) error {
 	_, containerID, ok := remoteDockerRecoveryRequest(row)
-	if !ok || instance.ContainerID != containerID || !row.UpdatedAt.Equal(instance.recoveredDockerVersion) ||
+	if !ok || row.ID != entry.record.ID || instance.ContainerID != containerID || !row.UpdatedAt.Equal(instance.recoveredDockerVersion) ||
 		!sameDockerRecoveryTarget(entry.record, row) {
 		return models.ErrExecutionRotated
 	}
 	producer := getMetadataString(instance.Metadata, metadataAgentctlProducerID)
+	if producer == "" && getMetadataString(row.Metadata, metadataAgentctlProducerID) != "" {
+		return errors.New("remote Docker recovery lost its authenticated producer")
+	}
+	if producer != "" && (instance.agentSessionAssociation == nil ||
+		instance.agentSessionAssociation.IncarnationID != entry.snapshot.SessionIncarnationID ||
+		instance.recoveredDockerIncarnation != entry.snapshot.SessionIncarnationID) {
+		return errors.New("remote Docker control inventory and session association do not match the queue incarnation")
+	}
 	if getMetadataString(row.Metadata, metadataAgentctlProducerID) == producer {
 		return nil
 	}

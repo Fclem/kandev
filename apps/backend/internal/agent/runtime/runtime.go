@@ -52,6 +52,11 @@ func WithSessionDeletionIdentity(ctx context.Context, session *models.TaskSessio
 	return lifecycle.WithSessionDeletionIdentity(ctx, session)
 }
 
+// BackgroundWorkDisposalIncarnation returns the captured incarnation for a scoped producer disposal.
+func BackgroundWorkDisposalIncarnation(ctx context.Context, sessionID string) string {
+	return lifecycle.BackgroundWorkDisposalIncarnation(ctx, sessionID)
+}
+
 type AgentExecution = lifecycle.AgentExecution
 type CachedModeState = lifecycle.CachedModeState
 type IdleSuspensionIdentity = lifecycle.IdleSuspensionIdentity

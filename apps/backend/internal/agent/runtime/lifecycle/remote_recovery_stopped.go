@@ -249,16 +249,21 @@ func (m *Manager) publishStoppedRemoteSessionState(
 }
 
 func (m *Manager) processRecoveredRemoteInstance(ctx context.Context, entry *remoteRecoveryRetry, ri *ExecutorInstance) error {
-	if err := m.validateAttachedRemoteRecoveryCheckpoint(ctx, entry, ri); err != nil {
-		return err
-	}
 	if ri.RuntimeName == agentruntime.RuntimeRemoteDocker && ri.Metadata[executionTeardownMetadataKey] != nil {
 		return m.restoreRemoteDockerTeardown(ctx, entry, ri)
+	}
+	if entry.record.Runtime == agentruntime.RuntimePluginRemote {
+		if _, err := m.attachedRemoteRecoveryCheckpoint(ctx, entry, ri); err != nil {
+			return err
+		}
 	}
 	if err := m.proveRecoveredRemoteInstance(ctx, entry, ri); err != nil {
 		return err
 	}
 	if err := validateFailedRemoteRecoveryAgentProof(entry.snapshot, ri); err != nil {
+		return err
+	}
+	if err := m.checkpointProvenRemoteDocker(ctx, entry, ri); err != nil {
 		return err
 	}
 	current, err := m.remoteRecoverySnapshot(ctx, entry.record.SessionID)
@@ -296,7 +301,8 @@ func (m *Manager) restoreRemoteDockerTeardown(ctx context.Context, entry *remote
 	if err != nil {
 		return err
 	}
-	if !present {
+	if !present || row.ID != entry.record.ID || !sameDockerRecoveryTarget(entry.record, row) ||
+		!row.UpdatedAt.Equal(instance.recoveredDockerVersion) {
 		return errRemoteRecoveryFenced
 	}
 	if instance.recoveredContainerAbsent {
@@ -320,28 +326,33 @@ func (m *Manager) restoreRemoteDockerTeardown(ctx context.Context, entry *remote
 	return nil
 }
 
-func (m *Manager) validateAttachedRemoteRecoveryCheckpoint(
+func (m *Manager) checkpointProvenRemoteDocker(ctx context.Context, entry *remoteRecoveryRetry, ri *ExecutorInstance) error {
+	if entry.record.Runtime != agentruntime.RuntimeRemoteDocker {
+		return nil
+	}
+	checkpoint, err := m.attachedRemoteRecoveryCheckpoint(ctx, entry, ri)
+	if err != nil || ri.recoveredDockerVersion.IsZero() {
+		return err
+	}
+	return m.checkpointRecoveredDockerProducer(ctx, entry, checkpoint, ri)
+}
+
+func (m *Manager) attachedRemoteRecoveryCheckpoint(
 	ctx context.Context,
 	entry *remoteRecoveryRetry,
 	ri *ExecutorInstance,
-) error {
-	if entry.record.Runtime != agentruntime.RuntimeRemoteDocker && entry.record.Runtime != agentruntime.RuntimePluginRemote {
-		return nil
-	}
+) (*models.ExecutorRunning, error) {
 	attemptRecord, rowPresent, err := m.remoteRecoveryAttemptRecord(ctx, entry)
 	if err != nil {
-		return fmt.Errorf("refresh attached remote owner checkpoint: %w", err)
+		return nil, fmt.Errorf("refresh attached remote owner checkpoint: %w", err)
 	}
 	if !rowPresent || !sameRemoteRecoveryRecordOwner(entry.record, attemptRecord) || attemptRecord.UpdatedAt.IsZero() {
-		return errors.New("attached remote owner checkpoint changed")
+		return nil, errors.New("attached remote owner checkpoint changed")
 	}
 	if err := validateAttachedRemoteAgentctlIdentity(attemptRecord, ri); err != nil {
-		return err
+		return nil, err
 	}
-	if ri.recoveredDockerVersion.IsZero() {
-		return nil
-	}
-	return m.checkpointRecoveredDockerProducer(ctx, entry, attemptRecord, ri)
+	return attemptRecord, nil
 }
 
 func (m *Manager) proveRecoveredRemoteInstance(ctx context.Context, entry *remoteRecoveryRetry, ri *ExecutorInstance) error {

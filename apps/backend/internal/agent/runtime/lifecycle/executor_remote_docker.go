@@ -642,6 +642,9 @@ func (r *RemoteDockerExecutor) StopInstance(ctx context.Context, instance *Execu
 		return r.stopOverNewConnection(ctx, instance, force)
 	}
 
+	if absent, err := verifyRemoteDockerTeardownTarget(ctx, session.dockerClient, instance); absent || err != nil {
+		return err
+	}
 	return stopDockerContainer(ctx, session.dockerClient, session.containerMgr, instance, force, r.logger)
 }
 
@@ -665,7 +668,9 @@ func (r *RemoteDockerExecutor) stopOverNewConnection(ctx context.Context, instan
 	}
 	target = cloneRemoteDockerTargetMetadata(target)
 	target[MetadataKeyContainerID] = instance.ContainerID
-	session, err := r.connect(ctx, &ExecutorCreateRequest{InstanceID: instance.InstanceID, Metadata: target})
+	session, err := r.connect(ctx, &ExecutorCreateRequest{
+		InstanceID: instance.InstanceID, TaskID: instance.TaskID, SessionID: instance.SessionID, Metadata: target,
+	})
 	if err != nil {
 		return fmt.Errorf("remote docker: reconnect to remove container %s: %w", instance.ContainerID, err)
 	}
@@ -675,7 +680,28 @@ func (r *RemoteDockerExecutor) stopOverNewConnection(ctx context.Context, instan
 				zap.String("instance_id", instance.InstanceID), zap.Error(closeErr))
 		}
 	}()
+	if absent, err := verifyRemoteDockerTeardownTarget(ctx, session.dockerClient, instance); absent || err != nil {
+		return err
+	}
 	return stopDockerContainer(ctx, session.dockerClient, session.containerMgr, instance, force, r.logger)
+}
+
+func verifyRemoteDockerTeardownTarget(ctx context.Context, client *docker.Client, instance *ExecutorInstance) (bool, error) {
+	if instance.validateTeardownTarget == nil {
+		return false, nil
+	}
+	outcome := verifyLiveRemoteDockerContainer(ctx, client, instance.ContainerID)
+	if err := instance.validateTeardownTarget(ctx); err != nil {
+		return false, err
+	}
+	switch outcome {
+	case RecoveryOutcomeRecordedResourceAbsent:
+		return true, nil
+	case "", RecoveryOutcomeNoMatchingInstance:
+		return false, nil
+	default:
+		return false, ErrExecutionTeardownClosing
+	}
 }
 
 func persistedRemoteDockerTarget(instance *ExecutorInstance) (map[string]interface{}, error) {

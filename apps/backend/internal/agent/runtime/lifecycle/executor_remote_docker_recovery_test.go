@@ -277,6 +277,15 @@ func TestRemoteDockerRecoversExactTeardownWithoutStatus(t *testing.T) {
 			record := fixture.record("saved", "")
 			record.Metadata[executionTeardownMetadataKey] = attempt
 			record.Metadata[metadataAgentctlProducerID] = attempt.Request.ProducerID
+			ctx := t.Context()
+			repo, _ := openRetentionLifecycleRepository(t, filepath.Join(t.TempDir(), "delivery.db"))
+			require.NoError(t, repo.CreateTask(ctx, &models.Task{ID: record.TaskID, Title: "Recover exact closing owner"}))
+			require.NoError(t, repo.CreateTaskSession(ctx, &models.TaskSession{ID: record.SessionID, TaskID: record.TaskID}))
+			record.Status = models.ExecutorRunningStatusStopped
+			require.NoError(t, repo.UpsertExecutorRunning(ctx, record))
+			record, err := repo.GetExecutorRunningBySessionID(ctx, record.SessionID)
+			require.NoError(t, err)
+			record.TransientAuthToken = "saved"
 			instances, outcomes, err := fixture.executor.RecoverInstancesDetailed(t.Context(), []*models.ExecutorRunning{record})
 			require.NoError(t, err)
 			for _, req := range fixture.instance.snapshot() {
@@ -294,12 +303,6 @@ func TestRemoteDockerRecoversExactTeardownWithoutStatus(t *testing.T) {
 			require.Equal(t, attempt.Request, stored.Request)
 			require.True(t, attempt.HardDeadline.Equal(stored.HardDeadline))
 
-			ctx := t.Context()
-			repo, _ := openRetentionLifecycleRepository(t, filepath.Join(t.TempDir(), "delivery.db"))
-			require.NoError(t, repo.CreateTask(ctx, &models.Task{ID: record.TaskID, Title: "Recover exact closing owner"}))
-			require.NoError(t, repo.CreateTaskSession(ctx, &models.TaskSession{ID: record.SessionID, TaskID: record.TaskID}))
-			record.Status = models.ExecutorRunningStatusStopped
-			require.NoError(t, repo.UpsertExecutorRunning(ctx, record))
 			manager, _ := newRuntimeSelectionManager(t, fixture.executor)
 			t.Cleanup(func() {
 				manager.closeStopCh()
@@ -391,7 +394,7 @@ func testLocalDockerTeardownRecoveryAt(t *testing.T, removed, controlDown bool, 
 			if err != nil {
 				return false
 			}
-			done, _ := hasPersistedDeletionDisposal(row)
+			done, _ := hasPersistedDeletionDisposal(row, "incarnation")
 			return done
 		}, 5*time.Second, 10*time.Millisecond)
 		require.Equal(t, attempt.Request.ProducerID, <-disposed)
@@ -405,7 +408,7 @@ func testLocalDockerTeardownRecoveryAt(t *testing.T, removed, controlDown bool, 
 		require.Equal(t, attempt.Request.ProducerID, <-disposed)
 		row, err := repo.GetExecutorRunningBySessionID(ctx, record.SessionID)
 		require.NoError(t, err)
-		done, err := hasPersistedDeletionDisposal(row)
+		done, err := hasPersistedDeletionDisposal(row, "incarnation")
 		require.NoError(t, err)
 		require.True(t, done)
 		require.Zero(t, fixture.engine.mutationCalls())
@@ -492,6 +495,9 @@ type remoteDockerRecoveryInstance struct {
 	journalIOStalled      bool
 	beforeInventoryReply  func()
 	unreported            bool
+	association           *agentctl.AgentSessionAssociation
+	delivery              *agentctl.DeliveryStatus
+	loseGuardedStopReply  bool
 }
 
 type remoteDockerRecoveryFixture struct {
@@ -593,13 +599,14 @@ func (e remoteDockerRecoveryEndpoints) Resolve(
 func (remoteDockerRecoveryEndpoints) Close() error { return nil }
 
 type remoteDockerRecoveryEngine struct {
-	server       *httptest.Server
-	mu           sync.Mutex
-	seen         []remoteDockerEngineRequest
-	allowRemoval bool
-	removalReply int
-	removed      bool
-	allowCreate  bool
+	server        *httptest.Server
+	mu            sync.Mutex
+	seen          []remoteDockerEngineRequest
+	allowRemoval  bool
+	removalReply  int
+	removed       bool
+	allowCreate   bool
+	beforeInspect func()
 }
 
 type remoteDockerEngineRequest struct {
@@ -616,6 +623,7 @@ func newRemoteDockerRecoveryEngine(t *testing.T, state string) *remoteDockerReco
 		engine.seen = append(engine.seen, remoteDockerEngineRequest{method: request.Method, path: request.URL.Path})
 		path := request.URL.Path
 		allowRemoval, removed := engine.allowRemoval, engine.removed
+		beforeInspect := engine.beforeInspect
 		allowCreate := engine.allowCreate
 		if engine.removalReply != 0 && request.Method == http.MethodDelete && strings.HasSuffix(path, "/containers/container-preserved") {
 			status := engine.removalReply
@@ -662,6 +670,9 @@ func newRemoteDockerRecoveryEngine(t *testing.T, state string) *remoteDockerReco
 			_, _ = w.Write([]byte(`{"ApiVersion":"1.51","Arch":"amd64"}`))
 			return
 		}
+		if beforeInspect != nil && request.Method == http.MethodGet && strings.HasSuffix(path, "/containers/container-preserved/json") {
+			beforeInspect()
+		}
 		if !removed && strings.HasSuffix(request.URL.Path, "/containers/container-preserved/json") && request.Method == http.MethodGet {
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(map[string]interface{}{
@@ -706,6 +717,7 @@ type remoteDockerRecoveryHTTP struct {
 	loseDeleteReply  bool
 	dropBeforeDelete bool
 	otherLiveOwner   bool
+	guardedReceipt   *types.TeardownResult
 }
 
 type remoteDockerHTTPRequest struct {
@@ -905,6 +917,9 @@ func (h *remoteDockerRecoveryHTTP) serveInstance(
 		}
 		return true
 	}
+	if h.serveSessionEvidence(w, request, seen) {
+		return true
+	}
 	if request.Method != http.MethodGet || request.URL.Path != "/api/v1/status" {
 		return false
 	}
@@ -921,23 +936,61 @@ func (h *remoteDockerRecoveryHTTP) serveInstance(
 	return true
 }
 
+func (h *remoteDockerRecoveryHTTP) serveSessionEvidence(w http.ResponseWriter, r *http.Request, seen remoteDockerHTTPRequest) bool {
+	if r.Method != http.MethodGet {
+		return false
+	}
+	var response any
+	switch {
+	case r.URL.Path == "/api/v1/agent/session" && h.config.association != nil:
+		response = h.config.association
+	case r.URL.Path == "/api/v1/agent/delivery" && h.config.delivery != nil:
+		response = h.config.delivery
+	default:
+		return false
+	}
+	if h.authorizedInstanceRequest(w, seen) {
+		_ = json.NewEncoder(w).Encode(response)
+	}
+	return true
+}
+
 func (h *remoteDockerRecoveryHTTP) serveTerminalStop(w http.ResponseWriter, r *http.Request, seen remoteDockerHTTPRequest) {
 	if !h.authorizedInstanceRequest(w, seen) {
 		return
 	}
 	if r.Method == http.MethodGet && r.URL.Path == "/api/v1/agent/teardown" {
-		_ = json.NewEncoder(w).Encode(types.TeardownInventory{ProducerID: h.config.producer, GuardedDispose: true})
+		h.mu.Lock()
+		var attempts []types.TeardownResult
+		if h.guardedReceipt != nil {
+			attempts = append(attempts, *h.guardedReceipt)
+		}
+		h.mu.Unlock()
+		_ = json.NewEncoder(w).Encode(types.TeardownInventory{
+			ProducerID: h.config.producer, GuardedDispose: true, ChildGeneration: 1, TeardownAttempts: attempts,
+		})
 		return
 	}
 	var request types.TeardownRequest
 	if r.Method != http.MethodPost || json.NewDecoder(r.Body).Decode(&request) != nil ||
-		request.Intent != types.TeardownTerminal || request.ProducerID != h.config.producer {
+		(request.Intent != types.TeardownTerminal && request.Intent != types.TeardownRetained) ||
+		(request.Intent == types.TeardownRetained && request.ChildGeneration != 1) || request.ProducerID != h.config.producer {
 		w.WriteHeader(http.StatusConflict)
 		return
 	}
 	result := types.TeardownResult{TeardownRequest: request, State: types.TeardownRetainedState, Reaped: true}
 	if r.URL.Path == "/api/v1/agent/teardown/seal" {
 		result.State, result.Reaped = types.TeardownSealed, false
+	}
+	if h.config.loseGuardedStopReply && result.Reaped {
+		h.mu.Lock()
+		h.guardedReceipt = &result
+		h.mu.Unlock()
+		conn, _, err := http.NewResponseController(w).Hijack()
+		if err == nil {
+			_ = conn.Close()
+		}
+		return
 	}
 	_ = json.NewEncoder(w).Encode(result)
 }

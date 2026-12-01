@@ -32,6 +32,10 @@ func (m *Manager) stopPendingRemoteRecovery(
 	if m.executorRegistry == nil {
 		return false, errors.New("remote runtime registry is unavailable")
 	}
+	if entry.record.Runtime == agentruntime.RuntimeRemoteDocker {
+		stopWatch.advance(stopWaitRemoteRecovery)
+		return m.stopPendingRemoteDocker(ctx, entry, reason, force)
+	}
 	if err := m.validatePendingRemoteStopOwner(ctx, entry); err != nil {
 		return false, err
 	}
@@ -124,16 +128,6 @@ func (m *Manager) stopAttachedRemoteOwner(
 		(ri.Client == nil && !ri.recoveredContainerAbsent && !ri.recoveredControlOffline) {
 		m.discardRemoteRecoveryInstance(ri)
 		return false, errors.New("runtime returned a different or unauthenticated remote execution")
-	}
-	if ri.RuntimeName == agentruntime.RuntimeRemoteDocker && ri.Metadata[executionTeardownMetadataKey] != nil {
-		if err := m.restoreRemoteDockerTeardown(ctx, entry, ri); err != nil {
-			m.discardRemoteRecoveryInstance(ri)
-			return false, err
-		}
-		if ri.recoveredContainerAbsent {
-			return true, nil
-		}
-		return false, ErrExecutionTeardownClosing
 	}
 	if err := m.captureAuthenticatedAgentSessionEvidence(ctx, ri); err != nil {
 		m.discardRemoteRecoveryInstance(ri)
@@ -419,7 +413,7 @@ func remoteRuntimeForceStopsAgent(runtime agentruntime.Runtime, force bool) bool
 		return false
 	}
 	switch runtime {
-	case agentruntime.RuntimeSSH, agentruntime.RuntimeRemoteDocker, agentruntime.RuntimeKubernetes:
+	case agentruntime.RuntimeSSH, agentruntime.RuntimeKubernetes:
 		return true
 	default:
 		return false

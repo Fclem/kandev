@@ -18,12 +18,23 @@ func TestRetainedDockerProducerInventoryRejectsStaleOwner(t *testing.T) {
 			if rotate {
 				name = string(runtime) + "/target rotated during inventory"
 			}
-			t.Run(name, func(t *testing.T) { testRetainedDockerProducerProbe(t, runtime, rotate) })
+			t.Run(name, func(t *testing.T) {
+				testDetachedDockerProducerProbe(t, runtime, models.ExecutorRunningStatusStopped, rotate)
+			})
 		}
+	}
+	for _, rotate := range []bool{false, true} {
+		name := "detached running local Docker"
+		if rotate {
+			name += "/target rotated during inventory"
+		}
+		t.Run(name, func(t *testing.T) {
+			testDetachedDockerProducerProbe(t, executor.NameDocker, models.ExecutorRunningStatusRunning, rotate)
+		})
 	}
 }
 
-func testRetainedDockerProducerProbe(t *testing.T, runtime executor.Name, rotate bool) {
+func testDetachedDockerProducerProbe(t *testing.T, runtime executor.Name, status string, rotate bool) {
 	t.Helper()
 	ctx := t.Context()
 	repo, _ := runOwnerTestRepository(t)
@@ -54,11 +65,14 @@ func testRetainedDockerProducerProbe(t *testing.T, runtime executor.Name, rotate
 	secret := &secrets.SecretWithValue{Value: "saved-token"}
 	require.NoError(t, store.Create(ctx, secret))
 	row := fixture.record("", "")
-	row.Runtime, row.Status = runtime, models.ExecutorRunningStatusStopped
+	row.Runtime, row.Status = runtime, status
 	row.Metadata[MetadataKeyAuthTokenSecret], row.Metadata[metadataAgentctlProducerID] = secret.ID, producerID
 	seedLaunchProducerSession(t, repo, row)
 	require.NoError(t, repo.UpsertExecutorRunning(ctx, row))
 	seedRetainedDockerProbeCursor(t, repo, row)
+	if status == models.ExecutorRunningStatusRunning {
+		require.NoError(t, manager.StartDeferredRemoteRecovery(ctx))
+	}
 
 	alive, dead, err := manager.ProbeRetainedBackgroundWorkProducer(ctx, &models.BackgroundWorkProducer{
 		SessionID: row.SessionID, InstanceID: row.AgentExecutionID, ProducerID: producerID, StreamID: "retained-stream",

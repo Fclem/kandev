@@ -115,7 +115,7 @@ func assertFreshRemoteDockerAbsence(t *testing.T, manager *Manager, repo *tasksq
 	snapshot.SessionIncarnationID = "incarnation"
 	restarted.workspaceInfoProvider = &task08RemoteSnapshotProvider{snapshots: map[string]*RemoteRecoverySnapshot{record.SessionID: snapshot}}
 	require.NoError(t, restarted.Start(ctx))
-	producer, err := repo.GetBackgroundWorkProducer(ctx, record.SessionID, "created-helper")
+	producer, err := repo.GetBackgroundWorkProducer(ctx, record.SessionID, getMetadataString(record.Metadata, metadataAgentctlProducerID))
 	require.NoError(t, err)
 	require.NotNil(t, producer)
 	require.NotNil(t, producer.SettledAt, "Engine NotFound must fence the helper even before an observation registers it")

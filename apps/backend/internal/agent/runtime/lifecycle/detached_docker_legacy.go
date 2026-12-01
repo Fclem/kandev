@@ -144,6 +144,9 @@ func (m *Manager) disposeUpgradedDockerPeer(
 		}
 		return m.resumeUpgradedDockerRemoval(ctx, identity, access, current, peer.instanceID)
 	}
+	if _, err := m.admitUpgradedDockerRemoval(ctx, identity, current, req, containerID); err != nil {
+		return err
+	}
 	return removeUpgradedDockerContainer(ctx, access, peer.kind == upgradedDockerAbsent)
 }
 

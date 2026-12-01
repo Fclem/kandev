@@ -60,7 +60,7 @@ func (m *Manager) ProbeBackgroundWorkProducer(
 	ctx context.Context, instanceID, producerID string,
 ) (alive, dead bool, err error) {
 	execution, ok := m.executionStore.Get(instanceID)
-	if !ok || producerID == "" {
+	if !ok || producerID == "" || execution.teardownAttempt.Load() != nil {
 		return false, false, nil
 	}
 	client, release := execution.AcquireAgentCtlClient()
@@ -81,7 +81,7 @@ func (m *Manager) ProbeBackgroundWorkProducer(
 	return false, true, nil
 }
 
-// ProbeRetainedBackgroundWorkProducer reads the stopped owner's authenticated
+// ProbeRetainedBackgroundWorkProducer reads a detached Docker owner's authenticated
 // inventory without starting a child, attaching a stream, or reading bbolt.
 func (m *Manager) ProbeRetainedBackgroundWorkProducer(
 	parent context.Context, producer *models.BackgroundWorkProducer,
@@ -92,7 +92,7 @@ func (m *Manager) ProbeRetainedBackgroundWorkProducer(
 	ctx, cancel := m.remoteAttemptContext(parent)
 	defer cancel()
 	row, _, err := m.readRetainedInventory(ctx, producer.SessionID)
-	if err != nil || !retainedDockerProducerOwner(row, producer) {
+	if err != nil || !m.detachedDockerProducerOwner(row, producer) {
 		return false, false, err
 	}
 	identity, err := m.retainedDockerProducerIdentity(ctx, row, producer.StreamID)
@@ -104,7 +104,7 @@ func (m *Manager) ProbeRetainedBackgroundWorkProducer(
 		return false, false, err
 	}
 	current, err := m.deletionStopInventory(ctx, identity, row.AgentExecutionID)
-	if err != nil || !retainedDockerProducerOwner(current, producer) || current.ID != row.ID ||
+	if err != nil || !m.detachedDockerProducerOwner(current, producer) || current.ID != row.ID ||
 		!current.UpdatedAt.Equal(row.UpdatedAt) || !sameDockerRecoveryTarget(row, current) {
 		return false, false, err
 	}
@@ -116,17 +116,34 @@ func completeBackgroundWorkProducerReference(producer *models.BackgroundWorkProd
 		producer.InstanceID != "" && producer.StreamID != ""
 }
 
-func retainedDockerProducerOwner(row *models.ExecutorRunning, producer *models.BackgroundWorkProducer) bool {
-	if row == nil || row.AgentExecutionID != producer.InstanceID || row.Status != models.ExecutorRunningStatusStopped ||
-		(row.Runtime != agentruntime.RuntimeDocker && row.Runtime != agentruntime.RuntimeRemoteDocker) ||
-		remoteRecoveryOwnerUnsupported(row) || legacyDockerCleanupClaimed(row) {
+func (m *Manager) detachedDockerProducerOwner(row *models.ExecutorRunning, producer *models.BackgroundWorkProducer) bool {
+	if row == nil || row.AgentExecutionID != producer.InstanceID || remoteRecoveryOwnerUnsupported(row) || legacyDockerCleanupClaimed(row) {
+		return false
+	}
+	if _, tracked := m.executionStore.GetBySessionID(row.SessionID); tracked || m.pendingRemoteRecoveryForSession(row.SessionID) != nil {
+		return false
+	}
+	if !m.probeDetachedDockerStatus(row) {
 		return false
 	}
 	if captured := getMetadataString(row.Metadata, metadataAgentctlProducerID); captured != "" && captured != producer.ProducerID {
 		return false
 	}
 	attempt, err := loadExecutionTeardown(row)
-	return err == nil && (attempt == nil || confirmedRetainedProducer(attempt, producer.ProducerID))
+	return err == nil && (attempt == nil ||
+		(row.Status == models.ExecutorRunningStatusStopped && confirmedRetainedProducer(attempt, producer.ProducerID)))
+}
+
+func (m *Manager) probeDetachedDockerStatus(row *models.ExecutorRunning) bool {
+	switch row.Runtime {
+	case agentruntime.RuntimeDocker:
+		return row.Status == models.ExecutorRunningStatusStopped ||
+			(row.Status == models.ExecutorRunningStatusRunning && m.recoveryComplete.Load())
+	case agentruntime.RuntimeRemoteDocker:
+		return row.Status == models.ExecutorRunningStatusStopped
+	default:
+		return false
+	}
 }
 
 func confirmedRetainedProducer(attempt *executionTeardownAttempt, producer string) bool {
@@ -197,7 +214,8 @@ func (m *Manager) readRetainedDockerProducer(
 	}
 	defer control.Close()
 	info, err := control.GetInstance(ctx, remoteDockerAgentctlInstanceID(req))
-	if err != nil || !matchesRetainedProducerInventory(info, row, req, identity.incarnationID, producerID) {
+	if err != nil || !matchesRetainedProducerInventory(info, row, req, identity.incarnationID, producerID) ||
+		(row.Status == models.ExecutorRunningStatusRunning && dockerProducerTeardownActive(info)) {
 		return models.ProcessLivenessUnknown, nil
 	}
 	return models.ProcessLivenessAlive, nil
@@ -206,4 +224,17 @@ func (m *Manager) readRetainedDockerProducer(
 func matchesRetainedProducerInventory(info *agentctl.InstanceInfo, row *models.ExecutorRunning, req *ExecutorCreateRequest, incarnation, producer string) bool {
 	return sameRemoteDockerInstance(info, row, req) &&
 		info.GuardedDispose && info.ProducerID == producer && info.QueueIncarnationID == incarnation
+}
+
+func dockerProducerTeardownActive(info *agentctl.InstanceInfo) bool {
+	if info.JournalHeldPath != "" || info.Status == instanceStatusStopping ||
+		info.Status == string(agentctltypes.TeardownClosing) || info.Status == string(agentctltypes.TeardownAbandoned) {
+		return true
+	}
+	for _, attempt := range info.TeardownAttempts {
+		if attempt.State == agentctltypes.TeardownRunning || attempt.State == agentctltypes.TeardownClosing {
+			return true
+		}
+	}
+	return false
 }

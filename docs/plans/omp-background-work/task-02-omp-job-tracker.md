@@ -2352,3 +2352,77 @@ Focused Go race checks passed with `-trimpath -race -p=4 -count=1 -tags fts5 -v`
 
 No SQL changes, live Docker daemon, broad conformance rerun, or baseline
 overlay rerun in this follow-up.
+
+### Code review round 7
+
+Scope: AC-AGENTS-BACKGROUND-WORK-012.6. Recovery, explicit stop and session
+deletion, and restart without Resume. No change to prompt or queue admission,
+workflow transitions, or frontend behavior.
+
+- **1 — Remote Docker recovery:** the producer checkpoint follows authenticated
+  session association and delivery evidence. The control inventory and session
+  association must name the persisted queue incarnation; delivery must name the
+  same producer. The checkpoint retains row/version and exact target CAS.
+  Teardown-only recovery restores the saved attempt instead of republishing
+  producer metadata. `TestRemoteDockerRecoveryRefreshesAuthenticatedProducer`
+  was RED on refused association, wrong incarnation, and producer disagreement:
+  the old implementation overwrote the row with the candidate. The same test
+  now covers exact Engine absence after each decision; the fence uses the
+  checkpointed producer, not the rejected candidate.
+- **2 — Pending Remote Docker stop:** reconnect only for teardown using the
+  same recorded container, pinned SSH target, execution, helper, producer and
+  queue incarnation. Persist the attempt before guarded operations and retain
+  it across an uncertain reply. A detached owner has no live ACK stream; the
+  documented disconnected loss limit applies. A guarded receipt is not Engine
+  absence. Confirm exact Engine disposition, fence the producer, and checkpoint
+  completion before allowing session deletion. `TestPendingRemoteDockerDeletion`
+  cases were RED: deletion returned success after an unqualified stop, the
+  live rotation also returned success, and the absent rotation entered cleanup
+  for the old target. Coverage includes ordinary stop retaining its helper and
+  `TestDeleteSessionWaitsForPendingRemoteDockerDisposal` through real orchestrator
+  deletion, authenticated agentctl HTTP, and the SSH Docker transport.
+- **3 — Detached RUNNING local Docker:** a post-recovery row does not by itself
+  identify a tracked process. Probe only the unclaimed exact owner with a
+  bounded control-inventory read; do not attach, reopen admission, or read the
+  journal. `TestStartupSweepsAcknowledgedRunningLocalDockerObservationWithoutResume`
+  was RED for both controls: the live case never reached authenticated
+  inventory and the absent case left the ACKed effect pending. The startup
+  harness uses SQLite and an actual bbolt ACK. It distinguishes historical
+  `unknown` after exact liveness from `ended` under a durable absence fence.
+  The lifecycle matrix also rotates the target during the inventory read.
+
+Verification scope: changed Go files only; focused race checks on lifecycle,
+orchestrator and task storage. The existing metadata CAS and first-receipt
+death fence cases passed on SQLite and PostgreSQL 18.7. PostgreSQL also passed
+inspection apply and concurrent settlement. No SQL statements, schema, or
+migrations changed. No live Docker Engine/SSH runtime matrix, browser changes
+or Playwright run, OMP provider captures, or broad conformance rerun.
+
+Focused race run: `go test -trimpath -race -p=4 -count=1 -tags fts5 -v`,
+with the regressions above plus fresh launch absence, detached guarded and
+legacy Docker deletion, retained-stop and exact-container fallback, Plugin
+Remote checkpoint refresh, and the orchestrator's existing deletion claims.
+The orchestrator matrix and all new lifecycle regressions passed. The existing
+Remote Docker teardown-only fixture initially attached before it had a saved
+row/version; it now starts from the persisted row and hydrates the transient
+credential separately, as recovery does.
+The focused rerun of `TestRemoteDockerRecoversExactTeardownWithoutStatus`
+passed all three subtests against the saved row. The opt-in live Engine case
+in the combined selector was skipped (`KANDEV_TEST_REMOTE_DOCKER` unset).
+
+Changed-package Go lint with a 12-minute deadline timed out during package
+loading. The first hook run also timed out during package loading and flagged a
+lifecycle import; the callback now reads the captured incarnation through the
+public runtime seam. The retry changes only the local Go lint deadline
+(five to 25 minutes), not the hook set or lint scope.
+`python3 -B scripts/lint-architecture.py --all` passed after the repair.
+The extended hook run exposed complexity and file-size thresholds. The
+detached claim moved unchanged into the Docker teardown file; smaller checks
+retain the same owner predicates and guarded stop protocol.
+Task-specific checks superseded repository-wide `make fmt` and
+`make typecheck test lint`; changed files were formatted with `gofmt`.
+After the final Go lint refactors, the focused lifecycle and orchestrator
+race matrix passed, including the recovery, deletion, retained-stop,
+fallback, target-rotation, and startup ACK cases.
+The remaining complexity warning on retained-stop completion was resolved by
+dispatching exact pending-owner completion separately from generic retention.

@@ -1732,7 +1732,7 @@ func (m *Manager) StopAgentWithReason(ctx context.Context, executionID string, r
 	attempt := execution.teardownAttempt.Load()
 	retainedTeardown := attempt != nil && attempt.Request.Intent == agentctltypes.TeardownRetained && !attempt.Disposed
 	if retainedTeardown {
-		if err := m.finishRetainedExecutionTeardown(stopCtx, execution, attempt); err != nil {
+		if err := m.finishRetainedStop(stopCtx, execution, attempt); err != nil {
 			m.armExecutionTeardownWaiter(execution)
 			return err
 		}
@@ -1779,7 +1779,8 @@ func (m *Manager) StopAgentWithReason(ctx context.Context, executionID string, r
 
 	stopWatch.advance(stopWaitRemove)
 	m.RemoveExecution(executionID)
-	if !retainedTeardown && execution.Owner.Kind != ExecutionOwnerRun && !preservePassthroughConversation {
+	if !retainedTeardown && execution.Owner.Kind != ExecutionOwnerRun && !preservePassthroughConversation &&
+		(attempt == nil || attempt.PendingDockerOwner == nil) {
 		m.deleteExecutorRunning(ctx, executionInventorySessionID(execution), execution.ID)
 	}
 	if pendingRecovery != nil {
@@ -3653,6 +3654,12 @@ func (m *Manager) stopAgentViaBackend(ctx context.Context, executionID string, e
 		}
 		runtimeInstance.verifyContainerTeardown = (attempt.Request.Intent != agentctltypes.TeardownRetained || attempt.AgentStopFailed) &&
 			exactDockerTeardownTarget(execution)
+		if attempt.PendingDockerOwner != nil {
+			runtimeInstance.validateTeardownTarget = func(ctx context.Context) error {
+				_, err := m.pendingDockerTeardownRow(ctx, attempt)
+				return err
+			}
+		}
 	}
 	if execution.RuntimeName == executor.NameKubernetes {
 		metadata, resolveErr := m.currentKubernetesConnectionMetadata(ctx, runtimeInstance.Metadata)
@@ -3676,6 +3683,15 @@ func (m *Manager) stopAgentViaBackend(ctx context.Context, executionID string, e
 		return err
 	}
 	if runtimeInstance.verifyContainerTeardown {
+		if attempt.PendingDockerOwner != nil {
+			if err := m.completePendingDockerAbsence(ctx, attempt); err != nil {
+				return err
+			}
+			next := *attempt
+			next.Confirmed, next.Disposed = true, true
+			execution.teardownAttempt.Store(&next)
+			return nil
+		}
 		return m.recordExecutionTeardownEvidence(ctx, execution, runtimeInstance.SessionID, attempt.Request.ProducerID, true)
 	}
 	return nil

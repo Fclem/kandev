@@ -6,6 +6,8 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	agentctl "github.com/kandev/kandev/internal/agent/runtime/agentctl"
+	"github.com/kandev/kandev/internal/agentctl/journal"
 	"github.com/kandev/kandev/internal/secrets"
 	"github.com/kandev/kandev/internal/task/models"
 	tasksqlite "github.com/kandev/kandev/internal/task/repository/sqlite"
@@ -52,16 +54,24 @@ func TestRemoteDockerUnsettledChildPreservesExactHelper(t *testing.T) {
 }
 
 func TestRemoteDockerRecoveryRefreshesAuthenticatedProducer(t *testing.T) {
-	t.Run("same target", func(t *testing.T) { testRefreshRemoteDockerProducer(t, false) })
-	t.Run("rotated target", func(t *testing.T) { testRefreshRemoteDockerProducer(t, true) })
+	for _, scenario := range []string{"proven", "association refused", "wrong incarnation", "producer disagrees", "rotated target"} {
+		t.Run(scenario, func(t *testing.T) { testRefreshRemoteDockerProducer(t, scenario) })
+	}
 }
 
-func testRefreshRemoteDockerProducer(t *testing.T, rotate bool) {
+func testRefreshRemoteDockerProducer(t *testing.T, scenario string) {
 	t.Helper()
 	ctx := t.Context()
 	repo, _ := runOwnerTestRepository(t)
-	config := remoteDockerRecoveryInstance{producer: "authenticated-successor", requiredToken: "saved-token"}
-	if rotate {
+	config := remoteDockerProducerProof()
+	switch scenario {
+	case "association refused":
+		config.association = nil
+	case "wrong incarnation":
+		config.queueIncarnation = "different-incarnation"
+	case "producer disagrees":
+		config.delivery.ProcessManagerID = "different-producer"
+	case "rotated target":
 		config.beforeInventoryReply = func() {
 			current, err := repo.GetExecutorRunningBySessionID(ctx, "session-1")
 			if err != nil {
@@ -81,18 +91,51 @@ func testRefreshRemoteDockerProducer(t *testing.T, rotate bool) {
 	record.Status = models.ExecutorRunningStatusRunning
 	record.Metadata[metadataAgentctlProducerID] = "old-producer"
 	manager := configureRemoteDockerProducerRecovery(t, repo, fixture, record)
+	before, err := repo.GetExecutorRunningBySessionID(ctx, record.SessionID)
+	require.NoError(t, err)
 
 	require.NoError(t, manager.Start(ctx))
 	require.True(t, fixture.statusWasChecked())
 	current, err := repo.GetExecutorRunningBySessionID(ctx, record.SessionID)
 	require.NoError(t, err)
-	if rotate {
+	switch scenario {
+	case "rotated target":
 		require.Equal(t, "reassigned-host-producer", current.Metadata[metadataAgentctlProducerID])
 		require.Equal(t, "reassigned-docker-host", current.Metadata[MetadataKeySSHHost])
-	} else {
+	case "proven":
 		require.Equal(t, "authenticated-successor", current.Metadata[metadataAgentctlProducerID])
+	default:
+		require.Equal(t, "old-producer", current.Metadata[metadataAgentctlProducerID])
+		require.True(t, before.UpdatedAt.Equal(current.UpdatedAt), "refused evidence must not write the row")
 	}
 	require.Zero(t, fixture.engineMutationCalls())
+	if scenario != "rotated target" {
+		require.NoError(t, manager.Stop())
+		gone := newRemoteDockerRecoveryFixture(t, "running", remoteDockerRecoveryInstance{})
+		assertFreshRemoteDockerAbsence(t, manager, repo, gone, current)
+		unproven := config.producer
+		if scenario == "proven" {
+			unproven = "old-producer"
+		}
+		producer, err := repo.GetBackgroundWorkProducer(ctx, record.SessionID, unproven)
+		require.NoError(t, err)
+		require.Nil(t, producer, "Engine absence may fence only the producer in the proven checkpoint")
+	}
+}
+
+func remoteDockerProducerProof() remoteDockerRecoveryInstance {
+	return remoteDockerRecoveryInstance{
+		producer: "authenticated-successor", requiredToken: "saved-token", queueIncarnation: "incarnation",
+		association: &agentctl.AgentSessionAssociation{
+			InstanceID: "execution-1", SessionID: "session-1", IncarnationID: "incarnation",
+			HarnessGeneration: 1, NativeSessionID: "native", AgentStatus: "running",
+		},
+		delivery: &agentctl.DeliveryStatus{
+			SessionID: "session-1", IncarnationID: "incarnation", HarnessGeneration: 1, StreamID: "stream",
+			StorageCapability: journal.StorageCapability{Version: journal.CurrentProtocolVersion, Durable: true},
+			ProcessManagerID:  "authenticated-successor",
+		},
+	}
 }
 
 func configureRemoteDockerProducerRecovery(t *testing.T, repo *tasksqlite.Repository, fixture *remoteDockerRecoveryFixture, record *models.ExecutorRunning) *Manager {

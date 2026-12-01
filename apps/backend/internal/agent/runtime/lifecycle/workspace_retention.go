@@ -36,6 +36,11 @@ func (m *Manager) stopWorkspaceRuntime(ctx context.Context, backend ExecutorBack
 		}
 	}
 
+	if instance.validateTeardownTarget != nil {
+		if err := instance.validateTeardownTarget(ctx); err != nil {
+			return err
+		}
+	}
 	if err := backend.StopInstance(ctx, instance, force); err != nil {
 		return err
 	}

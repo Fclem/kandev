@@ -114,15 +114,22 @@ func (m *Manager) captureRemoteDeliveryEvidence(
 	instance *ExecutorInstance,
 	association *agentctl.AgentSessionAssociation,
 ) error {
+	producer := ""
+	if instance.RuntimeName == agentruntime.RuntimeRemoteDocker && !instance.recoveredDockerVersion.IsZero() {
+		producer = getMetadataString(instance.Metadata, metadataAgentctlProducerID)
+	}
 	status, err := instance.Client.GetDeliveryStatus(ctx, "")
 	if err != nil {
-		if isUnsupportedRemoteDeliveryRoute(err) {
+		if producer == "" && isUnsupportedRemoteDeliveryRoute(err) {
 			return m.acceptLegacyRemoteDelivery(ctx, instance, association)
 		}
 		return fmt.Errorf("read authenticated remote delivery owner: %w", err)
 	}
 	if err := validateRemoteDeliveryOwner(status, association); err != nil {
 		return err
+	}
+	if producer != "" && status.ProcessManagerID != producer {
+		return errors.New("remote Docker control inventory and delivery owner disagree on the producer")
 	}
 	if instance.expectedDeliveryStreamID != "" && status.StreamID != instance.expectedDeliveryStreamID {
 		return errors.New("authenticated remote delivery stream changed")

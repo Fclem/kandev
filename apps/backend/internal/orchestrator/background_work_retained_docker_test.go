@@ -38,22 +38,36 @@ const (
 // @covers AC-AGENTS-BACKGROUND-WORK-012.6
 func TestStartupSweepsAcknowledgedRetainedDockerObservationWithoutResume(t *testing.T) {
 	for _, runtime := range []agentruntime.Runtime{agentruntime.RuntimeDocker, agentruntime.RuntimeRemoteDocker} {
-		t.Run(string(runtime), func(t *testing.T) { testStartupRetainedDockerProducer(t, runtime) })
+		t.Run(string(runtime), func(t *testing.T) {
+			testStartupRetainedDockerProducer(t, runtime, models.ExecutorRunningStatusStopped, false)
+		})
 	}
 }
 
-func testStartupRetainedDockerProducer(t *testing.T, runtime agentruntime.Runtime) {
+func TestStartupSweepsAcknowledgedRunningLocalDockerObservationWithoutResume(t *testing.T) {
+	t.Run("live", func(t *testing.T) {
+		testStartupRetainedDockerProducer(t, agentruntime.RuntimeDocker, models.ExecutorRunningStatusRunning, false)
+	})
+	t.Run("absent", func(t *testing.T) {
+		testStartupRetainedDockerProducer(t, agentruntime.RuntimeDocker, models.ExecutorRunningStatusRunning, true)
+	})
+}
+
+func testStartupRetainedDockerProducer(t *testing.T, runtime agentruntime.Runtime, status string, absent bool) {
 	t.Helper()
 	ctx := t.Context()
 	repo := setupTestRepo(t)
 	controlRead := &retainedDockerInventoryRead{retry: make(chan struct{}), reply: make(chan struct{})}
-	manager, metadata := stoppedDockerProbeManager(t, repo, runtime, controlRead)
-	event := seedAcknowledgedDockerObservation(t, repo, runtime, metadata)
+	manager, metadata := detachedDockerProbeManager(t, repo, runtime, controlRead, absent)
+	event := seedAcknowledgedDockerObservation(t, repo, runtime, status, metadata)
 	svc := createTestServiceWithAgent(repo, newMockStepGetter(), newMockTaskRepo(), &retainedDockerProbeAdapter{manager: manager})
 	svc.recoveryLifecycleCtx = ctx
 	svc.backgroundWorkObserver = taskservice.NewService(taskservice.Repos{BackgroundWork: repo}, nil, testLogger(), taskservice.RepositoryDiscoveryConfig{})
 	t.Cleanup(svc.stopBackgroundWorkSettleWorkers)
 	require.NoError(t, svc.prepareBackgroundWorkProducerSettlement(ctx))
+	if status == models.ExecutorRunningStatusRunning {
+		require.NoError(t, manager.StartDeferredRemoteRecovery(ctx))
+	}
 	require.NoError(t, svc.startBackgroundWorkProducerSettlement(ctx))
 	svc.startBackgroundWorkSweeper(ctx)
 	t.Cleanup(func() {
@@ -64,7 +78,9 @@ func testStartupRetainedDockerProducer(t *testing.T, runtime agentruntime.Runtim
 		}, 5*time.Second, 5*time.Millisecond)
 	})
 	effectKey := models.BackgroundWorkObservationEffectKey(event.StreamID, event.Sequence)
-	assertMismatchedDockerProducerHeld(t, repo, svc, event, effectKey, controlRead)
+	if !absent {
+		assertMismatchedDockerProducerHeld(t, repo, svc, event, effectKey, controlRead)
+	}
 	require.Eventually(t, func() bool {
 		effect, err := repo.GetAgentDeliveryEffect(ctx, effectKey)
 		return err == nil && effect != nil && effect.State == models.DeliveryEffectCompleted
@@ -72,8 +88,16 @@ func testStartupRetainedDockerProducer(t *testing.T, runtime agentruntime.Runtim
 	work, err := repo.GetBackgroundWorkload(ctx, event.SessionID, "omp:retained")
 	require.NoError(t, err)
 	require.NotNil(t, work)
-	require.Equal(t, string(streams.RunStateUnknown), work.State)
-	require.False(t, svc.producerGates.gated(event.SessionID, retainedDockerProducer))
+	if absent {
+		require.Equal(t, string(streams.RunStateEnded), work.State)
+		fence, err := repo.GetAgentDeliveryEffect(ctx, models.BackgroundWorkOwnerSettledEffectKey(retainedDockerProducer, event.StreamID))
+		require.NoError(t, err)
+		require.NotNil(t, fence)
+		require.Zero(t, controlRead.calls.Load(), "Engine absence does not reach agentctl")
+	} else {
+		require.Equal(t, string(streams.RunStateUnknown), work.State)
+		require.False(t, svc.producerGates.gated(event.SessionID, retainedDockerProducer))
+	}
 	_, tracked := manager.GetExecutionBySessionID(event.SessionID)
 	require.False(t, tracked, "startup producer proof must not attach an execution")
 }
@@ -96,7 +120,7 @@ func assertMismatchedDockerProducerHeld(t *testing.T, repo *sqliterepo.Repositor
 }
 
 func seedAcknowledgedDockerObservation(t *testing.T, repo *sqliterepo.Repository,
-	runtime agentruntime.Runtime, metadata map[string]interface{},
+	runtime agentruntime.Runtime, status string, metadata map[string]interface{},
 ) *models.AgentDeliveryEvent {
 	t.Helper()
 	ctx := t.Context()
@@ -107,7 +131,7 @@ func seedAcknowledgedDockerObservation(t *testing.T, repo *sqliterepo.Repository
 	}))
 	require.NoError(t, repo.UpsertExecutorRunning(ctx, &models.ExecutorRunning{
 		ID: sessionID, SessionID: sessionID, TaskID: taskID, AgentExecutionID: retainedDockerInstance,
-		Runtime: runtime, Status: models.ExecutorRunningStatusStopped, ContainerID: retainedDockerContainer,
+		Runtime: runtime, Status: status, ContainerID: retainedDockerContainer,
 		Metadata: metadata,
 	}))
 	obs := streams.WorkloadRunObservation{
@@ -143,12 +167,12 @@ type retainedDockerInventoryRead struct {
 	reply chan struct{}
 }
 
-func stoppedDockerProbeManager(t *testing.T, repo *sqliterepo.Repository,
-	runtime agentruntime.Runtime, read *retainedDockerInventoryRead,
+func detachedDockerProbeManager(t *testing.T, repo *sqliterepo.Repository,
+	runtime agentruntime.Runtime, read *retainedDockerInventoryRead, absent bool,
 ) (*lifecycle.Manager, map[string]interface{}) {
 	t.Helper()
 	control := retainedDockerControl(t, read)
-	engine := retainedDockerEngine(t, control.Listener.Addr().(*net.TCPAddr).Port)
+	engine := retainedDockerEngine(t, control.Listener.Addr().(*net.TCPAddr).Port, absent)
 	log := testLogger()
 	registry := lifecycle.NewExecutorRegistry(log)
 	metadata := make(map[string]interface{})
@@ -159,6 +183,7 @@ func stoppedDockerProbeManager(t *testing.T, repo *sqliterepo.Repository,
 		registry.Register(lifecycle.NewDockerExecutor(config.DockerConfig{Host: "tcp://" + engine.Listener.Addr().String()}, t.TempDir(), log))
 	}
 	metadata[lifecycle.MetadataKeyAuthTokenSecret] = "secret"
+	metadata["agentctl_producer_id"] = retainedDockerProducer
 	manager := lifecycle.NewManager(nil, nil, registry, nil, nil, nil, lifecycle.ExecutorFallbackDeny, t.TempDir(), log)
 	manager.SetExecutorRunningWriter(repo)
 	manager.SetSecretStore(retainedDockerProbeSecret{})
@@ -198,7 +223,7 @@ func retainedDockerControl(t *testing.T, read *retainedDockerInventoryRead) *htt
 	return control
 }
 
-func retainedDockerEngine(t *testing.T, controlPort int) *httptest.Server {
+func retainedDockerEngine(t *testing.T, controlPort int, absent bool) *httptest.Server {
 	t.Helper()
 	engine := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("API-Version", "1.51")
@@ -206,6 +231,10 @@ func retainedDockerEngine(t *testing.T, controlPort int) *httptest.Server {
 		switch {
 		case r.Method == http.MethodHead && r.URL.Path == "/_ping":
 		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/containers/"+retainedDockerContainer+"/json"):
+			if absent {
+				http.NotFound(w, r)
+				return
+			}
 			_, _ = fmt.Fprintf(w, `{"Id":%q,"State":{"Status":"running"},"NetworkSettings":{"Networks":{"bridge":{"IPAddress":"127.0.0.1"}},"Ports":{"%d/tcp":[{"HostIp":"127.0.0.1","HostPort":"%d"}]}}}`, retainedDockerContainer, lifecycle.AgentCtlPort, controlPort)
 		default:
 			t.Errorf("unexpected retained Docker Engine I/O: %s %s", r.Method, r.URL.Path)

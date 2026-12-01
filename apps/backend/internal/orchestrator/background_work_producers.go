@@ -8,6 +8,7 @@ import (
 
 	"go.uber.org/zap"
 
+	agentruntime "github.com/kandev/kandev/internal/agent/runtime"
 	"github.com/kandev/kandev/internal/agentctl/types/streams"
 	"github.com/kandev/kandev/internal/task/models"
 )
@@ -226,7 +227,13 @@ func (s *Service) BackgroundWorkProducerDisposed(ctx context.Context, sessionID,
 	}
 	ref := models.BackgroundWorkProducerRef{SessionID: sessionID, ProducerID: producerID}
 	s.producerGates.gate(ref, true)
-	if err := settler.InstallBackgroundWorkOwnerFence(ctx, sessionID, producerID); err != nil {
+	var err error
+	if incarnation := agentruntime.BackgroundWorkDisposalIncarnation(ctx, sessionID); incarnation != "" {
+		err = settler.InstallBackgroundWorkOwnerFenceForIncarnation(ctx, sessionID, producerID, incarnation)
+	} else {
+		err = settler.InstallBackgroundWorkOwnerFence(ctx, sessionID, producerID)
+	}
+	if err != nil {
 		return err
 	}
 	s.producerGates.liftFenced(ref)

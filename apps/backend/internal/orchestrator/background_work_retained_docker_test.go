@@ -22,6 +22,7 @@ import (
 	"github.com/kandev/kandev/internal/agentctl/types/streams"
 	"github.com/kandev/kandev/internal/agentruntime"
 	"github.com/kandev/kandev/internal/common/config"
+	"github.com/kandev/kandev/internal/orchestrator/executor"
 	"github.com/kandev/kandev/internal/secrets"
 	"github.com/kandev/kandev/internal/task/models"
 	sqliterepo "github.com/kandev/kandev/internal/task/repository/sqlite"
@@ -39,28 +40,33 @@ const (
 func TestStartupSweepsAcknowledgedRetainedDockerObservationWithoutResume(t *testing.T) {
 	for _, runtime := range []agentruntime.Runtime{agentruntime.RuntimeDocker, agentruntime.RuntimeRemoteDocker} {
 		t.Run(string(runtime), func(t *testing.T) {
-			testStartupRetainedDockerProducer(t, runtime, models.ExecutorRunningStatusStopped, false)
+			testStartupRetainedDockerProducer(t, runtime, models.ExecutorRunningStatusStopped, "live")
 		})
 	}
 }
 
 func TestStartupSweepsAcknowledgedRunningLocalDockerObservationWithoutResume(t *testing.T) {
-	t.Run("live", func(t *testing.T) {
-		testStartupRetainedDockerProducer(t, agentruntime.RuntimeDocker, models.ExecutorRunningStatusRunning, false)
-	})
-	t.Run("absent", func(t *testing.T) {
-		testStartupRetainedDockerProducer(t, agentruntime.RuntimeDocker, models.ExecutorRunningStatusRunning, true)
-	})
+	for _, scenario := range []string{"live", "absent", "rotate during deletion"} {
+		t.Run(scenario, func(t *testing.T) {
+			testStartupRetainedDockerProducer(t, agentruntime.RuntimeDocker, models.ExecutorRunningStatusRunning, scenario)
+		})
+	}
 }
 
-func testStartupRetainedDockerProducer(t *testing.T, runtime agentruntime.Runtime, status string, absent bool) {
+func testStartupRetainedDockerProducer(t *testing.T, runtime agentruntime.Runtime, status, scenario string) {
 	t.Helper()
 	ctx := t.Context()
+	absent := scenario != "live"
 	repo := setupTestRepo(t)
 	controlRead := &retainedDockerInventoryRead{retry: make(chan struct{}), reply: make(chan struct{})}
 	manager, metadata := detachedDockerProbeManager(t, repo, runtime, controlRead, absent)
 	event := seedAcknowledgedDockerObservation(t, repo, runtime, status, metadata)
-	svc := createTestServiceWithAgent(repo, newMockStepGetter(), newMockTaskRepo(), &retainedDockerProbeAdapter{manager: manager})
+	require.NoError(t, repo.UpdateTaskSessionState(ctx, event.SessionID, models.TaskSessionStateWaitingForInput, ""))
+	adapter := &retainedDockerProbeAdapter{pendingDockerDeleteAdapter: pendingDockerDeleteAdapter{manager: manager}}
+	svc := createTestServiceWithAgent(repo, newMockStepGetter(), newMockTaskRepo(), adapter)
+	svc.executor = withTestCapabilities(executor.NewExecutor(adapter, repo, testLogger(), executor.ExecutorConfig{}))
+	manager.SetSessionDeletionAdmission(svc.CheckSessionDeletionAdmission)
+	manager.SetBackgroundWorkProducerDisposed(svc.BackgroundWorkProducerDisposed)
 	svc.recoveryLifecycleCtx = ctx
 	svc.backgroundWorkObserver = taskservice.NewService(taskservice.Repos{BackgroundWork: repo}, nil, testLogger(), taskservice.RepositoryDiscoveryConfig{})
 	t.Cleanup(svc.stopBackgroundWorkSettleWorkers)
@@ -100,6 +106,48 @@ func testStartupRetainedDockerProducer(t *testing.T, runtime agentruntime.Runtim
 	}
 	_, tracked := manager.GetExecutionBySessionID(event.SessionID)
 	require.False(t, tracked, "startup producer proof must not attach an execution")
+	if status == models.ExecutorRunningStatusRunning {
+		assertStartupDockerDeletion(t, svc, repo, controlRead, event.SessionID, scenario)
+	}
+}
+
+func assertStartupDockerDeletion(t *testing.T, svc *Service, repo *sqliterepo.Repository, read *retainedDockerInventoryRead,
+	sessionID, scenario string,
+) {
+	t.Helper()
+	ctx := t.Context()
+	if scenario == "rotate during deletion" {
+		onInspect := func() {
+			row, err := repo.GetExecutorRunningBySessionID(ctx, sessionID)
+			if err == nil {
+				row.ContainerID = "successor-container"
+				row.Metadata["agentctl_producer_id"] = "successor-producer"
+				err = repo.UpsertExecutorRunning(ctx, row)
+			}
+			if err != nil {
+				t.Error(err)
+			}
+		}
+		read.onInspect.Store(&onInspect)
+	}
+	deleteErr := svc.DeleteSession(ctx, sessionID)
+	_, sessionErr := repo.GetTaskSession(ctx, sessionID)
+	switch scenario {
+	case "absent":
+		require.NoError(t, deleteErr)
+		require.ErrorIs(t, sessionErr, models.ErrTaskSessionNotFound)
+	case "live":
+		require.ErrorIs(t, deleteErr, lifecycle.ErrExecutionTeardownClosing)
+		require.NoError(t, sessionErr)
+	case "rotate during deletion":
+		require.ErrorIs(t, deleteErr, models.ErrExecutionRotated)
+		require.NoError(t, sessionErr)
+		row, err := repo.GetExecutorRunningBySessionID(ctx, sessionID)
+		require.NoError(t, err)
+		require.Equal(t, "successor-container", row.ContainerID)
+		require.Equal(t, models.ExecutorRunningStatusRunning, row.Status)
+		require.False(t, lifecycle.HasPersistedExecutionTeardown(row))
+	}
 }
 
 func assertMismatchedDockerProducerHeld(t *testing.T, repo *sqliterepo.Repository, svc *Service,
@@ -162,9 +210,10 @@ func seedAcknowledgedDockerObservation(t *testing.T, repo *sqliterepo.Repository
 }
 
 type retainedDockerInventoryRead struct {
-	calls atomic.Int32
-	retry chan struct{}
-	reply chan struct{}
+	calls     atomic.Int32
+	retry     chan struct{}
+	reply     chan struct{}
+	onInspect atomic.Pointer[func()]
 }
 
 func detachedDockerProbeManager(t *testing.T, repo *sqliterepo.Repository,
@@ -172,7 +221,7 @@ func detachedDockerProbeManager(t *testing.T, repo *sqliterepo.Repository,
 ) (*lifecycle.Manager, map[string]interface{}) {
 	t.Helper()
 	control := retainedDockerControl(t, read)
-	engine := retainedDockerEngine(t, control.Listener.Addr().(*net.TCPAddr).Port, absent)
+	engine := retainedDockerEngine(t, read, control.Listener.Addr().(*net.TCPAddr).Port, absent)
 	log := testLogger()
 	registry := lifecycle.NewExecutorRegistry(log)
 	metadata := make(map[string]interface{})
@@ -223,7 +272,7 @@ func retainedDockerControl(t *testing.T, read *retainedDockerInventoryRead) *htt
 	return control
 }
 
-func retainedDockerEngine(t *testing.T, controlPort int, absent bool) *httptest.Server {
+func retainedDockerEngine(t *testing.T, read *retainedDockerInventoryRead, controlPort int, absent bool) *httptest.Server {
 	t.Helper()
 	engine := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("API-Version", "1.51")
@@ -231,6 +280,9 @@ func retainedDockerEngine(t *testing.T, controlPort int, absent bool) *httptest.
 		switch {
 		case r.Method == http.MethodHead && r.URL.Path == "/_ping":
 		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/containers/"+retainedDockerContainer+"/json"):
+			if callback := read.onInspect.Swap(nil); callback != nil {
+				(*callback)()
+			}
 			if absent {
 				http.NotFound(w, r)
 				return
@@ -255,8 +307,7 @@ func (retainedDockerProbeSecret) Reveal(_ context.Context, id string) (string, e
 }
 
 type retainedDockerProbeAdapter struct {
-	mockAgentManager
-	manager *lifecycle.Manager
+	pendingDockerDeleteAdapter
 }
 
 func (a *retainedDockerProbeAdapter) ProbeBackgroundWorkProducer(ctx context.Context, instanceID, producerID string) (bool, bool, error) {

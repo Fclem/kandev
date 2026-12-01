@@ -2426,3 +2426,61 @@ race matrix passed, including the recovery, deletion, retained-stop,
 fallback, target-rotation, and startup ACK cases.
 The remaining complexity warning on retained-stop completion was resolved by
 dispatching exact pending-owner completion separately from generic retention.
+
+### Code review round 8
+
+- **1 — Recovered producer ownership (012.6):** running and stopped Remote
+  Docker recovery use durable adoption's generation, native session, and
+  stream validation before publishing a different producer. The metadata
+  CAS rechecks the committed generation and SQL stream owner under the
+  delivery write locks. The baseline regression wrote the obsolete UUID
+  for both child states and when the generation rotated at the write.
+- **2 — Unreportable Remote Docker stop (012.6):** authenticated instance
+  404 can stage or resume an exact terminal attempt, not prove disposal
+  or authorize legacy stop. Re-probe the saved target for guarded inventory
+  and receipts, including after the forwarding session drops. The baseline
+  did not stage the initial 404, could not finish an expired attempt, and
+  reused the unavailable port after accepting a guarded stop.
+- **3 — Detached RUNNING local Docker (012.6):** the startup liveness probe
+  remains read-only. Under the deletion token, an unclaimed RUNNING row
+  can persist exact absence and stop without mutating Engine. Live and
+  rotated rows remain untouched. Baseline `DeleteSession` rejected the
+  absent row after the SQLite and bbolt startup sweep had settled its ACK.
+- **4 — Legacy SSH bind source (012.6):** exact Engine readback precedes
+  directory deletion. Direct and detached cleanup recheck the captured
+  SSH claim and any persisted owner immediately before the SSH mutation.
+  Baseline returned success while Engine removal was still in progress;
+  the regression observes the actual SSH command in each outcome.
+
+The RED overlay used round-8 base `0b1ff369c8b` production lifecycle files
+with the regressions above. Focused GREEN evidence used
+`go test -trimpath -race -p=6 -count=1 -tags fts5 -v`:
+
+- Lifecycle: `TestRemoteDockerRecoveryRefreshesAuthenticatedProducer` passed
+  on its targeted rerun with the positive control attaching a real WebSocket.
+  The combined run passed the pending 404, mismatch, tunnel receipt, Engine
+  readback, rotation, detached teardown, redial, and legacy SSH mutation
+  cases. Its only failure was the earlier positive-control fixture, which
+  tried to restart from an inventory row the fixture's explicit stop removed.
+- Orchestrator: `TestStartupSweepsAcknowledged.*DockerObservationWithoutResume`
+  and `TestDeleteSessionWaitsForPendingRemoteDockerDisposal` passed. The
+  RUNNING fixture exercised absent, live, and rotated targets through
+  actual `DeleteSession` with SQLite and an ACK in bbolt.
+- Storage: `TestCheckpointExecutorRunningMetadataRejectsRotatedOwner` and
+  `TestRecoveredDockerProducerCheckpointRejectsStaleDelivery` passed against
+  SQLite and disposable PostgreSQL 18. No schema or migration changes.
+
+Changed Go files were formatted with `gofmt`.
+`go run -trimpath ./cmd/sqlguard ./internal` and
+`python3 -B scripts/lint-architecture.py --all` passed. The opt-in live
+Docker/SSH fixture was skipped (its prebuilt image was unavailable). No
+browser, Playwright, provider capture, or broad conformance run.
+
+The local lint invocation uses `scripts/lint-go-changed` for the modified
+Go files. Its comparison base and hook set are unchanged; only the local Go
+lint deadline was extended from five minutes to 25 minutes. The first
+analysis was superseded by smaller Docker claim and validation functions.
+The final focused race matrix passed all three packages. The first normal
+commit attempt passed gofmt and architecture lint but its Go hook timed
+out during package loading. Changed-package lint with the 25-minute
+deadline then completed with zero issues.

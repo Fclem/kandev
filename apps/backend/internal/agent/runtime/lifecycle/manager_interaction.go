@@ -3654,13 +3654,8 @@ func (m *Manager) stopAgentViaBackend(ctx context.Context, executionID string, e
 		}
 		runtimeInstance.verifyContainerTeardown = (attempt.Request.Intent != agentctltypes.TeardownRetained || attempt.AgentStopFailed) &&
 			exactDockerTeardownTarget(execution)
-		if attempt.PendingDockerOwner != nil {
-			runtimeInstance.validateTeardownTarget = func(ctx context.Context) error {
-				_, err := m.pendingDockerTeardownRow(ctx, attempt)
-				return err
-			}
-		}
 	}
+	runtimeInstance.validateTeardownTarget = m.dockerStopTargetValidator(execution, runtimeInstance, attempt)
 	if execution.RuntimeName == executor.NameKubernetes {
 		metadata, resolveErr := m.currentKubernetesConnectionMetadata(ctx, runtimeInstance.Metadata)
 		if resolveErr != nil {

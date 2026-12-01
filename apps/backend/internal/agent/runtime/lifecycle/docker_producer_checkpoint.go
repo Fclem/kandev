@@ -30,7 +30,28 @@ func (m *Manager) checkpointRecoveredDockerProducer(ctx context.Context, entry *
 	if err := m.validateCurrentRemoteRecoveryOwner(ctx, entry); err != nil {
 		return err
 	}
-	return m.checkpointDockerProducer(ctx, row, entry.snapshot.SessionIncarnationID, producer)
+	return m.checkpointAuthenticatedRecoveryProducer(ctx, row, instance, producer)
+}
+
+func (m *Manager) checkpointAuthenticatedRecoveryProducer(ctx context.Context, row *models.ExecutorRunning, instance *ExecutorInstance, producer string) error {
+	writer, ok := m.runningWriter.(interface {
+		CheckpointRecoveredDockerProducerIfCurrent(context.Context, *models.ExecutorRunning, *models.HarnessSessionGeneration, string) error
+	})
+	if !ok || m.streamManager == nil || instance.DeliveryStatus == nil {
+		return ErrDurableAdoptionEvidenceUnavailable
+	}
+	status := instance.DeliveryStatus
+	execution := &AgentExecution{SessionID: row.SessionID}
+	generation, _, err := restoreStoppedRemoteDeliveryCursor(ctx, execution, instance, m.streamManager.deliveryRepository(), status)
+	if err != nil {
+		return err
+	}
+	if instance.agentSessionAssociation.NativeSessionID != generation.NativeSessionID {
+		return ErrDurableAdoptionIdentityMismatch
+	}
+	next := *row
+	next.Metadata = capturedAgentctlProducer(maps.Clone(row.Metadata), true, producer)
+	return writer.CheckpointRecoveredDockerProducerIfCurrent(ctx, &next, generation, status.StreamID)
 }
 
 func (m *Manager) checkpointDockerInspectionProducer(ctx context.Context, execution *AgentExecution, producer string) error {

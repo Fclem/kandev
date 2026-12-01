@@ -5,11 +5,145 @@ import (
 	"net/http"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/kandev/kandev/internal/agentctl/types"
 	"github.com/kandev/kandev/internal/task/models"
+	tasksqlite "github.com/kandev/kandev/internal/task/repository/sqlite"
 )
+
+func TestPendingRemoteDockerDeletionWithMissingControlInstance(t *testing.T) {
+	for _, scenario := range []string{"initial 404", "expired 404", "expired mismatch"} {
+		t.Run(scenario, func(t *testing.T) {
+			repo, _ := runOwnerTestRepository(t)
+			config := remoteDockerProducerProof()
+			config.missing = scenario != "expired mismatch"
+			config.wrongOwner = !config.missing
+			fixture := newRemoteDockerRecoveryFixture(t, "running", config)
+			fixture.engine.allowRemoval = true
+			row := fixture.record("", "")
+			row.Status = models.ExecutorRunningStatusRunning
+			row.Metadata[metadataAgentctlProducerID] = config.producer
+			seedLaunchProducerSession(t, repo, row)
+			if scenario != "initial 404" {
+				attempt := newPendingDockerStop(config.producer, StopReasonSessionDeleted, true)
+				attempt.HardDeadline = time.Now().Add(-time.Minute).UTC()
+				attempt.PendingDockerOwner = capturePendingDockerTeardownOwner(row, "incarnation")
+				row.Metadata[executionTeardownMetadataKey] = attempt
+			}
+			manager := configureRemoteDockerProducerRecovery(t, repo, fixture, row)
+			checkMissingControlDockerDeletion(t, repo, manager, fixture, row, scenario)
+		})
+	}
+}
+
+func checkMissingControlDockerDeletion(t *testing.T, repo *tasksqlite.Repository, manager *Manager,
+	fixture *remoteDockerRecoveryFixture, row *models.ExecutorRunning, scenario string,
+) {
+	t.Helper()
+	ctx := t.Context()
+	manager.SetBackgroundWorkProducerDisposed(func(ctx context.Context, sessionID, producerID string) error {
+		fixture.engine.mu.Lock()
+		seen, removed := fixture.engine.seen, fixture.engine.removed
+		last := seen[len(seen)-1]
+		fixture.engine.mu.Unlock()
+		require.True(t, removed, "fence before exact Engine absence")
+		require.Equal(t, http.MethodGet, last.method)
+		require.Contains(t, last.path, "/containers/"+row.ContainerID+"/json")
+		return repo.InstallBackgroundWorkOwnerFenceForIncarnation(ctx, sessionID, producerID, BackgroundWorkDisposalIncarnation(ctx, sessionID))
+	})
+	current, err := repo.GetExecutorRunningBySessionID(ctx, row.SessionID)
+	require.NoError(t, err)
+	snapshot := task08RemoteSnapshot(current)
+	snapshot.SessionIncarnationID = "incarnation"
+	manager.queueRemoteRecovery(current, snapshot)
+	session, err := repo.GetTaskSession(ctx, row.SessionID)
+	require.NoError(t, err)
+	err = manager.StopAgentWithReason(WithSessionDeletionIdentity(ctx, session), row.AgentExecutionID, StopReasonSessionDeleted, true)
+	current, readErr := repo.GetExecutorRunningBySessionID(ctx, row.SessionID)
+	require.NoError(t, readErr)
+	attempt, readErr := loadExecutionTeardown(current)
+	require.NoError(t, readErr)
+	require.NotNil(t, attempt, "authenticated 404 must persist the exact terminal attempt")
+	if scenario == "expired 404" {
+		require.NoError(t, err)
+		require.True(t, attempt.Disposed)
+	} else {
+		require.ErrorIs(t, err, ErrExecutionTeardownClosing)
+		require.False(t, attempt.Disposed)
+		require.Zero(t, fixture.engine.mutationCalls())
+	}
+	if saved, ok := row.Metadata[executionTeardownMetadataKey].(*executionTeardownAttempt); ok {
+		require.True(t, saved.HardDeadline.Equal(attempt.HardDeadline))
+	}
+	assertNoPendingDockerLegacyStop(t, fixture)
+}
+
+func TestPendingRemoteDockerDeletionReadsReceiptAfterTunnelLoss(t *testing.T) {
+	ctx := t.Context()
+	repo, _ := runOwnerTestRepository(t)
+	config := remoteDockerProducerProof()
+	config.allowTerminalStop, config.loseGuardedStopReply = true, true
+	fixture := newRemoteDockerRecoveryFixture(t, "running", config)
+	fixture.engine.allowRemoval = true
+	row := fixture.record("", "")
+	row.Status = models.ExecutorRunningStatusRunning
+	row.Metadata[metadataAgentctlProducerID] = config.producer
+	seedLaunchProducerSession(t, repo, row)
+	manager := configureRemoteDockerProducerRecovery(t, repo, fixture, row)
+	manager.SetBackgroundWorkProducerDisposed(func(ctx context.Context, id, producer string) error {
+		return repo.InstallBackgroundWorkOwnerFenceForIncarnation(ctx, id, producer, BackgroundWorkDisposalIncarnation(ctx, id))
+	})
+	row, err := repo.GetExecutorRunningBySessionID(ctx, row.SessionID)
+	require.NoError(t, err)
+	snapshot := task08RemoteSnapshot(row)
+	snapshot.SessionIncarnationID = "incarnation"
+	manager.queueRemoteRecovery(row, snapshot)
+	session, err := repo.GetTaskSession(ctx, row.SessionID)
+	require.NoError(t, err)
+	stop := func() error {
+		return manager.StopAgentWithReason(WithSessionDeletionIdentity(ctx, session), row.AgentExecutionID, StopReasonSessionDeleted, true)
+	}
+	require.ErrorIs(t, stop(), ErrExecutionTeardownClosing)
+	require.Zero(t, fixture.engine.mutationCalls())
+	fixture.instance.mu.Lock()
+	receipt := fixture.instance.guardedReceipt
+	fixture.instance.mu.Unlock()
+	require.NotNil(t, receipt)
+	require.Equal(t, types.TeardownRetainedState, receipt.State)
+
+	movePendingDockerReceipt(t, fixture, config, receipt)
+	fixture.executor.releaseSession(row.AgentExecutionID)
+	require.NoError(t, stop(), "recover the accepted stop from a fresh endpoint")
+	current, err := repo.GetExecutorRunningBySessionID(ctx, row.SessionID)
+	require.NoError(t, err)
+	completed, err := loadExecutionTeardown(current)
+	require.NoError(t, err)
+	require.True(t, completed.Disposed)
+	require.Equal(t, receipt.TeardownRequest, completed.Request)
+	fixture.engine.mu.Lock()
+	defer fixture.engine.mu.Unlock()
+	for _, read := range fixture.engine.seen {
+		require.NotContains(t, read.path, "/kill", "the guarded receipt proves the native child was reaped")
+	}
+}
+
+func movePendingDockerReceipt(t *testing.T, fixture *remoteDockerRecoveryFixture, config remoteDockerRecoveryInstance, receipt *types.TeardownResult) {
+	t.Helper()
+	fixture.instance.server.Close()
+	config.loseGuardedStopReply = false
+	fresh := newRemoteDockerRecoveryHTTP(t, false, config)
+	fresh.guardedReceipt = receipt
+	old := fixture.remoteSession
+	fixture.remoteSession = &remoteDockerSession{
+		dockerClient: old.dockerClient,
+		endpoints: remoteDockerRecoveryEndpoints{
+			AgentCtlPort: fixture.control.port(t), 41001: fresh.port(t),
+		},
+	}
+}
 
 // @covers AC-AGENTS-BACKGROUND-WORK-012.6
 func TestPendingRemoteDockerDeletionWaitsForGuardedReceiptAndEngineAbsence(t *testing.T) {

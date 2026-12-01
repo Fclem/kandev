@@ -306,6 +306,7 @@ func (m *Manager) restoreRemoteDockerTeardown(ctx context.Context, entry *remote
 		return errRemoteRecoveryFenced
 	}
 	if instance.recoveredContainerAbsent {
+		defer m.discardRemoteRecoveryInstance(instance)
 		if err := m.commitDockerTeardownAbsence(ctx, row, instance); err != nil {
 			return err
 		}

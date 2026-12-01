@@ -301,9 +301,15 @@ func stopDockerContainer(
 	cleanupCtx, cancel := dockerCleanupContext(ctx, instance.AgentStopFailed)
 	defer cancel()
 	remove := force || shouldRunExecutorCleanup(instance.StopReason)
-	if err := requestDockerContainerStop(cleanupCtx, dockerClient, containerMgr, instance.ContainerID, force, remove, log); err != nil ||
-		!instance.verifyContainerTeardown {
-		return err
+	var stopErr error
+	if force && instance.RuntimeName == executor.NameRemoteDocker && instance.verifyContainerTeardown &&
+		instance.teardownRequest.AttemptID != "" && !instance.AgentStopFailed {
+		stopErr = dockerClient.RemoveContainer(cleanupCtx, instance.ContainerID, true)
+	} else {
+		stopErr = requestDockerContainerStop(cleanupCtx, dockerClient, containerMgr, instance.ContainerID, force, remove, log)
+	}
+	if stopErr != nil || !instance.verifyContainerTeardown {
+		return stopErr
 	}
 	// The daemon may accept removal already in progress. Ownership is not
 	// released until the exact container is absent or, for stop-only, exited.

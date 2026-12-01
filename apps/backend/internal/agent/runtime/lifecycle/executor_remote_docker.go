@@ -409,10 +409,15 @@ func (r *RemoteDockerExecutor) target(instanceID string) map[string]interface{} 
 	return r.targets[instanceID]
 }
 
-func (r *RemoteDockerExecutor) forgetTarget(instanceID string) {
+func (r *RemoteDockerExecutor) forgetStopTarget(instance *ExecutorInstance, tracked *remoteDockerSession) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	delete(r.targets, instanceID)
+	if current := r.sessions[instance.InstanceID]; current != nil && current != tracked {
+		return
+	}
+	if remoteDockerSSHMetadataMatches(instance.Metadata, r.targets[instance.InstanceID]) {
+		delete(r.targets, instance.InstanceID)
+	}
 }
 
 // launchFresh provisions a new container for the request.
@@ -566,20 +571,20 @@ const remoteSessionDirRemovalTimeout = 30 * time.Second
 // recursive delete on a machine Kandev does not own, so it must never be steered
 // by stored metadata. A failure is reported and does not fail the stop, because
 // stop runs inside archive and delete.
-func (r *RemoteDockerExecutor) removeLegacySessionDir(ctx context.Context, instance *ExecutorInstance) {
+func (r *RemoteDockerExecutor) removeLegacySessionDir(ctx context.Context, instance *ExecutorInstance, session, tracked *remoteDockerSession) error {
 	if !shouldRunExecutorCleanup(instance.StopReason) || instance.InstanceID == "" {
-		return
+		return nil
 	}
 	agentctlInstanceID := getMetadataString(instance.Metadata, MetadataKeyRemoteDockerAgentctlInstanceID)
 	if agentctlInstanceID == "" {
 		agentctlInstanceID = instance.InstanceID
 	}
 
-	r.mu.Lock()
-	session := r.sessions[instance.InstanceID]
-	r.mu.Unlock()
+	if agentctlInstanceID == "." || agentctlInstanceID == ".." || strings.ContainsAny(agentctlInstanceID, "/\x00") {
+		return errors.New("invalid remote Docker agentctl instance ID")
+	}
 	if session == nil || session.sshClient == nil {
-		return
+		return nil
 	}
 
 	cleanupCtx, cancel := context.WithTimeout(ctx, remoteSessionDirRemovalTimeout)
@@ -589,9 +594,17 @@ func (r *RemoteDockerExecutor) removeLegacySessionDir(ctx context.Context, insta
 	if err != nil {
 		r.logger.Warn("remote docker: could not resolve the remote Kandev home to clean up",
 			zap.String("instance_id", instance.InstanceID), zap.Error(err))
-		return
+		return nil
 	}
 	dir := path.Join(root, "agent-sessions", agentctlInstanceID)
+	if instance.validateTeardownTarget != nil {
+		if err := instance.validateTeardownTarget(cleanupCtx); err != nil {
+			return err
+		}
+	}
+	if err := r.validateRemoteDockerSSHClaim(instance, tracked); err != nil {
+		return err
+	}
 
 	if _, stderr, err := runSSHCommand(cleanupCtx, session.sshClient, "rm -rf "+shellQuote(dir)); err != nil {
 		r.logger.Warn("remote docker: failed to remove the remote agent session dir",
@@ -599,11 +612,37 @@ func (r *RemoteDockerExecutor) removeLegacySessionDir(ctx context.Context, insta
 			zap.String("path", dir),
 			zap.String("stderr", stderr),
 			zap.Error(err))
-		return
+		return nil
 	}
 	r.logger.Info("remote docker: removed the remote agent session dir",
 		zap.String("instance_id", instance.InstanceID),
 		zap.String("path", dir))
+	return nil
+}
+
+func (r *RemoteDockerExecutor) validateRemoteDockerSSHClaim(instance *ExecutorInstance, tracked *remoteDockerSession) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if current := r.sessions[instance.InstanceID]; current != nil && current != tracked {
+		return models.ErrExecutionRotated
+	}
+	if !remoteDockerSSHMetadataMatches(instance.Metadata, r.targets[instance.InstanceID]) {
+		return models.ErrExecutionRotated
+	}
+	return nil
+}
+
+func remoteDockerSSHMetadataMatches(metadata, target map[string]interface{}) bool {
+	if target == nil || (getMetadataString(metadata, MetadataKeySSHHost) == "" &&
+		getMetadataString(metadata, MetadataKeySSHHostAlias) == "") {
+		return true
+	}
+	for _, key := range remoteDockerTargetKeys {
+		if getMetadataString(metadata, key) != getMetadataString(target, key) {
+			return false
+		}
+	}
+	return true
 }
 
 func (r *RemoteDockerExecutor) StopInstance(ctx context.Context, instance *ExecutorInstance, force bool) error {
@@ -614,12 +653,15 @@ func (r *RemoteDockerExecutor) StopInstance(ctx context.Context, instance *Execu
 	// uses a fresh instance ID, so nothing reaches this session afterward: a
 	// resume dials its own, and archive or delete remove a preserved container
 	// through a fresh connection from the persisted target.
-	defer r.releaseSession(instance.InstanceID)
-	defer r.forgetTarget(instance.InstanceID)
+	r.mu.Lock()
+	session := r.sessions[instance.InstanceID]
+	r.mu.Unlock()
+	defer r.forgetStopTarget(instance, session)
+	if session != nil {
+		defer r.releaseSessionIfCurrent(instance.InstanceID, session)
+	}
 	teardown := instance.verifyContainerTeardown || force || shouldTeardownDockerContainer(instance.StopReason) ||
 		(instance.AgentStopFailed && !shouldPreserveRemoteDockerStopReason(instance.StopReason))
-
-	r.removeLegacySessionDir(ctx, instance)
 
 	if instance.ContainerID == "" {
 		// Nothing was provisioned. Stop runs inside archive and delete, so
@@ -635,23 +677,23 @@ func (r *RemoteDockerExecutor) StopInstance(ctx context.Context, instance *Execu
 		return nil
 	}
 
-	r.mu.Lock()
-	session := r.sessions[instance.InstanceID]
-	r.mu.Unlock()
+	if err := r.validateRemoteDockerSSHClaim(instance, session); err != nil {
+		return err
+	}
 	if session == nil {
 		return r.stopOverNewConnection(ctx, instance, force)
 	}
 
-	if absent, err := verifyRemoteDockerTeardownTarget(ctx, session.dockerClient, instance); absent || err != nil {
-		return err
-	}
-	return stopDockerContainer(ctx, session.dockerClient, session.containerMgr, instance, force, r.logger)
+	return r.stopOnRemoteDockerConnection(ctx, instance, session, session, force)
 }
 
 // stopOverNewConnection tears down a container whose session was already
 // dropped, by connecting again to the target it was launched on.
 func (r *RemoteDockerExecutor) stopOverNewConnection(ctx context.Context, instance *ExecutorInstance, force bool) error {
 	target := r.target(instance.InstanceID)
+	if !remoteDockerSSHMetadataMatches(instance.Metadata, target) {
+		return models.ErrExecutionRotated
+	}
 	if target == nil {
 		var err error
 		target, err = persistedRemoteDockerTarget(instance)
@@ -680,19 +722,41 @@ func (r *RemoteDockerExecutor) stopOverNewConnection(ctx context.Context, instan
 				zap.String("instance_id", instance.InstanceID), zap.Error(closeErr))
 		}
 	}()
-	if absent, err := verifyRemoteDockerTeardownTarget(ctx, session.dockerClient, instance); absent || err != nil {
+	return r.stopOnRemoteDockerConnection(ctx, instance, session, nil, force)
+}
+
+func (r *RemoteDockerExecutor) stopOnRemoteDockerConnection(ctx context.Context, instance *ExecutorInstance, session, tracked *remoteDockerSession, force bool) error {
+	dispose := shouldRunExecutorCleanup(instance.StopReason)
+	exact := *instance
+	exact.RuntimeName = r.Name()
+	exact.verifyContainerTeardown = instance.verifyContainerTeardown || dispose
+	absent, err := verifyRemoteDockerTeardownTarget(ctx, session.dockerClient, &exact)
+	if err != nil {
 		return err
 	}
-	return stopDockerContainer(ctx, session.dockerClient, session.containerMgr, instance, force, r.logger)
+	if err := r.validateRemoteDockerSSHClaim(instance, tracked); err != nil {
+		return err
+	}
+	if !absent {
+		if err := stopDockerContainer(ctx, session.dockerClient, session.containerMgr, &exact, force, r.logger); err != nil {
+			return err
+		}
+	}
+	if !dispose {
+		return nil
+	}
+	return r.removeLegacySessionDir(ctx, instance, session, tracked)
 }
 
 func verifyRemoteDockerTeardownTarget(ctx context.Context, client *docker.Client, instance *ExecutorInstance) (bool, error) {
-	if instance.validateTeardownTarget == nil {
+	if instance.validateTeardownTarget == nil && !instance.verifyContainerTeardown {
 		return false, nil
 	}
 	outcome := verifyLiveRemoteDockerContainer(ctx, client, instance.ContainerID)
-	if err := instance.validateTeardownTarget(ctx); err != nil {
-		return false, err
+	if instance.validateTeardownTarget != nil {
+		if err := instance.validateTeardownTarget(ctx); err != nil {
+			return false, err
+		}
 	}
 	switch outcome {
 	case RecoveryOutcomeRecordedResourceAbsent:

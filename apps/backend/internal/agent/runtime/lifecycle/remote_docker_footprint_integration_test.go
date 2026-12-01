@@ -133,17 +133,33 @@ func TestRemoteDockerTeardownRemovesAPreExistingSessionDir(t *testing.T) {
 	remoteExec(t, ctx, sshClient, "mkdir -p "+shellQuote(legacyDir))
 	remoteExec(t, ctx, sshClient, "printf secret > "+shellQuote(legacyDir+"/creds.json"))
 
-	exec := NewRemoteDockerExecutor(newTestLogger())
-	exec.sessions["instance-legacy"] = &remoteDockerSession{sshClient: sshClient}
+	stopSSH, err := dialTestSSH(port, signer, 30*time.Second)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = stopSSH.Close() })
+	log := newTestLogger()
+	dockerClient, err := docker.NewRemoteClient(NewSSHDockerDialer(stopSSH, log), log)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = dockerClient.Close() })
+	require.NoError(t, dockerClient.PullImage(ctx, archiveIntegrationImage))
+	containerID, err := dockerClient.CreateContainer(ctx, docker.ContainerConfig{
+		Name: fmt.Sprintf("kandev-legacy-cleanup-%d", time.Now().UnixNano()), Image: archiveIntegrationImage,
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		_, _, _ = runSSHCommand(context.Background(), sshClient, "docker rm -f "+shellQuote(containerID))
+	})
+	require.NoError(t, dockerClient.RemoveContainer(ctx, containerID, true))
+	exec := NewRemoteDockerExecutor(log)
+	exec.sessions["instance-legacy"] = &remoteDockerSession{sshClient: stopSSH, dockerClient: dockerClient}
 
 	require.NoError(t, exec.StopInstance(ctx, &ExecutorInstance{
-		InstanceID: "instance-legacy",
-		TaskID:     "task-1",
-		StopReason: StopReasonTaskDeleted,
+		InstanceID:  "instance-legacy",
+		TaskID:      "task-1",
+		ContainerID: containerID,
+		StopReason:  StopReasonTaskDeleted,
 	}, false))
 
-	_, _, statErr := runSSHCommand(ctx, sshClient, "test -e "+shellQuote(legacyDir))
-	require.Error(t, statErr, "the pre-existing session dir and its credentials survived a delete")
+	remoteExec(t, ctx, sshClient, "test ! -e "+shellQuote(legacyDir))
 }
 
 func remoteExec(t *testing.T, ctx context.Context, client *ssh.Client, command string) string {

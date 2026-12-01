@@ -9,19 +9,21 @@ import (
 	"github.com/kandev/kandev/internal/agentctl/types"
 	"github.com/kandev/kandev/internal/agentruntime"
 	"github.com/kandev/kandev/internal/task/models"
+	"github.com/kandev/kandev/internal/task/retention"
 )
 
 // The target survives process and backend restarts with the attempt. A later
 // row for the same textual execution cannot lend it a new container or host.
 type pendingDockerTeardownOwner struct {
-	RowID         string            `json:"row_id"`
-	TaskID        string            `json:"task_id"`
-	SessionID     string            `json:"session_id"`
-	IncarnationID string            `json:"incarnation_id"`
-	ExecutionID   string            `json:"execution_id"`
-	ContainerID   string            `json:"container_id"`
-	InstanceID    string            `json:"instance_id"`
-	Target        map[string]string `json:"target"`
+	RowID         string               `json:"row_id"`
+	TaskID        string               `json:"task_id"`
+	SessionID     string               `json:"session_id"`
+	IncarnationID string               `json:"incarnation_id"`
+	ExecutionID   string               `json:"execution_id"`
+	ContainerID   string               `json:"container_id"`
+	Runtime       agentruntime.Runtime `json:"runtime,omitempty"`
+	InstanceID    string               `json:"instance_id"`
+	Target        map[string]string    `json:"target"`
 }
 
 func capturePendingDockerTeardownOwner(row *models.ExecutorRunning, incarnation string) *pendingDockerTeardownOwner {
@@ -32,7 +34,7 @@ func capturePendingDockerTeardownOwner(row *models.ExecutorRunning, incarnation 
 	}
 	owner := &pendingDockerTeardownOwner{RowID: row.ID, TaskID: row.TaskID, SessionID: row.SessionID,
 		IncarnationID: incarnation, ExecutionID: row.AgentExecutionID, ContainerID: containerID,
-		InstanceID: instanceID, Target: make(map[string]string, len(remoteDockerTargetKeys))}
+		Runtime: row.Runtime, InstanceID: instanceID, Target: make(map[string]string, len(remoteDockerTargetKeys))}
 	for _, key := range remoteDockerTargetKeys {
 		owner.Target[key] = getMetadataString(row.Metadata, key)
 	}
@@ -40,8 +42,12 @@ func capturePendingDockerTeardownOwner(row *models.ExecutorRunning, incarnation 
 }
 
 func (o *pendingDockerTeardownOwner) matches(row *models.ExecutorRunning) bool {
+	runtime := o.Runtime
+	if runtime == "" {
+		runtime = agentruntime.RuntimeRemoteDocker
+	}
 	if row == nil || row.ID != o.RowID || row.TaskID != o.TaskID || row.SessionID != o.SessionID || row.AgentExecutionID != o.ExecutionID ||
-		row.Runtime != agentruntime.RuntimeRemoteDocker {
+		row.Runtime != runtime {
 		return false
 	}
 	containerID, ok := dockerRecoveryContainerRef(row)
@@ -180,7 +186,7 @@ func (m *Manager) continuePendingDockerStop(ctx context.Context, entry *remoteRe
 		}
 	}
 	if instance.recoveredContainerAbsent {
-		return true, m.completePendingDockerAbsence(ctx, attempt)
+		return true, m.completeRecoveredPendingDockerAbsence(ctx, attempt, instance)
 	}
 	execution, err := buildDockerTeardownContinuation(record, instance)
 	if err != nil {
@@ -250,6 +256,25 @@ func (m *Manager) checkPendingDockerDispatch(ctx context.Context, attempt *execu
 	return err
 }
 
+func (m *Manager) completeRecoveredPendingDockerAbsence(ctx context.Context, attempt *executionTeardownAttempt, instance *ExecutorInstance) error {
+	if instance.cleanupRecoveredDockerAbsence != nil {
+		ctx, release, err := retention.AcquireMutation(ctx)
+		if err != nil {
+			return err
+		}
+		defer release()
+		if err := m.checkRetainedWorkspaceResource(ctx, instance.TaskID, instance.InstanceID, instance.ContainerID); err != nil {
+			return err
+		}
+		if err := instance.cleanupRecoveredDockerAbsence(ctx, func(ctx context.Context) error {
+			return m.checkPendingDockerDispatch(ctx, attempt)
+		}); err != nil {
+			return err
+		}
+	}
+	return m.completePendingDockerAbsence(ctx, attempt)
+}
+
 func (m *Manager) completePendingDockerAbsence(ctx context.Context, attempt *executionTeardownAttempt) error {
 	row, err := m.pendingDockerTeardownRow(ctx, attempt)
 	if err != nil {
@@ -269,7 +294,7 @@ func (m *Manager) completePendingDockerAbsence(ctx context.Context, attempt *exe
 	next := *attempt
 	next.Disposed, next.Confirmed = true, true
 	row.Metadata[executionTeardownMetadataKey] = &next
-	return m.completePendingDockerRow(ctx, row)
+	return m.completePendingDockerRow(ctx, row, owner.IncarnationID)
 }
 
 func (m *Manager) finishRetainedStop(ctx context.Context, execution *AgentExecution, attempt *executionTeardownAttempt) error {
@@ -281,15 +306,17 @@ func (m *Manager) finishRetainedStop(ctx context.Context, execution *AgentExecut
 		return err
 	}
 	delete(row.Metadata, executionTeardownMetadataKey)
-	return m.completePendingDockerRow(ctx, row)
+	return m.completePendingDockerRow(ctx, row, attempt.PendingDockerOwner.IncarnationID)
 }
 
-func (m *Manager) completePendingDockerRow(ctx context.Context, row *models.ExecutorRunning) error {
-	store, ok := m.runningWriter.(persistedTeardownCompletionStore)
+func (m *Manager) completePendingDockerRow(ctx context.Context, row *models.ExecutorRunning, incarnation string) error {
+	store, ok := m.runningWriter.(interface {
+		CompleteDockerTeardownForIncarnationIfCurrent(context.Context, *models.ExecutorRunning, string) error
+	})
 	if !ok {
 		return errors.New("pending Docker teardown needs exact runtime completion persistence")
 	}
-	return store.CompleteExecutorRunningTeardownIfCurrent(ctx, row)
+	return store.CompleteDockerTeardownForIncarnationIfCurrent(ctx, row, incarnation)
 }
 
 func (m *Manager) selectPendingDockerProducer(ctx context.Context, entry *remoteRecoveryRetry, identity sessionDeletionIdentity,
@@ -355,7 +382,7 @@ func (m *Manager) finishLegacyPendingDockerStop(ctx context.Context, identity se
 	if err := m.validateLegacyPendingDockerRow(ctx, identity, row); err != nil {
 		return err
 	}
-	return m.completePendingDockerRow(ctx, row)
+	return m.completePendingDockerRow(ctx, row, identity.incarnationID)
 }
 
 func (m *Manager) validateLegacyPendingDockerRow(ctx context.Context, identity sessionDeletionIdentity, row *models.ExecutorRunning) error {

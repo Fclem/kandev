@@ -9,42 +9,79 @@ import (
 
 	agentctl "github.com/kandev/kandev/internal/agent/runtime/agentctl"
 	"github.com/kandev/kandev/internal/agentctl/types"
+	"github.com/kandev/kandev/internal/agentruntime"
 	"github.com/kandev/kandev/internal/task/models"
 )
+
+func (m *Manager) dockerStopTargetValidator(execution *AgentExecution, instance *ExecutorInstance, attempt *executionTeardownAttempt) func(context.Context) error {
+	if attempt != nil && attempt.PendingDockerOwner != nil {
+		return func(ctx context.Context) error { return m.checkPendingDockerDispatch(ctx, attempt) }
+	}
+	if execution.RuntimeName != agentruntime.RuntimeRemoteDocker || !shouldRunExecutorCleanup(instance.StopReason) {
+		return nil
+	}
+	return func(ctx context.Context) error {
+		if current, ok := m.executionStore.Get(execution.ID); !ok || current != execution {
+			return models.ErrExecutionRotated
+		}
+		identity, scoped := ctx.Value(sessionDeletionContextKey{}).(sessionDeletionIdentity)
+		if !scoped {
+			return nil
+		}
+		row, err := m.deletionStopInventory(ctx, identity, execution.ID)
+		if err != nil {
+			return err
+		}
+		expected := &models.ExecutorRunning{Runtime: execution.RuntimeName, AgentExecutionID: instance.InstanceID,
+			TaskID: instance.TaskID, SessionID: instance.SessionID, ContainerID: instance.ContainerID, Metadata: instance.Metadata}
+		if !sameRemoteRecoveryRecordOwner(expected, row) || !sameDockerRecoveryTarget(expected, row) {
+			return models.ErrExecutionRotated
+		}
+		return nil
+	}
+}
+
+func (m *Manager) remoteDockerTeardownDisconnected(execution *AgentExecution, client *agentctl.Client) bool {
+	if execution.RuntimeName != agentruntime.RuntimeRemoteDocker || m.executorRegistry == nil {
+		return false
+	}
+	backend, err := m.executorRegistry.GetBackend(execution.RuntimeName)
+	if err != nil {
+		return false
+	}
+	runtime, ok := backend.(*RemoteDockerExecutor)
+	if !ok {
+		return false
+	}
+	runtime.mu.Lock()
+	session := runtime.sessions[execution.ID]
+	runtime.mu.Unlock()
+	if session == nil {
+		return true
+	}
+	session.watchdogMu.Lock()
+	defer session.watchdogMu.Unlock()
+	return session.closed || session.agentctlClient != client
+}
 
 func (m *Manager) retryDisconnectedDockerTeardown(
 	ctx context.Context, execution *AgentExecution, attempt *executionTeardownAttempt,
 ) (bool, error) {
 	// The runtime claim is held across the exact-owner probe and the retry.
-	row, _, err := m.readRetainedInventory(ctx, executionInventorySessionID(execution))
+	row, err := m.disconnectedDockerTeardownRow(ctx, execution)
 	if err != nil {
 		return false, err
-	}
-	if row == nil || row.AgentExecutionID != execution.ID || row.Runtime != execution.RuntimeName {
-		return false, models.ErrExecutionRotated
 	}
 	recovered, err := m.recoverDisconnectedDockerTeardown(ctx, row)
 	if err != nil {
 		return false, err
 	}
 	defer m.discardRemoteRecoveryInstance(recovered)
-	if recovered.ContainerID != execution.ContainerID {
-		return false, models.ErrExecutionRotated
-	}
-	current, err := validateDockerTeardownRecovery(row, recovered)
-	if err != nil {
-		return false, errors.Join(models.ErrExecutionRotated, err)
-	}
-	if !sameDockerTeardownAttempt(current, attempt) {
-		return false, models.ErrExecutionRotated
-	}
-	if attempt.PendingDockerOwner != nil {
-		if _, err := m.pendingDockerTeardownRow(ctx, attempt); err != nil {
-			return false, err
-		}
+	if err := m.validateDisconnectedDockerTeardown(ctx, row, recovered, attempt); err != nil {
+		return false, err
 	}
 	switch {
-	case recovered.recoveredContainerAbsent:
+	case recovered.recoveredDisposal != nil || recovered.recoveredContainerAbsent:
 		return m.completeExecutionTeardown(ctx, execution, nil, attempt, types.TeardownResult{
 			State: types.TeardownRetainedState, Reaped: true,
 		}, nil)
@@ -55,6 +92,38 @@ func (m *Manager) retryDisconnectedDockerTeardown(
 	default:
 		return false, ErrExecutionTeardownClosing
 	}
+}
+
+func (m *Manager) disconnectedDockerTeardownRow(ctx context.Context, execution *AgentExecution) (*models.ExecutorRunning, error) {
+	sessionID := executionInventorySessionID(execution)
+	row, _, err := m.readRetainedInventory(ctx, sessionID)
+	if err != nil {
+		return nil, err
+	}
+	expected := &models.ExecutorRunning{Runtime: execution.RuntimeName, AgentExecutionID: execution.ID,
+		TaskID: execution.TaskID, SessionID: sessionID, ContainerID: execution.ContainerID, Metadata: execution.MetadataSnapshot()}
+	if !sameRemoteRecoveryRecordOwner(expected, row) || !sameDockerRecoveryTarget(expected, row) {
+		return nil, models.ErrExecutionRotated
+	}
+	return row, nil
+}
+
+func (m *Manager) validateDisconnectedDockerTeardown(ctx context.Context, row *models.ExecutorRunning, recovered *ExecutorInstance, attempt *executionTeardownAttempt) error {
+	current, err := validateDockerTeardownRecovery(row, recovered)
+	if err != nil {
+		return errors.Join(models.ErrExecutionRotated, err)
+	}
+	if !sameDockerTeardownAttempt(current, attempt) {
+		return models.ErrExecutionRotated
+	}
+	fresh, _, err := m.readRetainedInventory(ctx, row.SessionID)
+	if err != nil {
+		return err
+	}
+	if fresh == nil || fresh.ID != row.ID || !fresh.UpdatedAt.Equal(row.UpdatedAt) {
+		return models.ErrExecutionRotated
+	}
+	return m.checkPendingDockerDispatch(ctx, attempt)
 }
 
 func (m *Manager) recoverDisconnectedDockerTeardown(ctx context.Context, row *models.ExecutorRunning) (*ExecutorInstance, error) {
@@ -69,7 +138,7 @@ func (m *Manager) recoverDisconnectedDockerTeardown(ctx context.Context, row *mo
 	case *DockerExecutor:
 		recovered = runtime.recoverDockerTeardown(ctx, row)
 	case *RemoteDockerExecutor:
-		recovered, _ = runtime.recoverRemoteDockerRecord(ctx, row)
+		recovered, _ = runtime.recoverRemoteDockerConnection(ctx, row, false)
 	}
 	if recovered == nil {
 		return nil, ErrExecutionTeardownClosing
@@ -103,6 +172,13 @@ func (m *Manager) retryTeardownWithRecoveredClient(
 func (m *Manager) claimDetachedDockerTeardown(
 	ctx context.Context, identity sessionDeletionIdentity, row *models.ExecutorRunning,
 ) (*AgentExecution, error) {
+	if row.Runtime == agentruntime.RuntimeDocker && row.Status == models.ExecutorRunningStatusRunning {
+		return nil, m.disposeAbsentDetachedRunningDocker(ctx, identity, row)
+	}
+	return m.claimStoppedDockerTeardown(ctx, identity, row)
+}
+
+func (m *Manager) claimStoppedDockerTeardown(ctx context.Context, identity sessionDeletionIdentity, row *models.ExecutorRunning) (*AgentExecution, error) {
 	if row.Status != models.ExecutorRunningStatusStopped || m.executorRegistry == nil {
 		return nil, ErrExecutionTeardownClosing
 	}
@@ -178,4 +254,77 @@ func (m *Manager) registerDetachedDockerTeardown(
 	}
 	m.armExecutionTeardownWaiter(execution)
 	return execution, nil
+}
+
+func (m *Manager) disposeAbsentDetachedRunningDocker(ctx context.Context, identity sessionDeletionIdentity, row *models.ExecutorRunning) error {
+	if m.executorRegistry == nil || !m.recoveryComplete.Load() || !m.detachedRunningDockerUnclaimed(row.SessionID) {
+		return ErrExecutionTeardownClosing
+	}
+	attempt, stage, err := absentDetachedDockerAttempt(row, identity)
+	if err != nil {
+		return err
+	}
+	if err := m.verifyDetachedLocalDockerAbsent(ctx, row.Runtime, attempt.PendingDockerOwner.ContainerID); err != nil {
+		return err
+	}
+	current, err := m.deletionStopInventory(ctx, identity, row.AgentExecutionID)
+	if err != nil {
+		return err
+	}
+	if !attempt.PendingDockerOwner.matches(current) || !current.UpdatedAt.Equal(row.UpdatedAt) ||
+		!m.detachedRunningDockerUnclaimed(row.SessionID) {
+		return models.ErrExecutionRotated
+	}
+	if stage {
+		current.Metadata[executionTeardownMetadataKey] = attempt
+		if err := m.checkpointPendingDockerTeardown(ctx, current, identity.incarnationID); err != nil {
+			return err
+		}
+	}
+	return m.completePendingDockerAbsence(ctx, attempt)
+}
+
+func absentDetachedDockerAttempt(row *models.ExecutorRunning, identity sessionDeletionIdentity) (*executionTeardownAttempt, bool, error) {
+	producer := getMetadataString(row.Metadata, metadataAgentctlProducerID)
+	if producer == "" || remoteRecoveryOwnerUnsupported(row) {
+		return nil, false, ErrExecutionTeardownClosing
+	}
+	attempt, err := loadExecutionTeardown(row)
+	if err != nil {
+		return nil, false, err
+	}
+	stage := attempt == nil
+	if stage {
+		attempt = newPendingDockerStop(producer, StopReasonSessionDeleted, true)
+		attempt.PendingDockerOwner = capturePendingDockerTeardownOwner(row, identity.incarnationID)
+	}
+	if attempt.PendingDockerOwner == nil || attempt.PendingDockerOwner.identity() != identity ||
+		attempt.Request.Intent != types.TeardownTerminal || !pendingDockerTeardownMatchesRow(attempt, row) {
+		return nil, false, models.ErrExecutionRotated
+	}
+	return attempt, stage, nil
+}
+
+func (m *Manager) verifyDetachedLocalDockerAbsent(ctx context.Context, name agentruntime.Runtime, containerID string) error {
+	backend, err := m.executorRegistry.GetBackend(name)
+	if err != nil {
+		return err
+	}
+	runtime, ok := backend.(*DockerExecutor)
+	if !ok {
+		return ErrExecutionTeardownClosing
+	}
+	client, _, err := runtime.ensureClient()
+	if err != nil {
+		return err
+	}
+	if verifyLiveRemoteDockerContainer(ctx, client, containerID) != RecoveryOutcomeRecordedResourceAbsent {
+		return ErrExecutionTeardownClosing
+	}
+	return nil
+}
+
+func (m *Manager) detachedRunningDockerUnclaimed(sessionID string) bool {
+	_, tracked := m.executionStore.GetBySessionID(sessionID)
+	return !tracked && m.pendingRemoteRecoveryForSession(sessionID) == nil
 }

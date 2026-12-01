@@ -47,8 +47,9 @@ type upgradedDockerPeerAccess struct {
 	containerID string
 	control     func() (*agentctl.ControlClient, error)
 	// sessionRoot is the local per-instance session dir, empty for remote hosts.
-	sessionRoot string
-	logger      *logger.Logger
+	sessionRoot      string
+	cleanupRemoteDir func(context.Context, func(context.Context) error) error
+	logger           *logger.Logger
 }
 
 // upgradedDockerPeerOpener opens access to the exact saved container of a
@@ -144,10 +145,7 @@ func (m *Manager) disposeUpgradedDockerPeer(
 		}
 		return m.resumeUpgradedDockerRemoval(ctx, identity, access, current, peer.instanceID)
 	}
-	if _, err := m.admitUpgradedDockerRemoval(ctx, identity, current, req, containerID); err != nil {
-		return err
-	}
-	return removeUpgradedDockerContainer(ctx, access, peer.kind == upgradedDockerAbsent)
+	return m.finishUpgradedDockerRemoval(ctx, identity, access, current, peer.kind == upgradedDockerAbsent)
 }
 
 func (m *Manager) admitUpgradedDockerRemoval(
@@ -221,6 +219,12 @@ func (r *RemoteDockerExecutor) openUpgradedDockerPeer(
 			return r.remoteDockerControl(ctx, req, req.SessionID, containerID, session.endpoints)
 		},
 	}
+	access.cleanupRemoteDir = func(ctx context.Context, validate func(context.Context) error) error {
+		return r.removeLegacySessionDir(ctx, &ExecutorInstance{
+			InstanceID: req.InstanceID, Metadata: req.Metadata, StopReason: StopReasonSessionDeleted,
+			validateTeardownTarget: validate,
+		}, session, nil)
+	}
 	return access, func() { _ = session.close() }, nil
 }
 
@@ -277,10 +281,24 @@ func (m *Manager) resumeUpgradedDockerRemoval(
 	if err != nil {
 		return err
 	}
-	if _, err := m.admitUpgradedDockerRemoval(ctx, identity, record, access.req, access.containerID); err != nil {
+	return m.finishUpgradedDockerRemoval(ctx, identity, access, record, absent)
+}
+
+func (m *Manager) finishUpgradedDockerRemoval(ctx context.Context, identity sessionDeletionIdentity, access *upgradedDockerPeerAccess, row *models.ExecutorRunning, absent bool) error {
+	validate := func(ctx context.Context) error {
+		_, err := m.admitUpgradedDockerRemoval(ctx, identity, row, access.req, access.containerID)
 		return err
 	}
-	return removeUpgradedDockerContainer(ctx, access, absent)
+	if err := validate(ctx); err != nil {
+		return err
+	}
+	if err := removeUpgradedDockerContainer(ctx, access, absent); err != nil {
+		return err
+	}
+	if access.cleanupRemoteDir != nil {
+		return access.cleanupRemoteDir(ctx, validate)
+	}
+	return nil
 }
 
 func verifyLegacyDockerContainerVacant(ctx context.Context, access *upgradedDockerPeerAccess, record *models.ExecutorRunning) (bool, error) {

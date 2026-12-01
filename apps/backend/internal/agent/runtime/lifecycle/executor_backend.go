@@ -866,14 +866,15 @@ type ExecutorInstance struct {
 	teardownRequest  agentctltypes.TeardownRequest
 	producerDisposed producerDisposalNotifier
 
-	recoveredDisposal          *agentctltypes.TeardownResult
-	deliveryIncarnationID      string
-	recoveredContainerAbsent   bool
-	recoveredControlOffline    bool
-	verifyContainerTeardown    bool
-	recoveredDockerVersion     time.Time
-	recoveredDockerIncarnation string
-	validateTeardownTarget     func(context.Context) error
+	recoveredDisposal             *agentctltypes.TeardownResult
+	deliveryIncarnationID         string
+	recoveredContainerAbsent      bool
+	recoveredControlOffline       bool
+	verifyContainerTeardown       bool
+	recoveredDockerVersion        time.Time
+	recoveredDockerIncarnation    string
+	validateTeardownTarget        func(context.Context) error
+	cleanupRecoveredDockerAbsence func(context.Context, func(context.Context) error) error
 
 	// Env is the adopted instance's own runtime environment, read back rather
 	// than pushed (AC-EXECUTORS-SURVIVAL-002.14's "runtime environment" row:

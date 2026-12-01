@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gorilla/websocket"
 	"github.com/stretchr/testify/require"
 
 	"github.com/kandev/kandev/internal/agent/docker"
@@ -498,6 +499,7 @@ type remoteDockerRecoveryInstance struct {
 	association           *agentctl.AgentSessionAssociation
 	delivery              *agentctl.DeliveryStatus
 	loseGuardedStopReply  bool
+	recoveryUpdatesStream bool
 }
 
 type remoteDockerRecoveryFixture struct {
@@ -607,6 +609,7 @@ type remoteDockerRecoveryEngine struct {
 	removed       bool
 	allowCreate   bool
 	beforeInspect func()
+	legacyMount   string
 }
 
 type remoteDockerEngineRequest struct {
@@ -624,6 +627,7 @@ func newRemoteDockerRecoveryEngine(t *testing.T, state string) *remoteDockerReco
 		path := request.URL.Path
 		allowRemoval, removed := engine.allowRemoval, engine.removed
 		beforeInspect := engine.beforeInspect
+		legacyMount := engine.legacyMount
 		allowCreate := engine.allowCreate
 		if engine.removalReply != 0 && request.Method == http.MethodDelete && strings.HasSuffix(path, "/containers/container-preserved") {
 			status := engine.removalReply
@@ -679,6 +683,7 @@ func newRemoteDockerRecoveryEngine(t *testing.T, state string) *remoteDockerReco
 				"Id": "container-preserved", "Name": "/kandev-preserved",
 				"Config": map[string]interface{}{"Image": "example.test/agent:latest"},
 				"State":  map[string]interface{}{"Status": state},
+				"Mounts": []map[string]string{{"Type": "bind", "Source": legacyMount}},
 			})
 			return
 		}
@@ -900,6 +905,12 @@ func (h *remoteDockerRecoveryHTTP) serveInstance(
 	request *http.Request,
 	seen remoteDockerHTTPRequest,
 ) bool {
+	if h.config.recoveryUpdatesStream && request.URL.Path == "/api/v1/agent/stream" {
+		if h.authorizedInstanceRequest(w, seen) {
+			serveRecoveryUpdatesWebSocket(w, request)
+		}
+		return true
+	}
 	if h.config.allowTerminalStop && strings.HasPrefix(request.URL.Path, "/api/v1/agent/teardown") {
 		h.serveTerminalStop(w, request, seen)
 		return true
@@ -934,6 +945,20 @@ func (h *remoteDockerRecoveryHTTP) serveInstance(
 	}
 	_ = json.NewEncoder(w).Encode(map[string]string{"agent_status": status})
 	return true
+}
+
+func serveRecoveryUpdatesWebSocket(w http.ResponseWriter, r *http.Request) {
+	upgrader := websocket.Upgrader{}
+	conn, err := upgrader.Upgrade(w, r, nil)
+	if err != nil {
+		return
+	}
+	defer func() { _ = conn.Close() }()
+	for {
+		if _, _, err := conn.ReadMessage(); err != nil {
+			return
+		}
+	}
 }
 
 func (h *remoteDockerRecoveryHTTP) serveSessionEvidence(w http.ResponseWriter, r *http.Request, seen remoteDockerHTTPRequest) bool {

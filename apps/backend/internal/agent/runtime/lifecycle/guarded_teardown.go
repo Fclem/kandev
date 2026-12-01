@@ -222,6 +222,9 @@ func (m *Manager) stopAgentctlBeforeRuntime(
 	execution.agentctlLifecycleMu.Lock()
 	client := execution.currentAgentCtlClient()
 	execution.agentctlLifecycleMu.Unlock()
+	if attempt != nil && m.remoteDockerTeardownDisconnected(execution, client) {
+		return m.retryDisconnectedDockerTeardown(ctx, execution, attempt)
+	}
 	if client == nil {
 		if attempt != nil && attempt.ControlOffline {
 			return m.retryDisconnectedDockerTeardown(ctx, execution, attempt)
@@ -251,6 +254,10 @@ func (m *Manager) dispatchExecutionTeardown(ctx context.Context, execution *Agen
 		attempt, fresh = captured, true
 	}
 	result, err := m.resolveExecutionTeardown(callCtx, client, attempt, fresh)
+	if execution.RuntimeName == executor.NameRemoteDocker && teardownAttemptUnreported(err) &&
+		executionTeardownCanForceContainer(execution, attempt, err) {
+		return m.retryDisconnectedDockerTeardown(ctx, execution, attempt)
+	}
 	return m.finishResolvedExecutionTeardown(ctx, execution, client, attempt, result, err, firstProbe)
 }
 
@@ -753,7 +760,7 @@ func (m *Manager) commitDockerTeardownAbsence(ctx context.Context, row *models.E
 		return err
 	}
 	if attempt.PendingDockerOwner != nil {
-		return m.completePendingDockerAbsence(ctx, attempt)
+		return m.completeRecoveredPendingDockerAbsence(ctx, attempt, instance)
 	}
 	store, ok := m.runningWriter.(persistedTeardownCompletionStore)
 	if !ok || m.backgroundWorkProducerDisposed == nil {

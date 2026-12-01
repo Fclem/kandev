@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"net/http"
 	"strings"
 	"time"
 
@@ -13,6 +14,7 @@ import (
 	"github.com/kandev/kandev/internal/agent/executor"
 	"github.com/kandev/kandev/internal/agent/runtime/activity"
 	agentctl "github.com/kandev/kandev/internal/agent/runtime/agentctl"
+	"github.com/kandev/kandev/internal/agentctl/journal"
 	"github.com/kandev/kandev/internal/agentctl/types"
 	"github.com/kandev/kandev/internal/agentruntime"
 	"github.com/kandev/kandev/internal/task/models"
@@ -26,6 +28,37 @@ type persistedStandaloneCleanupStore interface {
 
 type persistedTeardownCompletionStore interface {
 	CompleteExecutorRunningTeardownIfCurrent(context.Context, *models.ExecutorRunning) error
+}
+
+// Detached control disposals are already STOPPED. They enter startup's
+// correlation inventory solely to protect and finish the exact teardown.
+func (m *Manager) startupDetachedStandaloneRecords(ctx context.Context) ([]*models.ExecutorRunning, error) {
+	store, ok := m.runningWriter.(persistedStandaloneCleanupStore)
+	if !ok {
+		return nil, nil
+	}
+	rows, err := store.ListExecutorsRunning(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var detached []*models.ExecutorRunning
+	for _, row := range rows {
+		if row == nil || row.Runtime != executor.NameStandalone || row.Status != models.ExecutorRunningStatusStopped ||
+			!HasPersistedExecutionTeardown(row) {
+			continue
+		}
+		attempt, err := loadExecutionTeardown(row)
+		if err != nil || (attempt.ControlDisposal && !attempt.Disposed) {
+			detached = append(detached, row)
+		}
+	}
+	return detached, nil
+}
+
+func (m *Manager) guardDetachedStandaloneRecords(rows []*models.ExecutorRunning) {
+	for _, row := range rows {
+		m.recoveryGuard.RetainAsRemotePending(row.SessionID)
+	}
 }
 
 func (m *Manager) completeRecoveredStandaloneDisposal(ctx context.Context, instance *ExecutorInstance) error {
@@ -48,6 +81,9 @@ func (m *Manager) completeRecoveredStandaloneDisposal(ctx context.Context, insta
 	if err := m.persistStandaloneDisposal(ctx, row, attempt, *receipt); err != nil {
 		return err
 	}
+	if attempt.ControlDisposal {
+		m.recoveryGuard.Release(row.SessionID)
+	}
 	backend, err := m.executorRegistry.GetBackend(executor.NameStandalone)
 	if runtime, ok := backend.(*StandaloneExecutor); err == nil && ok {
 		_ = runtime.acknowledgeRecoveredDisposal(ctx, receipt)
@@ -61,6 +97,11 @@ func (m *Manager) persistStandaloneDisposal(
 	if result.InstanceID != row.AgentExecutionID || result.TeardownRequest != attempt.disposalRequest() || !result.Reaped ||
 		(result.State != types.TeardownDisposed && result.State != types.TeardownAbandoned) {
 		return ErrExecutionTeardownClosing
+	}
+	if attempt.ControlDisposal {
+		if _, err := m.detachedStandaloneIdentity(ctx, row, attempt); err != nil {
+			return err
+		}
 	}
 	if m.backgroundWorkProducerDisposed == nil {
 		return errors.New("cannot record exact producer death")
@@ -187,7 +228,47 @@ func (m *Manager) continueDetachedStandaloneDisposal(sessionID string, attempt *
 	if err != nil || persisted == nil || persisted.Request != attempt.Request {
 		return err
 	}
-	return m.stopPersistedStandaloneRecord(ctx, row, attempt.Reason, attempt.Force, nil)
+	if persisted.Disposed {
+		m.recoveryGuard.Release(sessionID)
+		return nil
+	}
+	if _, err := m.detachedStandaloneIdentity(ctx, row, attempt); err != nil {
+		if errors.Is(err, models.ErrExecutionRotated) || errors.Is(err, models.ErrTaskSessionNotFound) {
+			return nil
+		}
+		return err
+	}
+	if err := m.stopPersistedStandaloneRecord(ctx, row, attempt.Reason, attempt.Force, nil); err != nil {
+		return err
+	}
+	m.recoveryGuard.Release(sessionID)
+	return nil
+}
+
+func detachedStandaloneAttemptID(incarnationID, instanceID, producerID string) string {
+	key := "kandev/delete-detached/v1\x00" + incarnationID + "\x00" + instanceID + "\x00" + producerID
+	return uuid.NewSHA1(uuid.NameSpaceOID, []byte(key)).String()
+}
+
+func (m *Manager) detachedStandaloneIdentity(
+	ctx context.Context, row *models.ExecutorRunning, attempt *executionTeardownAttempt,
+) (string, error) {
+	store, ok := m.runningWriter.(interface {
+		GetTaskSession(context.Context, string) (*models.TaskSession, error)
+	})
+	if !ok {
+		return "", ErrExecutionTeardownClosing
+	}
+	session, err := store.GetTaskSession(ctx, row.SessionID)
+	if err != nil {
+		return "", err
+	}
+	if session == nil || session.TaskID != row.TaskID || session.QueueIncarnationID == "" ||
+		attempt.Request.ProducerID != getMetadataString(row.Metadata, metadataAgentctlProducerID) ||
+		attempt.Request.AttemptID != detachedStandaloneAttemptID(session.QueueIncarnationID, row.AgentExecutionID, attempt.Request.ProducerID) {
+		return "", models.ErrExecutionRotated
+	}
+	return session.QueueIncarnationID, nil
 }
 
 func (m *Manager) claimStandaloneDisposalWaiter(attemptID string) bool {
@@ -306,6 +387,31 @@ func (m *Manager) stopPersistedStandaloneRecord(
 			return err
 		}
 	}
+	stopWatch.advance(stopWaitRuntime)
+	disposed, err := m.disposePersistedStandaloneRow(ctx, backend, row, attempt, reason, force)
+	if err != nil {
+		if !terminalDetachedDisposalError(err) {
+			m.continueUnresolvedControlDisposal(row, attempt)
+		}
+		return fmt.Errorf("stop persisted standalone runtime: %w", err)
+	}
+	stopWatch.advance(stopWaitPersistence)
+	if attempt != nil {
+		if !disposed {
+			m.continueUnresolvedControlDisposal(row, attempt)
+			return ErrExecutionTeardownClosing
+		}
+	} else if err := m.repairPersistedStandaloneRow(ctx, row); err != nil {
+		return fmt.Errorf("repair persisted standalone runtime row: %w", err)
+	}
+	m.clearRemoteStatus(row.SessionID)
+	return nil
+}
+
+func (m *Manager) disposePersistedStandaloneRow(
+	ctx context.Context, backend ExecutorBackend, row *models.ExecutorRunning, attempt *executionTeardownAttempt,
+	reason string, force bool,
+) (bool, error) {
 	instance := &ExecutorInstance{
 		InstanceID:           row.AgentExecutionID,
 		TaskID:               row.TaskID,
@@ -325,28 +431,18 @@ func (m *Manager) stopPersistedStandaloneRecord(
 			return err
 		}
 	}
-	stopWatch.advance(stopWaitRuntime)
-	if err := m.stopWorkspaceRuntime(ctx, backend, instance, force); err != nil {
-		if !terminalDetachedDisposalError(err) {
-			m.continueUnresolvedControlDisposal(row, attempt)
+	err := m.stopWorkspaceRuntime(ctx, backend, instance, force)
+	if err != nil && attempt != nil && attempt.ControlDisposal {
+		if runtime, ok := backend.(*StandaloneExecutor); ok {
+			err = m.confirmStandaloneDisposalWithoutReceipt(ctx, runtime, row, attempt, err)
+			disposed = err == nil
 		}
-		return fmt.Errorf("stop persisted standalone runtime: %w", err)
 	}
-	stopWatch.advance(stopWaitPersistence)
-	if attempt != nil {
-		if !disposed {
-			m.continueUnresolvedControlDisposal(row, attempt)
-			return ErrExecutionTeardownClosing
-		}
-	} else if err := m.repairPersistedStandaloneRow(ctx, row); err != nil {
-		return fmt.Errorf("repair persisted standalone runtime row: %w", err)
-	}
-	m.clearRemoteStatus(row.SessionID)
-	return nil
+	return disposed, err
 }
 
 func terminalDetachedDisposalError(err error) bool {
-	return errors.Is(err, models.ErrExecutionRotated) || errors.Is(err, agentctl.ErrTeardownTargetMismatch)
+	return errors.Is(err, agentctl.ErrTeardownTargetMismatch)
 }
 
 // continueUnresolvedControlDisposal keeps an exact control disposal that
@@ -405,10 +501,10 @@ func (m *Manager) stageDetachedStandaloneTeardown(
 	if producer == "" {
 		return row, nil, nil
 	}
-	key := "kandev/delete-detached/v1\x00" + identity.incarnationID + "\x00" + row.AgentExecutionID + "\x00" + producer
+	attemptID := detachedStandaloneAttemptID(identity.incarnationID, row.AgentExecutionID, producer)
 	attempt := &executionTeardownAttempt{
 		Request: types.TeardownRequest{
-			AttemptID:  uuid.NewSHA1(uuid.NameSpaceOID, []byte(key)).String(),
+			AttemptID:  attemptID,
 			ProducerID: producer, Intent: types.TeardownTerminal,
 		},
 		Reason: reason, Force: force, HardDeadline: row.UpdatedAt.Add(types.TeardownDrainBudget), ControlDisposal: true,
@@ -438,4 +534,82 @@ func (m *Manager) stageDetachedStandaloneTeardown(
 		return nil, nil, models.ErrExecutionRotated
 	}
 	return stored, persisted, nil
+}
+
+// A guarded 404 alone proves nothing. The authenticated helper must account
+// for the same owner, and an exclusive writer must not still hold its
+// validated retained journal.
+func (m *Manager) confirmStandaloneDisposalWithoutReceipt(
+	ctx context.Context, runtime *StandaloneExecutor, row *models.ExecutorRunning, attempt *executionTeardownAttempt, stopErr error,
+) error {
+	var response *agentctl.TeardownHTTPError
+	if !errors.As(stopErr, &response) || response.Status != http.StatusNotFound {
+		return stopErr
+	}
+	incarnation, err := m.detachedStandaloneIdentity(ctx, row, attempt)
+	if err != nil {
+		return err
+	}
+	generations, ok := m.runningWriter.(harnessGenerationReader)
+	if !ok {
+		return stopErr
+	}
+	generation, err := generations.GetCurrentHarnessSessionGeneration(ctx, row.SessionID, incarnation)
+	if err != nil || generation == nil || generation.Generation <= 0 {
+		return errors.Join(stopErr, err)
+	}
+	if err := runtime.verifyDetachedStandaloneAbsence(ctx, row, attempt, journal.RetainedReconstructionEvidenceRequest{
+		Root: m.dataDir, SessionID: row.SessionID, IncarnationID: incarnation, HarnessGeneration: uint64(generation.Generation),
+	}); err != nil {
+		return errors.Join(stopErr, err)
+	}
+	return m.persistStandaloneDisposal(ctx, row, attempt, types.TeardownResult{
+		InstanceID: row.AgentExecutionID, TeardownRequest: attempt.disposalRequest(), State: types.TeardownDisposed, Reaped: true,
+	})
+}
+
+func (r *StandaloneExecutor) verifyDetachedStandaloneAbsence(
+	ctx context.Context, row *models.ExecutorRunning, attempt *executionTeardownAttempt, request journal.RetainedReconstructionEvidenceRequest,
+) error {
+	control, controlCtx, release, lease, err := r.acquireControl(ctx)
+	if err != nil {
+		return err
+	}
+	defer release()
+	if err := checkDetachedStandaloneInventory(controlCtx, control, row, attempt); err != nil {
+		return err
+	}
+	proof, err := control.ReadRetainedReconstructionEvidence(controlCtx, request)
+	if err != nil {
+		return err
+	}
+	d := proof.Descriptor
+	if !d.Durable || d.SessionID != request.SessionID || d.IncarnationID != request.IncarnationID ||
+		d.HarnessGeneration != request.HarnessGeneration {
+		return ErrExecutionTeardownClosing
+	}
+	if err := checkDetachedStandaloneInventory(controlCtx, control, row, attempt); err != nil {
+		return err
+	}
+	return checkStandaloneOwnerLease(lease)
+}
+
+func checkDetachedStandaloneInventory(
+	ctx context.Context, control *agentctl.ControlClient, row *models.ExecutorRunning, attempt *executionTeardownAttempt,
+) error {
+	inventory, err := control.ListTeardownInventory(ctx)
+	if err != nil || !inventory.GuardedDispose || inventory.Instances == nil {
+		return errors.Join(ErrExecutionTeardownClosing, err)
+	}
+	for _, info := range inventory.Instances {
+		if info == nil || info.ID == row.AgentExecutionID || info.SessionID == row.SessionID || info.ProducerID == attempt.Request.ProducerID {
+			return ErrExecutionTeardownClosing
+		}
+	}
+	for _, receipt := range inventory.TeardownReceipts {
+		if receipt.ProducerID == attempt.Request.ProducerID || receipt.InstanceID == row.AgentExecutionID {
+			return ErrExecutionTeardownClosing
+		}
+	}
+	return nil
 }

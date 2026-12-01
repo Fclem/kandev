@@ -413,117 +413,98 @@ func (sm *StreamManager) streamContext(execution *AgentExecution) context.Contex
 
 // connectUpdatesStream handles the updates WebSocket stream with ready signaling
 func (sm *StreamManager) connectUpdatesStream(execution *AgentExecution, ready chan<- struct{}) {
+	sm.connectUpdatesStreamFromClaim(execution, ready, 0)
+}
+
+func (sm *StreamManager) connectUpdatesStreamFromClaim(execution *AgentExecution, ready chan<- struct{}, source uint64) {
+	if ready != nil {
+		defer close(ready)
+	}
 	ctx := sm.streamContext(execution)
 	startupGeneration, attempt := execution.deliveryStreamStartupSnapshot()
 	delivery := sm.deliveryRepository()
-	claim, ok := sm.claimUpdatesStream(ctx, execution, delivery)
+	claim, ok := sm.claimUpdatesStream(ctx, execution, delivery, source)
 	if !ok {
-		if ready != nil {
-			close(ready)
-		}
 		return
 	}
-	client, releaseClient, inspectionGeneration, cursorErr := claim.client, claim.release, claim.generation, claim.err
+	after, ok := sm.prepareClaimedUpdatesStream(ctx, execution, delivery, claim, startupGeneration)
+	if !ok {
+		return
+	}
+	client, inspectionGeneration := claim.client, claim.generation
+	currentClient, releaseClient := execution.AcquireAgentCtlClient()
+	if currentClient != client || !sm.inspectionReconnectCurrent(execution, inspectionGeneration) {
+		releaseClient()
+		return
+	}
+	// Bind replay to the startup attempt captured before preflight.
+	processor := newStreamEventProcessor(sm, ctx, execution, client, delivery, startupGeneration, attempt)
+	err := sm.openClaimedUpdatesStream(ctx, processor, inspectionGeneration, after)
+	releaseClient()
+	if errors.Is(err, agentctl.ErrUpdatesStreamSuperseded) || !sm.inspectionReconnectCurrent(execution, inspectionGeneration) {
+		return
+	}
+	execution.recordDeliveryStreamFailure(startupGeneration, inspectionGeneration, err)
+	if err != nil {
+		sm.logger.Error("failed to connect to updates stream", zap.String("instance_id", execution.ID), zap.Error(err))
+	}
+}
+
+func (sm *StreamManager) prepareClaimedUpdatesStream(
+	ctx context.Context, execution *AgentExecution, delivery AgentDeliveryRepository, claim updatesStreamClaim, startupGeneration uint64,
+) (uint64, bool) {
+	client, inspectionGeneration, cursorErr := claim.client, claim.generation, claim.err
 	streamID := execution.DeliveryStreamID
 	if streamID == "" {
 		streamID = execution.SessionID
 	}
 	var after uint64
 	if cursorErr == nil {
-		after, cursorErr = sm.initialDeliveryReplayCursor(ctx, execution, delivery, client, streamID)
+		preflightCtx, cancel, current := execution.inspectionClaimContext(ctx, inspectionGeneration, "")
+		if !current {
+			return 0, false
+		}
+		after, cursorErr = sm.initialDeliveryReplayCursor(preflightCtx, execution, delivery, client, streamID)
+		cancel()
+	}
+	if !sm.inspectionReconnectCurrent(execution, inspectionGeneration) || ctx.Err() != nil {
+		return 0, false
 	}
 	if errors.Is(cursorErr, ErrInspectionProjectionRetryable) {
-		// A refused inspection projection in the received prefix is retried
-		// by this owner; it is not a stream connection failure.
-		releaseClient()
-		if ready != nil {
-			close(ready)
-		}
-		sm.reconnectAfterInspectionRefusal(execution)
-		return
+		sm.reconnectAfterInspectionRefusal(execution, inspectionGeneration)
+		return 0, false
 	}
-	execution.recordDeliveryStreamFailure(startupGeneration, cursorErr)
+	execution.recordDeliveryStreamFailure(startupGeneration, inspectionGeneration, cursorErr)
 	if cursorErr != nil {
 		sm.logger.Error("failed to load durable delivery replay cursor",
 			zap.String("instance_id", execution.ID),
 			zap.String("stream_id", streamID),
 			zap.Error(cursorErr))
-		releaseClient()
-		if ready != nil {
-			close(ready)
-		}
-		return
+		return 0, false
 	}
 
 	if execution.DeliveryMode == DurableDeliveryV1 && after > 0 {
-		sm.scheduleDurableDeliveryAck(execution, client, agentctl.AgentEvent{DeliveryStreamID: streamID, DeliverySequence: after})
+		sm.scheduleDurableDeliveryAckForClaim(execution, client, agentctl.AgentEvent{DeliveryStreamID: streamID, DeliverySequence: after}, inspectionGeneration)
 	}
+	return after, true
+}
 
-	// Bind this connection to the startup attempt captured before the replay
-	// RPC. Reconnects and replacement attempts must never complete this gate.
-	processor := newStreamEventProcessor(sm, ctx, execution, client, delivery, startupGeneration, attempt)
+func (sm *StreamManager) openClaimedUpdatesStream(ctx context.Context, processor *streamEventProcessor, claim, after uint64) error {
+	execution, client := processor.execution, processor.client
+
 	monitorCtx, monitorCancel := context.WithCancel(ctx)
 	attachment := sm.startDeliveryHealthMonitor(monitorCtx, monitorCancel, execution, client)
-	// Processor failure cancels only this connection, including when no later
-	// frame arrives. Disconnect handling reports the original processing error.
-	// A claim superseded while this preflight stalled must not replace the
-	// newer stream; the client checks it under its install lock.
+	// Checking under the client's install lock keeps a superseded dial from
+	// replacing the current socket even if its server handshake finishes late.
 	streamCtx := agentctl.WithUpdatesStreamInstallGate(processor.ctx, func() bool {
-		return execution.inspectionReconnect.Load() == inspectionGeneration
+		return sm.inspectionReconnectCurrent(execution, claim)
 	})
 	err := client.StreamUpdatesFromWithOwner(streamCtx, func(event agentctl.AgentEvent) {
 		processor.enqueue(event)
 	}, sm.mcpHandlerFor(execution), func(disconnectErr error) {
 		attachment.close()
 		monitorCancel()
-		processErr := processor.close()
-		if producerID := processor.inspectionAttach.ProducerID; producerID != "" {
-			_ = sm.transitionInspectionTransportLoss(ctx, execution, delivery, producerID, inspectionGeneration)
-		}
-		if processErr != nil {
-			sm.logger.Error("durable agent event processing failed",
-				zap.String("instance_id", execution.ID), zap.Error(processErr))
-			if disconnectErr == nil {
-				disconnectErr = processErr
-			} else {
-				disconnectErr = errors.Join(disconnectErr, processErr)
-			}
-		}
-		if errors.Is(disconnectErr, errInspectionAttachSuperseded) ||
-			execution.inspectionReconnect.Load() != inspectionGeneration {
-			return
-		}
-		if disconnectErr != nil {
-			if errors.Is(disconnectErr, ErrInspectionProjectionRetryable) {
-				sm.reconnectAfterInspectionRefusal(execution)
-				return
-			}
-			if errors.Is(disconnectErr, errDeliveryReplayReconciled) {
-				sm.reconnectAfterExpiredDeliveryReplay(execution)
-				return
-			}
-			overloaded := errors.Is(disconnectErr, agentctl.ErrAgentEventQueueFull) ||
-				errors.Is(disconnectErr, errStreamEventProcessorQueueFull)
-			if overloaded && execution.DeliveryMode != DurableDeliveryV1 {
-				disconnectErr = fmt.Errorf("%w: %v", ErrUncertainPromptDelivery, disconnectErr)
-				sm.handleUpdatesDisconnectWithGeneration(execution, disconnectErr, startupGeneration)
-				return
-			}
-			if sm.shouldReconnectAfterStreamOverload(execution, disconnectErr) {
-				return
-			}
-			if execution.DeliveryMode == DurableDeliveryV1 && execution.deliverySubmissionIDSnapshot() != "" {
-				result := sm.reconcileDisconnectedSubmission(ctx, execution)
-				switch result.Outcome {
-				case DeliveryReconciliationRunningAttached, DeliveryReconciliationTerminalSettled,
-					DeliveryReconciliationOwnerMismatch:
-					return
-				default:
-					disconnectErr = errors.Join(ErrUncertainPromptDelivery, result.Err)
-				}
-			}
-			sm.handleUpdatesDisconnectWithGeneration(execution, disconnectErr, startupGeneration)
-		}
+		sm.onClaimedUpdatesStreamDisconnect(ctx, processor, claim, disconnectErr)
 	}, after, func(ownerID uint64) {
 		processor.progress.ownerID = ownerID
 		stage, ok := client.UpdateStreamStage()
@@ -531,125 +512,112 @@ func (sm *StreamManager) connectUpdatesStream(execution *AgentExecution, ready c
 			execution.installStreamProgress(processor.progress)
 		}
 	}, func(attachCtx context.Context, stage agentctl.UpdateStreamStageSnapshot) error {
-		committed, err := sm.commitInspectionAttachBoundary(attachCtx, execution, delivery, stage, inspectionGeneration)
+		committed, err := sm.commitInspectionAttachBoundary(attachCtx, execution, processor.delivery, stage, claim)
 		if committed {
-			processor.inspectionGeneration = inspectionGeneration
+			processor.inspectionGeneration = claim
 			processor.inspectionAttach = streams.InspectionAttach{Epoch: stage.AttachEpoch, ProducerID: stage.ProducerID}
 		}
 		return err
 	})
-	if errors.Is(err, agentctl.ErrUpdatesStreamSuperseded) {
-		// The newer claim owns the stream and its startup outcome.
-		attachment.close()
-		monitorCancel()
-		releaseClient()
-		if ready != nil {
-			close(ready)
-		}
-		_ = processor.close()
-		return
-	}
-	execution.recordDeliveryStreamFailure(startupGeneration, err)
 	if err != nil {
 		attachment.close()
 		monitorCancel()
-	}
-	releaseClient()
-
-	// Signal that the stream connection attempt is complete (success or failure)
-	// StreamUpdates returns immediately after establishing the WebSocket connection
-	// and starting the read goroutine, so this signals that we're ready to receive updates
-	if ready != nil {
-		close(ready)
-	}
-
-	if err != nil {
 		processor.fail(err)
 		_ = processor.close()
-		sm.logger.Error("failed to connect to updates stream",
-			zap.String("instance_id", execution.ID),
-			zap.Error(err))
+	}
+	return err
+}
+
+func (sm *StreamManager) onClaimedUpdatesStreamDisconnect(
+	ctx context.Context, processor *streamEventProcessor, claim uint64, disconnectErr error,
+) {
+	execution := processor.execution
+	processErr := processor.close()
+	if !sm.inspectionReconnectCurrent(execution, claim) {
+		return
+	}
+	if producerID := processor.inspectionAttach.ProducerID; producerID != "" {
+		_ = sm.transitionInspectionTransportLoss(ctx, execution, processor.delivery, producerID, claim)
+	}
+	if processErr != nil {
+		sm.logger.Error("durable agent event processing failed", zap.String("instance_id", execution.ID), zap.Error(processErr))
+		disconnectErr = errors.Join(disconnectErr, processErr)
+	}
+	if disconnectErr == nil || errors.Is(disconnectErr, errInspectionAttachSuperseded) ||
+		!sm.inspectionReconnectCurrent(execution, claim) {
+		return
+	}
+	sm.handleCurrentUpdatesStreamDisconnect(ctx, execution, claim, processor.startupGeneration, disconnectErr)
+}
+
+func (sm *StreamManager) handleCurrentUpdatesStreamDisconnect(
+	ctx context.Context, execution *AgentExecution, claim, startupGeneration uint64, disconnectErr error,
+) {
+	switch {
+	case errors.Is(disconnectErr, ErrInspectionProjectionRetryable):
+		sm.reconnectAfterInspectionRefusal(execution, claim)
+		return
+	case errors.Is(disconnectErr, errDeliveryReplayReconciled), errors.Is(disconnectErr, errInspectionAttachEpochAdvanced):
+		sm.retryDurableUpdatesStream(execution, claim, 20*time.Millisecond)
+		return
+	case errors.Is(disconnectErr, agentctl.ErrAgentEventQueueFull), errors.Is(disconnectErr, errStreamEventProcessorQueueFull):
+		if execution.DeliveryMode == DurableDeliveryV1 {
+			sm.retryDurableUpdatesStream(execution, claim, 20*time.Millisecond)
+			return
+		}
+		disconnectErr = fmt.Errorf("%w: %v", ErrUncertainPromptDelivery, disconnectErr)
+		sm.handleUpdatesDisconnectWithGeneration(execution, disconnectErr, startupGeneration)
+		return
+	}
+	if execution.DeliveryMode == DurableDeliveryV1 && execution.deliverySubmissionIDSnapshot() != "" {
+		result := sm.reconcileDisconnectedSubmission(ctx, execution)
+		switch result.Outcome {
+		case DeliveryReconciliationRunningAttached, DeliveryReconciliationTerminalSettled, DeliveryReconciliationOwnerMismatch:
+			return
+		default:
+			disconnectErr = errors.Join(ErrUncertainPromptDelivery, result.Err)
+		}
+	}
+	if sm.inspectionReconnectCurrent(execution, claim) {
+		sm.handleUpdatesDisconnectWithGeneration(execution, disconnectErr, startupGeneration)
 	}
 }
 
 type updatesStreamClaim struct {
 	client     *agentctl.Client
-	release    func()
 	generation uint64
 	err        error
 }
 
-// claimUpdatesStream reserves this reconnect's claim and runs its
-// transport-loss transition before it takes the agentctl client lease, so a
-// refused transition never holds Stop, Delete, or a client replacement. A
-// claim superseded meanwhile ends quietly, and the claim is revalidated once
-// the lease is held.
+// Reserve and preflight without a client lease. Only the eventual dial
+// pins the client, after revalidating both the claim and client identity.
 func (sm *StreamManager) claimUpdatesStream(
-	ctx context.Context, execution *AgentExecution, delivery AgentDeliveryRepository,
+	ctx context.Context, execution *AgentExecution, delivery AgentDeliveryRepository, source uint64,
 ) (updatesStreamClaim, bool) {
 	probe, releaseProbe := execution.AcquireAgentCtlClient()
 	releaseProbe()
 	if probe == nil {
 		return updatesStreamClaim{}, false
 	}
-	generation, err := sm.beginInspectionReconnect(ctx, execution, delivery)
+	generation, err := sm.beginInspectionReconnect(ctx, execution, delivery, source)
 	if errors.Is(err, errInspectionReconnectSuperseded) {
 		return updatesStreamClaim{}, false
 	}
-	client, release := execution.AcquireAgentCtlClient()
-	if client == nil {
-		return updatesStreamClaim{}, false
-	}
 	if !sm.inspectionReconnectCurrent(execution, generation) {
-		release()
 		return updatesStreamClaim{}, false
 	}
-	return updatesStreamClaim{client: client, release: release, generation: generation, err: err}, true
+	return updatesStreamClaim{client: probe, generation: generation, err: err}, true
 }
 
-func (sm *StreamManager) reconnectAfterExpiredDeliveryReplay(execution *AgentExecution) {
-	if execution == nil || execution.DeliveryMode != DurableDeliveryV1 {
+func (sm *StreamManager) retryDurableUpdatesStream(execution *AgentExecution, source uint64, delay time.Duration) {
+	if execution.DeliveryMode != DurableDeliveryV1 {
 		return
 	}
-	if !sm.start(func() {
-		if sm.sleepOrStop(20 * time.Millisecond) {
-			sm.connectUpdatesStream(execution, nil)
+	sm.start(func() {
+		if sm.sleepOrStop(delay) {
+			sm.connectUpdatesStreamFromClaim(execution, nil, source)
 		}
-	}) {
-		sm.logger.Debug("skipping expired delivery replay reconnect during shutdown",
-			zap.String("execution_id", execution.ID))
-	}
-}
-
-// shouldReconnectAfterStreamOverload handles bounded queue pressure without
-// converting a recoverable durable stream into a failed prompt. The next
-// connection replays from the SQL projected cursor. Legacy streams have no
-// retained cursor contract, so their overflow is classified as uncertain.
-func (sm *StreamManager) shouldReconnectAfterStreamOverload(
-	execution *AgentExecution,
-	err error,
-) bool {
-	if execution == nil {
-		return false
-	}
-	readerOverflow := errors.Is(err, agentctl.ErrAgentEventQueueFull)
-	processorOverflow := errors.Is(err, errStreamEventProcessorQueueFull)
-	if !readerOverflow && !processorOverflow {
-		return false
-	}
-	if execution.DeliveryMode != DurableDeliveryV1 {
-		return false
-	}
-	if !sm.start(func() {
-		if !sm.sleepOrStop(20 * time.Millisecond) {
-			return
-		}
-		sm.connectUpdatesStream(execution, nil)
-	}) {
-		sm.logger.Debug("skipping durable stream overload reconnect during shutdown",
-			zap.String("execution_id", execution.ID))
-	}
-	return true
+	})
 }
 
 func (sm *StreamManager) handleUpdatesDisconnect(execution *AgentExecution, disconnectErr error) {

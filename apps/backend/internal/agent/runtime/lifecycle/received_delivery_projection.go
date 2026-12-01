@@ -11,10 +11,6 @@ import (
 
 // Replay actual inbox payloads through canonical projection and idempotent
 // callbacks. An HTTP preflight cannot acknowledge or invent terminal callbacks.
-func (sm *StreamManager) projectReceivedDeliveryEvent(ctx context.Context, execution *AgentExecution, delivery AgentDeliveryRepository, retained *models.AgentDeliveryEvent) error {
-	return sm.projectHistoricalDeliveryEvent(ctx, execution, delivery, retained, "")
-}
-
 func (sm *StreamManager) projectHistoricalDeliveryEvent(
 	ctx context.Context, execution *AgentExecution, delivery AgentDeliveryRepository, retained *models.AgentDeliveryEvent, producerID string,
 ) error {

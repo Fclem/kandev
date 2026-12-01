@@ -36,13 +36,16 @@ func (r *Repository) RepairExecutorRunningDeadIfOwnerCurrent(
 	if err := r.lockRemoteRecoveryOwnerRows(ctx, tx, owner); err != nil {
 		return err
 	}
-	if err := r.lockRemoteRecoveryDispositionStateTx(ctx, tx, sessionID); err != nil {
+	if err := r.lockRemoteRecoveryDispositionStateTx(ctx, tx, sessionID, owner.AbsentProducerID != ""); err != nil {
 		return err
 	}
 	if err := validateOwner(ctx); err != nil {
 		return err
 	}
-	return r.repairExecutorRunningDeadTx(ctx, tx, sessionID, expectedExecID, expectedUpdatedAt)
+	if err := r.repairExecutorRunningDeadTx(ctx, tx, sessionID, expectedExecID, expectedUpdatedAt); err != nil {
+		return err
+	}
+	return r.commitRemoteAbsenceTx(ctx, tx, owner)
 }
 
 // SettleStoppedRemoteExecutionIfOwnerCurrent atomically stops the exact runtime,
@@ -70,7 +73,7 @@ func (r *Repository) SettleStoppedRemoteExecutionIfOwnerCurrent(
 	if err := r.lockRemoteRecoveryOwnerRows(ctx, tx, owner); err != nil {
 		return false, time.Time{}, err
 	}
-	if err := r.lockRemoteRecoveryDispositionStateTx(ctx, tx, sessionID); err != nil {
+	if err := r.lockRemoteRecoveryDispositionStateTx(ctx, tx, sessionID, false); err != nil {
 		return false, time.Time{}, err
 	}
 	if err := validateOwner(ctx); err != nil {
@@ -306,10 +309,10 @@ func (r *Repository) repairExecutorRunningDeadTx(
 		}
 		return models.ErrExecutionRotated
 	}
-	return tx.Commit()
+	return nil
 }
 
-func (r *Repository) lockRemoteRecoveryDispositionStateTx(ctx context.Context, tx *sqlx.Tx, sessionID string) error {
+func (r *Repository) lockRemoteRecoveryDispositionStateTx(ctx context.Context, tx *sqlx.Tx, sessionID string, fenceProducer bool) error {
 	if err := r.ensureExecutorRunningAvailableTx(ctx, tx, sessionID); err != nil {
 		return err
 	}
@@ -318,6 +321,11 @@ func (r *Repository) lockRemoteRecoveryDispositionStateTx(ctx context.Context, t
 	}
 	if err := lockAgentDeliveryWrites(ctx, tx, r.db.DriverName(), []string{sessionID}, nil); err != nil {
 		return err
+	}
+	if fenceProducer {
+		if err := r.lockBackgroundWorkOnTx(ctx, tx, sessionID); err != nil {
+			return err
+		}
 	}
 	locked, err := lockTaskSessionRow(ctx, tx, sessionID)
 	if err != nil {
@@ -351,7 +359,7 @@ func (r *Repository) ConfirmExecutorRunningAbsentIfOwnerCurrent(
 	if err := r.lockRemoteRecoveryOwnerRows(ctx, tx, owner); err != nil {
 		return err
 	}
-	if err := r.lockRemoteRecoveryDispositionStateTx(ctx, tx, sessionID); err != nil {
+	if err := r.lockRemoteRecoveryDispositionStateTx(ctx, tx, sessionID, owner.AbsentProducerID != ""); err != nil {
 		return err
 	}
 	exists, err := r.executorRunningRowExistsTx(ctx, tx, sessionID)
@@ -363,6 +371,24 @@ func (r *Repository) ConfirmExecutorRunningAbsentIfOwnerCurrent(
 	}
 	if err := validateOwner(ctx); err != nil {
 		return err
+	}
+	return r.commitRemoteAbsenceTx(ctx, tx, owner)
+}
+
+func (r *Repository) commitRemoteAbsenceTx(ctx context.Context, tx *sqlx.Tx, owner models.RemoteRecoveryOwnerLockIDs) error {
+	if owner.AbsentProducerID != "" {
+		incarnation, found, err := r.sessionQueueIncarnationTx(ctx, tx, owner.SessionID)
+		if err != nil {
+			return err
+		}
+		if !found || incarnation == "" || incarnation != owner.IncarnationID {
+			return models.ErrExecutionRotated
+		}
+		// Commit the producer fence with the owner disposition, even if no
+		// receipt has registered it yet. The settler can page independently.
+		if err := upsertBackgroundWorkOwnerFenceTx(ctx, tx, owner.SessionID, owner.AbsentProducerID, time.Now().UTC()); err != nil {
+			return err
+		}
 	}
 	return tx.Commit()
 }

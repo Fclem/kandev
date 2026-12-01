@@ -2,7 +2,6 @@ package lifecycle
 
 import (
 	"context"
-	"database/sql"
 	"errors"
 	"sync/atomic"
 	"testing"
@@ -21,12 +20,13 @@ type stalledCursorRepository struct {
 	AgentDeliveryRepository
 	entered chan struct{}
 	release chan struct{}
+	err     error
 }
 
 func (r *stalledCursorRepository) GetAgentDeliveryCursor(context.Context, string) (*models.AgentDeliveryCursor, error) {
 	close(r.entered)
 	<-r.release
-	return nil, sql.ErrNoRows
+	return nil, r.err
 }
 
 // A reconnect whose preflight stalls while a newer claim installs the current
@@ -45,7 +45,9 @@ func TestSupersededReconnectClaimLeavesCurrentStreamOpen(t *testing.T) {
 		sessionInitialized: true, agentctl: client, promptDoneCh: make(chan PromptCompletionSignal, 1),
 	}
 	require.NoError(t, mgr.executionStore.Add(exec))
-	repo := &stalledCursorRepository{entered: make(chan struct{}), release: make(chan struct{})}
+	repo := &stalledCursorRepository{
+		entered: make(chan struct{}), release: make(chan struct{}), err: errors.New("delayed cursor refusal"),
+	}
 	mgr.streamManager.setAgentDeliveryRepository(repo)
 
 	ready := make(chan struct{})
@@ -61,7 +63,7 @@ func TestSupersededReconnectClaimLeavesCurrentStreamOpen(t *testing.T) {
 	}
 
 	// The newer claim reserves its generation and installs the current stream.
-	_, err := mgr.streamManager.beginInspectionReconnect(ctx, exec, nil)
+	_, err := mgr.streamManager.beginInspectionReconnect(ctx, exec, nil, 0)
 	require.NoError(t, err)
 	currentLost := make(chan error, 1)
 	require.NoError(t, client.StreamUpdates(ctx, func(agentctl.AgentEvent) {}, nil, func(err error) { currentLost <- err }))

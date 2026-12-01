@@ -3,6 +3,7 @@ package lifecycle
 import (
 	"context"
 	"errors"
+	"maps"
 
 	"github.com/kandev/kandev/internal/agent/docker"
 	agentctl "github.com/kandev/kandev/internal/agent/runtime/agentctl"
@@ -10,6 +11,16 @@ import (
 	"github.com/kandev/kandev/internal/task/models"
 	"github.com/kandev/kandev/internal/task/retention"
 )
+
+const (
+	legacyDockerDisposedInstanceKey = "legacy_docker_control_disposed_instance"
+	legacyDockerDisposedTargetKey   = "legacy_docker_control_disposed_container"
+	legacyDockerDisposedOwnerKey    = "legacy_docker_control_disposed_incarnation"
+)
+
+func legacyDockerControlDisposed(row *models.ExecutorRunning) bool {
+	return row != nil && row.Metadata[legacyDockerDisposedInstanceKey] != nil
+}
 
 // upgradedDockerPeerKind classifies the exact peer behind a retained Docker
 // row stopped before guarded disposal existed.
@@ -62,6 +73,16 @@ func (m *Manager) resolveUpgradedDockerOwner(
 	if !ok {
 		return "", errors.Join(ErrExecutionTeardownClosing, errors.New("detached Docker row has no recovery identity"))
 	}
+	if legacyDockerControlDisposed(row) {
+		instanceID := getMetadataString(row.Metadata, legacyDockerDisposedInstanceKey)
+		if instanceID == "" || instanceID != remoteDockerAgentctlInstanceID(req) ||
+			getMetadataString(row.Metadata, legacyDockerDisposedTargetKey) != containerID ||
+			getMetadataString(row.Metadata, legacyDockerDisposedOwnerKey) != identity.incarnationID {
+			return "", models.ErrExecutionRotated
+		}
+		return "", m.disposeUpgradedDockerPeer(ctx, identity, opener, row, record, req, containerID,
+			upgradedDockerPeer{kind: upgradedDockerLegacy, instanceID: instanceID})
+	}
 	access, closeAccess, err := opener.openUpgradedDockerPeer(ctx, req, containerID)
 	if err != nil {
 		return "", errors.Join(ErrExecutionTeardownClosing, err)
@@ -92,25 +113,18 @@ func (m *Manager) disposeUpgradedDockerPeer(
 		return err
 	}
 	defer releaseRetention()
-	resources := []string{row.AgentExecutionID, containerID}
-	if instanceID := getMetadataString(row.Metadata, MetadataKeyRemoteDockerAgentctlInstanceID); instanceID != "" {
-		resources = append(resources, instanceID)
-	}
-	if err := m.checkRetainedWorkspaceResource(ctx, row.TaskID, resources...); err != nil {
-		return err
-	}
-	current, err := m.deletionStopInventory(ctx, identity, row.AgentExecutionID)
+	current, err := m.admitUpgradedDockerRemoval(ctx, identity, row, req, containerID)
 	if err != nil {
 		return err
-	}
-	if current == nil || current.ID != row.ID || !current.UpdatedAt.Equal(row.UpdatedAt) {
-		return models.ErrExecutionRotated
 	}
 	access, closeAccess, err := opener.openUpgradedDockerPeer(ctx, req, containerID)
 	if err != nil {
 		return errors.Join(ErrExecutionTeardownClosing, err)
 	}
 	defer closeAccess()
+	if legacyDockerControlDisposed(current) {
+		return resumeUpgradedDockerRemoval(ctx, access, record)
+	}
 	peer, control, err := classifyUpgradedDockerPeer(ctx, access, record)
 	if control != nil {
 		defer control.Close()
@@ -121,7 +135,32 @@ func (m *Manager) disposeUpgradedDockerPeer(
 	if peer.kind != upgradedDockerAbsent && peer != expected {
 		return ErrExecutionTeardownClosing
 	}
-	return destroyUpgradedDockerPeer(ctx, access, peer, control)
+	if peer.kind == upgradedDockerLegacy {
+		if err := m.disposeLegacyDockerControl(ctx, identity, current, containerID, peer.instanceID, control); err != nil {
+			return err
+		}
+	}
+	return removeUpgradedDockerContainer(ctx, access, peer.kind == upgradedDockerAbsent)
+}
+
+func (m *Manager) admitUpgradedDockerRemoval(
+	ctx context.Context, identity sessionDeletionIdentity, row *models.ExecutorRunning, req *ExecutorCreateRequest, containerID string,
+) (*models.ExecutorRunning, error) {
+	resources := []string{row.AgentExecutionID, containerID}
+	if id := remoteDockerAgentctlInstanceID(req); id != "" && id != row.AgentExecutionID {
+		resources = append(resources, id)
+	}
+	if err := m.checkRetainedWorkspaceResource(ctx, row.TaskID, resources...); err != nil {
+		return nil, err
+	}
+	current, err := m.deletionStopInventory(ctx, identity, row.AgentExecutionID)
+	if err != nil {
+		return nil, err
+	}
+	if current == nil || current.ID != row.ID || !current.UpdatedAt.Equal(row.UpdatedAt) {
+		return nil, models.ErrExecutionRotated
+	}
+	return current, nil
 }
 
 func (r *DockerExecutor) openUpgradedDockerPeer(
@@ -210,19 +249,57 @@ func classifyUpgradedDockerPeer(
 	return upgradedDockerPeer{}, nil, ErrExecutionTeardownClosing
 }
 
-// destroyUpgradedDockerPeer stops an old peer's exact agentctl instance,
-// removes the exact container, and removes the local session dir.
-func destroyUpgradedDockerPeer(
-	ctx context.Context, access *upgradedDockerPeerAccess, peer upgradedDockerPeer, control *agentctl.ControlClient,
-) error {
-	if peer.kind == upgradedDockerLegacy {
-		if err := control.DeleteInstance(ctx, peer.instanceID); err != nil {
+// The Engine removal is authorized by the exact completed control phase, not
+// by missing inventory alone. A running replacement instance is not ours.
+func resumeUpgradedDockerRemoval(ctx context.Context, access *upgradedDockerPeerAccess, record *models.ExecutorRunning) error {
+	switch verifyLiveRemoteDockerContainer(ctx, access.client, access.containerID) {
+	case RecoveryOutcomeRecordedResourceAbsent:
+		return removeUpgradedDockerContainer(ctx, access, true)
+	case RecoveryOutcomeNoMatchingInstance:
+	case "":
+		control, err := access.control()
+		if err != nil {
 			return errors.Join(ErrExecutionTeardownClosing, err)
 		}
+		defer control.Close()
+		if _, _, outcome := recoverRemoteDockerControlInstance(ctx, control, access.req, record); outcome != RecoveryOutcomeNoMatchingInstance {
+			return ErrExecutionTeardownClosing
+		}
+	default:
+		return ErrExecutionTeardownClosing
 	}
-	if peer.kind != upgradedDockerAbsent {
+	return removeUpgradedDockerContainer(ctx, access, false)
+}
+
+func (m *Manager) disposeLegacyDockerControl(
+	ctx context.Context, identity sessionDeletionIdentity, row *models.ExecutorRunning,
+	containerID, instanceID string, control *agentctl.ControlClient,
+) error {
+	store, ok := m.runningWriter.(persistedTeardownCompletionStore)
+	if !ok {
+		return ErrExecutionTeardownClosing
+	}
+	if err := control.DeleteLegacyInstanceWithConfirmation(ctx, instanceID); err != nil {
+		return errors.Join(ErrExecutionTeardownClosing, err)
+	}
+	disposed := *row
+	disposed.Metadata = maps.Clone(row.Metadata)
+	disposed.Metadata[legacyDockerDisposedInstanceKey] = instanceID
+	disposed.Metadata[legacyDockerDisposedTargetKey] = containerID
+	disposed.Metadata[legacyDockerDisposedOwnerKey] = identity.incarnationID
+	if err := store.CompleteExecutorRunningTeardownIfCurrent(ctx, &disposed); err != nil {
+		return errors.Join(ErrExecutionTeardownClosing, err)
+	}
+	return nil
+}
+
+func removeUpgradedDockerContainer(ctx context.Context, access *upgradedDockerPeerAccess, absent bool) error {
+	if !absent {
 		if err := access.client.RemoveContainer(ctx, access.containerID, true); err != nil {
 			return errors.Join(ErrExecutionTeardownClosing, err)
+		}
+		if verifyLiveRemoteDockerContainer(ctx, access.client, access.containerID) != RecoveryOutcomeRecordedResourceAbsent {
+			return ErrExecutionTeardownClosing
 		}
 	}
 	if access.sessionRoot != "" {

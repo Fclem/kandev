@@ -2157,3 +2157,68 @@ Round 4 verification:
   the exact replacement subscribe ACK and snapshot before delivering the
   stale frames. Desktop Chromium and the emulated phone both passed with
   no retries. A fully unmodified baseline SPA was not rebuilt.
+
+### Code review round 5
+
+Base: `bc97393bc630b81463178617189bc232fd92da26`. All changes are backend
+recovery and delivery invariants under AC-AGENTS-BACKGROUND-WORK-012.4–.6;
+there is no new rendered flow or browser-specific contract.
+
+1. Startup correlates stopped, unresolved standalone control disposals
+   separately from live adoption. Receipt refusal retains the exact waiter;
+   receiptless completion requires authenticated guarded inventory and a
+   successful read of the released retained journal. A replacement is not
+   stopped or treated as absence.
+2. Both Docker runtimes require Engine NotFound before cleaning session
+   files or returning success. An affirmative legacy control deletion
+   commits the exact instance/container/incarnation phase before Engine
+   removal. A retry rereads the phase and rechecks workspace retention;
+   missing control inventory without that phase grants no removal authority.
+3. A same-producer observation beyond the current socket's handshake epoch
+   triggers replay from the committed SQL cursor. A locally superseded claim
+   cannot trigger this retry; the rejected frame never advances receipt,
+   projection, or acknowledgement.
+4. An authenticated historical projection fills only blank producer instance
+   and stream evidence. It does not change epochs, generations, freshness,
+   or death; startup can probe the stored owner and drain the pending prefix
+   without a subsequent WebSocket.
+5. The guarded remote absence transaction commits the captured producer's
+   death fence alongside the stopped-row repair (or no-row disposition), even
+   before the first receipt. Settlement remains asynchronous. Incarnation or
+   row rotation and a refused fence write roll back the disposition.
+6. Preflight runs under the reconnect reservation's context without holding
+   the client lease. Only the current claim publishes startup errors,
+   cumulative ACKs, or inspection retries. A retry must still own its source
+   claim when reserving the next dial.
+
+Round 5 regression evidence:
+
+| Finding | RED observation | GREEN regression |
+|---|---|---|
+| 1 | `TestRestartedDetachedStandaloneDeletionResumesExactControlDisposal` timed out on the stopped row. | That test and `TestStandaloneStartupDisposal{ReceiptSurvivesFirstSQLRefusal,AfterHelperRestartRequiresJournalRelease,LeavesReplacementFenced}` passed. |
+| 2 | `TestDetachedDockerDeletionRequiresEngineAbsenceAfterControlDisposal` returned success during concurrent removal for exited containers and could not retry a refused removal after control disposal. | Both runtime matrices passed, including `TestDetachedDockerMissingLegacyInventoryDoesNotAuthorizeEngineRemoval` and `TestDetachedDockerDeletionPreservesRetainedWorkspace`. |
+| 3 | `TestCurrentInspectionStreamRecoversAfterLateOldServerAttach` never reached replay. | Replay reached the next socket and ACK followed SQL projection. `TestInspectionAttachSupersededWhileSuccessorInPreflight` also passed. |
+| 4 | `TestResumedBootstrapHTTPReceiptProjectsHistoricalObservation` persisted a blank instance ID. | HTTP replay, `TestHistoricalReceiptFillsOnlyBlankProducerIdentity` on both SQL engines, and `TestHistoricalReceiptReleasesStartupProducerGateWithoutWebSocket` passed. |
+| 5 | `TestRemoteRecoveryConfirmedAbsenceSettlesGuard` committed STOPPED but no producer fence. | Manager startup, `TestRemoteAbsenceDispositionFencesFirstReceipt` on both SQL engines, `TestExactRuntimeAbsenceFencesBeforeFirstObservationAcrossRestart`, and `TestInstanceAbsenceDoesNotFenceSuccessorReusingInstanceID` passed. |
+| 6 | `TestSupersededReconnectClaimLeavesCurrentStreamOpen` published the delayed cursor error on the current startup. | That test, `TestInspectionPreflightRetriesOnlyWhileItsClaimIsCurrent`, and `TestRefusedTransportLossDoesNotHoldClientAgainstStop` passed. |
+
+Focused `go test -trimpath -race -p=4 -count=1 -v -run <named regressions>`
+passed in `internal/agent/runtime/{lifecycle,agentctl}`, `internal/agent/docker`,
+`internal/orchestrator`, `internal/task/repository/sqlite`, and
+`internal/agentctl/{journal,server/api,server/process}`. PostgreSQL 18.7 ran
+the storage cases, including
+`TestPostgresRepairExecutorRunningDeadIfOwnerCurrentSerializesOwnerAndDeliveryChanges`.
+The earlier broad store-conformance timeout remains not green and was not
+re-run. No live Docker matrix or Playwright run was needed for these
+backend-only regressions; Docker lifecycle coverage used the Engine HTTP
+boundary for both local and remote runtimes. `make fmt` formatted Go and
+timed out during unrelated web formatting; changed Go files were formatted
+with `gofmt`.
+
+`go run -trimpath ./cmd/sqlguard ./internal` passed. The first changed-package
+lint attempt exceeded its 12-minute package-load deadline; it was not a pass.
+The standalone 25-minute lint retry also timed out; neither run is counted
+as a lint pass.
+The first normal hook run reported three cyclomatic-complexity findings and
+one Staticcheck finding in a test barrier. The targeted lifecycle race run
+passed again after addressing all four.

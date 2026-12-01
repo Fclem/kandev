@@ -289,6 +289,39 @@ func TestProducerDiscoveryIncludesExactPendingOnlyOwner(t *testing.T) {
 	}
 }
 
+func TestHistoricalReceiptFillsOnlyBlankProducerIdentity(t *testing.T) {
+	for _, engine := range []string{"SQLite", "Postgres"} {
+		t.Run(engine, func(t *testing.T) {
+			repo := newObservationRepoFor(t, engine)
+			ctx := t.Context()
+			if _, err := repo.BeginBackgroundWorkProducerTransportLoss(ctx, observationSessionID, observationProducerID, 7); err != nil {
+				t.Fatal(err)
+			}
+			obs := producerObservation(streams.RunStateRunning, 1, 19)
+			first := observationDeliveryEvent(t, 1, obs)
+			wrong := models.InspectionAdmission{LiveNativeSessionID: "native-1", ProducerID: "other", InstanceID: "not-authorized"}
+			projectObservation(t, repo, first, wrong)
+			owner, err := repo.GetBackgroundWorkProducer(ctx, observationSessionID, observationProducerID)
+			if err != nil || owner == nil || owner.InstanceID != "" || owner.StreamID != "" {
+				t.Fatalf("mismatched descriptor registered owner evidence: %+v, %v", owner, err)
+			}
+			second := observationDeliveryEvent(t, 2, obs)
+			admission := models.InspectionAdmission{LiveNativeSessionID: "native-1", ProducerID: observationProducerID, InstanceID: "exact"}
+			projectObservation(t, repo, second, admission)
+			third := observationDeliveryEvent(t, 1, obs)
+			third.StreamID = "another-stream"
+			admission.InstanceID = "different-instance"
+			projectObservation(t, repo, third, admission)
+			owner, err = repo.GetBackgroundWorkProducer(ctx, observationSessionID, observationProducerID)
+			if err != nil || owner == nil || owner.InstanceID != "exact" || owner.StreamID != observationStreamID ||
+				owner.TransitionGeneration != 7 || owner.LastEpoch != 0 || owner.FreshEpoch != 0 ||
+				owner.BoundaryPending != 1 || owner.SettledAt != nil {
+				t.Fatalf("historical projection changed evidence beyond blank identity: %+v, %v", owner, err)
+			}
+		})
+	}
+}
+
 // Session-wide settlement leaves OMP rows to their producer's settlement.
 func TestSessionSettlementSkipsProducerRows(t *testing.T) {
 	repo := newObservationRepo(t)

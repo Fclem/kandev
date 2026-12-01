@@ -31,14 +31,14 @@ var errInspectionReconnectSuperseded = errors.New("inspection reconnect claim su
 // anything: its boundary becomes pending at the last-known epoch and its
 // running rows age to unknown.
 func (sm *StreamManager) beginInspectionReconnect(
-	ctx context.Context, execution *AgentExecution, delivery AgentDeliveryRepository,
+	ctx context.Context, execution *AgentExecution, delivery AgentDeliveryRepository, source uint64,
 ) (uint64, error) {
-	generation := sm.inspectionReconnectGeneration.Add(1)
 	execution.inspectionClaimMu.Lock()
-	if execution.inspectionReconnect.Load() >= generation {
+	if source != 0 && !sm.inspectionReconnectCurrent(execution, source) {
 		execution.inspectionClaimMu.Unlock()
-		return generation, errInspectionReconnectSuperseded
+		return 0, errInspectionReconnectSuperseded
 	}
+	generation := sm.inspectionReconnectGeneration.Add(1)
 	execution.inspectionReconnect.Store(generation)
 	if execution.inspectionClaimCancel != nil {
 		execution.inspectionClaimCancel()

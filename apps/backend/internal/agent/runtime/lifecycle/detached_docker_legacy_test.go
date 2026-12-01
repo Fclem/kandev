@@ -57,6 +57,73 @@ func TestDetachedDockerDeletionResolvesUpgradeShapedRows(t *testing.T) {
 	}
 }
 
+func TestDetachedDockerDeletionRequiresEngineAbsenceAfterControlDisposal(t *testing.T) {
+	for _, name := range []executor.Name{executor.NameDocker, executor.NameRemoteDocker} {
+		for _, state := range []string{"running", "exited"} {
+			t.Run(string(name)+"/"+state, func(t *testing.T) {
+				manager, ctx, record, fixture, _, sessionRoot := upgradeShapedDockerDeletion(t, name, "", state)
+				useMetadataOnlyDockerTarget(t, manager, ctx, record)
+				fixture.control.mu.Lock()
+				fixture.control.forgetOnDelete = true
+				fixture.control.mu.Unlock()
+				fixture.engine.mu.Lock()
+				fixture.engine.removalReply = http.StatusConflict
+				if state == "running" {
+					fixture.engine.removalReply = http.StatusForbidden
+				}
+				fixture.engine.mu.Unlock()
+
+				err := manager.StopAgentWithReason(ctx, record.AgentExecutionID, StopReasonSessionDeleted, true)
+				require.ErrorIs(t, err, ErrExecutionTeardownClosing)
+				require.False(t, fixture.containerRemoved())
+				if sessionRoot != "" {
+					require.DirExists(t, sessionRoot)
+				}
+				fixture.engine.mu.Lock()
+				fixture.engine.removalReply = 0
+				fixture.engine.mu.Unlock()
+				backend, err := manager.executorRegistry.GetBackend(name)
+				require.NoError(t, err)
+				restarted, _ := newRuntimeSelectionManager(t, backend)
+				restarted.SetExecutorRunningWriter(manager.runningWriter)
+				restarted.SetSecretStore(manager.secretStore)
+				requireSessionDeletionSucceeds(t, restarted, ctx, record, sessionRoot)
+				require.True(t, fixture.containerRemoved())
+				wantDeletes := 0
+				if state == "running" {
+					wantDeletes = 1
+				}
+				deletes := 0
+				for _, request := range fixture.controlRequests() {
+					if request.method == http.MethodDelete {
+						deletes++
+					}
+				}
+				require.Equal(t, wantDeletes, deletes)
+			})
+		}
+	}
+}
+
+func TestDetachedDockerMissingLegacyInventoryDoesNotAuthorizeEngineRemoval(t *testing.T) {
+	for _, name := range []executor.Name{executor.NameDocker, executor.NameRemoteDocker} {
+		t.Run(string(name), func(t *testing.T) {
+			manager, ctx, record, fixture, _, sessionRoot := upgradeShapedDockerDeletion(t, name, "", "running")
+			useMetadataOnlyDockerTarget(t, manager, ctx, record)
+			fixture.control.mu.Lock()
+			fixture.control.forgetOnDelete = true
+			fixture.control.legacyDeleted = true
+			fixture.control.mu.Unlock()
+			err := manager.StopAgentWithReason(ctx, record.AgentExecutionID, StopReasonSessionDeleted, true)
+			require.ErrorIs(t, err, ErrExecutionTeardownClosing)
+			require.Zero(t, fixture.engine.mutationCalls())
+			if sessionRoot != "" {
+				require.DirExists(t, sessionRoot)
+			}
+		})
+	}
+}
+
 func useMetadataOnlyDockerTarget(t *testing.T, manager *Manager, ctx context.Context, record *models.ExecutorRunning) {
 	t.Helper()
 	repo := manager.runningWriter.(*tasksqlite.Repository)

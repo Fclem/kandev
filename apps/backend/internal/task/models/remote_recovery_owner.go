@@ -9,4 +9,7 @@ type RemoteRecoveryOwnerLockIDs struct {
 	WorkspaceID            string
 	EnvironmentID          string
 	EnvironmentOwnerTaskID string
+	// AbsentProducerID and IncarnationID are set only for verified runtime absence.
+	AbsentProducerID string
+	IncarnationID    string
 }

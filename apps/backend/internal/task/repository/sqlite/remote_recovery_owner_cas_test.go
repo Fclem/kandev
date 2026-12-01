@@ -261,9 +261,78 @@ func TestConfirmExecutorRunningAbsentIfOwnerCurrentRejectsReappearedRow(t *testi
 	}))
 }
 
+func TestRemoteAbsenceDispositionFencesFirstReceipt(t *testing.T) {
+	for _, engine := range []string{"SQLite", "Postgres"} {
+		t.Run(engine, func(t *testing.T) {
+			t.Run("repair", func(t *testing.T) { testRemoteAbsenceDispositionFence(t, engine, true) })
+			t.Run("missing row", func(t *testing.T) { testRemoteAbsenceDispositionFence(t, engine, false) })
+		})
+	}
+}
+
+func testRemoteAbsenceDispositionFence(t *testing.T, engine string, rowPresent bool) {
+	t.Helper()
+	ctx := t.Context()
+	repo, owner, record := seedRemoteRecoveryOwnerCASIn(t, newRetentionTestRepo(t, engine))
+	session, err := repo.GetTaskSession(ctx, record.SessionID)
+	require.NoError(t, err)
+	owner.AbsentProducerID = observationProducerID
+	owner.IncarnationID = "different-incarnation"
+	if !rowPresent {
+		require.NoError(t, repo.DeleteExecutorRunningBySessionID(ctx, record.SessionID))
+	}
+	dispose := func(validate func(context.Context) error) error {
+		if rowPresent {
+			return repo.RepairExecutorRunningDeadIfOwnerCurrent(ctx, record.SessionID, record.AgentExecutionID, record.UpdatedAt, owner, validate)
+		}
+		return repo.ConfirmExecutorRunningAbsentIfOwnerCurrent(ctx, record.SessionID, owner, validate)
+	}
+	currentOwner := func(context.Context) error { return nil }
+	require.ErrorIs(t, dispose(currentOwner), models.ErrExecutionRotated)
+	owner.IncarnationID = session.QueueIncarnationID
+	refusal := errors.New("owner validation refused")
+	require.ErrorIs(t, dispose(func(context.Context) error { return refusal }), refusal)
+	producer, err := repo.GetBackgroundWorkProducer(ctx, session.ID, owner.AbsentProducerID)
+	require.NoError(t, err)
+	require.Nil(t, producer, "a refused disposition must not fence this session")
+	_, err = repo.db.ExecContext(ctx, `DROP TABLE task_session_background_producers`)
+	require.NoError(t, err)
+	require.ErrorContains(t, dispose(currentOwner), "task_session_background_producers")
+	require.NoError(t, repo.initBackgroundWorkProducerSchema())
+	if rowPresent {
+		row, err := repo.GetExecutorRunningBySessionID(ctx, session.ID)
+		require.NoError(t, err)
+		require.Equal(t, models.ExecutorRunningStatusRunning, row.Status)
+	}
+	require.NoError(t, dispose(currentOwner))
+
+	// No settling process ran between committed disposition and first replay.
+	restarted, err := NewWithDB(repo.db, repo.ro, nil)
+	require.NoError(t, err)
+	event := observationDeliveryEvent(t, 1, producerObservation("running", 1, 23))
+	event.SessionID, event.IncarnationID = session.ID, session.QueueIncarnationID
+	pending, _ := projectObservation(t, restarted, event, models.InspectionAdmission{
+		LiveNativeSessionID: "native-1", ProducerID: owner.AbsentProducerID, InstanceID: record.AgentExecutionID,
+	})
+	require.True(t, pending)
+	fence, err := restarted.GetAgentDeliveryEffect(ctx, models.BackgroundWorkOwnerSettledEffectKey(owner.AbsentProducerID, event.StreamID))
+	require.NoError(t, err)
+	require.NotNil(t, fence)
+	require.Equal(t, session.QueueIncarnationID, fence.IncarnationID)
+	producer, err = restarted.GetBackgroundWorkProducer(ctx, session.ID, owner.AbsentProducerID)
+	require.NoError(t, err)
+	require.NotNil(t, producer)
+	require.NotNil(t, producer.SettledAt)
+	require.Equal(t, record.AgentExecutionID, producer.InstanceID, "historical enrichment must preserve the absence fence")
+}
+
 func seedRemoteRecoveryOwnerCAS(t *testing.T) (*Repository, models.RemoteRecoveryOwnerLockIDs, *models.ExecutorRunning) {
 	t.Helper()
-	repo := newRepoForSessionTests(t)
+	return seedRemoteRecoveryOwnerCASIn(t, newRepoForSessionTests(t))
+}
+
+func seedRemoteRecoveryOwnerCASIn(t *testing.T, repo *Repository) (*Repository, models.RemoteRecoveryOwnerLockIDs, *models.ExecutorRunning) {
+	t.Helper()
 	ctx := context.Background()
 	const (
 		taskID        = "remote-recovery-owner-task"

@@ -635,16 +635,20 @@ func (r *StandaloneExecutor) acknowledgeRecoveredDisposal(ctx context.Context, r
 func guardStandaloneRecoveryCandidates(
 	correlation *RecoveryCorrelationResult, records map[string]*models.ExecutorRunning, instances []*agentctl.InstanceInfo,
 ) {
+	detachedInstances, detachedProducers := detachedStandaloneOwnerIDs(records)
+	teardownCandidate := func(candidate *agentctl.InstanceInfo) bool {
+		_, instanceGuarded := detachedInstances[candidate.ID]
+		_, producerGuarded := detachedProducers[candidate.ProducerID]
+		return instanceGuarded || producerGuarded || HasPersistedExecutionTeardown(records[candidate.SessionID])
+	}
 	for sessionID, candidate := range correlation.Winners {
-		if HasPersistedExecutionTeardown(records[sessionID]) || checkRetainedTeardownCandidate(candidate) != nil {
+		if teardownCandidate(candidate) || checkRetainedTeardownCandidate(candidate) != nil {
 			delete(correlation.Winners, sessionID)
 		}
 	}
 	// An unresolved attempt must not go through orphan/duplicate disposal.
 	// In particular an instance ID can have been reused by a different producer.
-	correlation.ToStop = slices.DeleteFunc(correlation.ToStop, func(candidate *agentctl.InstanceInfo) bool {
-		return HasPersistedExecutionTeardown(records[candidate.SessionID])
-	})
+	correlation.ToStop = slices.DeleteFunc(correlation.ToStop, teardownCandidate)
 	var exact map[string]*agentctl.InstanceInfo
 	for _, candidate := range instances {
 		if candidate == nil || !matchesPersistedStandaloneTeardown(records[candidate.SessionID], candidate) {
@@ -664,6 +668,23 @@ func guardStandaloneRecoveryCandidates(
 			correlation.Winners[sessionID] = candidate
 		}
 	}
+}
+
+func detachedStandaloneOwnerIDs(records map[string]*models.ExecutorRunning) (map[string]struct{}, map[string]struct{}) {
+	var detachedInstances, detachedProducers map[string]struct{}
+	for _, row := range records {
+		if row.Status != models.ExecutorRunningStatusStopped || !HasPersistedExecutionTeardown(row) {
+			continue
+		}
+		if detachedInstances == nil {
+			detachedInstances, detachedProducers = make(map[string]struct{}), make(map[string]struct{})
+		}
+		detachedInstances[row.AgentExecutionID] = struct{}{}
+		if producer := getMetadataString(row.Metadata, metadataAgentctlProducerID); producer != "" {
+			detachedProducers[producer] = struct{}{}
+		}
+	}
+	return detachedInstances, detachedProducers
 }
 
 func matchesPersistedStandaloneTeardown(row *models.ExecutorRunning, candidate *agentctl.InstanceInfo) bool {

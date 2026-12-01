@@ -313,14 +313,7 @@ func (r *Repository) installBackgroundWorkOwnerFence(ctx context.Context, sessio
 		return nil
 	}
 	now := time.Now().UTC()
-	// A producer's first receipt inherits a settled placeholder when death was
-	// verified before the producer registered.
-	if _, err := tx.ExecContext(ctx, tx.Rebind(`
-		INSERT INTO task_session_background_producers (session_id, producer_id, settled_at, updated_at)
-		VALUES (?, ?, ?, ?)
-		ON CONFLICT (session_id, producer_id) DO UPDATE SET
-			settled_at = COALESCE(task_session_background_producers.settled_at, excluded.settled_at)`),
-		sessionID, producerID, now, now); err != nil {
+	if err := upsertBackgroundWorkOwnerFenceTx(ctx, tx, sessionID, producerID, now); err != nil {
 		return err
 	}
 	for _, streamID := range streams {
@@ -329,6 +322,18 @@ func (r *Repository) installBackgroundWorkOwnerFence(ctx context.Context, sessio
 		}
 	}
 	return tx.Commit()
+}
+
+// A producer's first receipt inherits a settled placeholder when death was
+// verified before the producer registered.
+func upsertBackgroundWorkOwnerFenceTx(ctx context.Context, tx *sqlx.Tx, sessionID, producerID string, now time.Time) error {
+	_, err := tx.ExecContext(ctx, tx.Rebind(`
+		INSERT INTO task_session_background_producers (session_id, producer_id, settled_at, updated_at)
+		VALUES (?, ?, ?, ?)
+		ON CONFLICT (session_id, producer_id) DO UPDATE SET
+			settled_at = COALESCE(task_session_background_producers.settled_at, excluded.settled_at)`),
+		sessionID, producerID, now, now)
+	return err
 }
 
 func registerBackgroundWorkProducerStreamTx(ctx context.Context, tx *sqlx.Tx, sessionID, producerID, streamID string) error {
@@ -354,16 +359,28 @@ func (r *Repository) recordInspectionProducerTx(
 	if err != nil {
 		return err
 	}
+	if producerID == admission.ProducerID && admission.InstanceID != "" &&
+		(producer == nil || producer.InstanceID == "" || producer.StreamID == "") {
+		if err := recordInspectionProducerIdentityTx(ctx, tx, event, producerID, admission.InstanceID, now); err != nil {
+			return err
+		}
+	}
 	if producer != nil && producer.SettledAt != nil {
 		return writeProducerFenceTx(ctx, tx, event.SessionID, event.IncarnationID, producerID, event.StreamID, *producer.SettledAt)
 	}
-	if producer != nil || producerID != admission.ProducerID || admission.InstanceID == "" {
-		return nil
-	}
-	_, err = tx.ExecContext(ctx, tx.Rebind(`
+	return nil
+}
+
+func recordInspectionProducerIdentityTx(
+	ctx context.Context, tx *sqlx.Tx, event *models.AgentDeliveryEvent, producerID, instanceID string, now time.Time,
+) error {
+	_, err := tx.ExecContext(ctx, tx.Rebind(`
 		INSERT INTO task_session_background_producers (session_id, producer_id, instance_id, stream_id, boundary_pending, updated_at)
-		VALUES (?, ?, ?, ?, 1, ?) ON CONFLICT (session_id, producer_id) DO NOTHING`),
-		event.SessionID, producerID, admission.InstanceID, event.StreamID, now)
+		VALUES (?, ?, ?, ?, 1, ?)
+		ON CONFLICT (session_id, producer_id) DO UPDATE SET
+			instance_id = COALESCE(NULLIF(task_session_background_producers.instance_id, ''), excluded.instance_id),
+			stream_id = COALESCE(NULLIF(task_session_background_producers.stream_id, ''), excluded.stream_id)`),
+		event.SessionID, producerID, instanceID, event.StreamID, now)
 	return err
 }
 

@@ -15,9 +15,10 @@ func (m *Manager) PrepareStartupRecovery(ctx context.Context) error {
 		return err
 	}
 	local, localErr := m.ListLiveStandaloneExecutorsRunning(ctx)
+	detached, detachedErr := m.startupDetachedStandaloneRecords(ctx)
 	remote, remoteErr := m.ListLiveRemoteExecutorsRunning(ctx)
 	plugins, pluginErr := m.ListLivePluginExecutorsRunning(ctx)
-	if err := errors.Join(localErr, remoteErr, pluginErr); err != nil {
+	if err := errors.Join(localErr, detachedErr, remoteErr, pluginErr); err != nil {
 		return err
 	}
 	records := append(append([]*models.ExecutorRunning(nil), local...), remote...)
@@ -29,6 +30,7 @@ func (m *Manager) PrepareStartupRecovery(ctx context.Context) error {
 	for _, id := range SessionsToGuard(ctx, sessionIDsFromExecutorRunning(records), lookup) {
 		m.recoveryGuard.AcquireOrObserve(id)
 	}
+	m.guardDetachedStandaloneRecords(detached)
 	for _, record := range append(remote, plugins...) {
 		if record != nil && !remoteRecoveryOwnerUnsupported(record) &&
 			(record.Runtime != agentruntime.RuntimePluginRemote || !isTerminalExecutorRunningStatus(record.Status)) {

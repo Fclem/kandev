@@ -103,21 +103,16 @@ func projectInspectionDeliveryEvent(
 
 // reconnectAfterInspectionRefusal retries the same owner from the SQL
 // projected cursor with exponential backoff capped at 30 s.
-func (sm *StreamManager) reconnectAfterInspectionRefusal(execution *AgentExecution) {
-	if execution == nil || execution.DeliveryMode != DurableDeliveryV1 {
+func (sm *StreamManager) reconnectAfterInspectionRefusal(execution *AgentExecution, source uint64) {
+	execution.inspectionClaimMu.Lock()
+	defer execution.inspectionClaimMu.Unlock()
+	if execution.DeliveryMode != DurableDeliveryV1 || !sm.inspectionReconnectCurrent(execution, source) {
 		return
 	}
 	delay := inspectionRetryDelay(execution.inspectionRetries.Add(1))
 	sm.logger.Warn("inspection projection refused; retrying the delivery stream",
 		zap.String("execution_id", execution.ID), zap.Duration("delay", delay))
-	if !sm.start(func() {
-		if sm.sleepOrStop(delay) {
-			sm.connectUpdatesStream(execution, nil)
-		}
-	}) {
-		sm.logger.Debug("skipping inspection projection retry during shutdown",
-			zap.String("execution_id", execution.ID))
-	}
+	sm.retryDurableUpdatesStream(execution, source, delay)
 }
 
 // replayRecoveredDeliveryAtStartup replays a recovered execution's journal.

@@ -2,12 +2,13 @@ package lifecycle
 
 import (
 	"context"
+	"errors"
 	"fmt"
-	"github.com/kandev/kandev/internal/agentctl/types/streams"
 	"sync"
 	"time"
 
 	agentctl "github.com/kandev/kandev/internal/agent/runtime/agentctl"
+	"github.com/kandev/kandev/internal/agentctl/types/streams"
 )
 
 const (
@@ -20,6 +21,8 @@ var errStreamEventProcessorQueueFull = fmt.Errorf(
 	"%w: durable agent event processor queue is full",
 	ErrUncertainPromptDelivery,
 )
+
+var errInspectionAttachEpochAdvanced = errors.New("agentctl inspection attach epoch advanced")
 
 // streamEventProcessor keeps the transport reader responsive while preserving
 // ordered lifecycle delivery. Compatible canonical chunks can accumulate until
@@ -163,10 +166,11 @@ func (p *streamEventProcessor) handleEvent(batch *streamEventBatch, event agentc
 		return errInspectionAttachSuperseded
 	}
 	obs := event.BackgroundWork
-	// An overlapping predecessor cannot project an observation stamped
-	// for its successor before that successor's boundary commits.
+	// Agentctl can accept an older dial after our current claim commits.
+	// Never receive a frame stamped beyond this socket's handshake; the
+	// still-current claim must reattach and replay from the projected cursor.
 	if attach.Epoch != 0 && obs != nil && obs.ProducerID == attach.ProducerID && obs.AttachEpoch > attach.Epoch {
-		return errInspectionAttachSuperseded
+		return errInspectionAttachEpochAdvanced
 	}
 	prepared, err := p.manager.prepareAgentEventWithReceipt(
 		p.ctx, p.execution, p.client, p.delivery, event, p.batchableEvent(event), p.attempt,

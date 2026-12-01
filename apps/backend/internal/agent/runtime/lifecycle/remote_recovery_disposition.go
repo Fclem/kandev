@@ -36,6 +36,8 @@ func (m *Manager) settleRemoteRecoveryAbsence(
 		return false, nil
 	}
 	ownerLocks := remoteRecoveryOwnerLockIDs(entry.snapshot)
+	ownerLocks.IncarnationID = entry.snapshot.SessionIncarnationID
+	ownerLocks.AbsentProducerID = getMetadataString(entry.record.Metadata, metadataAgentctlProducerID)
 	validateOwner := func(ownerCtx context.Context) error {
 		if !m.remoteRecoveryAbsenceDispositionAllowed(ownerCtx, entry) {
 			return errRemoteRecoveryFenced
@@ -88,6 +90,10 @@ func remoteRecoveryOutcomeProvesAbsence(runtime agentruntime.Runtime, outcome Re
 func validateRemoteRecoveryAbsenceAttempt(entry *remoteRecoveryRetry, attemptRecord *models.ExecutorRunning) error {
 	if !sameRemoteRecoveryRecordOwner(entry.record, attemptRecord) || attemptRecord.UpdatedAt.IsZero() {
 		return errors.New("remote recovery attempt did not retain its observed runtime row")
+	}
+	if getMetadataString(entry.record.Metadata, metadataAgentctlProducerID) !=
+		getMetadataString(attemptRecord.Metadata, metadataAgentctlProducerID) {
+		return models.ErrExecutionRotated
 	}
 	return nil
 }

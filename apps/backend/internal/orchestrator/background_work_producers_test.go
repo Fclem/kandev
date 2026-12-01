@@ -11,6 +11,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/kandev/kandev/internal/agentctl/types/streams"
+	"github.com/kandev/kandev/internal/agentruntime"
 	"github.com/kandev/kandev/internal/task/models"
 	taskservice "github.com/kandev/kandev/internal/task/service"
 )
@@ -141,16 +142,23 @@ func TestExactRuntimeAbsenceFencesBeforeFirstObservationAcrossRestart(t *testing
 		SessionID: sessionID, IncarnationID: incarnation, Generation: 1, NativeSessionID: "native",
 		CreationReason: "native_started",
 	}))
-	taskSvc := taskservice.NewService(taskservice.Repos{BackgroundWork: repo}, nil, testLogger(), taskservice.RepositoryDiscoveryConfig{})
-	svc := &Service{logger: testLogger(), backgroundWorkObserver: taskSvc, recoveryLifecycleCtx: ctx}
-	t.Cleanup(svc.stopBackgroundWorkSettleWorkers)
-	svc.BackgroundWorkProducerInstanceResolved(sessionID, incarnation, "disposed-container", producerID, true)
-	require.Eventually(t, func() bool {
-		producer, err := repo.GetBackgroundWorkProducer(ctx, sessionID, producerID)
-		return err == nil && producer != nil && producer.SettledAt != nil
-	}, 3*time.Second, 5*time.Millisecond, "runtime absence without a candidate did not persist a producer fence")
-	svc.stopBackgroundWorkSettleWorkers()
+	require.NoError(t, repo.CreateTaskEnvironment(ctx, &models.TaskEnvironment{
+		ID: "environment", TaskID: taskID, ExecutorType: string(models.ExecutorTypeRemoteDocker),
+		ExecutorID: "test-executor", WorkspacePath: "/workspace", Status: models.TaskEnvironmentStatusReady,
+	}))
+	require.NoError(t, repo.UpsertExecutorRunning(ctx, &models.ExecutorRunning{
+		TaskID: taskID, SessionID: sessionID, AgentExecutionID: "disposed-container", Runtime: agentruntime.RuntimeRemoteDocker,
+		Status: models.ExecutorRunningStatusRunning,
+	}))
+	owner, err := repo.GetExecutorRunningBySessionID(ctx, sessionID)
+	require.NoError(t, err)
+	require.NoError(t, repo.RepairExecutorRunningDeadIfOwnerCurrent(ctx, sessionID, owner.AgentExecutionID, owner.UpdatedAt,
+		models.RemoteRecoveryOwnerLockIDs{
+			TaskID: taskID, SessionID: sessionID, WorkspaceID: "ws1", EnvironmentID: "environment",
+			EnvironmentOwnerTaskID: taskID, IncarnationID: incarnation, AbsentProducerID: producerID,
+		}, func(context.Context) error { return nil }))
 
+	taskSvc := taskservice.NewService(taskservice.Repos{BackgroundWork: repo}, nil, testLogger(), taskservice.RepositoryDiscoveryConfig{})
 	// A restarted orchestrator has no memory of the absence and receives the
 	// producer's first observation. SQL must adjudicate it as ended.
 	restarted := createTestService(repo, newMockStepGetter(), newMockTaskRepo())
@@ -177,6 +185,73 @@ func TestExactRuntimeAbsenceFencesBeforeFirstObservationAcrossRestart(t *testing
 	require.NoError(t, err)
 	require.NotNil(t, work)
 	require.Equal(t, string(streams.RunStateEnded), work.State)
+}
+
+func TestHistoricalReceiptReleasesStartupProducerGateWithoutWebSocket(t *testing.T) {
+	const taskID, sessionID, incarnation, producerID = "task", "session", "incarnation", "historical-producer"
+	ctx := t.Context()
+	repo := setupTestRepo(t)
+	seedSession(t, repo, taskID, sessionID, "step1", incarnation)
+	require.NoError(t, repo.CreateHarnessSessionGeneration(ctx, &models.HarnessSessionGeneration{
+		SessionID: sessionID, IncarnationID: incarnation, Generation: 1, NativeSessionID: "native", CreationReason: "native_started",
+	}))
+	_, err := repo.BeginBackgroundWorkProducerTransportLoss(ctx, sessionID, producerID, 2)
+	require.NoError(t, err)
+	obs := streams.WorkloadRunObservation{
+		WorkID: "omp:historical", RunID: "omp:historical", Kind: streams.WorkloadKindShell, State: streams.RunStateRunning,
+		ProducerID: producerID, NativeSessionID: "native", InspectionOnly: true, Revision: 1,
+		RequiresCurrentNativeSession: true, AttachEpoch: 5,
+	}
+	payload, err := json.Marshal(streams.AgentEvent{Type: streams.EventTypeBackgroundWorkUpdated, BackgroundWork: &obs})
+	require.NoError(t, err)
+	event := &models.AgentDeliveryEvent{
+		SessionID: sessionID, IncarnationID: incarnation, HarnessGeneration: 1, StreamID: "stream", Sequence: 1,
+		EventType: streams.EventTypeBackgroundWorkUpdated, Payload: payload,
+	}
+	received, err := repo.ReceiveAgentDeliveryEvent(ctx, event, 0)
+	require.NoError(t, err)
+	require.True(t, received)
+	pending, err := repo.ProjectInspectionDeliveryEvent(ctx, event, nil, models.InspectionAdmission{
+		ProducerID: producerID, InstanceID: "retained-instance",
+	})
+	require.NoError(t, err)
+	require.True(t, pending)
+
+	probed := make(chan [2]string, 1)
+	restarted := createTestServiceWithAgent(repo, newMockStepGetter(), newMockTaskRepo(), &probingAgentManager{
+		prober: identityProducerProbe{observed: probed},
+	})
+	restarted.recoveryLifecycleCtx = ctx
+	restarted.backgroundWorkObserver = taskservice.NewService(taskservice.Repos{BackgroundWork: repo}, nil, testLogger(), taskservice.RepositoryDiscoveryConfig{})
+	t.Cleanup(restarted.stopBackgroundWorkSettleWorkers)
+	require.NoError(t, restarted.prepareBackgroundWorkProducerSettlement(ctx))
+	require.NoError(t, restarted.startBackgroundWorkProducerSettlement(ctx))
+	select {
+	case got := <-probed:
+		require.Equal(t, [2]string{"retained-instance", producerID}, got)
+	case <-time.After(5 * time.Second):
+		t.Fatal("startup never probed the owner of the persisted historical receipt")
+	}
+	require.Eventually(t, func() bool { return !restarted.producerGates.gated(sessionID, producerID) }, 5*time.Second, 5*time.Millisecond)
+	require.NoError(t, restarted.sweepBackgroundWorkObservations(ctx))
+	work, err := repo.GetBackgroundWorkload(ctx, sessionID, obs.WorkID)
+	require.NoError(t, err)
+	require.NotNil(t, work)
+	require.Equal(t, string(streams.RunStateUnknown), work.State, "historical evidence cannot restore live freshness")
+	effect, err := repo.GetAgentDeliveryEffect(ctx, models.BackgroundWorkObservationEffectKey(event.StreamID, event.Sequence))
+	require.NoError(t, err)
+	require.Equal(t, models.DeliveryEffectCompleted, effect.State, "the historical observation must not pin the prefix")
+}
+
+type identityProducerProbe struct{ observed chan<- [2]string }
+
+func (p identityProducerProbe) ProbeBackgroundWorkProducer(ctx context.Context, instanceID, producerID string) (bool, bool, error) {
+	select {
+	case p.observed <- [2]string{instanceID, producerID}:
+		return true, false, nil
+	case <-ctx.Done():
+		return false, false, ctx.Err()
+	}
 }
 
 type refusingAbsenceFence struct {

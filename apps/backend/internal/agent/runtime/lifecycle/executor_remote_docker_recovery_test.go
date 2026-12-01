@@ -594,6 +594,7 @@ type remoteDockerRecoveryEngine struct {
 	mu           sync.Mutex
 	seen         []remoteDockerEngineRequest
 	allowRemoval bool
+	removalReply int
 	removed      bool
 }
 
@@ -611,6 +612,14 @@ func newRemoteDockerRecoveryEngine(t *testing.T, state string) *remoteDockerReco
 		engine.seen = append(engine.seen, remoteDockerEngineRequest{method: request.Method, path: request.URL.Path})
 		path := request.URL.Path
 		allowRemoval, removed := engine.allowRemoval, engine.removed
+		if engine.removalReply != 0 && request.Method == http.MethodDelete && strings.HasSuffix(path, "/containers/container-preserved") {
+			status := engine.removalReply
+			engine.mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(status)
+			_, _ = w.Write([]byte(`{"message":"removal of container container-preserved is already in progress"}`))
+			return
+		}
 		if allowRemoval && request.Method == http.MethodDelete && strings.HasSuffix(path, "/containers/container-preserved") {
 			engine.removed = true
 			engine.mu.Unlock()
@@ -666,12 +675,14 @@ func (e *remoteDockerRecoveryEngine) mutationCalls() int {
 }
 
 type remoteDockerRecoveryHTTP struct {
-	server  *httptest.Server
-	mu      sync.Mutex
-	seen    []remoteDockerHTTPRequest
-	control bool
-	config  remoteDockerRecoveryInstance
-	nonce   string
+	server         *httptest.Server
+	mu             sync.Mutex
+	seen           []remoteDockerHTTPRequest
+	control        bool
+	config         remoteDockerRecoveryInstance
+	nonce          string
+	legacyDeleted  bool
+	forgetOnDelete bool
 }
 
 type remoteDockerHTTPRequest struct {
@@ -765,6 +776,9 @@ func (h *remoteDockerRecoveryHTTP) serveControl(
 		return true
 	}
 	if request.Method == http.MethodDelete && strings.HasPrefix(request.URL.Path, "/api/v1/instances/") {
+		h.mu.Lock()
+		h.legacyDeleted = true
+		h.mu.Unlock()
 		w.WriteHeader(http.StatusNoContent)
 		return true
 	}
@@ -786,7 +800,10 @@ func (h *remoteDockerRecoveryHTTP) serveControlInstance(
 		http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
 		return
 	}
-	if h.config.missing {
+	h.mu.Lock()
+	missing := h.config.missing || (h.forgetOnDelete && h.legacyDeleted)
+	h.mu.Unlock()
+	if missing {
 		http.NotFound(w, request)
 		return
 	}

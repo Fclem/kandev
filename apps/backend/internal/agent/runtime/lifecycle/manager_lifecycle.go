@@ -119,6 +119,8 @@ func (m *Manager) Start(ctx context.Context) error {
 	// recovery attempt.
 	startup.BeginStep(ctx, startup.StepSessionsRecovery)
 	standaloneRecords, listErr := m.ListLiveStandaloneExecutorsRunning(ctx)
+	detachedStandalone, detachedErr := m.startupDetachedStandaloneRecords(ctx)
+	listErr = errors.Join(listErr, detachedErr)
 	pluginRecords, pluginListErr := m.ListLivePluginExecutorsRunning(ctx)
 	remoteRecords, remoteListErr := m.ListLiveRemoteExecutorsRunning(ctx)
 	dockerRecords, dockerListErr := m.startupDockerTeardownRecords(ctx)
@@ -193,6 +195,7 @@ func (m *Manager) Start(ctx context.Context) error {
 	for _, sessionID := range guardedSessions {
 		m.recoveryGuard.AcquireOrObserve(sessionID)
 	}
+	m.guardDetachedStandaloneRecords(detachedStandalone)
 
 	// AC-EXECUTORS-SURVIVAL-005.3: the same classification also decides what
 	// re-tracking may reach. A confirmed-passthrough session owns a real
@@ -203,6 +206,7 @@ func (m *Manager) Start(ctx context.Context) error {
 	// (ListLiveStandaloneExecutorsRunning), and StandaloneExecutor is the
 	// only backend that reads them, so this narrows nothing else.
 	standaloneRecords = recoverableRecords(standaloneRecords, guardedSessions)
+	standaloneRecords = append(standaloneRecords, detachedStandalone...)
 	records = append(append([]*models.ExecutorRunning(nil), standaloneRecords...), remoteRecordsForRecovery...)
 	for _, row := range dockerRecords {
 		records = append(records, m.revealRemoteRecoveryCredentials(ctx, row))
@@ -730,6 +734,12 @@ func (m *Manager) Start(ctx context.Context) error {
 	// retained-unstoppable or stop-in-flight (AC-EXECUTORS-SURVIVAL-002.16,
 	// AC-EXECUTORS-SURVIVAL-003.7), which ReleaseAllExceptRetained leaves held.
 	m.recoveryGuard.ReleaseAllExceptRetained()
+	for _, row := range detachedStandalone {
+		attempt, err := loadExecutionTeardown(row)
+		if err == nil && attempt != nil && attempt.ControlDisposal {
+			m.armDetachedStandaloneDisposalWaiter(row.SessionID, attempt, false)
+		}
+	}
 	m.logger.Info("startup session recovery summary", recoveryOutcome.logFields()...)
 
 	// AC-EXECUTORS-SURVIVAL-003.6: this pass's recovery work (adoption,

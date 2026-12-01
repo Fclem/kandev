@@ -118,6 +118,8 @@ func TestResumedBootstrapHTTPReceiptProjectsHistoricalObservation(t *testing.T) 
 		SessionID: f.execution.SessionID, TaskID: f.execution.TaskID, AgentExecutionID: f.execution.ID,
 		ResumeToken: f.execution.ACPSessionID, Status: models.ExecutorRunningStatusRunning,
 	}))
+	_, err := f.repo.BeginBackgroundWorkProducerTransportLoss(ctx, f.execution.SessionID, producer, 4)
+	require.NoError(t, err)
 	event := inspectionAgentEvent()
 	event.BackgroundWork.ProducerID, event.BackgroundWork.AttachEpoch = producer, 9
 	payload, err := json.Marshal(event)
@@ -147,5 +149,8 @@ func TestResumedBootstrapHTTPReceiptProjectsHistoricalObservation(t *testing.T) 
 	require.NoError(t, err)
 	require.NotNil(t, owner)
 	require.Equal(t, f.execution.ID, owner.InstanceID)
+	require.Equal(t, first.StreamID, owner.StreamID)
+	require.EqualValues(t, 4, owner.TransitionGeneration)
+	require.Equal(t, 1, owner.BoundaryPending)
 	require.Zero(t, owner.LastEpoch, "HTTP receipt does not establish K")
 }

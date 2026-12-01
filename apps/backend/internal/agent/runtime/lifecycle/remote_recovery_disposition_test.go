@@ -97,7 +97,7 @@ func TestRemoteRecoveryConfirmedAbsenceSettlesGuard(t *testing.T) {
 				ID: sessionID, SessionID: sessionID, TaskID: taskID, AgentExecutionID: executionID,
 				Runtime: runtime, Status: models.ExecutorRunningStatusRunning, Resumable: true,
 				ResumeToken: "resume-absence", WorktreePath: "/workspace/absence", LocalPID: 73,
-				Metadata: map[string]interface{}{"preserved": "metadata"},
+				Metadata: map[string]interface{}{"preserved": "metadata", metadataAgentctlProducerID: "absent-producer"},
 			}
 			require.NoError(t, repo.UpsertExecutorRunning(ctx, record))
 
@@ -112,10 +112,12 @@ func TestRemoteRecoveryConfirmedAbsenceSettlesGuard(t *testing.T) {
 					return nil, outcomes, nil
 				},
 			}
+			snapshot := task08RemoteSnapshot(record)
+			snapshot.SessionIncarnationID = "incarnation-absence"
 			manager, _ := task08ManagerWithBackend(t, backend)
 			manager.SetExecutorRunningWriter(repo)
 			manager.workspaceInfoProvider = &task08RemoteSnapshotProvider{
-				snapshots: map[string]*RemoteRecoverySnapshot{sessionID: task08RemoteSnapshot(record)},
+				snapshots: map[string]*RemoteRecoverySnapshot{sessionID: snapshot},
 			}
 			manager.SetPassthroughLookup(alwaysNotPassthrough)
 			manager.SetRecoveryDeadline(time.Second)
@@ -131,6 +133,10 @@ func TestRemoteRecoveryConfirmedAbsenceSettlesGuard(t *testing.T) {
 			require.Equal(t, "resume-absence", current.ResumeToken)
 			require.Equal(t, "/workspace/absence", current.WorktreePath)
 			require.Equal(t, "metadata", current.Metadata["preserved"])
+			producer, err := repo.GetBackgroundWorkProducer(ctx, sessionID, "absent-producer")
+			require.NoError(t, err)
+			require.NotNil(t, producer, "no asynchronous settlement callback ran")
+			require.NotNil(t, producer.SettledAt, "the SQL disposition must already fence the absent producer")
 		})
 	}
 }

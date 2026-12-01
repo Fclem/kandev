@@ -60,7 +60,7 @@ func TestInspectionAttachBoundaryRetriesThenReconnectTransitions(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	generation, err := sm.beginInspectionReconnect(ctx, execution, store)
+	generation, err := sm.beginInspectionReconnect(ctx, execution, store, 0)
 	if err != nil || generation != 7 {
 		t.Fatalf("first inspection claim = %d, %v", generation, err)
 	}
@@ -72,7 +72,7 @@ func TestInspectionAttachBoundaryRetriesThenReconnectTransitions(t *testing.T) {
 		t.Fatalf("boundaries = %+v, want one commit of epoch 4 under generation 7", store.boundaries)
 	}
 
-	generation, err = sm.beginInspectionReconnect(ctx, execution, store)
+	generation, err = sm.beginInspectionReconnect(ctx, execution, store, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -176,7 +176,7 @@ func TestInspectionAttachCannotReceiveSuccessorEpoch(t *testing.T) {
 	event.BackgroundWork.ProducerID, event.BackgroundWork.AttachEpoch = "producer-a", 5
 
 	err := processor.handleEvent(&streamEventBatch{}, event)
-	if !errors.Is(err, errInspectionAttachSuperseded) || len(store.received) != 0 {
+	if !errors.Is(err, errInspectionAttachEpochAdvanced) || len(store.received) != 0 {
 		t.Fatalf("older attach handled successor epoch: error=%v receipts=%d", err, len(store.received))
 	}
 }

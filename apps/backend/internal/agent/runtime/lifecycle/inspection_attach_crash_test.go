@@ -86,17 +86,19 @@ func (r *delayedFirstBoundaryRepository) CommitBackgroundWorkAttachBoundary(
 // sequence 1. While live, it sends the attach handshake and that event on the
 // socket; the HTTP descriptor reports the journal high-water at the time.
 type attachCrashPeer struct {
-	t          *testing.T
-	database   *sqlx.DB
-	event      journal.Event
-	highWater  atomic.Uint64
-	disconnect chan struct{}
-	acks       chan uint64
+	t             *testing.T
+	database      *sqlx.DB
+	event         journal.Event
+	highWater     atomic.Uint64
+	firstRetained uint64
+	disconnect    chan struct{}
+	acks          chan uint64
 	// ackBeforeProjection records an ACK that arrived ahead of SQL projection.
 	ackBeforeProjection atomic.Bool
 	closeOnce           sync.Once
 	client              *agentctl.Client
 	beforeDescriptor    func(context.Context)
+	streamHandler       http.HandlerFunc
 }
 
 func newAttachCrashPeer(t *testing.T, database *sqlx.DB) *attachCrashPeer {
@@ -143,13 +145,17 @@ func newAttachCrashPeer(t *testing.T, database *sqlx.DB) *attachCrashPeer {
 
 func (p *attachCrashPeer) descriptor() *agentctl.DeliveryStatus {
 	highWater := p.highWater.Load()
+	firstRetained := p.firstRetained
+	if firstRetained == 0 {
+		firstRetained = 1
+	}
 	return &agentctl.DeliveryStatus{
 		StorageCapability: journal.StorageCapability{Version: journal.CurrentProtocolVersion, Durable: true},
 		SessionID:         crashSessionID, IncarnationID: crashIncarnation, HarnessGeneration: 1, StreamID: crashStreamID,
 		ProcessManagerID: crashProducerID,
 		Stream: &journal.Stream{
 			SessionID: crashSessionID, IncarnationID: crashIncarnation, HarnessGeneration: 1, StreamID: crashStreamID,
-			HighWater: highWater, FirstRetained: 1,
+			HighWater: highWater, FirstRetained: firstRetained, Acknowledged: firstRetained - 1,
 		},
 	}
 }
@@ -168,6 +174,10 @@ func (p *attachCrashPeer) acknowledge(w http.ResponseWriter, r *http.Request) {
 }
 
 func (p *attachCrashPeer) serveStream(w http.ResponseWriter, r *http.Request) {
+	if p.streamHandler != nil {
+		p.streamHandler(w, r)
+		return
+	}
 	conn, err := (&websocket.Upgrader{}).Upgrade(w, r, http.Header{streams.InspectionAttachHeader: {"1"}})
 	if err != nil {
 		return
@@ -365,6 +375,106 @@ func testSupersededFirstInspectionAttach(t *testing.T, commitBeforeWait bool) {
 		expectedEpoch = crashAttachEpoch
 	}
 	require.Equal(t, expectedEpoch, owner.LastEpoch, "transport loss must preserve only an already committed epoch")
+}
+
+func TestCurrentInspectionStreamRecoversAfterLateOldServerAttach(t *testing.T) {
+	repo, database := newAttachCrashStore(t)
+	peer := newAttachCrashPeer(t, database)
+	sm := NewStreamManager(newTestLogger(), StreamCallbacks{}, nil, nil)
+	sm.setAgentDeliveryRepository(repo)
+	execution := attachCrashExecution(peer.client)
+	first, lateAttach, emit, replay := make(chan struct{}), make(chan struct{}), make(chan struct{}), make(chan struct{})
+	oldAttached := make(chan struct{})
+	deliverReplay := make(chan struct{})
+	var epoch atomic.Uint64
+	epoch.Store(crashAttachEpoch)
+	unblockOld := sync.OnceFunc(func() { close(lateAttach) })
+	unblockCurrent := sync.OnceFunc(func() { close(emit) })
+	unblockReplay := sync.OnceFunc(func() { close(deliverReplay) })
+	t.Cleanup(func() {
+		unblockOld()
+		unblockCurrent()
+		unblockReplay()
+		peer.drop()
+		sm.Wait()
+	})
+	var sockets atomic.Uint64
+	peer.streamHandler = func(w http.ResponseWriter, r *http.Request) {
+		switch sockets.Add(1) {
+		case 1:
+			conn, err := (&websocket.Upgrader{}).Upgrade(w, r, http.Header{streams.InspectionAttachHeader: {"1"}})
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			defer func() { _ = conn.Close() }()
+			close(first)
+			<-lateAttach
+			next := epoch.Add(1)
+			close(oldAttached)
+			_ = conn.WriteJSON(streams.InspectionAttach{Epoch: next, ProducerID: crashProducerID})
+		case 2:
+			writeInspectionTestSocket(w, r, crashAttachEpoch, func(conn *websocket.Conn) {
+				<-emit
+				var live agentctl.AgentEvent
+				_ = json.Unmarshal(peer.event.Payload, &live)
+				live.BackgroundWork.AttachEpoch = epoch.Load()
+				_ = conn.WriteJSON(live)
+				<-peer.disconnect
+			})
+		case 3:
+			if after := r.URL.Query().Get("after"); after != "" {
+				t.Errorf("retry started after an unprojected frame: %q", after)
+			}
+			close(replay)
+			<-deliverReplay
+			writeInspectionTestSocket(w, r, crashAttachEpoch+2, func(conn *websocket.Conn) {
+				var historical agentctl.AgentEvent
+				_ = json.Unmarshal(peer.event.Payload, &historical)
+				_ = conn.WriteJSON(historical)
+				<-peer.disconnect
+			})
+		}
+	}
+	last := make(chan struct{})
+	require.True(t, sm.start(func() { sm.connectUpdatesStream(execution, last) }))
+	waitInspectionAttachSignal(t, first)
+	require.True(t, sm.start(func() { sm.connectUpdatesStream(execution, nil) }))
+	require.Eventually(t, func() bool {
+		row, err := repo.GetBackgroundWorkProducer(t.Context(), crashSessionID, crashProducerID)
+		return err == nil && row != nil && row.FreshEpoch == crashAttachEpoch
+	}, 5*time.Second, 5*time.Millisecond)
+	unblockOld()
+	waitInspectionAttachSignal(t, oldAttached)
+	waitInspectionAttachSignal(t, last)
+	requireNoInboxReceipt(t, database, "the old socket wrote an inbox receipt")
+	unblockCurrent()
+	waitInspectionAttachSignal(t, replay)
+	requireNoInboxReceipt(t, database, "the current socket received a frame under the wrong epoch")
+	require.Empty(t, peer.acks)
+	peer.highWater.Store(1)
+	unblockReplay()
+	select {
+	case sequence := <-peer.acks:
+		require.EqualValues(t, 1, sequence)
+	case <-time.After(5 * time.Second):
+		t.Fatal("the current owner did not ACK the replay")
+	}
+	effect, err := repo.GetAgentDeliveryEffect(t.Context(), models.BackgroundWorkObservationEffectKey(crashStreamID, 1))
+	require.NoError(t, err)
+	require.Equal(t, models.BackgroundWorkObservationArrivalHistorical, effect.Outcome)
+	require.False(t, peer.ackBeforeProjection.Load())
+}
+
+func writeInspectionTestSocket(w http.ResponseWriter, r *http.Request, epoch uint64, send func(*websocket.Conn)) {
+	conn, err := (&websocket.Upgrader{}).Upgrade(w, r, http.Header{streams.InspectionAttachHeader: {"1"}})
+	if err != nil {
+		return
+	}
+	defer func() { _ = conn.Close() }()
+	if conn.WriteJSON(streams.InspectionAttach{Epoch: epoch, ProducerID: crashProducerID}) == nil && send != nil {
+		send(conn)
+	}
 }
 
 func waitInspectionAttachSignal(t *testing.T, signal <-chan struct{}) {

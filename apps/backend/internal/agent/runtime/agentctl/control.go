@@ -401,6 +401,16 @@ func (c *ControlClient) CreateInstance(ctx context.Context, req *CreateInstanceR
 
 // DeleteInstance stops and removes an agent instance.
 func (c *ControlClient) DeleteInstance(ctx context.Context, instanceID string) error {
+	return c.deleteInstance(ctx, instanceID, true)
+}
+
+// DeleteLegacyInstanceWithConfirmation requires an affirmative control reply.
+// Callers must already have authenticated the legacy instance's identity.
+func (c *ControlClient) DeleteLegacyInstanceWithConfirmation(ctx context.Context, instanceID string) error {
+	return c.deleteInstance(ctx, instanceID, false)
+}
+
+func (c *ControlClient) deleteInstance(ctx context.Context, instanceID string, allowAbsent bool) error {
 	req, err := http.NewRequestWithContext(ctx, "DELETE", c.baseURL+"/api/v1/instances/"+instanceID, nil)
 	if err != nil {
 		return err
@@ -416,6 +426,9 @@ func (c *ControlClient) DeleteInstance(ctx context.Context, instanceID string) e
 
 	// A retry may observe 404 after agentctl completed the first delete but its
 	// response was lost. The desired postcondition is already satisfied.
+	if resp.StatusCode == http.StatusNotFound && !allowAbsent {
+		return ErrInstanceNotFound
+	}
 	if resp.StatusCode != http.StatusOK &&
 		resp.StatusCode != http.StatusNoContent &&
 		resp.StatusCode != http.StatusNotFound {

@@ -189,6 +189,10 @@ func (w *durableDeliveryAckWorker) sendPending(sequence uint64) bool {
 }
 
 func (sm *StreamManager) scheduleDurableDeliveryAck(execution *AgentExecution, client *agentctl.Client, event agentctl.AgentEvent) {
+	sm.scheduleDurableDeliveryAckForClaim(execution, client, event, 0)
+}
+
+func (sm *StreamManager) scheduleDurableDeliveryAckForClaim(execution *AgentExecution, client *agentctl.Client, event agentctl.AgentEvent, claim uint64) {
 	if !validDeliveryAckTarget(execution, client, event) {
 		return
 	}
@@ -196,6 +200,13 @@ func (sm *StreamManager) scheduleDurableDeliveryAck(execution *AgentExecution, c
 		return
 	}
 	execution.withAgentCtlClient(client, func() {
+		if claim != 0 {
+			execution.inspectionClaimMu.Lock()
+			defer execution.inspectionClaimMu.Unlock()
+			if !sm.inspectionReconnectCurrent(execution, claim) {
+				return
+			}
+		}
 		sm.ackMu.Lock()
 		defer sm.ackMu.Unlock()
 		if sm.ackStopped {

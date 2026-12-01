@@ -14,17 +14,21 @@ import (
 
 type deliveryStreamFailure struct {
 	generation uint64
+	claim      uint64
 	err        error
 }
 
-func (e *AgentExecution) recordDeliveryStreamFailure(generation uint64, err error) {
-	if e.startupAttemptSnapshot() == generation {
-		e.deliveryStreamConnectError.Store(&deliveryStreamFailure{generation: generation, err: err})
+func (e *AgentExecution) recordDeliveryStreamFailure(generation, claim uint64, err error) {
+	e.inspectionClaimMu.Lock()
+	defer e.inspectionClaimMu.Unlock()
+	if e.inspectionReconnect.Load() == claim && e.startupAttemptSnapshot() == generation {
+		e.deliveryStreamConnectError.Store(&deliveryStreamFailure{generation: generation, claim: claim, err: err})
 	}
 }
 
 func (e *AgentExecution) deliveryStreamFailureSnapshot() error {
-	if failure := e.deliveryStreamConnectError.Load(); failure != nil && failure.generation == e.startupAttemptSnapshot() {
+	if failure := e.deliveryStreamConnectError.Load(); failure != nil &&
+		failure.claim == e.inspectionReconnect.Load() && failure.generation == e.startupAttemptSnapshot() {
 		return failure.err
 	}
 	return nil
@@ -141,20 +145,20 @@ func (sm *StreamManager) projectReceivedDeliveryPrefix(ctx context.Context, exec
 		if len(events) == 0 {
 			return ErrDeliveryRecoveryBlocked
 		}
-		if err := sm.projectReceivedDeliveryPage(ctx, execution, delivery, cursor, events); err != nil {
+		if err := sm.projectReceivedDeliveryPage(ctx, execution, delivery, cursor, events, status.ProcessManagerID); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (sm *StreamManager) projectReceivedDeliveryPage(ctx context.Context, execution *AgentExecution, delivery AgentDeliveryRepository, cursor *models.AgentDeliveryCursor, events []*models.AgentDeliveryEvent) error {
+func (sm *StreamManager) projectReceivedDeliveryPage(ctx context.Context, execution *AgentExecution, delivery AgentDeliveryRepository, cursor *models.AgentDeliveryCursor, events []*models.AgentDeliveryEvent, producerID string) error {
 	for _, event := range events {
 		if event.Sequence != cursor.ProjectedSequence+1 || event.Sequence > cursor.ReceivedSequence || event.StreamID != cursor.StreamID ||
 			event.SessionID != execution.SessionID || event.IncarnationID != execution.DeliveryIncarnationID || event.HarnessGeneration != int64(execution.DeliveryHarnessGeneration) {
 			return ErrDeliveryOwnerMismatch
 		}
-		if err := sm.projectReceivedDeliveryEvent(ctx, execution, delivery, event); err != nil {
+		if err := sm.projectHistoricalDeliveryEvent(ctx, execution, delivery, event, producerID); err != nil {
 			return err
 		}
 		cursor.ProjectedSequence = event.Sequence

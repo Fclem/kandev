@@ -29,7 +29,7 @@ func TestIncrementalShellCommittedProjectionCallback(t *testing.T) {
 	var callback agentctl.AgentEvent
 	sm := NewStreamManager(newTestLogger(), StreamCallbacks{OnAgentEvent: func(_ *AgentExecution, event agentctl.AgentEvent) { callback = event }}, nil, nil)
 	execution := &AgentExecution{SessionID: "session", DeliveryMode: DurableDeliveryV1, DeliveryStreamID: "stream", DeliveryIncarnationID: "owner", DeliveryHarnessGeneration: 1}
-	require.NoError(t, sm.projectReceivedDeliveryEvent(ctx, execution, repo, event))
+	require.NoError(t, sm.projectHistoricalDeliveryEvent(ctx, execution, repo, event, ""))
 	require.True(t, callback.CanonicalProjection)
 	require.Equal(t, streams.EventTypeToolUpdate, callback.Type)
 	require.Equal(t, "tool-message", callback.CanonicalMessageID)
@@ -56,7 +56,7 @@ func TestIncrementalShellToolStartDoesNotDependOnSubscriber(t *testing.T) {
 	first := &models.AgentDeliveryEvent{SessionID: "session", IncarnationID: "owner", HarnessGeneration: 1, StreamID: "stream", Sequence: 1, EventType: streams.EventTypeToolCall, Payload: raw}
 	_, err = repo.ReceiveAgentDeliveryEvent(ctx, first, 1)
 	require.NoError(t, err)
-	require.NoError(t, sm.projectReceivedDeliveryEvent(ctx, execution, repo, first))
+	require.NoError(t, sm.projectHistoricalDeliveryEvent(ctx, execution, repo, first, ""))
 	require.True(t, callback.CanonicalProjection, "a queued callback must already have a canonical tool card")
 	message, err := repo.GetMessageByToolCallID(ctx, "session", "tool")
 	require.NoError(t, err)
@@ -71,7 +71,7 @@ func TestIncrementalShellToolStartDoesNotDependOnSubscriber(t *testing.T) {
 	second.Sequence, second.EventType, second.Payload = 2, streams.EventTypeShellOutputUpdate, raw
 	_, err = repo.ReceiveAgentDeliveryEvent(ctx, &second, 2)
 	require.NoError(t, err)
-	require.NoError(t, sm.projectReceivedDeliveryEvent(ctx, execution, repo, &second))
+	require.NoError(t, sm.projectHistoricalDeliveryEvent(ctx, execution, repo, &second, ""))
 	require.Equal(t, message.ID, callback.CanonicalMessageID)
 	require.Equal(t, streams.EventTypeToolUpdate, callback.Type)
 	message, err = repo.GetMessage(ctx, message.ID)

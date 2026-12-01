@@ -440,6 +440,9 @@ func (m *Manager) ensureDurableExecutionSelectionCompatible(
 		}
 		return nil
 	}
+	if legacyDockerControlDisposed(row) {
+		return ErrExecutionTeardownClosing
+	}
 	attempt, err := loadExecutionTeardown(row)
 	if err != nil {
 		return errors.Join(ErrExecutionTeardownClosing, err)

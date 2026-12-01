@@ -3,10 +3,8 @@ package lifecycle
 import (
 	"context"
 	"net/http"
-	"net/http/httptest"
 	"net/url"
 	"path/filepath"
-	"strconv"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -16,7 +14,6 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/kandev/kandev/internal/agent/executor"
-	agentctl "github.com/kandev/kandev/internal/agent/runtime/agentctl"
 	"github.com/kandev/kandev/internal/agentctl/types"
 	"github.com/kandev/kandev/internal/task/models"
 	tasksqlite "github.com/kandev/kandev/internal/task/repository/sqlite"
@@ -35,19 +32,9 @@ func TestRestartedDetachedStandaloneDeletionResumesExactControlDisposal(t *testi
 		SessionID: "session", TaskID: "task", AgentExecutionID: "execution", Runtime: executor.NameStandalone,
 		Status: models.ExecutorRunningStatusRunning, Metadata: map[string]interface{}{metadataAgentctlProducerID: "producer"},
 	}))
-	var mu sync.Mutex
-	var dispatched []types.TeardownRequest
-	backend := &dispatchProbeExecutor{MockExecutor: &MockExecutor{name: executor.NameStandalone}}
-	backend.onStop = func(instance *ExecutorInstance) {
-		mu.Lock()
-		dispatched = append(dispatched, instance.teardownRequest)
-		second := len(dispatched) == 2
-		mu.Unlock()
-		if second && instance.producerDisposed != nil {
-			require.NoError(t, instance.producerDisposed(context.Background(), "session", types.TeardownResult{
-				InstanceID: "execution", TeardownRequest: instance.teardownRequest, State: types.TeardownDisposed, Reaped: true,
-			}))
-		}
+	backend := &detachedDisposalPeer{
+		MockExecutor: &MockExecutor{name: executor.NameStandalone},
+		failures:     []error{ErrExecutionTeardownClosing},
 	}
 	manager, _ := newRuntimeSelectionManager(t, backend)
 	manager.SetExecutorRunningWriter(repo)
@@ -56,26 +43,12 @@ func TestRestartedDetachedStandaloneDeletionResumesExactControlDisposal(t *testi
 	require.NoError(t, err)
 	row, err := repo.GetExecutorRunningBySessionID(ctx, "session")
 	require.NoError(t, err)
-	staged, attempt, err := manager.stageDetachedStandaloneTeardown(ctx, sessionDeletionIdentity{
+	_, attempt, err := manager.stageDetachedStandaloneTeardown(ctx, sessionDeletionIdentity{
 		sessionID: session.ID, taskID: session.TaskID, incarnationID: session.QueueIncarnationID,
 	}, row, StopReasonSessionDeleted, true)
 	require.NoError(t, err)
 
-	var processCalls sync.Map
-	peer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		processCalls.Store(r.URL.Path, true)
-		http.NotFound(w, r)
-	}))
-	t.Cleanup(peer.Close)
-	address, err := url.Parse(peer.URL)
-	require.NoError(t, err)
-	port, err := strconv.Atoi(address.Port())
-	require.NoError(t, err)
-	restored := &ExecutorInstance{
-		InstanceID: "execution", TaskID: "task", SessionID: "session", RuntimeName: executor.NameStandalone,
-		StandaloneInstanceID: "execution", Metadata: staged.Metadata, Client: agentctl.NewClient(address.Hostname(), port, newTestLogger()),
-	}
-	require.NoError(t, manager.restoreStandaloneExecutionTeardown(restored))
+	require.NoError(t, manager.Start(ctx))
 
 	require.Eventually(t, func() bool {
 		current, err := repo.GetExecutorRunningBySessionID(ctx, "session")
@@ -90,16 +63,12 @@ func TestRestartedDetachedStandaloneDeletionResumesExactControlDisposal(t *testi
 	stored, err := loadExecutionTeardown(current)
 	require.NoError(t, err)
 	require.Equal(t, attempt.Request, stored.Request, "startup replaced the dispatched attempt")
-	mu.Lock()
-	defer mu.Unlock()
-	require.NotEmpty(t, dispatched)
-	for _, request := range dispatched {
+	backend.mu.Lock()
+	defer backend.mu.Unlock()
+	require.Len(t, backend.requests, 2)
+	for _, request := range backend.requests {
 		require.Equal(t, attempt.disposalRequest(), request)
 	}
-	processCalls.Range(func(path, _ any) bool {
-		t.Errorf("startup used the process stop path: %v", path)
-		return true
-	})
 }
 
 // detachedDisposalPeer returns its matching receipt only after the scripted

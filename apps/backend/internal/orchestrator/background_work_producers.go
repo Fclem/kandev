@@ -30,6 +30,10 @@ type backgroundWorkProducerProber interface {
 	ProbeBackgroundWorkProducer(ctx context.Context, instanceID, producerID string) (alive, dead bool, err error)
 }
 
+type retainedBackgroundWorkProducerProber interface {
+	ProbeRetainedBackgroundWorkProducer(context.Context, *models.BackgroundWorkProducer) (alive, dead bool, err error)
+}
+
 type producerVerdict int
 
 const (
@@ -320,6 +324,9 @@ func (s *Service) classifyBackgroundWorkProducer(
 	if instanceID == "" || s.repo == nil || s.hasPendingRemoteRecovery(ref.SessionID, instanceID) {
 		return producerInconclusive
 	}
+	if verdict := s.probeRetainedBackgroundWorkProducer(ctx, producer); verdict != producerInconclusive {
+		return verdict
+	}
 	row, err := s.repo.GetExecutorRunningBySessionID(ctx, ref.SessionID)
 	if err != nil || row == nil || row.AgentExecutionID != instanceID {
 		return producerInconclusive
@@ -328,6 +335,24 @@ func (s *Service) classifyBackgroundWorkProducer(
 		return producerDead
 	}
 	return producerInconclusive
+}
+
+func (s *Service) probeRetainedBackgroundWorkProducer(ctx context.Context, producer *models.BackgroundWorkProducer) producerVerdict {
+	prober, ok := s.agentManager.(retainedBackgroundWorkProducerProber)
+	if !ok {
+		return producerInconclusive
+	}
+	alive, dead, err := prober.ProbeRetainedBackgroundWorkProducer(ctx, producer)
+	switch {
+	case err != nil:
+		return producerInconclusive
+	case alive:
+		return producerAlive
+	case dead:
+		return producerDead
+	default:
+		return producerInconclusive
+	}
 }
 
 func (g *producerGates) deathDecided(ref models.BackgroundWorkProducerRef) bool {

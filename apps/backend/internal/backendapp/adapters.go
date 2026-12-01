@@ -331,6 +331,7 @@ var _ interface {
 // manager to this shape; pin it so drift is a build error.
 var _ interface {
 	ProbeBackgroundWorkProducer(ctx context.Context, instanceID, producerID string) (alive, dead bool, err error)
+	ProbeRetainedBackgroundWorkProducer(context.Context, *models.BackgroundWorkProducer) (alive, dead bool, err error)
 } = (*lifecycleAdapter)(nil)
 
 // ProbeBackgroundWorkProducer probes one exact background-work producer.
@@ -338,6 +339,12 @@ func (a *lifecycleAdapter) ProbeBackgroundWorkProducer(
 	ctx context.Context, instanceID, producerID string,
 ) (alive, dead bool, err error) {
 	return a.mgr.ProbeBackgroundWorkProducer(ctx, instanceID, producerID)
+}
+
+func (a *lifecycleAdapter) ProbeRetainedBackgroundWorkProducer(
+	ctx context.Context, producer *models.BackgroundWorkProducer,
+) (alive, dead bool, err error) {
+	return a.mgr.ProbeRetainedBackgroundWorkProducer(ctx, producer)
 }
 
 // newLifecycleAdapter creates a new lifecycle adapter

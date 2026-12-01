@@ -183,6 +183,7 @@ type RecoveryCandidateOutcome string
 const (
 	RecoveryOutcomeNoMatchingInstance     RecoveryCandidateOutcome = "no_matching_instance"
 	RecoveryOutcomeRecordedResourceAbsent RecoveryCandidateOutcome = "recorded_resource_absent"
+	RecoveryOutcomeInstanceUnsettled      RecoveryCandidateOutcome = "instance_unsettled"
 	RecoveryOutcomeEnumerationFailed      RecoveryCandidateOutcome = "enumeration_failed"
 	RecoveryOutcomeUnknown                RecoveryCandidateOutcome = "unknown"
 )
@@ -870,6 +871,7 @@ type ExecutorInstance struct {
 	recoveredContainerAbsent bool
 	recoveredControlOffline  bool
 	verifyContainerTeardown  bool
+	recoveredDockerVersion   time.Time
 
 	// Env is the adopted instance's own runtime environment, read back rather
 	// than pushed (AC-EXECUTORS-SURVIVAL-002.14's "runtime environment" row:
@@ -965,6 +967,10 @@ func (ri *ExecutorInstance) ToAgentExecution(req *ExecutorCreateRequest) *AgentE
 	// ID from the previous execution's metadata.
 	if _, ok := ri.Metadata[MetadataKeyRemoteDockerAgentctlInstanceID]; !ok {
 		delete(metadata, MetadataKeyRemoteDockerAgentctlInstanceID)
+	}
+	if (ri.RuntimeName == agentruntime.RuntimeDocker || ri.RuntimeName == agentruntime.RuntimeRemoteDocker) &&
+		ri.Metadata[metadataAgentctlProducerID] == nil {
+		delete(metadata, metadataAgentctlProducerID)
 	}
 	executorType := req.ExecutorType
 	if executorType != "" {

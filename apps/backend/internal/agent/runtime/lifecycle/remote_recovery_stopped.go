@@ -335,7 +335,13 @@ func (m *Manager) validateAttachedRemoteRecoveryCheckpoint(
 	if !rowPresent || !sameRemoteRecoveryRecordOwner(entry.record, attemptRecord) || attemptRecord.UpdatedAt.IsZero() {
 		return errors.New("attached remote owner checkpoint changed")
 	}
-	return validateAttachedRemoteAgentctlIdentity(attemptRecord, ri)
+	if err := validateAttachedRemoteAgentctlIdentity(attemptRecord, ri); err != nil {
+		return err
+	}
+	if ri.recoveredDockerVersion.IsZero() {
+		return nil
+	}
+	return m.checkpointRecoveredDockerProducer(ctx, entry, attemptRecord, ri)
 }
 
 func (m *Manager) proveRecoveredRemoteInstance(ctx context.Context, entry *remoteRecoveryRetry, ri *ExecutorInstance) error {

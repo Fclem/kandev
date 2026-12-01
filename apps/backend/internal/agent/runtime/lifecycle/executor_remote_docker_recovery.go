@@ -80,6 +80,7 @@ func (r *RemoteDockerExecutor) recoverRemoteDockerRecord(
 	if instance.recoveredContainerAbsent || instance.recoveredControlOffline {
 		return instance, ""
 	}
+	instance.recoveredDockerVersion = record.UpdatedAt
 	session.setAgentctlClient(client)
 	if !r.trackRecoveredRemoteDocker(req, session, instance) {
 		return nil, RecoveryOutcomeUnknown
@@ -303,7 +304,7 @@ func (r *RemoteDockerExecutor) authenticateRemoteDockerInstance(
 	}
 	if !status.IsAgentRunning() && status.AgentStatus != agentProcessStatusStopped {
 		client.Close()
-		return nil, nil, "", RecoveryOutcomeNoMatchingInstance
+		return nil, nil, "", RecoveryOutcomeInstanceUnsettled
 	}
 	return client, info, token, ""
 }
@@ -374,6 +375,7 @@ func buildRemoteDockerRecoveredInstance(
 	}
 	metadata := cloneKubernetesMetadata(req.Metadata)
 	metadata[MetadataKeyRemoteDockerAgentctlInstanceID] = info.ID
+	metadata = capturedAgentctlProducer(metadata, info.GuardedDispose, info.ProducerID)
 	return &ExecutorInstance{
 		InstanceID: req.InstanceID, TaskID: req.TaskID, SessionID: req.SessionID,
 		RuntimeName: r.Name(), Client: client, ContainerID: containerID, WorkspacePath: workspacePath,
@@ -390,12 +392,8 @@ func remoteDockerRecoveryRequest(record *models.ExecutorRunning) (*ExecutorCreat
 		strings.TrimSpace(record.SessionID) == "" || strings.TrimSpace(record.TaskID) == "" {
 		return nil, "", false
 	}
-	containerID := strings.TrimSpace(record.ContainerID)
-	metadataContainerID := strings.TrimSpace(getMetadataString(record.Metadata, MetadataKeyContainerID))
-	if containerID == "" {
-		containerID = metadataContainerID
-	}
-	if containerID == "" || (metadataContainerID != "" && metadataContainerID != containerID) {
+	containerID, ok := dockerRecoveryContainerRef(record)
+	if !ok || containerID == "" {
 		return nil, "", false
 	}
 	metadata := cloneKubernetesMetadata(record.Metadata)
@@ -405,6 +403,34 @@ func remoteDockerRecoveryRequest(record *models.ExecutorRunning) (*ExecutorCreat
 		AuthToken: record.TransientAuthToken, BootstrapNonce: record.TransientBootstrapNonce,
 		Metadata: metadata, Env: make(map[string]string),
 	}, containerID, true
+}
+
+func dockerRecoveryContainerRef(record *models.ExecutorRunning) (string, bool) {
+	containerID := strings.TrimSpace(record.ContainerID)
+	savedID := strings.TrimSpace(getMetadataString(record.Metadata, MetadataKeyContainerID))
+	if containerID == "" {
+		return savedID, true
+	}
+	return containerID, savedID == "" || savedID == containerID
+}
+
+func sameDockerRecoveryTarget(expected, current *models.ExecutorRunning) bool {
+	expectedContainer, expectedOK := dockerRecoveryContainerRef(expected)
+	currentContainer, currentOK := dockerRecoveryContainerRef(current)
+	expectedInstance, expectedErr := recordedAgentctlInstanceID(expected.Runtime, expected.AgentExecutionID, expected.Metadata)
+	currentInstance, currentErr := recordedAgentctlInstanceID(current.Runtime, current.AgentExecutionID, current.Metadata)
+	if !expectedOK || !currentOK || expectedContainer != currentContainer ||
+		expectedErr != nil || currentErr != nil || expectedInstance != currentInstance {
+		return false
+	}
+	if expected.Runtime == agentruntime.RuntimeRemoteDocker {
+		for _, key := range remoteDockerTargetKeys {
+			if getMetadataString(expected.Metadata, key) != getMetadataString(current.Metadata, key) {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func recoverRemoteDockerControlInstance(

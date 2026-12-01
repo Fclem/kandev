@@ -252,6 +252,8 @@ type LaunchResult struct {
 	Client         *agentctl.Client
 	AuthToken      string // auth token retrieved via handshake (for encrypted storage)
 	BootstrapNonce string // nonce injected into container env for future restart handshakes
+	ProducerID     string
+	GuardedDispose bool
 }
 
 // LaunchContainer creates and starts a Docker container for an agent.
@@ -277,6 +279,7 @@ func (cm *ContainerManager) LaunchContainer(ctx context.Context, config Containe
 
 	// Create ControlClient (no auth token yet — handshake hasn't happened)
 	ctl := agentctl.NewControlClient(controlHost, controlPort, cm.logger)
+	defer ctl.Close()
 
 	// Wait for agentctl to be healthy
 	if err := cm.waitForHealth(baseCtx, ctl); err != nil {
@@ -294,7 +297,7 @@ func (cm *ContainerManager) LaunchContainer(ctx context.Context, config Containe
 	}
 
 	// Create instance and client
-	client, err := cm.createInstanceAndClient(handshakeCtx, ctl, config, containerID, containerIP)
+	client, created, err := cm.createInstanceAndClient(handshakeCtx, ctl, config, containerID, containerIP)
 	if err != nil {
 		return nil, err
 	}
@@ -309,6 +312,8 @@ func (cm *ContainerManager) LaunchContainer(ctx context.Context, config Containe
 		Client:         client,
 		AuthToken:      authToken,
 		BootstrapNonce: nonce,
+		ProducerID:     created.ProducerID,
+		GuardedDispose: created.GuardedDispose,
 	}, nil
 }
 
@@ -360,7 +365,7 @@ func (cm *ContainerManager) createInstanceAndClient(
 	ctl *agentctl.ControlClient,
 	config ContainerConfig,
 	containerID, containerIP string,
-) (*agentctl.Client, error) {
+) (*agentctl.Client, *agentctl.CreateInstanceResponse, error) {
 	agentType := ""
 	if config.AgentConfig != nil {
 		agentType = config.AgentConfig.ID()
@@ -386,13 +391,13 @@ func (cm *ContainerManager) createInstanceAndClient(
 	resp, err := ctl.CreateInstance(ctx, createReq)
 	if err != nil {
 		cm.removeContainerBestEffort(containerID)
-		return nil, fmt.Errorf("failed to create instance in container: %w", err)
+		return nil, nil, fmt.Errorf("failed to create instance in container: %w", err)
 	}
 
 	instanceHost, instancePort, err := cm.resolveContainerEndpoint(ctx, containerID, resp.Port, containerIP)
 	if err != nil {
 		cm.removeContainerBestEffort(containerID)
-		return nil, fmt.Errorf("failed to resolve agent instance endpoint: %w", err)
+		return nil, nil, fmt.Errorf("failed to resolve agent instance endpoint: %w", err)
 	}
 
 	// ControlClient already has the auth token set via Handshake —
@@ -403,7 +408,7 @@ func (cm *ContainerManager) createInstanceAndClient(
 		agentctl.WithAuthToken(ctl.AuthToken()),
 		agentctl.WithBuiltinMCPScopedRoutes(resp.ScopedMCPRoutes))
 
-	return client, nil
+	return client, resp, nil
 }
 
 // resolveContainerEndpoint returns an address the backend can dial for a

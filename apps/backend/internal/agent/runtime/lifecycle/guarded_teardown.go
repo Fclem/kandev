@@ -44,7 +44,8 @@ type executionTeardownAttempt struct {
 	// ControlDisposal records that the attempt was dispatched as an exact
 	// control-plane instance disposal, not a process stop, so recovery
 	// resumes that disposal and its receipt.
-	ControlDisposal bool `json:"control_disposal,omitempty"`
+	ControlDisposal      bool   `json:"control_disposal,omitempty"`
+	ControlIncarnationID string `json:"control_incarnation_id,omitempty"`
 }
 
 type retainedStopReport uint8

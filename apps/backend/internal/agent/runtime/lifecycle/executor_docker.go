@@ -342,6 +342,8 @@ func (r *DockerExecutor) buildCreatedInstance(req *ExecutorCreateRequest, result
 		metadata["worktree_path"] = dockerWorkspacePath
 		metadata["worktree_branch"] = getMetadataString(req.Metadata, MetadataKeyWorktreeBranch)
 	}
+	metadata = capturedAgentctlProducer(metadata, result.GuardedDispose, result.ProducerID)
+	metadata[MetadataKeyContainerID] = result.ContainerID
 	return &ExecutorInstance{
 		InstanceID:     req.InstanceID,
 		TaskID:         req.TaskID,
@@ -398,6 +400,7 @@ func (r *DockerExecutor) reconnectToContainer(ctx context.Context, dockerClient 
 	if conn.authToken != "" && conn.authToken != req.AuthToken {
 		refreshedAuthToken = conn.authToken
 	}
+	producer := getMetadataString(req.Metadata, metadataAgentctlProducerID)
 	return &ExecutorInstance{
 		InstanceID:      req.InstanceID,
 		TaskID:          req.TaskID,
@@ -408,12 +411,12 @@ func (r *DockerExecutor) reconnectToContainer(ctx context.Context, dockerClient 
 		ContainerIP:     containerIP,
 		WorkspacePath:   dockerWorkspacePath,
 		ReusedWorkspace: true,
-		Metadata: map[string]interface{}{
+		Metadata: capturedAgentctlProducer(map[string]interface{}{
 			MetadataKeyIsRemote:                       true,
 			MetadataKeyContainerID:                    info.ID,
 			MetadataKeyReuseExistingProcess:           conn.reusingProcess,
 			MetadataKeyRemoteDockerAgentctlInstanceID: instanceID,
-		},
+		}, producer != "", producer),
 		AuthToken: refreshedAuthToken,
 	}, nil
 }
@@ -601,6 +604,9 @@ func (r *DockerExecutor) findExistingInstance(
 	// Try to get the existing instance by its ID
 	instance, err := ctl.GetInstance(ctx, requestedInstanceID)
 	if err == nil && instance != nil && instance.Port > 0 {
+		if instance.GuardedDispose && (instance.ID != requestedInstanceID || instance.TaskID != req.TaskID || instance.SessionID != req.SessionID) {
+			return 0, false, "", false, errors.Join(errReconnectOwnerBlocked, ErrDurableAdoptionIdentityMismatch)
+		}
 		if err := checkRetainedTeardownCandidate(instance); err != nil {
 			return 0, false, "", false, errors.Join(errReconnectOwnerBlocked, err)
 		}

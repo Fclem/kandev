@@ -30,8 +30,8 @@ type persistedTeardownCompletionStore interface {
 	CompleteExecutorRunningTeardownIfCurrent(context.Context, *models.ExecutorRunning) error
 }
 
-// Detached control disposals are already STOPPED. They enter startup's
-// correlation inventory solely to protect and finish the exact teardown.
+// Persisted control disposals enter startup inventory only to finish the
+// exact teardown, including when a tracked stop never returned.
 func (m *Manager) startupDetachedStandaloneRecords(ctx context.Context) ([]*models.ExecutorRunning, error) {
 	store, ok := m.runningWriter.(persistedStandaloneCleanupStore)
 	if !ok {
@@ -43,16 +43,20 @@ func (m *Manager) startupDetachedStandaloneRecords(ctx context.Context) ([]*mode
 	}
 	var detached []*models.ExecutorRunning
 	for _, row := range rows {
-		if row == nil || row.Runtime != executor.NameStandalone || row.Status != models.ExecutorRunningStatusStopped ||
-			!HasPersistedExecutionTeardown(row) {
+		if row == nil || row.Runtime != executor.NameStandalone || !HasPersistedExecutionTeardown(row) {
 			continue
 		}
 		attempt, err := loadExecutionTeardown(row)
-		if err != nil || (attempt.ControlDisposal && !attempt.Disposed) {
+		if (err != nil && row.Status == models.ExecutorRunningStatusStopped) || (err == nil && attempt.ControlDisposal && !attempt.Disposed) {
 			detached = append(detached, row)
 		}
 	}
 	return detached, nil
+}
+
+func standaloneControlDisposalPending(row *models.ExecutorRunning) bool {
+	attempt, err := loadExecutionTeardown(row)
+	return err == nil && attempt != nil && attempt.ControlDisposal && !attempt.Disposed
 }
 
 func (m *Manager) guardDetachedStandaloneRecords(rows []*models.ExecutorRunning) {
@@ -264,8 +268,14 @@ func (m *Manager) detachedStandaloneIdentity(
 		return "", err
 	}
 	if session == nil || session.TaskID != row.TaskID || session.QueueIncarnationID == "" ||
-		attempt.Request.ProducerID != getMetadataString(row.Metadata, metadataAgentctlProducerID) ||
-		attempt.Request.AttemptID != detachedStandaloneAttemptID(session.QueueIncarnationID, row.AgentExecutionID, attempt.Request.ProducerID) {
+		attempt.Request.ProducerID != getMetadataString(row.Metadata, metadataAgentctlProducerID) {
+		return "", models.ErrExecutionRotated
+	}
+	if attempt.ControlIncarnationID != "" {
+		if attempt.ControlIncarnationID != session.QueueIncarnationID {
+			return "", models.ErrExecutionRotated
+		}
+	} else if attempt.Request.AttemptID != detachedStandaloneAttemptID(session.QueueIncarnationID, row.AgentExecutionID, attempt.Request.ProducerID) {
 		return "", models.ErrExecutionRotated
 	}
 	return session.QueueIncarnationID, nil

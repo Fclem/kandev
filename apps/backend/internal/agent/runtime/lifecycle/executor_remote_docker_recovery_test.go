@@ -488,6 +488,9 @@ type remoteDockerRecoveryInstance struct {
 	closing               *executionTeardownAttempt
 	producer              string
 	allowTerminalStop     bool
+	queueIncarnation      string
+	journalIOStalled      bool
+	beforeInventoryReply  func()
 	unreported            bool
 }
 
@@ -596,6 +599,7 @@ type remoteDockerRecoveryEngine struct {
 	allowRemoval bool
 	removalReply int
 	removed      bool
+	allowCreate  bool
 }
 
 type remoteDockerEngineRequest struct {
@@ -612,6 +616,7 @@ func newRemoteDockerRecoveryEngine(t *testing.T, state string) *remoteDockerReco
 		engine.seen = append(engine.seen, remoteDockerEngineRequest{method: request.Method, path: request.URL.Path})
 		path := request.URL.Path
 		allowRemoval, removed := engine.allowRemoval, engine.removed
+		allowCreate := engine.allowCreate
 		if engine.removalReply != 0 && request.Method == http.MethodDelete && strings.HasSuffix(path, "/containers/container-preserved") {
 			status := engine.removalReply
 			engine.mu.Unlock()
@@ -629,6 +634,21 @@ func newRemoteDockerRecoveryEngine(t *testing.T, state string) *remoteDockerReco
 		engine.mu.Unlock()
 		if allowRemoval && request.Method == http.MethodPost && strings.HasSuffix(path, "/containers/container-preserved/kill") {
 			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		if allowCreate && path == "/v1.51/containers/create" && request.Method == http.MethodPost {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(`{"Id":"container-preserved"}`))
+			return
+		}
+		if allowCreate && strings.HasSuffix(path, "/containers/container-preserved/start") && request.Method == http.MethodPost {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		if allowCreate && strings.HasSuffix(path, "/networks/bridge") && request.Method == http.MethodGet {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"Name":"bridge","Driver":"bridge"}`))
 			return
 		}
 		w.Header().Set("Api-Version", "1.51")
@@ -675,14 +695,16 @@ func (e *remoteDockerRecoveryEngine) mutationCalls() int {
 }
 
 type remoteDockerRecoveryHTTP struct {
-	server         *httptest.Server
-	mu             sync.Mutex
-	seen           []remoteDockerHTTPRequest
-	control        bool
-	config         remoteDockerRecoveryInstance
-	nonce          string
-	legacyDeleted  bool
-	forgetOnDelete bool
+	server          *httptest.Server
+	mu              sync.Mutex
+	seen            []remoteDockerHTTPRequest
+	control         bool
+	config          remoteDockerRecoveryInstance
+	nonce           string
+	legacyDeleted   bool
+	forgetOnDelete  bool
+	loseDeleteReply bool
+	otherLiveOwner  bool
 }
 
 type remoteDockerHTTPRequest struct {
@@ -771,6 +793,10 @@ func (h *remoteDockerRecoveryHTTP) serveControl(
 		_ = json.NewEncoder(w).Encode(map[string]string{"token": "rotated-token"})
 		return true
 	}
+	if request.Method == http.MethodGet && request.URL.Path == "/api/v1/instances" {
+		h.serveLegacyInventory(w)
+		return true
+	}
 	if request.Method == http.MethodGet && strings.HasPrefix(request.URL.Path, "/api/v1/instances/") {
 		h.serveControlInstance(w, request, seen, refreshed)
 		return true
@@ -778,16 +804,41 @@ func (h *remoteDockerRecoveryHTTP) serveControl(
 	if request.Method == http.MethodDelete && strings.HasPrefix(request.URL.Path, "/api/v1/instances/") {
 		h.mu.Lock()
 		h.legacyDeleted = true
+		lost := h.loseDeleteReply
 		h.mu.Unlock()
+		if lost {
+			conn, _, err := http.NewResponseController(w).Hijack()
+			if err == nil {
+				_ = conn.Close()
+			}
+			return true
+		}
 		w.WriteHeader(http.StatusNoContent)
 		return true
 	}
 	if request.Method == http.MethodPost && request.URL.Path == "/api/v1/instances" {
 		w.WriteHeader(http.StatusCreated)
-		_ = json.NewEncoder(w).Encode(map[string]interface{}{"id": "execution-1", "port": 41001})
+		_ = json.NewEncoder(w).Encode(agentctl.CreateInstanceResponse{
+			ID: "execution-1", Port: 41001, ProducerID: h.config.producer, GuardedDispose: h.config.producer != "",
+		})
 		return true
 	}
 	return false
+}
+
+func (h *remoteDockerRecoveryHTTP) serveLegacyInventory(w http.ResponseWriter) {
+	h.mu.Lock()
+	missing := h.config.missing || (h.forgetOnDelete && h.legacyDeleted)
+	other := h.otherLiveOwner
+	h.mu.Unlock()
+	instances := []*agentctl.InstanceInfo{}
+	if !missing {
+		instances = append(instances, &agentctl.InstanceInfo{ID: "execution-1", TaskID: "task-1", SessionID: "session-1", Port: 41001})
+	}
+	if other {
+		instances = append(instances, &agentctl.InstanceInfo{ID: "replacement", TaskID: "other-task", SessionID: "other-session", Port: 41002})
+	}
+	_ = json.NewEncoder(w).Encode(instances)
 }
 
 func (h *remoteDockerRecoveryHTTP) serveControlInstance(
@@ -816,10 +867,16 @@ func (h *remoteDockerRecoveryHTTP) serveControlInstance(
 	if refreshed && h.config.refreshedPort > 0 {
 		port = h.config.refreshedPort
 	}
+	if h.config.beforeInventoryReply != nil {
+		h.config.beforeInventoryReply()
+	}
 	_ = json.NewEncoder(w).Encode(agentctl.InstanceInfo{
 		ID: id, Port: port, SessionID: ownerSession, TaskID: ownerTask,
 		CopilotNativeSessionEvents: true,
-		TeardownInventory:          types.TeardownInventory{ProducerID: h.config.producer, GuardedDispose: h.config.producer != ""},
+		QueueIncarnationID:         h.config.queueIncarnation,
+		TeardownInventory: types.TeardownInventory{
+			ProducerID: h.config.producer, GuardedDispose: h.config.producer != "", JournalIOStalled: h.config.journalIOStalled,
+		},
 	})
 }
 
@@ -851,7 +908,9 @@ func (h *remoteDockerRecoveryHTTP) serveInstance(
 	if !h.authorizedInstanceRequest(w, seen) {
 		return true
 	}
+	h.mu.Lock()
 	status := h.config.agentStatus
+	h.mu.Unlock()
 	if status == "" {
 		status = "running"
 	}

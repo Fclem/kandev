@@ -3,6 +3,7 @@ package lifecycle
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -103,6 +104,59 @@ func TestDetachedDockerDeletionRequiresEngineAbsenceAfterControlDisposal(t *test
 			})
 		}
 	}
+}
+
+func TestLegacyDockerCleanupSurvivesInterruptedControlPhase(t *testing.T) {
+	for _, name := range []executor.Name{executor.NameDocker, executor.NameRemoteDocker} {
+		for _, sqlRefusal := range []bool{false, true} {
+			scenario := "lost control response"
+			if sqlRefusal {
+				scenario = "SQL refusal"
+			}
+			t.Run(string(name)+"/"+scenario, func(t *testing.T) {
+				manager, ctx, record, fixture, _, sessionRoot := upgradeShapedDockerDeletion(t, name, "", "running")
+				repo := manager.runningWriter.(*tasksqlite.Repository)
+				fixture.control.mu.Lock()
+				fixture.control.forgetOnDelete = true
+				fixture.control.loseDeleteReply = !sqlRefusal
+				fixture.control.mu.Unlock()
+				if sqlRefusal {
+					manager.SetExecutorRunningWriter(&refuseLegacyDockerClaim{Repository: repo})
+				}
+				require.ErrorIs(t, manager.StopAgentWithReason(ctx, record.AgentExecutionID, StopReasonSessionDeleted, true), ErrExecutionTeardownClosing)
+				require.False(t, fixture.containerRemoved())
+				fixture.control.mu.Lock()
+				deleted := fixture.control.legacyDeleted
+				fixture.control.loseDeleteReply = false
+				fixture.control.mu.Unlock()
+				require.Equal(t, !sqlRefusal, deleted, "legacy control dispatch requires a committed cleanup claim")
+
+				backend, err := manager.executorRegistry.GetBackend(name)
+				require.NoError(t, err)
+				restarted, _ := newRuntimeSelectionManager(t, backend)
+				restarted.SetExecutorRunningWriter(repo)
+				restarted.SetSecretStore(manager.secretStore)
+				if !sqlRefusal {
+					fixture.control.mu.Lock()
+					fixture.control.otherLiveOwner = true
+					fixture.control.mu.Unlock()
+					require.ErrorIs(t, restarted.StopAgentWithReason(ctx, record.AgentExecutionID, StopReasonSessionDeleted, true), ErrExecutionTeardownClosing)
+					require.Zero(t, fixture.engineMutationCalls(), "the claim cannot remove a container that now has another owner")
+					fixture.control.mu.Lock()
+					fixture.control.otherLiveOwner = false
+					fixture.control.mu.Unlock()
+				}
+				requireSessionDeletionSucceeds(t, restarted, ctx, record, sessionRoot)
+				require.True(t, fixture.containerRemoved())
+			})
+		}
+	}
+}
+
+type refuseLegacyDockerClaim struct{ *tasksqlite.Repository }
+
+func (*refuseLegacyDockerClaim) CheckpointExecutorRunningMetadataIfCurrent(context.Context, *models.ExecutorRunning, string) error {
+	return errors.New("injected SQL refusal")
 }
 
 func TestDetachedDockerMissingLegacyInventoryDoesNotAuthorizeEngineRemoval(t *testing.T) {
@@ -211,6 +265,9 @@ func upgradeShapedDockerDeletion(
 		engineState = "running"
 	}
 	fixture := newRemoteDockerRecoveryFixture(t, engineState, remoteDockerRecoveryInstance{producer: peerProducer, allowTerminalStop: true})
+	fixture.control.mu.Lock()
+	fixture.control.forgetOnDelete = true
+	fixture.control.mu.Unlock()
 	fixture.engine.mu.Lock()
 	fixture.engine.allowRemoval = true
 	fixture.engine.removed = state == "gone"

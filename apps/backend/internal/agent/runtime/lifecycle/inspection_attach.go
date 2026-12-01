@@ -134,7 +134,7 @@ func (sm *StreamManager) commitInspectionAttachBoundary(
 	stage agentctl.UpdateStreamStageSnapshot, generation uint64,
 ) (bool, error) {
 	store, ok := delivery.(inspectionProducerStore)
-	if !ok || stage.ProducerID == "" || stage.AttachEpoch == 0 || execution.SessionID == "" || execution.DeliveryStreamID == "" {
+	if !ok || !hasInspectionAttachIdentity(execution, stage) {
 		return false, nil
 	}
 	ctx, cancel, current := execution.inspectionClaimContext(ctx, generation, stage.ProducerID)
@@ -150,7 +150,10 @@ func (sm *StreamManager) commitInspectionAttachBoundary(
 		if !sm.inspectionReconnectCurrent(execution, generation) {
 			return false, errInspectionAttachSuperseded
 		}
-		committed, err := store.CommitBackgroundWorkAttachBoundary(ctx, boundary)
+		committed, err := sm.commitInspectionRuntimeBoundary(ctx, store, execution, boundary)
+		if errors.Is(err, models.ErrExecutionRotated) {
+			return false, errInspectionAttachSuperseded
+		}
 		if !sm.inspectionReconnectCurrent(execution, generation) {
 			return false, errInspectionAttachSuperseded
 		}
@@ -169,6 +172,22 @@ func (sm *StreamManager) commitInspectionAttachBoundary(
 		case <-time.After(delay):
 		}
 	}
+}
+
+func hasInspectionAttachIdentity(execution *AgentExecution, stage agentctl.UpdateStreamStageSnapshot) bool {
+	return stage.ProducerID != "" && stage.AttachEpoch != 0 && execution.SessionID != "" && execution.DeliveryStreamID != ""
+}
+
+func (sm *StreamManager) commitInspectionRuntimeBoundary(
+	ctx context.Context, store inspectionProducerStore, execution *AgentExecution,
+	boundary models.BackgroundWorkAttachBoundary,
+) (bool, error) {
+	if sm.checkpointInspectionProducer != nil {
+		if err := sm.checkpointInspectionProducer(ctx, execution, boundary.ProducerID); err != nil {
+			return false, err
+		}
+	}
+	return store.CommitBackgroundWorkAttachBoundary(ctx, boundary)
 }
 
 type inspectionAttachmentOwner struct {

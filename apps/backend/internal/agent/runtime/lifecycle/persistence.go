@@ -5,6 +5,7 @@ import (
 	"errors"
 	mcpprofile "github.com/kandev/kandev/internal/mcp/profile"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -43,6 +44,10 @@ type ExecutorRunningWriter interface {
 	// row (#1597 resume-safety invariant). Idempotent-friendly: returns
 	// ErrExecutorRunningNotFound if no row exists.
 	RepairExecutorRunningDead(ctx context.Context, sessionID string) error
+}
+
+type executorRunningMetadataCASWriter interface {
+	CheckpointExecutorRunningMetadataIfCurrent(context.Context, *models.ExecutorRunning, string) error
 }
 
 type idleSuspensionInventory interface {
@@ -161,6 +166,10 @@ func buildRunningFromExecution(execution *AgentExecution, prior *models.Executor
 			running.Metadata = make(map[string]interface{})
 		}
 		for k, v := range prior.Metadata {
+			if (execution.RuntimeName == agentruntime.RuntimeDocker || execution.RuntimeName == agentruntime.RuntimeRemoteDocker) &&
+				(k == metadataAgentctlProducerID || k == MetadataKeyRemoteDockerAgentctlInstanceID) {
+				continue
+			}
 			if k == metadataKeyPassthroughMCPClaims || k == idleActivityMetadataKey || k == mcpprofile.BuiltinBindingMetadataKey ||
 				k == MetadataKeySSHLaunchReceipt {
 				// Current execution metadata owns claim state. Copying an absent
@@ -345,6 +354,8 @@ func (m *Manager) persistExecutorRunningResult(ctx context.Context, execution *A
 			zap.String("session_id", execution.SessionID))
 		return nil
 	}
+	execution.inventoryWriteMu.Lock()
+	defer execution.inventoryWriteMu.Unlock()
 
 	// Best-effort read of any pre-existing row so we carry forward the orchestrator-
 	// owned columns. A prior row exists when: (a) backend is restarting and a
@@ -560,8 +571,8 @@ type executorRunningInventoryLister interface {
 }
 
 // ListLiveStandaloneExecutorsRunning returns the startup recovery inventory:
-// every live standalone executors_running row, read at startup step 3 before
-// any control-server contact, so the recovery guard can be taken against it
+// ordinary live standalone rows, read before any control-server contact.
+// Persisted control disposals enter startup separately as cleanup-only owners.
 // (discovery H). Best-effort: a writer that doesn't support listing yields no
 // candidates rather than an error, matching this file's other optional
 // capabilities.
@@ -570,7 +581,8 @@ func (m *Manager) ListLiveStandaloneExecutorsRunning(ctx context.Context) ([]*mo
 	if !ok {
 		return nil, nil
 	}
-	return lister.ListExecutorsRunningLiveStandalone(ctx)
+	rows, err := lister.ListExecutorsRunningLiveStandalone(ctx)
+	return slices.DeleteFunc(rows, standaloneControlDisposalPending), err
 }
 
 // ListLivePluginExecutorsRunning includes stopped inventory so callers can

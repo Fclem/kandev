@@ -735,6 +735,16 @@ type ControlInventory struct {
 	TeardownReceipts []agentctltypes.TeardownResult `json:"teardown_receipts"`
 }
 
+func (i *ControlInventory) UnmarshalJSON(data []byte) error {
+	// Older helpers returned a bare array, with no receipts.
+	if len(data) != 0 && data[0] == '[' {
+		*i = ControlInventory{}
+		return json.Unmarshal(data, &i.Instances)
+	}
+	type inventory ControlInventory
+	return json.Unmarshal(data, (*inventory)(i))
+}
+
 func (c *ControlClient) ListTeardownInventory(ctx context.Context) (*ControlInventory, error) {
 	req, err := http.NewRequestWithContext(ctx, "GET", c.baseURL+"/api/v1/instances", nil)
 	if err != nil {

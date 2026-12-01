@@ -69,7 +69,8 @@ func launchDockerContainer(
 		zap.String("container_id", result.ContainerID),
 		zap.String("executor_type", target.executorType))
 
-	metadata := map[string]interface{}{MetadataKeyIsRemote: true}
+	metadata := capturedAgentctlProducer(map[string]interface{}{MetadataKeyIsRemote: true}, result.GuardedDispose, result.ProducerID)
+	metadata[MetadataKeyContainerID] = result.ContainerID
 	if worktreeID := getMetadataString(req.Metadata, MetadataKeyWorktreeID); worktreeID != "" {
 		metadata["worktree_id"] = worktreeID
 		metadata["worktree_path"] = dockerWorkspacePath

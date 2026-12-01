@@ -37,7 +37,7 @@ func (m *Manager) settleRemoteRecoveryAbsence(
 	}
 	ownerLocks := remoteRecoveryOwnerLockIDs(entry.snapshot)
 	ownerLocks.IncarnationID = entry.snapshot.SessionIncarnationID
-	ownerLocks.AbsentProducerID = getMetadataString(entry.record.Metadata, metadataAgentctlProducerID)
+	ownerLocks.AbsentProducerID = getMetadataString(attemptRecord.Metadata, metadataAgentctlProducerID)
 	validateOwner := func(ownerCtx context.Context) error {
 		if !m.remoteRecoveryAbsenceDispositionAllowed(ownerCtx, entry) {
 			return errRemoteRecoveryFenced
@@ -57,7 +57,7 @@ func (m *Manager) settleRemoteRecoveryAbsence(
 		return false, fmt.Errorf("confirm absent remote executor row: %w", err)
 	}
 
-	m.completeRemoteRecoveryAbsence(entry, ctx)
+	m.completeRemoteRecoveryAbsence(entry, ctx, attemptRecord.Metadata)
 	return true, nil
 }
 
@@ -91,10 +91,11 @@ func validateRemoteRecoveryAbsenceAttempt(entry *remoteRecoveryRetry, attemptRec
 	if !sameRemoteRecoveryRecordOwner(entry.record, attemptRecord) || attemptRecord.UpdatedAt.IsZero() {
 		return errors.New("remote recovery attempt did not retain its observed runtime row")
 	}
-	if getMetadataString(entry.record.Metadata, metadataAgentctlProducerID) !=
-		getMetadataString(attemptRecord.Metadata, metadataAgentctlProducerID) {
+	if entry.record.Runtime == agentruntime.RuntimeRemoteDocker && !sameDockerRecoveryTarget(entry.record, attemptRecord) {
 		return models.ErrExecutionRotated
 	}
+	// The attempted row (and its CAS version) owns producer evidence, which
+	// can be refreshed without changing the execution or container target.
 	return nil
 }
 
@@ -149,7 +150,7 @@ func remoteRecoveryOwnerLockIDs(snapshot *RemoteRecoverySnapshot) models.RemoteR
 	}
 }
 
-func (m *Manager) completeRemoteRecoveryAbsence(entry *remoteRecoveryRetry, ctx context.Context) {
+func (m *Manager) completeRemoteRecoveryAbsence(entry *remoteRecoveryRetry, ctx context.Context, metadata map[string]interface{}) {
 	m.remoteRecoveryMu.Lock()
 	if !m.completeRemoteRecoveryDispositionLocked(entry, ctx) {
 		m.remoteRecoveryMu.Unlock()
@@ -159,7 +160,7 @@ func (m *Manager) completeRemoteRecoveryAbsence(entry *remoteRecoveryRetry, ctx 
 	m.recoveryGuard.Release(entry.record.SessionID)
 	m.remoteRecoveryMu.Unlock()
 	m.notifyBackgroundWorkProducerInstanceResolved(entry.record.SessionID, entry.snapshot.SessionIncarnationID,
-		entry.record.AgentExecutionID, entry.record.Metadata, true)
+		entry.record.AgentExecutionID, metadata, true)
 }
 
 func (m *Manager) completeStoppedRemoteRecovery(entry *remoteRecoveryRetry, ctx context.Context) bool {

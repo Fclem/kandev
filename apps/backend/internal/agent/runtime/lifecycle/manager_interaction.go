@@ -3628,6 +3628,9 @@ func (m *Manager) stopAgentViaBackend(ctx context.Context, executionID string, e
 		return fmt.Errorf("get runtime %s: %w", execution.RuntimeName, err)
 	}
 	m.stopPassthroughProcess(ctx, executionID, execution, rt)
+	if runtime := trackedStandaloneDisposalRuntime(rt, execution, attempt); runtime != nil {
+		return m.disposeTrackedStandaloneExecution(ctx, runtime, execution, attempt)
+	}
 	runtimeInstance := &ExecutorInstance{
 		InstanceID:            execution.ID,
 		TaskID:                execution.TaskID,

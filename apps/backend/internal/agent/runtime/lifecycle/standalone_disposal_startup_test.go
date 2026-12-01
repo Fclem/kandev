@@ -19,6 +19,7 @@ import (
 	"github.com/kandev/kandev/internal/agentctl/journal"
 	"github.com/kandev/kandev/internal/agentctl/types"
 	"github.com/kandev/kandev/internal/task/models"
+	v1 "github.com/kandev/kandev/pkg/api/v1"
 )
 
 const standaloneDisposalToken = "test-control-token"
@@ -62,6 +63,66 @@ func TestStandaloneStartupDisposalLeavesReplacementFenced(t *testing.T) {
 	waitInspectionAttachSignal(t, peer.disposalAttempted)
 	requireStandaloneStartupDisposal(t, manager, store, peer, false)
 	require.Zero(t, peer.acks.Load())
+}
+
+// @covers AC-AGENTS-BACKGROUND-WORK-012.6
+func TestTrackedStandaloneDisposalSurvivesHelperAndBackendRestart(t *testing.T) {
+	for _, mode := range []string{"released", "locked", "replacement"} {
+		t.Run(mode, func(t *testing.T) { testTrackedStandaloneDisposalRestart(t, mode) })
+	}
+}
+
+func testTrackedStandaloneDisposalRestart(t *testing.T, mode string) {
+	t.Helper()
+	ctx := t.Context()
+	peer := &standaloneStartupDisposalPeer{proofRefused: make(chan struct{}, 1), disposalAttempted: make(chan struct{}, 1), replacement: mode == "replacement"}
+	restarted, store := seedStandaloneStartupDisposal(t, peer, nil)
+	backend, err := restarted.executorRegistry.GetBackend(executor.NameStandalone)
+	require.NoError(t, err)
+	before, _ := newRuntimeSelectionManager(t, backend)
+	before.SetExecutorRunningWriter(store)
+	row, err := store.GetExecutorRunningBySessionID(ctx, "session")
+	require.NoError(t, err)
+	attempt, err := loadExecutionTeardown(row)
+	require.NoError(t, err)
+	attempt.ControlDisposal, attempt.Confirmed = false, true
+	attempt.Request.AttemptID = "random-tracked-attempt"
+	peer.request = attempt.disposalRequest()
+	row.Status, row.Metadata[executionTeardownMetadataKey] = models.ExecutorRunningStatusRunning, attempt
+	require.NoError(t, store.UpsertExecutorRunning(ctx, row))
+	execution := &AgentExecution{ID: "execution", TaskID: "task", SessionID: "session", RuntimeName: executor.NameStandalone,
+		standaloneInstanceID: "execution", DeliveryIncarnationID: "incarnation", Status: v1.AgentStatusRunning, metadata: row.Metadata}
+	execution.teardownAttempt.Store(attempt)
+	require.NoError(t, before.executionStore.Add(execution))
+	require.Error(t, before.stopAgentViaBackend(ctx, execution.ID, execution, StopReasonSessionDeleted, true, false))
+	waitInspectionAttachSignal(t, peer.disposalAttempted)
+	before.closeStopCh()
+	before.wg.Wait()
+	held, err := journal.Open(journal.Config{Path: journal.CheckStorage(restarted.dataDir, "session").Path})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = held.Close() })
+	if mode != "locked" {
+		require.NoError(t, held.Close())
+	}
+	require.NoError(t, restarted.Start(ctx))
+	switch mode {
+	case "locked":
+		waitInspectionAttachSignal(t, peer.proofRefused)
+	case "replacement":
+		waitInspectionAttachSignal(t, peer.disposalAttempted)
+	default:
+		require.Eventually(t, func() bool {
+			return restarted.recoveryGuard.CheckLaunchAllowed("session") == nil && peer.disposals.Load() >= 2
+		}, 5*time.Second, 5*time.Millisecond)
+	}
+	requireStandaloneStartupDisposal(t, restarted, store, peer, mode == "released")
+	current, err := store.GetExecutorRunningBySessionID(ctx, "session")
+	require.NoError(t, err)
+	phase, err := loadExecutionTeardown(current)
+	require.NoError(t, err)
+	require.True(t, phase.ControlDisposal, "the tracked stop's control phase must survive both restarts")
+	require.Equal(t, "incarnation", phase.ControlIncarnationID)
+	require.Zero(t, peer.acks.Load(), "helper restart removed the receipt")
 }
 
 type standaloneStartupDisposalPeer struct {
@@ -191,9 +252,11 @@ func requireStandaloneStartupDisposal(t *testing.T, manager *Manager, store *det
 	t.Helper()
 	row, err := store.GetExecutorRunningBySessionID(t.Context(), "session")
 	require.NoError(t, err)
-	require.Equal(t, models.ExecutorRunningStatusStopped, row.Status)
 	attempt, err := loadExecutionTeardown(row)
 	require.NoError(t, err)
+	if disposed || attempt.ControlIncarnationID == "" {
+		require.Equal(t, models.ExecutorRunningStatusStopped, row.Status)
+	}
 	require.Equal(t, peer.request, attempt.disposalRequest())
 	require.Equal(t, disposed, attempt.Disposed)
 	_, tracked := manager.executionStore.Get("execution")

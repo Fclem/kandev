@@ -2222,3 +2222,88 @@ as a lint pass.
 The first normal hook run reported three cyclomatic-complexity findings and
 one Staticcheck finding in a test barrier. The targeted lifecycle race run
 passed again after addressing all four.
+
+### Code review round 6
+
+Base: `6be62d2ea4354fbcd0747974b8e7e35aca6741ec`.
+These backend recovery changes implement AC-AGENTS-BACKGROUND-WORK-012.4–.6.
+
+1. Authenticated Remote Docker inventory with a stopping or errored child is
+   present but unsettled. It cannot repair the runtime row or fence the helper.
+   The same producer can attach once its child is ready.
+2. Both Docker launch shapes preserve the guarded producer returned by create.
+   Docker reconnect or recovery takes replacement evidence from the authenticated
+   peer; producer checkpoint writes compare the observed runtime row and
+   session incarnation. The absence transaction uses the attempted row, not
+   the reusable instance ID. It rejects a changed container, peer ID, or SSH
+   target.
+3. Legacy DELETE requires a durable cleanup claim before dispatch. It binds
+   one full Engine container and one session incarnation after authenticated
+   inventory and a retention check. Following a lost reply, authenticated
+   empty inventory or an exited/absent container can complete that claim.
+   No claim means a legacy 404 still cannot authorize Engine removal.
+4. Tracked standalone terminal stops checkpoint the control-disposal phase
+   before reusing the attempt ID on the control endpoint. Startup recovers
+   it as cleanup-only: guarded receipt, or authenticated absence plus
+   successful released-journal evidence. A locked journal or a replacement
+   supplies neither.
+5. Startup can read the exact stopped Docker or Remote Docker producer using
+   the persisted delivery incarnation, container, and authenticated control
+   inventory. It neither consumes a bootstrap nonce nor opens agentctl status
+   or a WebSocket. A positive read only opens the historical effect gate;
+   it does not restore live freshness. A failed or stale read is inconclusive.
+
+Confirmed RED evidence:
+
+- `TestRemoteDockerUnsettledChildPreservesExactHelper`: both `stopping` and
+  `error` incorrectly wrote `SettledAt` in the real SQLite absence path.
+- `TestFreshDockerLaunchPersistsProducerBeforeFirstStream` with the original
+  create path overlaid: the actual inventory producer was nil for both Docker
+  runtimes, before the first stream.
+- `TestLegacyDockerCleanupSurvivesInterruptedControlPhase`: both runtimes
+  failed to finish after a lost reply; both had already sent DELETE when the
+  SQL phase write was refused.
+- Reviewer's `TestRound6RecoveredTrackedDisposalAfterHelperRestart` reproduced
+  receiptless tracked disposal stuck at startup. The reviewer reproduction
+  was not rerun merely to reconfirm.
+
+Coverage boundaries:
+
+- The Engine and agentctl transport tests use authenticated HTTP fixtures.
+  The stopped-producer startup test runs the real lifecycle probe,
+  orchestrator settlement/sweeper, SQL projection, and a bbolt ACK without
+  Resume or a WebSocket. A separate lifecycle matrix exercises both Docker
+  runtime shapes, including a target change during the inventory read.
+- A recorded legacy claim is not permission to reissue an ID-only DELETE.
+  If the helper still lists an instance after an interrupted request, cleanup
+  stays fenced; legacy inventory cannot distinguish an undispatched request
+  from a replacement with the same IDs. The lost-response regression models
+  a DELETE that actually removed its instance.
+- No new browser flow. The earlier broad conformance run was not green and
+  was not rerun. No live Docker/SSH matrix was run in round 6.
+
+Verification:
+
+- Final lifecycle and agentctl-client regressions passed with
+  `go test -trimpath -race -p=4 -count=1 -tags fts5 -v -run <round-6 regressions>`.
+  This includes the authenticated recovery/rotation control, create through
+  Engine and control HTTP plus SQL absence, both legacy interruption matrices,
+  and tracked standalone recovery using real released/locked journals.
+- The final orchestrator and repository regressions passed with the same
+  flags and `-p=8`. SQLite and PostgreSQL 18.6 both ran the exact metadata CAS
+  and first-receipt absence cases; PostgreSQL also ran the concurrent owner
+  and delivery lock test. The ACKed stopped-local-Docker effect completed
+  automatically at startup with historical `unknown` freshness.
+- `go run -trimpath -p=8 ./cmd/sqlguard ./internal` passed. Changed Go files
+  were formatted; `make fmt` completed backend formatting but timed out in
+  repository-wide web formatting.
+- The startup sweep's baseline overlay timed out compiling the orchestrator;
+  no independent RED result was recorded for that test.
+- The first stock pre-commit run caught four complexity violations and one
+  capitalization violation missed by the patch-filtered lint invocation.
+  Split the checks without changing the owner predicates or SQL; the stock
+  hook is the lint gate.
+- The post-lint-refactor race run passed the inspection attachment,
+  recovery/rotation, retained inventory, startup sweep, and SQLite metadata
+  CAS cases. The PostgreSQL metadata CAS also passed after correcting the
+  disposable server's socket path to match the test DSN.

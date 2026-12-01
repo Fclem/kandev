@@ -673,7 +673,8 @@ func guardStandaloneRecoveryCandidates(
 func detachedStandaloneOwnerIDs(records map[string]*models.ExecutorRunning) (map[string]struct{}, map[string]struct{}) {
 	var detachedInstances, detachedProducers map[string]struct{}
 	for _, row := range records {
-		if row.Status != models.ExecutorRunningStatusStopped || !HasPersistedExecutionTeardown(row) {
+		if !HasPersistedExecutionTeardown(row) ||
+			(row.Status != models.ExecutorRunningStatusStopped && !standaloneControlDisposalPending(row)) {
 			continue
 		}
 		if detachedInstances == nil {

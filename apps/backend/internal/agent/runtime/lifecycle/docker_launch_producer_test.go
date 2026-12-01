@@ -1,6 +1,7 @@
 package lifecycle
 
 import (
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -12,13 +13,18 @@ import (
 )
 
 // @covers AC-AGENTS-BACKGROUND-WORK-012.6
-func TestFreshDockerLaunchPersistsProducerBeforeFirstStream(t *testing.T) {
-	for _, runtime := range []executor.Name{executor.NameDocker, executor.NameRemoteDocker} {
-		t.Run(string(runtime), func(t *testing.T) { testFreshDockerLaunchProducer(t, runtime) })
-	}
+func TestFreshLocalDockerLaunchPersistsProducerBeforeFirstStream(t *testing.T) {
+	testFreshDockerLaunchProducer(t, executor.NameDocker)
 }
 
-func testFreshDockerLaunchProducer(t *testing.T, runtime executor.Name) {
+// FreshRemoteDockerAbsenceForTest runs the launch and recovery half of the
+// external-package test, then returns a fresh repository on the same SQL file.
+func FreshRemoteDockerAbsenceForTest(t *testing.T) (*tasksqlite.Repository, *models.ExecutorRunning) {
+	t.Helper()
+	return testFreshDockerLaunchProducer(t, executor.NameRemoteDocker)
+}
+
+func testFreshDockerLaunchProducer(t *testing.T, runtime executor.Name) (*tasksqlite.Repository, *models.ExecutorRunning) {
 	t.Helper()
 	ctx := t.Context()
 	fixture := newRemoteDockerRecoveryFixture(t, "running", remoteDockerRecoveryInstance{producer: "created-helper"})
@@ -51,7 +57,8 @@ func testFreshDockerLaunchProducer(t *testing.T, runtime executor.Name) {
 	t.Cleanup(instance.Client.Close)
 	require.Equal(t, 1, fixture.createInstanceCalls())
 
-	repo, _ := runOwnerTestRepository(t)
+	dbPath := filepath.Join(t.TempDir(), "runtime.db")
+	repo, database := openRetentionLifecycleRepository(t, dbPath)
 	seedLaunchProducerSession(t, repo, record)
 	manager, _ := task08ManagerWithBackend(t, backend)
 	manager.SetExecutorRunningWriter(repo)
@@ -66,9 +73,13 @@ func testFreshDockerLaunchProducer(t *testing.T, runtime executor.Name) {
 	producer, err := repo.GetBackgroundWorkProducer(ctx, record.SessionID, "created-helper")
 	require.NoError(t, err)
 	require.Nil(t, producer)
-	if runtime == executor.NameRemoteDocker {
-		assertFreshRemoteDockerAbsence(t, manager, repo, fixture, current)
+	if runtime != executor.NameRemoteDocker {
+		return repo, current
 	}
+	assertFreshRemoteDockerAbsence(t, manager, repo, fixture, current)
+	require.NoError(t, database.Close())
+	reopened, _ := openRetentionLifecycleRepository(t, dbPath)
+	return reopened, current
 }
 
 func seedLaunchProducerSession(t *testing.T, repo *tasksqlite.Repository, record *models.ExecutorRunning) {
@@ -108,4 +119,5 @@ func assertFreshRemoteDockerAbsence(t *testing.T, manager *Manager, repo *tasksq
 	require.NoError(t, err)
 	require.NotNil(t, producer)
 	require.NotNil(t, producer.SettledAt, "Engine NotFound must fence the helper even before an observation registers it")
+	require.NoError(t, restarted.Stop())
 }

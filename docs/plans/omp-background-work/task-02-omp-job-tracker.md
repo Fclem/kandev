@@ -2307,3 +2307,48 @@ Verification:
   recovery/rotation, retained inventory, startup sweep, and SQLite metadata
   CAS cases. The PostgreSQL metadata CAS also passed after correcting the
   disposable server's socket path to match the test DSN.
+
+#### Round 6 connected acceptance evidence
+
+The follow-up changes tests only; all cases use the behavior in
+`52a503fabf917483c95cd7ec888efe8049953fe5`.
+
+- `TestFreshRemoteDockerLaunchFencesFirstHistoricalObservationAcrossRestart`
+  uses the producer returned by the production launch/bootstrap path against
+  Engine and agentctl HTTP fixtures, then persists it. There is no producer
+  row in SQL before Engine NotFound. A fresh lifecycle manager runs the exact
+  absence repair. A reopened SQL repository plus the production observation
+  applicator then commit the first historical `running` receipt as `ended`,
+  completing its effect.
+- `TestStartupSweepsAcknowledgedRetainedDockerObservationWithoutResume`
+  runs the same SQLite, bbolt ACK, and orchestrator startup flow for local
+  Docker and Remote Docker. The latter uses the production pinned SSH
+  connection, Docker stdio transport, and agentctl port forwarding against
+  loopback fixtures. A mismatched authenticated producer must leave the
+  effect pending; an exact stalled producer lifts that gate and the sweeper
+  completes the effect as historical `unknown` without attach, WebSocket,
+  bbolt-backed status, or Resume.
+- `TestLegacyDockerCleanupDoesNotRetryUnobservedDelete` drops the control
+  transport before applying the first DELETE for both Docker runtimes.
+  The durable claim survives. The interrupted instance is still listed,
+  so restart neither reissues DELETE nor mutates the Engine or removes the
+  session directory. The delivered-but-lost positive case still completes.
+  There is no safe legacy proof that a listed instance is the original
+  rather than a replacement, so cleanup must stay fenced in this case.
+
+Focused Go race checks passed with `-trimpath -race -p=4 -count=1 -tags fts5 -v`:
+
+- `./internal/agent/runtime/lifecycle`, selecting the two fresh launch tests
+  and both `TestLegacyDockerCleanup` tests. The connected Remote Docker
+  scenario imports the production observation service from external-package
+  tests to avoid the lifecycle package's reverse test import cycle.
+- `./internal/orchestrator`, selecting
+  `TestStartupSweepsAcknowledgedRetainedDockerObservationWithoutResume`, passed
+  both runtime subtests. The mismatch-then-match control proves the gate
+  depends on the authenticated inventory, not merely a reachable Engine.
+- Stock pre-commit identified unchecked close results in the loopback SSH
+  fixture. Make the intentional close-error discard explicit; no production
+  code or fixture I/O changed.
+
+No SQL changes, live Docker daemon, broad conformance rerun, or baseline
+overlay rerun in this follow-up.

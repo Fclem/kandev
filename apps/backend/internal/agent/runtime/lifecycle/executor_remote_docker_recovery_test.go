@@ -695,16 +695,17 @@ func (e *remoteDockerRecoveryEngine) mutationCalls() int {
 }
 
 type remoteDockerRecoveryHTTP struct {
-	server          *httptest.Server
-	mu              sync.Mutex
-	seen            []remoteDockerHTTPRequest
-	control         bool
-	config          remoteDockerRecoveryInstance
-	nonce           string
-	legacyDeleted   bool
-	forgetOnDelete  bool
-	loseDeleteReply bool
-	otherLiveOwner  bool
+	server           *httptest.Server
+	mu               sync.Mutex
+	seen             []remoteDockerHTTPRequest
+	control          bool
+	config           remoteDockerRecoveryInstance
+	nonce            string
+	legacyDeleted    bool
+	forgetOnDelete   bool
+	loseDeleteReply  bool
+	dropBeforeDelete bool
+	otherLiveOwner   bool
 }
 
 type remoteDockerHTTPRequest struct {
@@ -803,8 +804,10 @@ func (h *remoteDockerRecoveryHTTP) serveControl(
 	}
 	if request.Method == http.MethodDelete && strings.HasPrefix(request.URL.Path, "/api/v1/instances/") {
 		h.mu.Lock()
-		h.legacyDeleted = true
-		lost := h.loseDeleteReply
+		if !h.dropBeforeDelete {
+			h.legacyDeleted = true
+		}
+		lost := h.dropBeforeDelete || h.loseDeleteReply
 		h.mu.Unlock()
 		if lost {
 			conn, _, err := http.NewResponseController(w).Hijack()

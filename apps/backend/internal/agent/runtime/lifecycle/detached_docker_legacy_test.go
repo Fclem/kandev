@@ -153,6 +153,47 @@ func TestLegacyDockerCleanupSurvivesInterruptedControlPhase(t *testing.T) {
 	}
 }
 
+func TestLegacyDockerCleanupDoesNotRetryUnobservedDelete(t *testing.T) {
+	for _, runtime := range []executor.Name{executor.NameDocker, executor.NameRemoteDocker} {
+		t.Run(string(runtime), func(t *testing.T) {
+			manager, ctx, record, fixture, _, sessionRoot := upgradeShapedDockerDeletion(t, runtime, "", "running")
+			repo := manager.runningWriter.(*tasksqlite.Repository)
+			fixture.control.mu.Lock()
+			fixture.control.dropBeforeDelete = true
+			fixture.control.mu.Unlock()
+			require.ErrorIs(t, manager.StopAgentWithReason(ctx, record.AgentExecutionID, StopReasonSessionDeleted, true), ErrExecutionTeardownClosing)
+			claimed, err := repo.GetExecutorRunningBySessionID(ctx, record.SessionID)
+			require.NoError(t, err)
+			require.Equal(t, record.ContainerID, claimed.Metadata[legacyDockerDisposedTargetKey])
+			before := len(fixture.controlRequests())
+			fixture.control.mu.Lock()
+			fixture.control.dropBeforeDelete = false
+			fixture.control.mu.Unlock()
+
+			backend, err := manager.executorRegistry.GetBackend(runtime)
+			require.NoError(t, err)
+			restarted, _ := newRuntimeSelectionManager(t, backend)
+			restarted.SetExecutorRunningWriter(repo)
+			restarted.SetSecretStore(manager.secretStore)
+			require.ErrorIs(t, restarted.StopAgentWithReason(ctx, record.AgentExecutionID, StopReasonSessionDeleted, true), ErrExecutionTeardownClosing)
+			requests := fixture.controlRequests()
+			require.Greater(t, len(requests), before, "recovery must recheck the potentially live owner")
+			var deletes int
+			for _, request := range requests {
+				if request.method == http.MethodDelete {
+					deletes++
+				}
+			}
+			require.Equal(t, 1, deletes, "recovery must not reissue an ID-only DELETE")
+			require.Zero(t, fixture.engineMutationCalls())
+			require.False(t, fixture.containerRemoved())
+			if sessionRoot != "" {
+				require.DirExists(t, sessionRoot)
+			}
+		})
+	}
+}
+
 type refuseLegacyDockerClaim struct{ *tasksqlite.Repository }
 
 func (*refuseLegacyDockerClaim) CheckpointExecutorRunningMetadataIfCurrent(context.Context, *models.ExecutorRunning, string) error {

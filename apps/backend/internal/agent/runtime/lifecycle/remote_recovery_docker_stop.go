@@ -181,13 +181,8 @@ func (m *Manager) continuePendingDockerStop(ctx context.Context, entry *remoteRe
 	if !owner.matches(current) || !current.UpdatedAt.Equal(row.UpdatedAt) {
 		return false, models.ErrExecutionRotated
 	}
-	if stage {
-		if instance.recoveredControlOffline && attempt.Request.Intent == types.TeardownRetained && attempt.CaptureChild {
-			attempt.StopReport = retainedStopUnavailable
-		}
-		if err := m.checkpointPendingDockerTeardown(ctx, record, owner.IncarnationID); err != nil {
-			return false, err
-		}
+	if err := m.checkpointPendingDockerRecovery(ctx, row, record, instance, attempt, stage); err != nil {
+		return false, err
 	}
 	if instance.recoveredContainerAbsent {
 		return true, m.completeRecoveredPendingDockerAbsence(ctx, attempt, instance)
@@ -196,16 +191,48 @@ func (m *Manager) continuePendingDockerStop(ctx context.Context, entry *remoteRe
 	if err != nil {
 		return false, err
 	}
-	if err := m.registerRecoveredRemoteExecution(entry, execution); err != nil {
+	if err := m.registerRemoteDockerTeardown(entry, execution, attempt); err != nil {
 		return false, err
 	}
 	keep = true
-	m.completeRemoteRecovery(entry)
-	m.armExecutionTeardownWaiter(execution)
 	if _, scoped := ctx.Value(sessionDeletionContextKey{}).(sessionDeletionIdentity); scoped {
 		return false, m.StopAgentWithReason(ctx, execution.ID, StopReasonSessionDeleted, true)
 	}
 	return false, m.StopAgentWithReason(ctx, execution.ID, attempt.Reason, attempt.Force)
+}
+
+func (m *Manager) checkpointPendingDockerRecovery(ctx context.Context, row, record *models.ExecutorRunning,
+	instance *ExecutorInstance, attempt *executionTeardownAttempt, stage bool,
+) error {
+	if isRemoteDockerRetain(record, attempt) && !instance.recoveredContainerAbsent {
+		if instance.recoveredDockerRejected && !HasPersistedExecutionTeardown(row) {
+			return ErrExecutionTeardownClosing
+		}
+		if stage && instance.recoveredControlOffline && attempt.CaptureChild && !instance.recoveredDockerExited &&
+			!instance.recoveredDockerRejected && instance.recoveredDockerStop == nil && attempt.StopReport == retainedStopUnobserved {
+			attempt.StopReport = retainedStopUnavailable
+		}
+		_, err := m.checkpointRecoveredRemoteDockerRetain(ctx, record, instance, attempt, stage)
+		return err
+	}
+	if stage {
+		return m.checkpointPendingDockerTeardown(ctx, record, attempt.PendingDockerOwner.IncarnationID)
+	}
+	return nil
+}
+
+func (m *Manager) registerRemoteDockerTeardown(entry *remoteRecoveryRetry, execution *AgentExecution, attempt *executionTeardownAttempt) error {
+	if err := m.registerRecoveredRemoteExecution(entry, execution); err != nil {
+		return err
+	}
+	// A fenced continuation is not evidence that the retained producer is live.
+	if attempt.Request.Intent == types.TeardownRetained {
+		m.removeRemoteRecovery(entry, true)
+	} else {
+		m.completeRemoteRecovery(entry)
+	}
+	m.armExecutionTeardownWaiter(execution)
+	return nil
 }
 
 func (m *Manager) checkpointPendingDockerTeardown(ctx context.Context, row *models.ExecutorRunning, incarnation string) error {

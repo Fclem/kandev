@@ -316,6 +316,24 @@ func (m *Manager) restoreRemoteDockerTeardown(ctx context.Context, entry *remote
 		m.completeRemoteRecovery(entry)
 		return nil
 	}
+	return m.restorePresentRemoteDockerTeardown(ctx, entry, row, instance)
+}
+
+func (m *Manager) restorePresentRemoteDockerTeardown(ctx context.Context, entry *remoteRecoveryRetry, row *models.ExecutorRunning,
+	instance *ExecutorInstance,
+) error {
+	attempt, err := validateDockerTeardownRecovery(row, instance)
+	if err != nil {
+		return err
+	}
+	if isRemoteDockerRetain(row, attempt) {
+		if dockerTeardownIncarnation(attempt) != entry.snapshot.SessionIncarnationID {
+			return models.ErrExecutionRotated
+		}
+		if _, err := m.checkpointRecoveredRemoteDockerRetain(ctx, row, instance, attempt, false); err != nil {
+			return err
+		}
+	}
 	execution, err := buildDockerTeardownContinuation(row, instance)
 	if err != nil {
 		return err
@@ -325,12 +343,7 @@ func (m *Manager) restoreRemoteDockerTeardown(ctx context.Context, entry *remote
 	}
 	execution.WorkspaceID = entry.snapshot.TaskWorkspaceID
 	execution.TaskEnvironmentID = entry.snapshot.TaskEnvironmentID
-	if err := m.registerRecoveredRemoteExecution(entry, execution); err != nil {
-		return err
-	}
-	m.completeRemoteRecovery(entry)
-	m.armExecutionTeardownWaiter(execution)
-	return nil
+	return m.registerRemoteDockerTeardown(entry, execution, attempt)
 }
 
 func (m *Manager) checkpointProvenRemoteDocker(ctx context.Context, entry *remoteRecoveryRetry, ri *ExecutorInstance) error {

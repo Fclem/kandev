@@ -94,6 +94,24 @@ Requirements: [OMP background work](../requirements/omp-background-work.md).
       limit, or on an attempt that failed before its drain with the peer
       unhealthy. Only then may the executor leave the retained path or
       force removal (`executor_docker.go`), and only for the exact target.
+    - **Remote Docker retained stop:** authenticated control inventory can
+      report the exact guarded attempt even when its instance forward fails.
+      Persist positive attempt state and an identity refusal separately from
+      transport unavailability, under the exact runtime row, queue
+      incarnation, producer, and saved container and SSH target claim. A
+      subsequent 404, unavailable inventory, or backend restart cannot
+      turn either observation into fallback authority. Only qualified
+      successor evidence, such as the same attempt's verified retained reap,
+      resolves it.
+    - Startup restores tracked retains and their waiter even without a
+      per-instance forward or a pending recovery claim. The waiter uses the
+      persisted attempt ID, child qualification, and absolute deadline.
+      Authenticated 404 plus empty inventory is availability evidence only.
+      An exact Engine `exited` readback proves a stop-only disposition,
+      including after a crash between Engine stop and SQL completion. The
+      stopped row must commit before releasing the retain claim. Exited is
+      neither container absence nor a producer death fence, and does not
+      authorize session-directory cleanup.
     - **Sealed is not reaped:** `sealed` proves the first stop never began,
       so the child is still alive and its reap projections do not exist.
       For a still-healthy exact owner, lifecycle issues a fresh guarded

@@ -316,6 +316,7 @@ func stopDockerContainer(
 	info, err := dockerClient.GetContainerInfo(cleanupCtx, instance.ContainerID)
 	switch {
 	case errdefs.IsNotFound(err):
+		instance.verifiedContainerAbsent = true
 		return nil
 	case err != nil:
 		return errors.Join(ErrExecutionTeardownClosing, err)

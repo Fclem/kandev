@@ -730,41 +730,42 @@ func (r *RemoteDockerExecutor) stopOnRemoteDockerConnection(ctx context.Context,
 	exact := *instance
 	exact.RuntimeName = r.Name()
 	exact.verifyContainerTeardown = instance.verifyContainerTeardown || dispose
-	absent, err := verifyRemoteDockerTeardownTarget(ctx, session.dockerClient, &exact)
+	outcome, err := verifyRemoteDockerTeardownTarget(ctx, session.dockerClient, &exact)
 	if err != nil {
 		return err
 	}
 	if err := r.validateRemoteDockerSSHClaim(instance, tracked); err != nil {
 		return err
 	}
-	if !absent {
+	absent := outcome == RecoveryOutcomeRecordedResourceAbsent
+	exited := outcome == RecoveryOutcomeNoMatchingInstance
+	if !absent && (!exited || force || dispose) {
 		if err := stopDockerContainer(ctx, session.dockerClient, session.containerMgr, &exact, force, r.logger); err != nil {
 			return err
 		}
 	}
+	instance.verifiedContainerAbsent = absent || exact.verifiedContainerAbsent
 	if !dispose {
 		return nil
 	}
 	return r.removeLegacySessionDir(ctx, instance, session, tracked)
 }
 
-func verifyRemoteDockerTeardownTarget(ctx context.Context, client *docker.Client, instance *ExecutorInstance) (bool, error) {
+func verifyRemoteDockerTeardownTarget(ctx context.Context, client *docker.Client, instance *ExecutorInstance) (RecoveryCandidateOutcome, error) {
 	if instance.validateTeardownTarget == nil && !instance.verifyContainerTeardown {
-		return false, nil
+		return "", nil
 	}
 	outcome := verifyLiveRemoteDockerContainer(ctx, client, instance.ContainerID)
 	if instance.validateTeardownTarget != nil {
 		if err := instance.validateTeardownTarget(ctx); err != nil {
-			return false, err
+			return "", err
 		}
 	}
 	switch outcome {
-	case RecoveryOutcomeRecordedResourceAbsent:
-		return true, nil
-	case "", RecoveryOutcomeNoMatchingInstance:
-		return false, nil
+	case "", RecoveryOutcomeNoMatchingInstance, RecoveryOutcomeRecordedResourceAbsent:
+		return outcome, nil
 	default:
-		return false, ErrExecutionTeardownClosing
+		return "", ErrExecutionTeardownClosing
 	}
 }
 

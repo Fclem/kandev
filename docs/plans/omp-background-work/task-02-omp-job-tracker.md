@@ -2549,3 +2549,60 @@ No schema or migration changes. Tests use authenticated HTTP, a recording
 Engine and SSH server, and actual SQLite and bbolt state. No browser,
 Playwright, provider capture, live Docker/SSH runtime, or broad conformance
 claim.
+
+### Code review round 10
+
+Base: `985d35db4614c86e47b18dc534a412ee9806b5a3`. Both fixes cover
+AC-AGENTS-BACKGROUND-WORK-012.6 and the
+[owning teardown design](../../specs/agents/system-design/background-work-omp-teardown.md).
+
+1. `TestRound10RemoteDockerRetainedEvidenceSurvivesUnavailablePeer`: the
+   expired, child-qualified retain incorrectly fell back on an instance
+   forward's 503 despite exact authenticated `closing` in control inventory.
+   The former backend also forgot a producer refusal: a new backend seeing
+   authenticated 404 and empty inventory would stop the container. Both
+   failures returned success on RED. Retain now checkpoints exact attempt
+   state and typed identity rejection on the saved row and queue incarnation
+   before fallback. Neither case mutates Engine, disposes of the helper, or
+   fences the producer. An exact reap receipt still completes the retained
+   stop without the instance forward, and a genuinely unreportable owner
+   still permits the authorized exact Engine stop after expiry.
+2. `TestRound10StartupRestoresTrackedRemoteDockerRetain`: real
+   `Manager.Start` against SQLite did not restore the waiter on RED for
+   either an exact running container with authenticated 404/empty inventory
+   or an already exited container. Startup now recaptures the exact claim
+   on the same saved attempt and absolute deadline. An Engine stop-only
+   outcome commits the stopped row without marking disposal or producer
+   death. The Resume admission check refuses before that commit and accepts
+   after it. Engine read barriers rotate the saved SSH target or queue
+   incarnation; neither successor receives a stop or a fence.
+
+The focused GREEN race matrix covered lifecycle recovery, retained and
+terminal Docker stops, proven Engine absence before SSH cleanup, and
+orchestrator startup/deletion. Storage race checks passed on SQLite and
+disposable PostgreSQL 18.7: exact metadata/completion CAS rejects rotation,
+recovered producer checkpoint rejects stale delivery, and producer fences
+settle only the selected owner. From `apps/backend`, with the disposable
+PostgreSQL DSN:
+
+```bash
+cases='Round10|Round9|RemoteDockerRecoversExactTeardown|RemoteDockerRecoveryRefreshesAuthenticatedProducer|PendingRemoteDocker|DeleteSessionWaitsForPendingRemoteDockerDisposal|StartupSweepsAcknowledged.*DockerObservationWithoutResume|RemoteDockerLegacyDirWaits|Detached.*Docker|GuardedDockerFallback|RetainedDockerStop|UnreportedRetainedStop|SealedRetainedStop|RecoveredDockerProducerCheckpoint|CheckpointExecutorRunningMetadata|ProducerFenceSettlesPendingOwner|FencedDockerProducerSettles'
+go test -trimpath -race -p=6 -count=1 -tags fts5 \
+  ./internal/agent/runtime/lifecycle ./internal/task/repository/sqlite \
+  ./internal/orchestrator -run "^Test($cases)" -v
+```
+
+The final lifecycle and orchestrator race rerun passed the round-10 and
+round-9 regressions, retained-stop and terminal fallback controls, detached
+Docker, SSH cleanup ordering, and `DeleteSession` pending disposal. It used
+the same Go flags, limited to those two packages and those scenarios.
+Formatting used `gofmt` on the changed Go files. Specification lint and the
+documentation catalog validator passed.
+After the final control-classification extraction, the lifecycle selector
+`^Test(Round10|Round9|PendingRemoteDocker|RemoteDockerRecoversExactTeardown)`
+passed again with the same Go flags. Changed-package Go lint passed with
+zero issues. Only its local deadline was extended from five to 25 minutes;
+package selection, comparison base, and lint rules were unchanged.
+
+No production SQL, schema or migrations changed. No browser, Playwright,
+live Docker/SSH runtime, provider capture, or broad conformance claim.

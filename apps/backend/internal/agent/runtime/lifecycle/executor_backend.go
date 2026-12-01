@@ -868,8 +868,11 @@ type ExecutorInstance struct {
 
 	recoveredDisposal             *agentctltypes.TeardownResult
 	recoveredDockerStop           *agentctltypes.TeardownResult
+	recoveredDockerRejected       bool
+	recoveredDockerExited         bool
 	deliveryIncarnationID         string
 	recoveredContainerAbsent      bool
+	verifiedContainerAbsent       bool
 	recoveredControlOffline       bool
 	verifyContainerTeardown       bool
 	recoveredDockerVersion        time.Time

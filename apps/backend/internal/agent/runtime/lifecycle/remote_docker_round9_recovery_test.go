@@ -171,9 +171,10 @@ func testUnreportableOrdinaryDockerStop(t *testing.T, scenario string) {
 		require.Zero(t, fresh.engine.mutationCalls())
 		return
 	}
-	require.True(t, persisted.Confirmed && persisted.Disposed, "expiry verifies exact Engine exit rather than claiming retention")
-	require.Equal(t, saved.Request, persisted.Request)
-	require.True(t, saved.HardDeadline.Equal(persisted.HardDeadline))
+	require.Nil(t, persisted, "verified Engine exit completes only the retained stop")
+	producer, err := repo.GetBackgroundWorkProducer(ctx, row.SessionID, saved.Request.ProducerID)
+	require.NoError(t, err)
+	require.Nil(t, producer, "Engine exit is not exact absence")
 	require.Equal(t, models.ExecutorRunningStatusStopped, current.Status)
 	require.Positive(t, fresh.engine.mutationCalls())
 	assertNoPendingDockerLegacyStop(t, fresh)

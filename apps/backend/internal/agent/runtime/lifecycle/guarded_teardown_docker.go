@@ -11,8 +11,63 @@ import (
 	"github.com/kandev/kandev/internal/agentctl/types"
 	"github.com/kandev/kandev/internal/agentruntime"
 	"github.com/kandev/kandev/internal/task/models"
+	v1 "github.com/kandev/kandev/pkg/api/v1"
 )
 
+func buildDockerTeardownContinuation(row *models.ExecutorRunning, instance *ExecutorInstance) (*AgentExecution, error) {
+	current, err := validateDockerTeardownRecovery(row, instance)
+	if err != nil {
+		return nil, err
+	}
+	var execution *AgentExecution
+	if instance.recoveredControlOffline {
+		current.ControlOffline = true
+		if !isRemoteDockerRetain(row, current) {
+			current.controlStopResult = instance.recoveredDockerStop
+		}
+		execution = &AgentExecution{
+			ID: row.AgentExecutionID, TaskID: row.TaskID, SessionID: row.SessionID, RuntimeName: row.Runtime,
+			ContainerID: instance.ContainerID, WorkspacePath: row.WorktreePath, Status: v1.AgentStatusRunning, metadata: row.Metadata,
+		}
+		execution.restoreIdleActivity(row.Metadata)
+	} else {
+		execution, err = buildExecutionTeardownContinuation(instance)
+		if err != nil {
+			return nil, err
+		}
+	}
+	execution.teardownAttempt.Store(current)
+	execution.AgentProfileID = row.ExecutionProfileID
+	execution.DeliveryIncarnationID = dockerTeardownIncarnation(current)
+	if execution.DeliveryIncarnationID == "" && instance.recoveredDockerStop != nil {
+		execution.DeliveryIncarnationID = instance.recoveredDockerIncarnation
+	}
+	return execution, nil
+}
+
+func validateDockerTeardownRecovery(row *models.ExecutorRunning, instance *ExecutorInstance) (*executionTeardownAttempt, error) {
+	_, containerID, validContainer := remoteDockerRecoveryRequest(row)
+	if !validContainer || row.SessionID != instance.SessionID || row.TaskID != instance.TaskID ||
+		row.AgentExecutionID != instance.InstanceID || row.Runtime != instance.RuntimeName || containerID != instance.ContainerID {
+		return nil, models.ErrExecutionRotated
+	}
+	if err := validateAttachedRemoteAgentctlIdentity(row, instance); err != nil {
+		return nil, err
+	}
+	current, err := loadExecutionTeardown(row)
+	if err != nil {
+		return nil, err
+	}
+	attached, err := loadExecutionTeardown(&models.ExecutorRunning{Metadata: instance.Metadata})
+	if err != nil {
+		return nil, err
+	}
+	if current == nil || attached == nil || current.Disposed || current.Request != attached.Request ||
+		!current.HardDeadline.Equal(attached.HardDeadline) {
+		return nil, models.ErrExecutionRotated
+	}
+	return current, nil
+}
 func (m *Manager) dockerStopTargetValidator(execution *AgentExecution, instance *ExecutorInstance, attempt *executionTeardownAttempt) func(context.Context) error {
 	if attempt != nil && attempt.PendingDockerOwner != nil {
 		return func(ctx context.Context) error { return m.checkPendingDockerDispatch(ctx, attempt) }
@@ -73,6 +128,30 @@ func (m *Manager) remoteDockerTeardownDisconnected(execution *AgentExecution, cl
 	return session.closed || session.agentctlClient != client
 }
 
+func (m *Manager) checkpointResolvedRetainedDockerStop(ctx context.Context, execution *AgentExecution,
+	attempt *executionTeardownAttempt, result types.TeardownResult, stopErr error, firstProbe bool,
+) (*executionTeardownAttempt, error) {
+	next := *attempt
+	if execution.RuntimeName == agentruntime.RuntimeRemoteDocker {
+		observeRemoteDockerRetain(&next, result, stopErr, firstProbe)
+	} else {
+		next.StopReport = retainedTeardownReport(attempt.StopReport, result, stopErr, firstProbe)
+	}
+	if next == *attempt {
+		return attempt, nil
+	}
+	if err := m.persistExecutionTeardown(ctx, execution, &next); err != nil {
+		m.armExecutionTeardownWaiter(execution)
+		return nil, err
+	}
+	return &next, nil
+}
+
+func remoteDockerRetainBlocksFallback(execution *AgentExecution, attempt *executionTeardownAttempt) bool {
+	return execution.RuntimeName == agentruntime.RuntimeRemoteDocker && attempt.Request.Intent == types.TeardownRetained &&
+		(attempt.PendingDockerOwner == nil || attempt.RetainedState != "")
+}
+
 func (m *Manager) retryDisconnectedDockerTeardown(
 	ctx context.Context, execution *AgentExecution, attempt *executionTeardownAttempt,
 ) (bool, error) {
@@ -88,6 +167,9 @@ func (m *Manager) retryDisconnectedDockerTeardown(
 	defer m.discardRemoteRecoveryInstance(recovered)
 	if err := m.validateDisconnectedDockerTeardown(ctx, row, recovered, attempt); err != nil {
 		return false, err
+	}
+	if isRemoteDockerRetain(row, attempt) {
+		return m.retryRecoveredRemoteDockerRetain(ctx, execution, row, recovered, attempt)
 	}
 	switch {
 	case recovered.recoveredDockerStop != nil:
@@ -197,7 +279,9 @@ func (m *Manager) recoverDisconnectedDockerTeardown(ctx context.Context, row *mo
 
 func sameDockerTeardownAttempt(current, expected *executionTeardownAttempt) bool {
 	return current.Request == expected.Request && current.HardDeadline.Equal(expected.HardDeadline) &&
-		current.StopReport == expected.StopReport && current.CaptureChild == expected.CaptureChild
+		current.StopReport == expected.StopReport && current.CaptureChild == expected.CaptureChild &&
+		current.ControlIncarnationID == expected.ControlIncarnationID &&
+		current.RetainedState == expected.RetainedState
 }
 
 func (m *Manager) retryTeardownWithRecoveredClient(

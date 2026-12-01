@@ -960,7 +960,7 @@ func (r *DockerExecutor) recoverDockerTeardownPeer(
 	if err != nil {
 		return nil, err
 	}
-	peer, _, _ := recoverDockerTeardownClient(ctx, r.logger, host, port, control, req, record, info, token, attempt)
+	peer, _, _, _, _ := recoverDockerTeardownClient(ctx, r.logger, host, port, control, req, record, info, token, attempt)
 	return peer, nil
 }
 

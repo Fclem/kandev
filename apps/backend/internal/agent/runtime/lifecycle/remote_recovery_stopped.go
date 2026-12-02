@@ -252,6 +252,9 @@ func (m *Manager) processRecoveredRemoteInstance(ctx context.Context, entry *rem
 	if ri.RuntimeName == agentruntime.RuntimeRemoteDocker && ri.Metadata[executionTeardownMetadataKey] != nil {
 		return m.restoreRemoteDockerTeardown(ctx, entry, ri)
 	}
+	if remoteRecoveryRetainForSnapshot(entry.snapshot, entry.record) != nil {
+		return errRemoteRecoveryFenced
+	}
 	if entry.record.Runtime == agentruntime.RuntimePluginRemote {
 		if _, err := m.attachedRemoteRecoveryCheckpoint(ctx, entry, ri); err != nil {
 			return err
@@ -294,7 +297,11 @@ func (m *Manager) restoreRemoteDockerTeardown(ctx context.Context, entry *remote
 	if !remoteRecoveryCandidateMatchesOwner(entry, instance) {
 		return errRemoteRecoveryFenced
 	}
-	if err := m.validateCurrentRemoteRecoveryOwner(ctx, entry); err != nil {
+	snapshot, err := m.rereadRemoteRecoveryOwner(ctx, entry)
+	if err != nil {
+		return err
+	}
+	if err := validateRemoteRecoveryCandidate(snapshot, entry.record); err != nil {
 		return err
 	}
 	row, present, err := m.remoteRecoveryAttemptRecord(ctx, entry)
@@ -304,6 +311,9 @@ func (m *Manager) restoreRemoteDockerTeardown(ctx context.Context, entry *remote
 	if !present || row.ID != entry.record.ID || !sameDockerRecoveryTarget(entry.record, row) ||
 		!row.UpdatedAt.Equal(instance.recoveredDockerVersion) {
 		return errRemoteRecoveryFenced
+	}
+	if err := validatePinnedRemoteDockerRetain(snapshot, entry.record, row); err != nil {
+		return err
 	}
 	if instance.recoveredContainerAbsent {
 		defer m.discardRemoteRecoveryInstance(instance)

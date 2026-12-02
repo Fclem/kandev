@@ -238,7 +238,7 @@ func classifyUpgradedDockerPeer(
 	case "":
 	case RecoveryOutcomeRecordedResourceAbsent:
 		return upgradedDockerPeer{kind: upgradedDockerAbsent}, nil, nil
-	case RecoveryOutcomeNoMatchingInstance:
+	case RecoveryOutcomeRecordedResourceStopped:
 		return upgradedDockerPeer{kind: upgradedDockerExited}, nil, nil
 	default:
 		return upgradedDockerPeer{}, nil, ErrExecutionTeardownClosing
@@ -247,9 +247,9 @@ func classifyUpgradedDockerPeer(
 	if err != nil {
 		return upgradedDockerPeer{}, nil, errors.Join(ErrExecutionTeardownClosing, err)
 	}
-	info, _, outcome := recoverRemoteDockerControlInstance(ctx, control, access.req, record)
+	info, _, err := recoverRemoteDockerControlInstance(ctx, control, access.req, record)
 	switch {
-	case outcome != "" || !validRemoteDockerInstance(info, access.req, record):
+	case err != nil || !validRemoteDockerInstance(info, access.req, record):
 	case info.GuardedDispose && info.ProducerID != "":
 		control.Close()
 		return upgradedDockerPeer{kind: upgradedDockerGuarded, producerID: info.ProducerID}, nil, nil
@@ -305,7 +305,7 @@ func verifyLegacyDockerContainerVacant(ctx context.Context, access *upgradedDock
 	switch verifyLiveRemoteDockerContainer(ctx, access.client, access.containerID) {
 	case RecoveryOutcomeRecordedResourceAbsent:
 		return true, nil
-	case RecoveryOutcomeNoMatchingInstance:
+	case RecoveryOutcomeRecordedResourceStopped:
 		return false, nil
 	case "":
 		control, err := access.control()
@@ -313,7 +313,7 @@ func verifyLegacyDockerContainerVacant(ctx context.Context, access *upgradedDock
 			return false, errors.Join(ErrExecutionTeardownClosing, err)
 		}
 		defer control.Close()
-		if _, _, outcome := recoverRemoteDockerControlInstance(ctx, control, access.req, record); outcome != RecoveryOutcomeNoMatchingInstance {
+		if _, _, err := recoverRemoteDockerControlInstance(ctx, control, access.req, record); !errors.Is(err, agentctl.ErrInstanceNotFound) {
 			return false, ErrExecutionTeardownClosing
 		}
 		instances, err := control.ListInstances(ctx)

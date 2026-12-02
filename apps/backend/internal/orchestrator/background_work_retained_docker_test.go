@@ -25,6 +25,7 @@ import (
 	"github.com/kandev/kandev/internal/orchestrator/executor"
 	"github.com/kandev/kandev/internal/secrets"
 	"github.com/kandev/kandev/internal/task/models"
+	"github.com/kandev/kandev/internal/task/repository"
 	sqliterepo "github.com/kandev/kandev/internal/task/repository/sqlite"
 	taskservice "github.com/kandev/kandev/internal/task/service"
 )
@@ -51,6 +52,176 @@ func TestStartupSweepsAcknowledgedRunningLocalDockerObservationWithoutResume(t *
 			testStartupRetainedDockerProducer(t, agentruntime.RuntimeDocker, models.ExecutorRunningStatusRunning, scenario)
 		})
 	}
+}
+
+// @covers AC-AGENTS-BACKGROUND-WORK-012.6
+func TestRound11StopOnlyExitIsNotProducerDeath(t *testing.T) {
+	ctx := t.Context()
+	repo := setupTestRepo(t)
+	read := &retainedDockerInventoryRead{stopOnly: true}
+	manager, metadata := detachedDockerProbeManager(t, repo, agentruntime.RuntimeRemoteDocker, read, false)
+	event := seedAcknowledgedDockerObservation(t, repo, agentruntime.RuntimeRemoteDocker, models.ExecutorRunningStatusRunning, metadata)
+	setRound11RetainedAttempt(t, repo, event)
+	manager.SetWorkspaceInfoProvider(seedRound11DockerOwner(t, repo, event))
+	require.NoError(t, manager.PrepareStartupRecovery(ctx))
+	require.NoError(t, manager.StopAgentWithReason(ctx, retainedDockerInstance, "", false))
+	row, err := repo.GetExecutorRunningBySessionID(ctx, event.SessionID)
+	require.NoError(t, err)
+	require.Equal(t, models.ExecutorRunningStatusStopped, row.Status)
+	require.False(t, lifecycle.HasPersistedExecutionTeardown(row))
+	require.Equal(t, int32(1), read.stops.Load())
+	require.NoError(t, manager.Stop())
+
+	restarted, _ := detachedDockerProbeManager(t, repo, agentruntime.RuntimeRemoteDocker, read, false)
+	require.NoError(t, restarted.Start(ctx))
+	// Keep the Engine and SSH endpoints pinned to the original row.
+	adapter := &retainedDockerProbeAdapter{pendingDockerDeleteAdapter: pendingDockerDeleteAdapter{manager: restarted}}
+	svc := createTestServiceWithAgent(repo, newMockStepGetter(), newMockTaskRepo(), adapter)
+	svc.backgroundWorkObserver = taskservice.NewService(taskservice.Repos{BackgroundWork: repo}, nil, testLogger(), taskservice.RepositoryDiscoveryConfig{})
+	t.Cleanup(svc.stopBackgroundWorkSettleWorkers)
+	require.NoError(t, svc.prepareBackgroundWorkProducerSettlement(ctx))
+	ref := models.BackgroundWorkProducerRef{SessionID: event.SessionID, ProducerID: retainedDockerProducer}
+	producer, err := repo.GetBackgroundWorkProducer(ctx, ref.SessionID, ref.ProducerID)
+	require.NoError(t, err)
+	require.NotNil(t, producer)
+	require.Equal(t, producerInconclusive, svc.classifyBackgroundWorkProducer(ctx, ref, producer))
+	require.NoError(t, svc.startBackgroundWorkProducerSettlement(ctx))
+	assertRound11ProducerFence(t, repo, event, false)
+	effectKey := models.BackgroundWorkObservationEffectKey(event.StreamID, event.Sequence)
+	effect, err := repo.GetAgentDeliveryEffect(ctx, effectKey)
+	require.NoError(t, err)
+	require.Equal(t, models.DeliveryEffectPending, effect.State)
+	read.removed.Store(true)
+	require.Eventually(t, func() bool {
+		effect, err := repo.GetAgentDeliveryEffect(ctx, effectKey)
+		return err == nil && effect.State == models.DeliveryEffectCompleted
+	}, 5*time.Second, 5*time.Millisecond)
+	assertRound11ProducerFence(t, repo, event, true)
+}
+
+func assertRound11ProducerFence(t *testing.T, repo *sqliterepo.Repository, event *models.AgentDeliveryEvent, settled bool) {
+	t.Helper()
+	producer, err := repo.GetBackgroundWorkProducer(t.Context(), event.SessionID, retainedDockerProducer)
+	require.NoError(t, err)
+	require.NotNil(t, producer)
+	require.Equal(t, settled, producer.SettledAt != nil)
+	fence, err := repo.GetAgentDeliveryEffect(t.Context(), models.BackgroundWorkOwnerSettledEffectKey(retainedDockerProducer, event.StreamID))
+	if !settled {
+		require.ErrorIs(t, err, repository.ErrAgentDeliveryEffectNotFound)
+		require.Nil(t, fence)
+		return
+	}
+	require.NoError(t, err)
+	require.NotNil(t, fence)
+}
+
+func setRound11RetainedAttempt(t *testing.T, repo *sqliterepo.Repository, event *models.AgentDeliveryEvent) {
+	t.Helper()
+	row, err := repo.GetExecutorRunningBySessionID(t.Context(), event.SessionID)
+	require.NoError(t, err)
+	row.Metadata["guarded_teardown"] = map[string]interface{}{
+		"request": types.TeardownRequest{
+			AttemptID: "retained-stop", ProducerID: retainedDockerProducer, Intent: types.TeardownRetained, ChildGeneration: 1,
+		},
+		"hard_deadline": time.Now().Add(-time.Minute), "stop_report": 1, "control_incarnation_id": event.IncarnationID,
+	}
+	require.NoError(t, repo.UpsertExecutorRunning(t.Context(), row))
+}
+
+func seedRound11DockerOwner(t *testing.T, repo *sqliterepo.Repository, event *models.AgentDeliveryEvent) *taskservice.Service {
+	t.Helper()
+	ctx := t.Context()
+	const environmentID = "retained-environment"
+	session, err := repo.GetTaskSession(ctx, event.SessionID)
+	require.NoError(t, err)
+	require.NoError(t, repo.CreateExecutor(ctx, &models.Executor{
+		ID: "executor", Name: "Remote Docker", Type: models.ExecutorTypeRemoteDocker,
+	}))
+	require.NoError(t, repo.CreateTaskEnvironment(ctx, &models.TaskEnvironment{
+		ID: environmentID, TaskID: session.TaskID, ExecutorType: string(agentruntime.RuntimeRemoteDocker),
+		ExecutorID: "executor", Status: models.TaskEnvironmentStatusReady, OwnershipGeneration: 1,
+	}))
+	session.TaskEnvironmentID = environmentID
+	require.NoError(t, repo.UpdateTaskSession(ctx, session))
+	owner := taskservice.NewService(taskservice.Repos{
+		Tasks: repo, Sessions: repo, Workspaces: repo, Executors: repo, TaskEnvironments: repo, ResourceCleanups: repo,
+	}, nil, testLogger(), taskservice.RepositoryDiscoveryConfig{})
+	snapshot, err := owner.GetRemoteRecoverySnapshot(ctx, event.SessionID)
+	require.NoError(t, err)
+	require.Equal(t, retainedDockerInstance, snapshot.AgentExecutionID)
+	require.Equal(t, event.IncarnationID, snapshot.SessionIncarnationID)
+	return owner
+}
+
+func TestRound11RestoresRetainedStopOfCancelledSession(t *testing.T) {
+	for _, mode := range []string{"inline", "deferred", "rotated incarnation"} {
+		t.Run(mode, func(t *testing.T) { testRound11CancelledRetain(t, mode) })
+	}
+}
+
+func testRound11CancelledRetain(t *testing.T, mode string) {
+	t.Helper()
+	ctx := t.Context()
+	repo := setupTestRepo(t)
+	read := &retainedDockerInventoryRead{stopOnly: true}
+	previous, metadata := detachedDockerProbeManager(t, repo, agentruntime.RuntimeRemoteDocker, read, false)
+	event := seedAcknowledgedDockerObservation(t, repo, agentruntime.RuntimeRemoteDocker, models.ExecutorRunningStatusRunning, metadata)
+	require.NoError(t, repo.UpdateTaskSessionState(ctx, event.SessionID, models.TaskSessionStateRunning, ""))
+	setRound11RetainedAttempt(t, repo, event)
+	owner := seedRound11DockerOwner(t, repo, event)
+	// Stop publishes CANCELLED before the detached lifecycle call. Hold that
+	// call at the boundary to model backend death after accepting Stop.
+	adapter := &round11InterruptedStop{pendingDockerDeleteAdapter: pendingDockerDeleteAdapter{manager: previous}, dispatched: make(chan struct{})}
+	exec := executor.NewExecutor(adapter, repo, testLogger(), executor.ExecutorConfig{})
+	require.NoError(t, exec.Stop(ctx, event.SessionID, "", false))
+	select {
+	case <-adapter.dispatched:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Stop did not dispatch the captured runtime")
+	}
+	session, err := repo.GetTaskSession(ctx, event.SessionID)
+	require.NoError(t, err)
+	require.Equal(t, models.TaskSessionStateCancelled, session.State)
+	require.NoError(t, previous.Stop())
+	restarted, _ := detachedDockerProbeManager(t, repo, agentruntime.RuntimeRemoteDocker, read, false)
+	restarted.SetWorkspaceInfoProvider(owner)
+	if mode == "rotated incarnation" {
+		row, err := repo.GetExecutorRunningBySessionID(ctx, event.SessionID)
+		require.NoError(t, err)
+		row.Metadata["guarded_teardown"].(map[string]interface{})["control_incarnation_id"] = "previous-incarnation"
+		require.NoError(t, repo.UpsertExecutorRunning(ctx, row))
+	}
+	if mode == "deferred" {
+		require.NoError(t, restarted.StartDeferredRemoteRecovery(ctx))
+	} else {
+		require.NoError(t, restarted.Start(ctx))
+	}
+	if mode == "rotated incarnation" {
+		_, tracked := restarted.GetExecutionBySessionID(event.SessionID)
+		require.False(t, tracked)
+		require.Zero(t, read.stops.Load())
+		return
+	}
+	require.Eventually(t, func() bool {
+		row, err := repo.GetExecutorRunningBySessionID(ctx, event.SessionID)
+		return err == nil && row.Status == models.ExecutorRunningStatusStopped && !lifecycle.HasPersistedExecutionTeardown(row)
+	}, 5*time.Second, 5*time.Millisecond, "startup must finish the exact retain for the CANCELLED owner")
+	require.Equal(t, int32(1), read.stops.Load())
+	require.False(t, restarted.IsAgentReadyForPrompt(ctx, event.SessionID))
+}
+
+type round11InterruptedStop struct {
+	pendingDockerDeleteAdapter
+	dispatched chan struct{}
+}
+
+func (a *round11InterruptedStop) StopAgentWithReason(context.Context, string, string, bool) error {
+	close(a.dispatched)
+	return context.Canceled
+}
+
+func (*round11InterruptedStop) GetExecutionIDForSession(context.Context, string) (string, error) {
+	return retainedDockerInstance, nil
 }
 
 func TestFencedDockerProducerSettlesOnlyDisplacedEffects(t *testing.T) {
@@ -259,6 +430,9 @@ type retainedDockerInventoryRead struct {
 	retry     chan struct{}
 	reply     chan struct{}
 	onInspect atomic.Pointer[func()]
+	stopOnly  bool
+	stops     atomic.Int32
+	removed   atomic.Bool
 }
 
 func detachedDockerProbeManager(t *testing.T, repo *sqliterepo.Repository,
@@ -289,6 +463,14 @@ func retainedDockerControl(t *testing.T, read *retainedDockerInventoryRead) *htt
 	t.Helper()
 	control := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodGet && r.URL.Path == "/health" {
+			return
+		}
+		if read.stopOnly && r.Method == http.MethodGet && r.Header.Get("Authorization") == "Bearer "+retainedDockerToken {
+			if r.URL.Path == "/api/v1/instances" {
+				_, _ = w.Write([]byte(`[]`))
+			} else {
+				http.NotFound(w, r)
+			}
 			return
 		}
 		if r.Method != http.MethodGet || r.URL.Path != "/api/v1/instances/"+retainedDockerInstance ||
@@ -324,15 +506,22 @@ func retainedDockerEngine(t *testing.T, read *retainedDockerInventoryRead, contr
 		w.Header().Set("Content-Type", "application/json")
 		switch {
 		case r.Method == http.MethodHead && r.URL.Path == "/_ping":
+		case read.stopOnly && r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/containers/"+retainedDockerContainer+"/stop"):
+			read.stops.Add(1)
+			w.WriteHeader(http.StatusNoContent)
 		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/containers/"+retainedDockerContainer+"/json"):
 			if callback := read.onInspect.Swap(nil); callback != nil {
 				(*callback)()
 			}
-			if absent {
+			if absent || read.removed.Load() {
 				http.NotFound(w, r)
 				return
 			}
-			_, _ = fmt.Fprintf(w, `{"Id":%q,"State":{"Status":"running"},"NetworkSettings":{"Networks":{"bridge":{"IPAddress":"127.0.0.1"}},"Ports":{"%d/tcp":[{"HostIp":"127.0.0.1","HostPort":"%d"}]}}}`, retainedDockerContainer, lifecycle.AgentCtlPort, controlPort)
+			state := "running"
+			if read.stops.Load() != 0 {
+				state = "exited"
+			}
+			_, _ = fmt.Fprintf(w, `{"Id":%q,"State":{"Status":%q},"NetworkSettings":{"Networks":{"bridge":{"IPAddress":"127.0.0.1"}},"Ports":{"%d/tcp":[{"HostIp":"127.0.0.1","HostPort":"%d"}]}}}`, retainedDockerContainer, state, lifecycle.AgentCtlPort, controlPort)
 		default:
 			t.Errorf("unexpected retained Docker Engine I/O: %s %s", r.Method, r.URL.Path)
 			http.NotFound(w, r)

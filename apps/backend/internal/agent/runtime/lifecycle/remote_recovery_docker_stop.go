@@ -208,10 +208,6 @@ func (m *Manager) checkpointPendingDockerRecovery(ctx context.Context, row, reco
 		if instance.recoveredDockerRejected && !HasPersistedExecutionTeardown(row) {
 			return ErrExecutionTeardownClosing
 		}
-		if stage && instance.recoveredControlOffline && attempt.CaptureChild && !instance.recoveredDockerExited &&
-			!instance.recoveredDockerRejected && instance.recoveredDockerStop == nil && attempt.StopReport == retainedStopUnobserved {
-			attempt.StopReport = retainedStopUnavailable
-		}
 		_, err := m.checkpointRecoveredRemoteDockerRetain(ctx, record, instance, attempt, stage)
 		return err
 	}

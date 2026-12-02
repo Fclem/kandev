@@ -738,9 +738,15 @@ func (r *RemoteDockerExecutor) stopOnRemoteDockerConnection(ctx context.Context,
 		return err
 	}
 	absent := outcome == RecoveryOutcomeRecordedResourceAbsent
-	exited := outcome == RecoveryOutcomeNoMatchingInstance
+	exited := outcome == RecoveryOutcomeRecordedResourceStopped
 	if !absent && (!exited || force || dispose) {
 		if err := stopDockerContainer(ctx, session.dockerClient, session.containerMgr, &exact, force, r.logger); err != nil {
+			return err
+		}
+		if err := revalidateDockerTeardownClaim(ctx, instance); err != nil {
+			return err
+		}
+		if err := r.validateRemoteDockerSSHClaim(instance, tracked); err != nil {
 			return err
 		}
 	}
@@ -756,17 +762,22 @@ func verifyRemoteDockerTeardownTarget(ctx context.Context, client *docker.Client
 		return "", nil
 	}
 	outcome := verifyLiveRemoteDockerContainer(ctx, client, instance.ContainerID)
-	if instance.validateTeardownTarget != nil {
-		if err := instance.validateTeardownTarget(ctx); err != nil {
-			return "", err
-		}
+	if err := revalidateDockerTeardownClaim(ctx, instance); err != nil {
+		return "", err
 	}
 	switch outcome {
-	case "", RecoveryOutcomeNoMatchingInstance, RecoveryOutcomeRecordedResourceAbsent:
+	case "", RecoveryOutcomeRecordedResourceStopped, RecoveryOutcomeRecordedResourceAbsent:
 		return outcome, nil
 	default:
 		return "", ErrExecutionTeardownClosing
 	}
+}
+
+func revalidateDockerTeardownClaim(ctx context.Context, instance *ExecutorInstance) error {
+	if instance.validateTeardownTarget == nil {
+		return nil
+	}
+	return instance.validateTeardownTarget(ctx)
 }
 
 func persistedRemoteDockerTarget(instance *ExecutorInstance) (map[string]interface{}, error) {

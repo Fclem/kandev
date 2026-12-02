@@ -120,8 +120,11 @@ func postTeardown(ctx context.Context, client *http.Client, endpoint string, att
 		}
 		return types.TeardownResult{}, httpErr
 	}
-	if result.State == "" || result.TeardownRequest != attempt {
+	if result.State == "" {
 		return types.TeardownResult{}, errors.New("guarded teardown response did not identify the exact attempt")
+	}
+	if result.TeardownRequest != attempt {
+		return types.TeardownResult{}, fmt.Errorf("%w: guarded teardown response did not identify the exact attempt", ErrTeardownTargetMismatch)
 	}
 	return result, nil
 }

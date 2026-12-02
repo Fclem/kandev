@@ -225,7 +225,7 @@ func testUnreportedRetainedStop(t *testing.T, replace bool) {
 	stop := backend.stopInstanceCalls[0]
 	require.Equal(t, execution.ContainerID, stop.ContainerID)
 	require.True(t, stop.AgentStopFailed && stop.verifyContainerTeardown)
-	require.Equal(t, "producer", producerDead)
+	require.Empty(t, producerDead, "stop without Engine absence cannot fence the producer")
 }
 
 func TestScopedStandaloneStopRejectsStaleInventoryBeforeRuntimeContact(t *testing.T) {

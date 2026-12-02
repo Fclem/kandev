@@ -3677,10 +3677,8 @@ func (m *Manager) stopAgentViaBackend(ctx context.Context, executionID string, e
 		}
 		return err
 	}
-	// A Remote Docker retain fallback may only have stopped the container.
-	// Leave producer fencing to exact absence, not Engine exit.
-	if runtimeInstance.verifyContainerTeardown && (execution.RuntimeName != executor.NameRemoteDocker ||
-		attempt.Request.Intent != agentctltypes.TeardownRetained || runtimeInstance.verifiedContainerAbsent) {
+	// A Docker stop is not a producer fence without exact Engine absence.
+	if runtimeInstance.verifiedContainerAbsent && attempt != nil {
 		if attempt.PendingDockerOwner != nil {
 			if err := m.completePendingDockerAbsence(ctx, attempt); err != nil {
 				return err

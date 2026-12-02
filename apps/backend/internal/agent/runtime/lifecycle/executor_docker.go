@@ -952,8 +952,8 @@ func (r *DockerExecutor) recoverDockerTeardownPeer(
 	if err := control.Health(ctx); err != nil {
 		return nil, err
 	}
-	info, token, outcome := recoverRemoteDockerControlInstance(ctx, control, req, record)
-	if outcome != "" || !validRemoteDockerInstance(info, req, record) {
+	info, token, err := recoverRemoteDockerControlInstance(ctx, control, req, record)
+	if err != nil || !validRemoteDockerInstance(info, req, record) {
 		return nil, nil
 	}
 	host, port, err := r.resolveEndpoint(ctx, client, containerID, info.Port, containerIP)

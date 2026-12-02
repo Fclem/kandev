@@ -301,6 +301,16 @@ func (c *ControlClient) Handshake(ctx context.Context, nonce string) (string, er
 	return result.Token, nil
 }
 
+// ControlHTTPError preserves the response status of a control observation.
+type ControlHTTPError struct {
+	Status int
+	prefix string
+}
+
+func (e *ControlHTTPError) Error() string {
+	return fmt.Sprintf("%s%d", e.prefix, e.Status)
+}
+
 // Health checks if the agentctl control server is healthy.
 func (c *ControlClient) Health(ctx context.Context) error {
 	req, err := http.NewRequestWithContext(ctx, "GET", c.baseURL+"/health", nil)
@@ -317,7 +327,7 @@ func (c *ControlClient) Health(ctx context.Context) error {
 	}()
 
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("health check failed: %d", resp.StatusCode)
+		return &ControlHTTPError{Status: resp.StatusCode, prefix: "health check failed: "}
 	}
 	return nil
 }
@@ -465,7 +475,7 @@ func (c *ControlClient) GetInstance(ctx context.Context, instanceID string) (*In
 		return nil, fmt.Errorf("%w: %q", ErrInstanceNotFound, instanceID)
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("failed to get instance: status %d", resp.StatusCode)
+		return nil, &ControlHTTPError{Status: resp.StatusCode, prefix: "failed to get instance: status "}
 	}
 
 	var info InstanceInfo
@@ -758,7 +768,7 @@ func (c *ControlClient) ListTeardownInventory(ctx context.Context) (*ControlInve
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("failed to list instances: status %d", resp.StatusCode)
+		return nil, &ControlHTTPError{Status: resp.StatusCode, prefix: "failed to list instances: status "}
 	}
 
 	var result ControlInventory

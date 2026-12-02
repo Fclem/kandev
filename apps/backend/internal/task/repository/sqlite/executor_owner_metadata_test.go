@@ -2,6 +2,7 @@ package sqlite
 
 import (
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -42,6 +43,53 @@ func TestCheckpointExecutorRunningMetadataRejectsRotatedOwner(t *testing.T) {
 			require.Equal(t, models.ExecutorRunningStatusStopped, completed.Status)
 			require.Equal(t, current.ResumeToken, completed.ResumeToken)
 			require.Equal(t, current.ContainerID, completed.ContainerID)
+		})
+	}
+}
+
+func TestDockerIdleSuspensionCompletionIsAtomicAndOwnerQualified(t *testing.T) {
+	for _, engine := range []string{"SQLite", "Postgres"} {
+		t.Run(engine, func(t *testing.T) {
+			ctx := t.Context()
+			repo, _, observed := seedRemoteRecoveryOwnerCASIn(t, newRetentionTestRepo(t, engine))
+			session, err := repo.GetTaskSession(ctx, observed.SessionID)
+			require.NoError(t, err)
+			observed.Metadata = map[string]interface{}{
+				"agentctl_producer_id": "retained-producer",
+				"guarded_teardown":     "unfinished-claim",
+			}
+			require.NoError(t, repo.UpsertExecutorRunning(ctx, observed))
+			observed, err = repo.GetExecutorRunningBySessionID(ctx, observed.SessionID)
+			require.NoError(t, err)
+			cleared := *observed
+			cleared.Metadata = map[string]interface{}{"agentctl_producer_id": "retained-producer"}
+			incarnation := session.QueueIncarnationID
+			require.ErrorIs(t, repo.CompleteDockerIdleSuspensionIfCurrent(ctx, &cleared, incarnation), models.ErrExecutionRotated)
+			for _, transition := range [][2]string{
+				{models.ExecutorIdleSuspensionNone, models.ExecutorIdleSuspensionInProgress},
+				{models.ExecutorIdleSuspensionInProgress, models.ExecutorIdleSuspensionAgentStopped},
+			} {
+				require.NoError(t, repo.CompareAndSetExecutorRunningIdleSuspension(ctx, observed.SessionID, observed.AgentExecutionID,
+					time.Time{}, transition[0], transition[1]))
+			}
+			require.ErrorIs(t, repo.CompleteDockerIdleSuspensionIfCurrent(ctx, &cleared, incarnation), models.ErrExecutionRotated)
+			current, err := repo.GetExecutorRunningBySessionID(ctx, observed.SessionID)
+			require.NoError(t, err)
+			require.Equal(t, "unfinished-claim", current.Metadata["guarded_teardown"])
+			require.Equal(t, models.ExecutorIdleSuspensionAgentStopped, current.IdleSuspensionState)
+			cleared = *current
+			cleared.Metadata = map[string]interface{}{"agentctl_producer_id": "retained-producer"}
+			require.ErrorIs(t, repo.CompleteDockerIdleSuspensionIfCurrent(ctx, &cleared, "rotated-incarnation"), models.ErrExecutionRotated)
+			require.NoError(t, repo.CompleteDockerIdleSuspensionIfCurrent(ctx, &cleared, incarnation))
+			completed, err := repo.GetExecutorRunningBySessionID(ctx, observed.SessionID)
+			require.NoError(t, err)
+			require.Equal(t, models.ExecutorRunningStatusStopped, completed.Status)
+			require.Equal(t, models.ExecutorIdleSuspensionSuspended, completed.IdleSuspensionState)
+			require.Equal(t, cleared.Metadata, completed.Metadata)
+			require.Equal(t, observed.ResumeToken, completed.ResumeToken)
+			producer, err := repo.GetBackgroundWorkProducer(ctx, observed.SessionID, "retained-producer")
+			require.NoError(t, err)
+			require.Nil(t, producer)
 		})
 	}
 }

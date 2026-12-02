@@ -10,6 +10,7 @@ import (
 
 	agentruntime "github.com/kandev/kandev/internal/agent/runtime"
 	"github.com/kandev/kandev/internal/agentctl/types/streams"
+	runtimekind "github.com/kandev/kandev/internal/agentruntime"
 	"github.com/kandev/kandev/internal/task/models"
 )
 
@@ -348,6 +349,10 @@ func (s *Service) classifyBackgroundWorkProducer(
 	}
 	row, err := s.repo.GetExecutorRunningBySessionID(ctx, ref.SessionID)
 	if err != nil || row == nil || row.AgentExecutionID != instanceID {
+		return producerInconclusive
+	}
+	if row.Runtime == runtimekind.RuntimeDocker || row.Runtime == runtimekind.RuntimeRemoteDocker {
+		// Row/process liveness cannot prove absence of a retained Docker helper.
 		return producerInconclusive
 	}
 	if s.rowLiveness(row) == models.ProcessLivenessDead {

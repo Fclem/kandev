@@ -368,9 +368,16 @@ func teardownAttemptUnreported(err error) bool {
 	if errors.Is(err, errDockerTeardownControlOffline) {
 		return true
 	}
+	var control *agentctl.ControlHTTPError
+	if errors.As(err, &control) {
+		return control.Status >= 500
+	}
 	var response *agentctl.TeardownHTTPError
 	if errors.As(err, &response) {
 		return response.Status == http.StatusNotFound || response.Status >= 500
+	}
+	if errors.Is(err, errContainerEndpointResolution) && !errors.Is(err, context.Canceled) {
+		return true
 	}
 	var request *url.Error
 	return errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &request) && !errors.Is(err, context.Canceled))
@@ -433,6 +440,9 @@ func (m *Manager) resolveExecutionTeardown(
 	}
 	if attempt.PendingDockerOwner != nil && attempt.PendingDockerOwner.Runtime == executor.NameRemoteDocker &&
 		attempt.Request.Intent == types.TeardownRetained {
+		if result.InstanceID != "" && result.InstanceID != attempt.PendingDockerOwner.InstanceID {
+			return types.TeardownResult{}, errTeardownPeerChanged
+		}
 		return result, nil
 	}
 	for result.State == types.TeardownRunning {
@@ -466,6 +476,10 @@ func (m *Manager) readOrSealExecutionTeardown(ctx context.Context, client *agent
 	}
 	if err := m.checkPendingDockerDispatch(ctx, pending); err != nil {
 		return types.TeardownResult{}, err
+	}
+	if pending.Request.Intent == types.TeardownRetained && pending.PendingDockerOwner != nil &&
+		pending.PendingDockerOwner.Runtime == executor.NameRemoteDocker {
+		return readOrSealRemoteDockerRetain(ctx, client, pending, inventory.TeardownAttempts)
 	}
 	for _, attempt := range inventory.TeardownAttempts {
 		if attempt.TeardownRequest != request {

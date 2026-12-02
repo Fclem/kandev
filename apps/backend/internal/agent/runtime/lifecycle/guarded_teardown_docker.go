@@ -133,7 +133,7 @@ func (m *Manager) checkpointResolvedRetainedDockerStop(ctx context.Context, exec
 ) (*executionTeardownAttempt, error) {
 	next := *attempt
 	if execution.RuntimeName == agentruntime.RuntimeRemoteDocker {
-		observeRemoteDockerRetain(&next, result, stopErr, firstProbe)
+		observeRemoteDockerRetain(&next, result, stopErr)
 	} else {
 		next.StopReport = retainedTeardownReport(attempt.StopReport, result, stopErr, firstProbe)
 	}

@@ -314,6 +314,9 @@ func stopDockerContainer(
 	// The daemon may accept removal already in progress. Ownership is not
 	// released until the exact container is absent or, for stop-only, exited.
 	info, err := dockerClient.GetContainerInfo(cleanupCtx, instance.ContainerID)
+	if cleanupCtx.Err() != nil {
+		return errors.Join(ErrExecutionTeardownClosing, cleanupCtx.Err())
+	}
 	switch {
 	case errdefs.IsNotFound(err):
 		instance.verifiedContainerAbsent = true

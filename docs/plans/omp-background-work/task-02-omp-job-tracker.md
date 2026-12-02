@@ -2606,3 +2606,67 @@ package selection, comparison base, and lint rules were unchanged.
 
 No production SQL, schema or migrations changed. No browser, Playwright,
 live Docker/SSH runtime, provider capture, or broad conformance claim.
+
+### Code review round 11
+
+Base: `fcb0e1826a1d0353f0455a06f9e2e19b89d346f0`.
+These fixes cover AC-AGENTS-BACKGROUND-WORK-012.6 and the
+[owning teardown design](../../specs/agents/system-design/background-work-omp-teardown.md).
+
+1. `TestRound11StopOnlyExitIsNotProducerDeath` drives a real retained
+   Stop through Engine stop/readback, then restarts the manager with a
+   journal-ACKed inspection effect. The local RED classified `exited` as
+   producer death. The detached probe and autonomous recovery now keep
+   `exited` distinct from exact Engine `NotFound`. A stopped row and its
+   ACKed effect stay unfenced until the Engine proves absence.
+2. `TestRound11ExpiredRetainControlUnavailable` and
+   `TestRound11FirstAvailabilityObservationAfterChildCheckpoint` cover
+   missing forwards, typed 503s, authenticated 404 followed by an
+   unavailable list, and the crash window between the child checkpoint
+   and the first report. The first outage is saved under the same claim
+   and deadline; an outage cannot erase a positive attempt observation
+   or refusal. `TestRound11RefusedRetainCannotFallBackOnLaterOutage`
+   covers authenticated 401, 403, and wrong attempt, including a later
+   restart and an exact reap control. The SSH target-rotation control
+   changes the row during the post-stop Engine readback; it must not
+   complete the newer row.
+3. `TestRound11RestoresRetainedStopOfCancelledSession` uses public
+   `Executor.Stop` to commit `CANCELLED`. It restarts `Manager` against
+   the real task-service snapshot and executor row, both inline and
+   deferred. Only the matching retained teardown resumes. A rotated
+   incarnation cannot acquire its claim, and the continuation cannot
+   admit an agent prompt or open a delivery stream.
+4. `TestRound11IdleFallbackDoesNotReclaimSuspendedRowOnNextRestart`
+   exercises a successful stop and a crash between Engine stop and the
+   suspension SQL commit. Completion records `Suspended` and clears the
+   exact retained attempt in the same statement, preserving the resume
+   token and producer without disposal. On restart Resume passes both
+   admission gates, without a second Engine stop. The SQL regression
+   `TestDockerIdleSuspensionCompletionIsAtomicAndOwnerQualified` checks
+   the phase, stale row version, queue incarnation, and preserved fields.
+
+The reviewer reported RED for all five named round-11 scratch tests.
+The checked-in variants use verified cache-drive scratch space and
+exercise the actual manager, control HTTP, stopped/absent Engine replies,
+and SQL boundaries. The SQL guard (`go run -trimpath ./cmd/sqlguard ./internal`)
+passed. No schema or migration changed.
+
+Real SQLite and disposable PostgreSQL 18.6 both passed the exact
+metadata checkpoint, producer checkpoint, idle completion, and executor
+ownership conformance cases under `go test -trimpath -race -p=6
+-count=1 -tags fts5`. Specification lint, the documentation catalog
+validator, and the architecture check passed.
+
+The final modified lifecycle and orchestrator regressions passed with
+`go test -trimpath -race -p=6 -count=1 -tags fts5`: lifecycle selector
+`^Test(Round11|UnreportedRetainedStop|SealedRetainedStop)` and orchestrator
+selector `^TestRound11`. Earlier checks against the same production code
+also passed the selected round-9/10, detached and pending Docker, producer
+settlement, guarded fallback, and ControlClient coverage. The local Docker
+sealed-stop control now gets a real exact Engine `NotFound` readback; a
+stop-only fake no longer claims the producer died.
+
+Changed Go files were formatted. The normal pre-commit Go lint uses the
+unchanged package selection, comparison base, and rule configuration; its
+invocation-local timeout is extended from five to 25 minutes. No browser,
+live Docker/provider run, or broad conformance claim.

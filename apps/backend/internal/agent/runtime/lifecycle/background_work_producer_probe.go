@@ -201,7 +201,7 @@ func (m *Manager) readRetainedDockerProducer(
 	}
 	defer closeAccess()
 	switch verifyLiveRemoteDockerContainer(ctx, access.client, containerID) {
-	case RecoveryOutcomeRecordedResourceAbsent, RecoveryOutcomeNoMatchingInstance:
+	case RecoveryOutcomeRecordedResourceAbsent:
 		if getMetadataString(row.Metadata, metadataAgentctlProducerID) == producerID {
 			return models.ProcessLivenessDead, nil
 		}

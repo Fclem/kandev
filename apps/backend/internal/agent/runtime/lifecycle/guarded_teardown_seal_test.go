@@ -69,7 +69,10 @@ func testSealedRetainedStop(t *testing.T, rotatedChild bool) {
 	require.NoError(t, err)
 	port, err := strconv.Atoi(rawPort)
 	require.NoError(t, err)
-	docker := &MockExecutor{name: executor.NameDocker}
+	fixture := newRemoteDockerRecoveryFixture(t, "running", remoteDockerRecoveryInstance{})
+	fixture.engine.allowRemoval = true
+	fixture.engine.removed = true // The exact target is absent at Engine readback.
+	docker := &DockerExecutor{docker: fixture.remoteSession.dockerClient, initialized: true, logger: newTestLogger()}
 	manager, _ := newRuntimeSelectionManager(t, docker)
 	manager.SetExecutorRunningWriter(repo)
 	manager.closeStopCh() // no autonomous retries in this test
@@ -78,7 +81,7 @@ func testSealedRetainedStop(t *testing.T, rotatedChild bool) {
 		return nil
 	}
 	execution := &AgentExecution{
-		ID: "execution", TaskID: "task", SessionID: "session", ContainerID: "exact-container",
+		ID: "execution", TaskID: "task", SessionID: "session", ContainerID: "container-preserved",
 		RuntimeName: executor.NameDocker, Status: v1.AgentStatusRunning, agentctl: agentctl.NewClient(host, port, newTestLogger()),
 	}
 	deadline := time.Now().Add(time.Minute)
@@ -90,15 +93,13 @@ func testSealedRetainedStop(t *testing.T, rotatedChild bool) {
 	require.NoError(t, manager.persistExecutorRunningResult(ctx, execution))
 	if rotatedChild {
 		require.ErrorIs(t, manager.StopAgentWithReason(ctx, execution.ID, "", false), ErrExecutionTeardownClosing)
-		require.Empty(t, docker.stopInstanceCalls, "a conflicting child is not an unreachable peer")
+		require.Zero(t, fixture.engine.mutationCalls(), "a conflicting child is not an unreachable peer")
 		require.Empty(t, confirmedDeath)
 		require.Len(t, terminal, 1, "new terminal stop must check the original child at agentctl")
 		return
 	}
 	require.NoError(t, manager.StopAgentWithReason(ctx, execution.ID, "", false))
-	require.Len(t, docker.stopInstanceCalls, 1)
-	require.True(t, docker.stopInstanceCalls[0].verifyContainerTeardown, "terminally closed helper cannot be kept for Resume")
-	require.False(t, docker.stopInstanceCalls[0].AgentStopFailed, "peer confirmed an exact native reap")
+	require.Equal(t, 1, fixture.engine.mutationCalls())
 	select {
 	case producer := <-confirmedDeath:
 		require.Equal(t, sealed.ProducerID, producer)
@@ -111,6 +112,7 @@ func testSealedRetainedStop(t *testing.T, rotatedChild bool) {
 	require.NoError(t, err)
 	require.NotNil(t, completed)
 	require.True(t, completed.Disposed)
+	require.False(t, completed.AgentStopFailed, "peer confirmed an exact native reap")
 	require.True(t, completed.HardDeadline.Equal(deadline))
 	select {
 	case request := <-terminal:

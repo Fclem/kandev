@@ -181,11 +181,12 @@ type ExecutorBackend interface {
 type RecoveryCandidateOutcome string
 
 const (
-	RecoveryOutcomeNoMatchingInstance     RecoveryCandidateOutcome = "no_matching_instance"
-	RecoveryOutcomeRecordedResourceAbsent RecoveryCandidateOutcome = "recorded_resource_absent"
-	RecoveryOutcomeInstanceUnsettled      RecoveryCandidateOutcome = "instance_unsettled"
-	RecoveryOutcomeEnumerationFailed      RecoveryCandidateOutcome = "enumeration_failed"
-	RecoveryOutcomeUnknown                RecoveryCandidateOutcome = "unknown"
+	RecoveryOutcomeNoMatchingInstance      RecoveryCandidateOutcome = "no_matching_instance"
+	RecoveryOutcomeRecordedResourceAbsent  RecoveryCandidateOutcome = "recorded_resource_absent"
+	RecoveryOutcomeRecordedResourceStopped RecoveryCandidateOutcome = "recorded_resource_stopped"
+	RecoveryOutcomeInstanceUnsettled       RecoveryCandidateOutcome = "instance_unsettled"
+	RecoveryOutcomeEnumerationFailed       RecoveryCandidateOutcome = "enumeration_failed"
+	RecoveryOutcomeUnknown                 RecoveryCandidateOutcome = "unknown"
 )
 
 // DetailedRecoveryBackend is an optional extension for ExecutorBackend implementations
@@ -869,6 +870,7 @@ type ExecutorInstance struct {
 	recoveredDisposal             *agentctltypes.TeardownResult
 	recoveredDockerStop           *agentctltypes.TeardownResult
 	recoveredDockerRejected       bool
+	recoveredDockerUnavailable    bool
 	recoveredDockerExited         bool
 	deliveryIncarnationID         string
 	recoveredContainerAbsent      bool

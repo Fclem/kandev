@@ -162,14 +162,14 @@ func (m *Manager) establishRemoteRecoveryCandidates(
 				zap.String("session_id", record.SessionID), zap.Error(err))
 			continue
 		}
-		if !remoteRecoverySnapshotMatchesRecord(snapshot, record) || remoteRecoverySnapshotFences(snapshot) {
+		if remoteRecoveryCandidateFenced(snapshot, record) {
 			m.removeRemoteRecovery(entry, true)
 			continue
 		}
 		if !m.pinRemoteRecoverySnapshot(entry, snapshot) {
 			continue
 		}
-		if err := validateRemoteRecoverySnapshot(snapshot, record); err != nil {
+		if err := validateRemoteRecoveryCandidate(snapshot, record); err != nil {
 			m.logger.Warn("remote recovery owner snapshot is not eligible yet; preserving the remote execution",
 				zap.String("session_id", record.SessionID), zap.Error(err))
 			continue
@@ -240,7 +240,7 @@ func (m *Manager) currentRemoteRecoveryOwner(
 		return nil, false
 	}
 	if entry.snapshot == nil {
-		if !remoteRecoverySnapshotMatchesRecord(current, entry.record) || remoteRecoverySnapshotFences(current) {
+		if remoteRecoveryCandidateFenced(current, entry.record) {
 			m.removeRemoteRecovery(entry, true)
 			return nil, false
 		}
@@ -305,7 +305,7 @@ func (m *Manager) retryPendingRemoteStop(ctx context.Context, entry *remoteRecov
 }
 
 func (m *Manager) attachRemoteRecovery(ctx context.Context, entry *remoteRecoveryRetry, snapshot *RemoteRecoverySnapshot) {
-	if err := validateRemoteRecoverySnapshot(snapshot, entry.record); err != nil || remoteRecoveryOwnerUnsupported(entry.record) {
+	if err := validateRemoteRecoveryCandidate(snapshot, entry.record); err != nil || remoteRecoveryOwnerUnsupported(entry.record) {
 		if err != nil {
 			m.logger.Debug("remote recovery remains ineligible", zap.String("session_id", entry.record.SessionID), zap.Error(err))
 		}
@@ -323,6 +323,13 @@ func (m *Manager) attachRemoteRecovery(ctx context.Context, entry *remoteRecover
 	if err != nil {
 		m.logger.Debug("remote recovery inventory refresh failed; preserving owner",
 			zap.String("session_id", entry.record.SessionID), zap.Error(err))
+		return
+	}
+	currentRow := attemptRecord
+	if !rowPresent {
+		currentRow = nil
+	}
+	if err := validatePinnedRemoteDockerRetain(snapshot, entry.record, currentRow); err != nil {
 		return
 	}
 	credentialed := m.revealRemoteRecoveryCredentials(ctx, attemptRecord)
@@ -554,16 +561,24 @@ func (m *Manager) recoveredAvailabilityPublicationStopped() bool {
 	return m.shuttingDown.Load() || m.stopContext != nil && m.stopContext.Err() != nil
 }
 
-func (m *Manager) validateCurrentRemoteRecoveryOwner(ctx context.Context, entry *remoteRecoveryRetry) error {
+func (m *Manager) rereadRemoteRecoveryOwner(ctx context.Context, entry *remoteRecoveryRetry) (*RemoteRecoverySnapshot, error) {
 	// Read storage before taking the per-session admission lock. The pending
 	// entry identity is the generation fence shared with explicit Stop.
 	current, err := m.remoteRecoverySnapshot(ctx, entry.record.SessionID)
 	if err != nil {
-		return fmt.Errorf("re-read remote owner before tracking: %w", err)
+		return nil, fmt.Errorf("re-read remote owner before tracking: %w", err)
 	}
 	if !sameRemoteRecoveryOwner(entry.snapshot, current, entry.record) {
 		m.removeRemoteRecovery(entry, true)
-		return errRemoteRecoveryFenced
+		return nil, errRemoteRecoveryFenced
+	}
+	return current, nil
+}
+
+func (m *Manager) validateCurrentRemoteRecoveryOwner(ctx context.Context, entry *remoteRecoveryRetry) error {
+	current, err := m.rereadRemoteRecoveryOwner(ctx, entry)
+	if err != nil {
+		return err
 	}
 	return validateRemoteRecoverySnapshot(current, entry.record)
 }

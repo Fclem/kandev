@@ -20,10 +20,18 @@ const (
 		AND runtime = ? AND updated_at = ?`
 )
 
+type executorMetadataCompletion uint8
+
+const (
+	checkpointExecutorMetadata executorMetadataCompletion = iota
+	completeExecutorStop
+	completeExecutorIdleSuspension
+)
+
 // CheckpointExecutorRunningMetadataIfCurrent changes only lifecycle metadata
 // on the observed runtime row while the session incarnation is locked.
 func (r *Repository) CheckpointExecutorRunningMetadataIfCurrent(ctx context.Context, observed *models.ExecutorRunning, incarnation string) error {
-	return r.checkpointExecutorRunningMetadata(ctx, observed, incarnation, nil, "", false)
+	return r.checkpointExecutorRunningMetadata(ctx, observed, incarnation, nil, "", checkpointExecutorMetadata)
 }
 
 // CheckpointRecoveredDockerProducerIfCurrent atomically replaces the producer
@@ -33,16 +41,22 @@ func (r *Repository) CheckpointRecoveredDockerProducerIfCurrent(ctx context.Cont
 		observed == nil || generation.SessionID != observed.SessionID {
 		return models.ErrExecutionRotated
 	}
-	return r.checkpointExecutorRunningMetadata(ctx, observed, generation.IncarnationID, generation, streamID, false)
+	return r.checkpointExecutorRunningMetadata(ctx, observed, generation.IncarnationID, generation, streamID, checkpointExecutorMetadata)
 }
 
 // CompleteDockerTeardownForIncarnationIfCurrent stores exact disposal with
 // the stopped state while the observed queue incarnation is still current.
 func (r *Repository) CompleteDockerTeardownForIncarnationIfCurrent(ctx context.Context, observed *models.ExecutorRunning, incarnation string) error {
-	return r.checkpointExecutorRunningMetadata(ctx, observed, incarnation, nil, "", true)
+	return r.checkpointExecutorRunningMetadata(ctx, observed, incarnation, nil, "", completeExecutorStop)
 }
 
-func (r *Repository) checkpointExecutorRunningMetadata(ctx context.Context, observed *models.ExecutorRunning, incarnation string, generation *models.HarnessSessionGeneration, streamID string, complete bool) error {
+// CompleteDockerIdleSuspensionIfCurrent commits retained stop metadata and
+// suspension together for the exact saved runtime row and queue incarnation.
+func (r *Repository) CompleteDockerIdleSuspensionIfCurrent(ctx context.Context, observed *models.ExecutorRunning, incarnation string) error {
+	return r.checkpointExecutorRunningMetadata(ctx, observed, incarnation, nil, "", completeExecutorIdleSuspension)
+}
+
+func (r *Repository) checkpointExecutorRunningMetadata(ctx context.Context, observed *models.ExecutorRunning, incarnation string, generation *models.HarnessSessionGeneration, streamID string, completion executorMetadataCompletion) error {
 	if !validExecutorMetadataCheckpoint(observed, incarnation) {
 		return errors.New("exact runtime row and session incarnation are required")
 	}
@@ -73,7 +87,7 @@ func (r *Repository) checkpointExecutorRunningMetadata(ctx context.Context, obse
 		return err
 	}
 	now := time.Now().UTC()
-	if err := r.updateExecutorRunningMetadataTx(ctx, tx, observed, metadata, now, complete); err != nil {
+	if err := r.updateExecutorRunningMetadataTx(ctx, tx, observed, metadata, now, completion); err != nil {
 		return err
 	}
 	if fence.producerID != "" {
@@ -88,15 +102,23 @@ func executorMetadataCheckpointArgs(observed *models.ExecutorRunning) []any {
 	return []any{observed.ID, observed.SessionID, observed.TaskID, observed.AgentExecutionID, observed.Runtime, observed.UpdatedAt}
 }
 
-func (r *Repository) updateExecutorRunningMetadataTx(ctx context.Context, tx *sqlx.Tx, observed *models.ExecutorRunning, metadata []byte, now time.Time, complete bool) error {
+func (r *Repository) updateExecutorRunningMetadataTx(ctx context.Context, tx *sqlx.Tx, observed *models.ExecutorRunning, metadata []byte, now time.Time, completion executorMetadataCompletion) error {
 	query := `UPDATE executors_running SET metadata = ?, updated_at = ?`
 	args := []any{string(metadata), now}
-	if complete {
+	if completion != checkpointExecutorMetadata {
 		query += `, status = ?, local_pid = 0, last_seen_at = ?`
 		args = append(args, models.ExecutorRunningStatusStopped, now)
 	}
+	if completion == completeExecutorIdleSuspension {
+		query += `, idle_suspension_state = ?`
+		args = append(args, models.ExecutorIdleSuspensionSuspended)
+	}
 	query += executorMetadataCheckpointPredicate
 	args = append(args, executorMetadataCheckpointArgs(observed)...)
+	if completion == completeExecutorIdleSuspension {
+		query += ` AND idle_suspension_state = ?`
+		args = append(args, models.ExecutorIdleSuspensionAgentStopped)
+	}
 	result, err := tx.ExecContext(ctx, r.db.Rebind(query), args...)
 	if err != nil {
 		return err

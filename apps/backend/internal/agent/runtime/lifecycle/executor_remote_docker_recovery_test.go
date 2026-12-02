@@ -151,7 +151,7 @@ func TestRemoteDockerRecoveryDoesNotStartStoppedContainer(t *testing.T) {
 		fixture.record("saved-token", ""),
 	})
 	require.Empty(t, instances)
-	require.Equal(t, RecoveryOutcomeRecordedResourceAbsent, outcomes["session-1"])
+	require.Equal(t, RecoveryOutcomeRecordedResourceStopped, outcomes["session-1"])
 	require.True(t, fixture.engineOnlyInspectedRecordedContainer())
 	require.Empty(t, fixture.controlRequests(), "a stopped container must not be started to inspect agentctl")
 	require.Zero(t, fixture.engineMutationCalls(), "startup must preserve, not restart, the stopped container")

@@ -93,8 +93,8 @@ func (m *Manager) stopAbsentRemoteOwner(
 	outcome RecoveryCandidateOutcome,
 	stopWatch *stopWaitWatch,
 ) (bool, error) {
-	if !remoteRecoveryOutcomeProvesAbsence(entry.record.Runtime, outcome) {
-		return false, fmt.Errorf("remote stop could not prove the persisted agent instance is absent: %s", outcome)
+	if !remoteRecoveryOutcomeProvesStopped(entry.record.Runtime, outcome) {
+		return false, fmt.Errorf("remote stop could not prove the persisted agent instance is stopped: %s", outcome)
 	}
 	if err := m.validatePendingRemoteStopOwner(ctx, entry); err != nil {
 		return false, err

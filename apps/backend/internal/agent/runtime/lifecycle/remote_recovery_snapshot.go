@@ -75,6 +75,56 @@ func validateRemoteRecoverySnapshot(snapshot *RemoteRecoverySnapshot, record *mo
 	return nil
 }
 
+// A retained attempt owns teardown, not admission of a live execution.
+func remoteRecoveryRetainForSnapshot(snapshot *RemoteRecoverySnapshot, row *models.ExecutorRunning) *executionTeardownAttempt {
+	if !remoteRecoverySnapshotMatchesRecord(snapshot, row) || row.Runtime != agentruntime.RuntimeRemoteDocker {
+		return nil
+	}
+	attempt, err := loadExecutionTeardown(row)
+	if err != nil || !isRemoteDockerRetain(row, attempt) || attempt.Disposed ||
+		completedDockerIdleSuspension(row, attempt) || !qualifiedRemoteDockerRetain(row, attempt) ||
+		dockerTeardownIncarnation(attempt) != snapshot.SessionIncarnationID {
+		return nil
+	}
+	return attempt
+}
+
+func validatePinnedRemoteDockerRetain(snapshot *RemoteRecoverySnapshot, initial, current *models.ExecutorRunning) error {
+	prior := remoteRecoveryRetainForSnapshot(snapshot, initial)
+	if prior == nil {
+		return nil
+	}
+	next := remoteRecoveryRetainForSnapshot(snapshot, current)
+	if next == nil || initial.ID != current.ID || !sameDockerRecoveryTarget(initial, current) ||
+		next.Request != prior.Request || !next.HardDeadline.Equal(prior.HardDeadline) {
+		return errRemoteRecoveryFenced
+	}
+	return nil
+}
+
+func validateRemoteRecoveryCandidate(snapshot *RemoteRecoverySnapshot, row *models.ExecutorRunning) error {
+	if remoteRecoveryRetainForSnapshot(snapshot, row) == nil {
+		return validateRemoteRecoverySnapshot(snapshot, row)
+	}
+	if err := validateRemoteRecoverySnapshotOwner(snapshot); err != nil {
+		return err
+	}
+	if remoteRecoverySnapshotOwnerRetired(snapshot) {
+		return errors.New("remote teardown owner is archived or being cleaned up")
+	}
+	return nil
+}
+
+func remoteRecoveryCandidateFenced(snapshot *RemoteRecoverySnapshot, row *models.ExecutorRunning) bool {
+	if !remoteRecoverySnapshotMatchesRecord(snapshot, row) {
+		return true
+	}
+	if remoteRecoveryRetainForSnapshot(snapshot, row) != nil {
+		return remoteRecoverySnapshotOwnerRetired(snapshot)
+	}
+	return remoteRecoverySnapshotFences(snapshot)
+}
+
 func validateRemoteRecoverySnapshotIdentity(snapshot *RemoteRecoverySnapshot, record *models.ExecutorRunning) error {
 	if snapshot == nil || record == nil || record.SessionID == "" || record.TaskID == "" || record.AgentExecutionID == "" {
 		return errors.New("remote recovery identity is incomplete")
@@ -204,8 +254,7 @@ func remoteRecoverySnapshotMatchesRecord(snapshot *RemoteRecoverySnapshot, recor
 }
 
 func remoteRecoverySnapshotFences(snapshot *RemoteRecoverySnapshot) bool {
-	if snapshot == nil || snapshot.TaskArchived || snapshot.EnvironmentOwnerArchived ||
-		snapshot.TaskResourceCleanupRunning || snapshot.EnvironmentOwnerCleanupRunning {
+	if remoteRecoverySnapshotOwnerRetired(snapshot) {
 		return true
 	}
 	switch snapshot.SessionState {
@@ -213,6 +262,11 @@ func remoteRecoverySnapshotFences(snapshot *RemoteRecoverySnapshot) bool {
 		return true
 	}
 	return false
+}
+
+func remoteRecoverySnapshotOwnerRetired(snapshot *RemoteRecoverySnapshot) bool {
+	return snapshot == nil || snapshot.TaskArchived || snapshot.EnvironmentOwnerArchived ||
+		snapshot.TaskResourceCleanupRunning || snapshot.EnvironmentOwnerCleanupRunning
 }
 
 func (m *Manager) pinRemoteRecoverySnapshot(entry *remoteRecoveryRetry, snapshot *RemoteRecoverySnapshot) bool {

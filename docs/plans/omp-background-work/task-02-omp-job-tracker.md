@@ -2743,9 +2743,26 @@ The separate repository-wide `make test` attempt did not pass. Backend
 packages reported assertion failures and package timeouts, and the invocation
 timed out before the web, CLI, and script targets. This does not certify the
 full suite or broad persistence conformance.
-An isolated race check also failed to observe the STOPPED row within the
-existing five-second assertion in `TestStandaloneStartupFinishesPersistedGuardedTeardown`;
-baseline attribution was not established.
+
+The standalone startup failure is a pre-existing disposed-row cleanup race.
+`TestStandaloneStartupFinishesPersistedGuardedTeardown` missed the existing
+five-second assertion at `d34fe51827` in the Make run and in isolation. The
+unmodified test passed once at immutable parent `840863364c` with the same
+isolated race flags. A scratch-only receipt-ACK barrier then separated the
+two transitions at both revisions: SQLite contained the exact STOPPED row
+with the saved attempt marked `Disposed` before ACK; after ACK and waiter
+completion, that row was absent. The generic stop cleanup deletes a stopped
+row without a resume token, so the 20 ms poll can miss the committed receipt.
+No production change or relaxation of the test predicate or timeout.
+
+The other lifecycle failure in the saved Make log was the package-wide
+10-minute deadline just as
+`TestManager_RestartAgentProcess_StopErrorIsNonFatal` entered
+`Client.WaitForReady`. That process-only restart path reaches none of the
+round-12 teardown or nonce-handshake changes. Runtime agentctl finished
+green; orchestrator and task SQLite had no terminal package result in that
+log. No other failure was attributable to a round-12 path in the saved log;
+this is not a classification of every failure or an additional suite pass.
 
 The normal commit hook initially reported Go complexity and file-size
 violations. The teardown helpers were split without changing the owner or

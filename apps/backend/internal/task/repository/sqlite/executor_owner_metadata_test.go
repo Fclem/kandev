@@ -94,6 +94,35 @@ func TestDockerIdleSuspensionCompletionIsAtomicAndOwnerQualified(t *testing.T) {
 	}
 }
 
+func TestDockerIdleSuspensionCompletionUsesObservedPhase(t *testing.T) {
+	for _, engine := range []string{"SQLite", "Postgres"} {
+		t.Run(engine, func(t *testing.T) {
+			ctx := t.Context()
+			repo, _, observed := seedRemoteRecoveryOwnerCASIn(t, newRetentionTestRepo(t, engine))
+			session, err := repo.GetTaskSession(ctx, observed.SessionID)
+			require.NoError(t, err)
+			require.NoError(t, repo.CompareAndSetExecutorRunningIdleSuspension(ctx, observed.SessionID, observed.AgentExecutionID,
+				observed.UpdatedAt, models.ExecutorIdleSuspensionNone, models.ExecutorIdleSuspensionInProgress))
+			row, err := repo.GetExecutorRunningBySessionID(ctx, observed.SessionID)
+			require.NoError(t, err)
+			wrongPhase := *row
+			wrongPhase.IdleSuspensionState = models.ExecutorIdleSuspensionAgentStopped
+			require.ErrorIs(t, repo.CompleteDockerIdleSuspensionIfCurrent(ctx, &wrongPhase, session.QueueIncarnationID), models.ErrExecutionRotated)
+			require.NoError(t, repo.CompleteDockerIdleSuspensionIfCurrent(ctx, row, session.QueueIncarnationID))
+			suspended, err := repo.GetExecutorRunningBySessionID(ctx, observed.SessionID)
+			require.NoError(t, err)
+			require.Equal(t, models.ExecutorIdleSuspensionSuspended, suspended.IdleSuspensionState)
+			suspended.Metadata = map[string]interface{}{"agentctl_producer_id": "retained-producer"}
+			require.NoError(t, repo.CompleteDockerIdleSuspensionIfCurrent(ctx, suspended, session.QueueIncarnationID))
+			reconciled, err := repo.GetExecutorRunningBySessionID(ctx, observed.SessionID)
+			require.NoError(t, err)
+			require.Equal(t, models.ExecutorIdleSuspensionSuspended, reconciled.IdleSuspensionState)
+			require.Equal(t, models.ExecutorRunningStatusStopped, reconciled.Status)
+			require.Equal(t, suspended.Metadata, reconciled.Metadata)
+		})
+	}
+}
+
 func TestRecoveredDockerProducerCheckpointRejectsStaleDelivery(t *testing.T) {
 	const dockerProducerMetadataKey = "agentctl_producer_id"
 	for _, engine := range []string{"SQLite", "Postgres"} {

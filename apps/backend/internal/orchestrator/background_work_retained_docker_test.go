@@ -155,11 +155,17 @@ func seedRound11DockerOwner(t *testing.T, repo *sqliterepo.Repository, event *mo
 
 func TestRound11RestoresRetainedStopOfCancelledSession(t *testing.T) {
 	for _, mode := range []string{"inline", "deferred", "rotated incarnation"} {
-		t.Run(mode, func(t *testing.T) { testRound11CancelledRetain(t, mode) })
+		t.Run(mode, func(t *testing.T) { testCancelledDockerTeardown(t, mode, types.TeardownRetained) })
 	}
 }
 
-func testRound11CancelledRetain(t *testing.T, mode string) {
+func TestRound12CancelledDrainOnlyRecovery(t *testing.T) {
+	for _, mode := range []string{"inline", "deferred", "rotated incarnation"} {
+		t.Run(mode, func(t *testing.T) { testCancelledDockerTeardown(t, mode, types.TeardownDrainOnly) })
+	}
+}
+
+func testCancelledDockerTeardown(t *testing.T, mode string, intent types.TeardownIntent) {
 	t.Helper()
 	ctx := t.Context()
 	repo := setupTestRepo(t)
@@ -168,6 +174,9 @@ func testRound11CancelledRetain(t *testing.T, mode string) {
 	event := seedAcknowledgedDockerObservation(t, repo, agentruntime.RuntimeRemoteDocker, models.ExecutorRunningStatusRunning, metadata)
 	require.NoError(t, repo.UpdateTaskSessionState(ctx, event.SessionID, models.TaskSessionStateRunning, ""))
 	setRound11RetainedAttempt(t, repo, event)
+	if intent == types.TeardownDrainOnly {
+		stageRound12DrainOnlyReceipt(t, repo, read, event)
+	}
 	owner := seedRound11DockerOwner(t, repo, event)
 	// Stop publishes CANCELLED before the detached lifecycle call. Hold that
 	// call at the boundary to model backend death after accepting Stop.
@@ -186,10 +195,8 @@ func testRound11CancelledRetain(t *testing.T, mode string) {
 	restarted, _ := detachedDockerProbeManager(t, repo, agentruntime.RuntimeRemoteDocker, read, false)
 	restarted.SetWorkspaceInfoProvider(owner)
 	if mode == "rotated incarnation" {
-		row, err := repo.GetExecutorRunningBySessionID(ctx, event.SessionID)
+		_, err := repo.DB().ExecContext(ctx, `UPDATE task_sessions SET queue_incarnation_id = ? WHERE id = ?`, "successor-incarnation", event.SessionID)
 		require.NoError(t, err)
-		row.Metadata["guarded_teardown"].(map[string]interface{})["control_incarnation_id"] = "previous-incarnation"
-		require.NoError(t, repo.UpsertExecutorRunning(ctx, row))
 	}
 	if mode == "deferred" {
 		require.NoError(t, restarted.StartDeferredRemoteRecovery(ctx))
@@ -200,6 +207,11 @@ func testRound11CancelledRetain(t *testing.T, mode string) {
 		_, tracked := restarted.GetExecutionBySessionID(event.SessionID)
 		require.False(t, tracked)
 		require.Zero(t, read.stops.Load())
+		row, err := repo.GetExecutorRunningBySessionID(ctx, event.SessionID)
+		require.NoError(t, err)
+		require.Equal(t, models.ExecutorRunningStatusRunning, row.Status)
+		require.True(t, lifecycle.HasPersistedExecutionTeardown(row))
+		assertRound11ProducerFence(t, repo, event, false)
 		return
 	}
 	require.Eventually(t, func() bool {
@@ -208,6 +220,22 @@ func testRound11CancelledRetain(t *testing.T, mode string) {
 	}, 5*time.Second, 5*time.Millisecond, "startup must finish the exact retain for the CANCELLED owner")
 	require.Equal(t, int32(1), read.stops.Load())
 	require.False(t, restarted.IsAgentReadyForPrompt(ctx, event.SessionID))
+	assertRound11ProducerFence(t, repo, event, false)
+}
+
+func stageRound12DrainOnlyReceipt(t *testing.T, repo *sqliterepo.Repository, read *retainedDockerInventoryRead, event *models.AgentDeliveryEvent) {
+	t.Helper()
+	request := types.TeardownRequest{
+		AttemptID: "guarded-drain", ProducerID: retainedDockerProducer, Intent: types.TeardownDrainOnly, ChildGeneration: 1,
+	}
+	read.receipt = &types.TeardownResult{
+		InstanceID: retainedDockerInstance, TeardownRequest: request, State: types.TeardownRetainedState, Reaped: true,
+	}
+	row, err := repo.GetExecutorRunningBySessionID(t.Context(), event.SessionID)
+	require.NoError(t, err)
+	claim := row.Metadata["guarded_teardown"].(map[string]interface{})
+	claim["request"], claim["stop_report"] = request, 2
+	require.NoError(t, repo.UpsertExecutorRunning(t.Context(), row))
 }
 
 type round11InterruptedStop struct {
@@ -431,6 +459,7 @@ type retainedDockerInventoryRead struct {
 	reply     chan struct{}
 	onInspect atomic.Pointer[func()]
 	stopOnly  bool
+	receipt   *types.TeardownResult
 	stops     atomic.Int32
 	removed   atomic.Bool
 }
@@ -467,6 +496,12 @@ func retainedDockerControl(t *testing.T, read *retainedDockerInventoryRead) *htt
 		}
 		if read.stopOnly && r.Method == http.MethodGet && r.Header.Get("Authorization") == "Bearer "+retainedDockerToken {
 			if r.URL.Path == "/api/v1/instances" {
+				if read.receipt != nil {
+					_ = json.NewEncoder(w).Encode(agentctl.ControlInventory{
+						GuardedDispose: true, TeardownReceipts: []types.TeardownResult{*read.receipt},
+					})
+					return
+				}
 				_, _ = w.Write([]byte(`[]`))
 			} else {
 				http.NotFound(w, r)

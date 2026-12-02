@@ -1585,7 +1585,7 @@ func (m *Manager) StopAgentWithReason(ctx context.Context, executionID string, r
 		return fmt.Errorf("execution %q no longer owns the pending remote recovery", executionID)
 	}
 	if attempt := execution.teardownAttempt.Load(); attempt != nil {
-		if attempt.IdleSuspension != nil || (scopedDeletion && attempt.Request.Intent == agentctltypes.TeardownRetained) {
+		if attempt.IdleSuspension != nil || (scopedDeletion && retainsStoppedRuntime(execution, attempt)) {
 			return ErrExecutionTeardownClosing
 		}
 		reason, force = attempt.Reason, attempt.Force
@@ -1730,7 +1730,7 @@ func (m *Manager) StopAgentWithReason(ctx context.Context, executionID string, r
 		return fmt.Errorf("stop runtime for execution %q: %w", executionID, err)
 	}
 	attempt := execution.teardownAttempt.Load()
-	retainedTeardown := attempt != nil && attempt.Request.Intent == agentctltypes.TeardownRetained && !attempt.Disposed
+	retainedTeardown := attempt != nil && !attempt.Disposed && retainsStoppedRuntime(execution, attempt)
 	if retainedTeardown {
 		if err := m.finishRetainedStop(stopCtx, execution, attempt); err != nil {
 			m.armExecutionTeardownWaiter(execution)
@@ -3689,6 +3689,9 @@ func (m *Manager) stopAgentViaBackend(ctx context.Context, executionID string, e
 			return nil
 		}
 		return m.recordExecutionTeardownEvidence(ctx, execution, runtimeInstance.SessionID, attempt.Request.ProducerID, true)
+	}
+	if attempt != nil && exactDockerTeardownTarget(execution) && (force || shouldRunExecutorCleanup(reason)) {
+		return ErrExecutionTeardownClosing
 	}
 	return nil
 }

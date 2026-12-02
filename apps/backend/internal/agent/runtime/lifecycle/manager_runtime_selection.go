@@ -447,9 +447,13 @@ func (m *Manager) ensureDurableExecutionSelectionCompatible(
 	if err != nil {
 		return errors.Join(ErrExecutionTeardownClosing, err)
 	}
-	if attempt != nil && !attempt.Disposed &&
-		(!attempt.Confirmed || row.IdleSuspensionState != models.ExecutorIdleSuspensionSuspended) {
-		return ErrExecutionTeardownClosing
+	if attempt != nil && !attempt.Disposed {
+		if !completedDockerIdleSuspension(row, attempt) {
+			return ErrExecutionTeardownClosing
+		}
+		if err := completeDockerIdleSuspension(ctx, m.runningWriter, row, attempt); err != nil {
+			return errors.Join(ErrExecutionTeardownClosing, err)
+		}
 	}
 	if executorRunningRowIsHistorical(row.Status) {
 		return nil

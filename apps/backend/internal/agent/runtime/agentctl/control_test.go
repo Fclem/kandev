@@ -237,6 +237,12 @@ func TestHandshake_FailureModes(t *testing.T) {
 			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
 				t.Fatalf("error = %v, want %q", err, tc.wantErr)
 			}
+			if tc.status != http.StatusOK {
+				var response *ControlHTTPError
+				if !errors.As(err, &response) || response.Status != tc.status {
+					t.Fatalf("error = %v, want typed HTTP status %d", err, tc.status)
+				}
+			}
 			if token != "" {
 				t.Errorf("token = %q, want empty on failure", token)
 			}

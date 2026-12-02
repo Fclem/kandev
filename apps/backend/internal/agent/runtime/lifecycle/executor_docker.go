@@ -866,7 +866,23 @@ func (r *DockerExecutor) StopInstance(ctx context.Context, instance *ExecutorIns
 		return fmt.Errorf("docker unavailable: %w", err)
 	}
 
-	return stopDockerContainer(ctx, dockerClient, containerMgr, instance, force, r.logger)
+	if instance.verifyContainerTeardown && instance.validateTeardownTarget != nil {
+		outcome, err := verifyDockerTeardownTarget(ctx, dockerClient, instance)
+		if err != nil {
+			return err
+		}
+		if outcome == RecoveryOutcomeRecordedResourceAbsent {
+			instance.verifiedContainerAbsent = true
+			return nil
+		}
+		if outcome == RecoveryOutcomeRecordedResourceStopped && !force && !shouldRunExecutorCleanup(instance.StopReason) {
+			return nil
+		}
+	}
+	if err := stopDockerContainer(ctx, dockerClient, containerMgr, instance, force, r.logger); err != nil {
+		return err
+	}
+	return revalidateDockerTeardownClaim(ctx, instance)
 }
 
 // shouldTeardownDockerContainer extends terminal cleanup with stale execution
@@ -906,6 +922,9 @@ func (r *DockerExecutor) recoverDockerTeardown(ctx context.Context, record *mode
 	if err != nil || attempt == nil || attempt.Disposed {
 		return nil
 	}
+	if attempt.Request.Intent == agentctltypes.TeardownDrainOnly && !qualifiedDockerDrainOnly(record, attempt) {
+		return nil
+	}
 	req, containerID, ok := remoteDockerRecoveryRequest(record)
 	if !ok {
 		return nil
@@ -918,6 +937,8 @@ func (r *DockerExecutor) recoverDockerTeardown(ctx context.Context, record *mode
 	case "":
 	case RecoveryOutcomeRecordedResourceAbsent:
 		return dockerTeardownAbsence(record, containerID)
+	case RecoveryOutcomeRecordedResourceStopped:
+		return recoveredLocalDockerExit(record, containerID, attempt)
 	default:
 		return nil
 	}
@@ -937,6 +958,16 @@ func (r *DockerExecutor) recoverDockerTeardown(ctx context.Context, record *mode
 		AgentProfileID: record.ExecutionProfileID, RuntimeName: r.Name(), Client: peer, ContainerID: containerID,
 		ContainerIP: containerIP, WorkspacePath: record.WorktreePath, Metadata: req.Metadata,
 	}
+}
+
+func recoveredLocalDockerExit(record *models.ExecutorRunning, containerID string, attempt *executionTeardownAttempt) *ExecutorInstance {
+	if !authorizedDockerStopOnly(attempt) || !dockerTeardownClaimMatchesRow(record, attempt) {
+		return nil
+	}
+	instance := dockerTeardownOfflineCandidate(record, containerID)
+	instance.recoveredDockerExited = true
+	instance.recoveredDockerVersion, instance.recoveredDockerRowID = record.UpdatedAt, record.ID
+	return instance
 }
 
 func (r *DockerExecutor) recoverDockerTeardownPeer(

@@ -46,13 +46,15 @@ func TestTerminalContainerFallbackFencesProducerOnlyAfterExactStop(t *testing.T)
 	repo, _ := openRetentionLifecycleRepository(t, filepath.Join(t.TempDir(), "delivery.db"))
 	require.NoError(t, repo.CreateTask(ctx, &models.Task{ID: "task", Title: "Stop the exact stuck container"}))
 	require.NoError(t, repo.CreateTaskSession(ctx, &models.TaskSession{ID: "session", TaskID: "task"}))
-	stopFailure := errors.New("daemon could not remove the exact container")
-	docker := &MockExecutor{name: executor.NameDocker, stopInstanceErr: stopFailure}
+	fixture := newRemoteDockerRecoveryFixture(t, "running", remoteDockerRecoveryInstance{})
+	fixture.engine.allowRemoval = true
+	fixture.engine.removalReply = http.StatusConflict
+	docker := &DockerExecutor{docker: fixture.remoteSession.dockerClient, initialized: true, logger: newTestLogger()}
 	manager, _ := newRuntimeSelectionManager(t, docker)
 	manager.SetExecutorRunningWriter(repo)
 	manager.closeStopCh() // drive retries explicitly
 	execution := &AgentExecution{
-		ID: "execution", TaskID: "task", SessionID: "session", ContainerID: "exact-container",
+		ID: "execution", TaskID: "task", SessionID: "session", ContainerID: fixture.record("", "").ContainerID,
 		RuntimeName: executor.NameDocker, Status: v1.AgentStatusRunning, agentctl: agentctl.NewClient(host, port, newTestLogger()),
 	}
 	execution.teardownAttempt.Store(&executionTeardownAttempt{
@@ -68,7 +70,7 @@ func TestTerminalContainerFallbackFencesProducerOnlyAfterExactStop(t *testing.T)
 	execution.teardownAttempt.Store(&retained)
 	require.ErrorIs(t, manager.StopAgentWithReason(WithSessionDeletionIdentity(ctx, sessionForStop),
 		execution.ID, StopReasonSessionDeleted, true), ErrExecutionTeardownClosing)
-	require.Empty(t, docker.stopInstanceCalls, "a retained stop cannot satisfy a deletion claim")
+	require.Zero(t, fixture.engine.mutationCalls(), "a retained stop cannot satisfy a deletion claim")
 	execution.teardownAttempt.Store(terminal)
 	require.NoError(t, manager.persistExecutorRunningResult(ctx, execution))
 	var dead []string
@@ -76,20 +78,18 @@ func TestTerminalContainerFallbackFencesProducerOnlyAfterExactStop(t *testing.T)
 		dead = append(dead, producer)
 		return nil
 	}
-	require.ErrorIs(t, manager.StopAgentWithReason(ctx, execution.ID, StopReasonSessionDeleted, true), stopFailure)
+	require.ErrorIs(t, manager.StopAgentWithReason(ctx, execution.ID, StopReasonSessionDeleted, true), ErrExecutionTeardownClosing)
 	require.Empty(t, dead, "failed fallback cannot prove producer death")
 	stillTracked, exists := manager.executionStore.Get(execution.ID)
 	require.True(t, exists)
 	require.Same(t, execution, stillTracked)
-	docker.stopInstanceErr = nil
+	fixture.engine.mu.Lock()
+	fixture.engine.removalReply = 0
+	fixture.engine.mu.Unlock()
 	require.NoError(t, manager.StopAgentWithReason(ctx, execution.ID, StopReasonSessionDeleted, true))
 	require.Equal(t, []string{request.ProducerID}, dead)
-	require.Len(t, docker.stopInstanceCalls, 2)
-	for _, stop := range docker.stopInstanceCalls {
-		require.Equal(t, execution.ContainerID, stop.ContainerID)
-		require.True(t, stop.AgentStopFailed)
-		require.True(t, stop.verifyContainerTeardown)
-	}
+	require.Equal(t, 4, fixture.engine.mutationCalls())
+	require.True(t, fixture.containerRemoved())
 	stored, err := repo.GetExecutorRunningBySessionID(ctx, execution.SessionID)
 	require.NoError(t, err)
 	attempt, err := loadExecutionTeardown(stored)
@@ -102,7 +102,7 @@ func TestTerminalContainerFallbackFencesProducerOnlyAfterExactStop(t *testing.T)
 	deletionCtx := WithSessionDeletionIdentity(ctx, session)
 	require.NoError(t, manager.StopAgentWithReason(deletionCtx, execution.ID, StopReasonSessionDeleted, true),
 		"deletion retry must resolve the exact durable disposal")
-	require.Len(t, docker.stopInstanceCalls, 2, "completed disposal must not stop the container again")
+	require.Equal(t, 4, fixture.engine.mutationCalls(), "completed disposal must not stop the container again")
 	stale := *session
 	stale.QueueIncarnationID = "different-incarnation"
 	require.ErrorIs(t, manager.StopAgentWithReason(WithSessionDeletionIdentity(ctx, &stale), execution.ID,

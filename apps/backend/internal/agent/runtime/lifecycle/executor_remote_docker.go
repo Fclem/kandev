@@ -730,7 +730,7 @@ func (r *RemoteDockerExecutor) stopOnRemoteDockerConnection(ctx context.Context,
 	exact := *instance
 	exact.RuntimeName = r.Name()
 	exact.verifyContainerTeardown = instance.verifyContainerTeardown || dispose
-	outcome, err := verifyRemoteDockerTeardownTarget(ctx, session.dockerClient, &exact)
+	outcome, err := verifyDockerTeardownTarget(ctx, session.dockerClient, &exact)
 	if err != nil {
 		return err
 	}
@@ -757,7 +757,7 @@ func (r *RemoteDockerExecutor) stopOnRemoteDockerConnection(ctx context.Context,
 	return r.removeLegacySessionDir(ctx, instance, session, tracked)
 }
 
-func verifyRemoteDockerTeardownTarget(ctx context.Context, client *docker.Client, instance *ExecutorInstance) (RecoveryCandidateOutcome, error) {
+func verifyDockerTeardownTarget(ctx context.Context, client *docker.Client, instance *ExecutorInstance) (RecoveryCandidateOutcome, error) {
 	if instance.validateTeardownTarget == nil && !instance.verifyContainerTeardown {
 		return "", nil
 	}

@@ -60,6 +60,9 @@ func (r *Repository) checkpointExecutorRunningMetadata(ctx context.Context, obse
 	if !validExecutorMetadataCheckpoint(observed, incarnation) {
 		return errors.New("exact runtime row and session incarnation are required")
 	}
+	if completion == completeExecutorIdleSuspension && !dockerIdleCompletionPhase(observed.IdleSuspensionState) {
+		return models.ErrExecutionRotated
+	}
 	metadata, err := json.Marshal(observed.Metadata)
 	if err != nil {
 		return err
@@ -117,7 +120,7 @@ func (r *Repository) updateExecutorRunningMetadataTx(ctx context.Context, tx *sq
 	args = append(args, executorMetadataCheckpointArgs(observed)...)
 	if completion == completeExecutorIdleSuspension {
 		query += ` AND idle_suspension_state = ?`
-		args = append(args, models.ExecutorIdleSuspensionAgentStopped)
+		args = append(args, observed.IdleSuspensionState)
 	}
 	result, err := tx.ExecContext(ctx, r.db.Rebind(query), args...)
 	if err != nil {
@@ -131,6 +134,15 @@ func (r *Repository) updateExecutorRunningMetadataTx(ctx context.Context, tx *sq
 		return models.ErrExecutionRotated
 	}
 	return nil
+}
+
+func dockerIdleCompletionPhase(phase string) bool {
+	switch phase {
+	case models.ExecutorIdleSuspensionInProgress, models.ExecutorIdleSuspensionAgentStopped, models.ExecutorIdleSuspensionSuspended:
+		return true
+	default:
+		return false
+	}
 }
 
 type recoveredDockerProducerFence struct {

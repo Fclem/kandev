@@ -279,9 +279,10 @@ func (c *ControlClient) Handshake(ctx context.Context, nonce string) (string, er
 			Error string `json:"error"`
 		}
 		if decErr := json.NewDecoder(resp.Body).Decode(&errResp); decErr == nil && errResp.Error != "" {
-			return "", fmt.Errorf("handshake rejected: %s (status %d)", errResp.Error, resp.StatusCode)
+			return "", fmt.Errorf("handshake rejected: %s (%w)", errResp.Error,
+				&ControlHTTPError{Status: resp.StatusCode, prefix: "status "})
 		}
-		return "", fmt.Errorf("handshake failed: status %d", resp.StatusCode)
+		return "", &ControlHTTPError{Status: resp.StatusCode, prefix: "handshake failed: status "}
 	}
 
 	var result struct {

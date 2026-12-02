@@ -234,9 +234,11 @@ func testRound11IdleFallback(t *testing.T, crash bool) {
 	}
 	require.Equal(t, 1, fixture.engine.mutationCalls())
 	require.NoError(t, manager.Stop())
-	current, _ := readRound9DockerAttempt(t, repo, row.SessionID)
+	current, saved := readRound9DockerAttempt(t, repo, row.SessionID)
 	if crash {
-		require.Equal(t, models.ExecutorIdleSuspensionAgentStopped, current.IdleSuspensionState)
+		require.Equal(t, models.ExecutorIdleSuspensionInProgress, current.IdleSuspensionState)
+		require.NotNil(t, saved)
+		require.True(t, saved.Confirmed && saved.AgentStopFailed, "the exact attempt still owns the unfinished idle stop")
 		fixture = newRemoteDockerRecoveryFixture(t, "exited", remoteDockerProducerProof())
 		manager = round10DockerManager(t, repo, fixture, current)
 		require.NoError(t, manager.Start(ctx))

@@ -1,6 +1,7 @@
 package lifecycle
 
 import (
+	"context"
 	"testing"
 	"time"
 
@@ -84,10 +85,20 @@ func testRestartedIdleSuspension(t *testing.T, intent types.TeardownIntent, conf
 	)
 	require.NoError(t, err)
 	require.True(t, claimed)
+	var incarnation string
+	if intent == types.TeardownRetained {
+		session, err := mgr.runningWriter.(interface {
+			GetTaskSession(context.Context, string) (*models.TaskSession, error)
+		}).GetTaskSession(ctx, e.SessionID)
+		require.NoError(t, err)
+		incarnation = session.QueueIncarnationID
+		e.setMetadataValue(metadataAgentctlProducerID, "original-child")
+	}
 	e.teardownAttempt.Store(&executionTeardownAttempt{
 		Request: types.TeardownRequest{AttemptID: "idle-stop", ProducerID: "original-child", Intent: intent},
 		Reason:  StopReasonIdleSuspension, HardDeadline: time.Now().Add(time.Minute), IdleSuspension: &identity,
 		Confirmed: confirmed, Disposed: confirmed && intent == types.TeardownTerminal,
+		ControlIncarnationID: incarnation,
 	})
 	require.NoError(t, mgr.persistExecutorRunningResult(ctx, e))
 	mgr.executionStore.Remove(e.ID)

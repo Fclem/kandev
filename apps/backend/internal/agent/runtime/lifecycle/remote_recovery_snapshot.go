@@ -96,7 +96,8 @@ func validatePinnedRemoteDockerRetain(snapshot *RemoteRecoverySnapshot, initial,
 	}
 	next := remoteRecoveryRetainForSnapshot(snapshot, current)
 	if next == nil || initial.ID != current.ID || !sameDockerRecoveryTarget(initial, current) ||
-		next.Request != prior.Request || !next.HardDeadline.Equal(prior.HardDeadline) {
+		next.Request != prior.Request || !next.HardDeadline.Equal(prior.HardDeadline) ||
+		next.Reason != prior.Reason || next.Force != prior.Force {
 		return errRemoteRecoveryFenced
 	}
 	return nil

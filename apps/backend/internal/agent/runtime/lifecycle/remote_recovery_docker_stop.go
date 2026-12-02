@@ -148,6 +148,15 @@ func pendingDockerTeardownMatchesRow(attempt *executionTeardownAttempt, row *mod
 		getMetadataString(row.Metadata, metadataAgentctlProducerID) == attempt.Request.ProducerID)
 }
 
+func dockerTeardownClaimMatchesRow(row *models.ExecutorRunning, attempt *executionTeardownAttempt) bool {
+	incarnation := dockerTeardownIncarnation(attempt)
+	containerID, validTarget := dockerRecoveryContainerRef(row)
+	return validTarget && containerID != "" && incarnation != "" &&
+		(attempt.ControlIncarnationID == "" || attempt.ControlIncarnationID == incarnation) &&
+		pendingDockerTeardownMatchesRow(attempt, row) &&
+		getMetadataString(row.Metadata, metadataAgentctlProducerID) == attempt.Request.ProducerID
+}
+
 func newPendingDockerStop(producer, reason string, force bool) *executionTeardownAttempt {
 	intent := types.TeardownTerminal
 	if !force && !shouldTeardownDockerContainer(reason) {
@@ -222,7 +231,7 @@ func (m *Manager) registerRemoteDockerTeardown(entry *remoteRecoveryRetry, execu
 		return err
 	}
 	// A fenced continuation is not evidence that the retained producer is live.
-	if attempt.Request.Intent == types.TeardownRetained {
+	if attempt.dockerRetainPhase() {
 		m.removeRemoteRecovery(entry, true)
 	} else {
 		m.completeRemoteRecovery(entry)

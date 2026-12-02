@@ -289,7 +289,7 @@ func (m *Manager) beginExecutionTeardown(
 		Request: request, Reason: reason, Force: force, HardDeadline: time.Now().Add(types.TeardownHardLimit),
 		IdleSuspension: idle, CaptureChild: request.Intent == types.TeardownRetained,
 	}
-	if execution.RuntimeName == executor.NameRemoteDocker {
+	if execution.RuntimeName == executor.NameRemoteDocker || execution.RuntimeName == executor.NameDocker {
 		attempt.ControlIncarnationID = execution.DeliveryIncarnationID
 		if attempt.ControlIncarnationID == "" {
 			attempt.ControlIncarnationID = BackgroundWorkDisposalIncarnation(ctx, execution.SessionID)
@@ -333,7 +333,7 @@ func (m *Manager) finishResolvedExecutionTeardown(
 	ctx context.Context, execution *AgentExecution, client *agentctl.Client, attempt *executionTeardownAttempt,
 	result types.TeardownResult, stopErr error, firstProbe bool,
 ) (bool, error) {
-	remoteRetain := execution.RuntimeName == executor.NameRemoteDocker && attempt.Request.Intent == types.TeardownRetained
+	remoteRetain := execution.RuntimeName == executor.NameRemoteDocker && attempt.dockerRetainPhase()
 	if stopErr == nil && result.State == types.TeardownSealed {
 		if !remoteRetain || canReplaceSealedRemoteDockerRetain(attempt) {
 			return m.stopAfterSealedAttempt(ctx, execution, client, attempt)
@@ -341,7 +341,7 @@ func (m *Manager) finishResolvedExecutionTeardown(
 		m.armExecutionTeardownWaiter(execution)
 		return false, ErrExecutionTeardownClosing
 	}
-	if attempt.Request.Intent == types.TeardownRetained && exactDockerTeardownTarget(execution) {
+	if attempt.dockerRetainPhase() && exactDockerTeardownTarget(execution) {
 		next, err := m.checkpointResolvedRetainedDockerStop(ctx, execution, attempt, result, stopErr, firstProbe)
 		if err != nil {
 			return false, err
@@ -398,9 +398,9 @@ func executionTeardownRetainsHelper(execution *AgentExecution, reason string, fo
 
 func (m *Manager) persistExecutionTeardown(ctx context.Context, execution *AgentExecution, next *executionTeardownAttempt) error {
 	// Capture and commit the exact owner before publishing an immutable attempt.
-	if execution.teardownAttempt.Load() == nil && execution.RuntimeName == executor.NameRemoteDocker &&
+	if execution.teardownAttempt.Load() == nil && exactDockerTeardownTarget(execution) &&
 		next.Request.Intent == types.TeardownRetained && next.ControlIncarnationID != "" {
-		if err := m.persistNewTrackedRemoteDockerRetain(ctx, execution, next); err != nil {
+		if err := m.persistNewTrackedDockerRetain(ctx, execution, next); err != nil {
 			return fmt.Errorf("persist exact teardown attempt: %w", err)
 		}
 		execution.teardownAttempt.Store(next)
@@ -439,7 +439,7 @@ func (m *Manager) resolveExecutionTeardown(
 		return result, err
 	}
 	if attempt.PendingDockerOwner != nil && attempt.PendingDockerOwner.Runtime == executor.NameRemoteDocker &&
-		attempt.Request.Intent == types.TeardownRetained {
+		attempt.dockerRetainPhase() {
 		if result.InstanceID != "" && result.InstanceID != attempt.PendingDockerOwner.InstanceID {
 			return types.TeardownResult{}, errTeardownPeerChanged
 		}
@@ -477,7 +477,7 @@ func (m *Manager) readOrSealExecutionTeardown(ctx context.Context, client *agent
 	if err := m.checkPendingDockerDispatch(ctx, pending); err != nil {
 		return types.TeardownResult{}, err
 	}
-	if pending.Request.Intent == types.TeardownRetained && pending.PendingDockerOwner != nil &&
+	if pending.dockerRetainPhase() && pending.PendingDockerOwner != nil &&
 		pending.PendingDockerOwner.Runtime == executor.NameRemoteDocker {
 		return readOrSealRemoteDockerRetain(ctx, client, pending, inventory.TeardownAttempts)
 	}
@@ -512,7 +512,7 @@ func (m *Manager) stopAfterSealedAttempt(
 	callCtx, cancel := context.WithTimeout(ctx, types.TeardownDrainBudget)
 	defer cancel()
 	result, err := m.resolveExecutionTeardown(callCtx, client, &attempt, true)
-	if execution.RuntimeName == executor.NameRemoteDocker && attempt.Request.Intent == types.TeardownRetained {
+	if execution.RuntimeName == executor.NameRemoteDocker && attempt.dockerRetainPhase() {
 		return m.finishResolvedExecutionTeardown(ctx, execution, client, &attempt, result, err, true)
 	}
 	return m.completeExecutionTeardown(ctx, execution, client, &attempt, result, err)
@@ -528,23 +528,13 @@ func (m *Manager) completeExecutionTeardown(
 		m.armExecutionTeardownWaiter(execution)
 		return false, errors.Join(ErrExecutionTeardownClosing, stopErr)
 	}
-	if confirmed && result.CleanupError != "" && attempt.Request.Intent == types.TeardownRetained {
-		drainOnly := *attempt
-		drainOnly.Request.AttemptID = uuid.NewString()
-		drainOnly.RetainedState = ""
-		drainOnly.Request.Intent = types.TeardownDrainOnly
-		if err := m.persistExecutionTeardown(ctx, execution, &drainOnly); err != nil {
-			m.armExecutionTeardownWaiter(execution)
-			return false, err
-		}
-		callCtx, cancel := context.WithTimeout(ctx, types.TeardownDrainBudget)
-		defer cancel()
-		result, err := m.resolveExecutionTeardown(callCtx, client, &drainOnly, true)
-		return m.completeExecutionTeardown(ctx, execution, client, &drainOnly, result, err)
+	retainCleanupFailed := confirmed && result.CleanupError != "" && attempt.Request.Intent == types.TeardownRetained
+	if retainCleanupFailed && needsTerminalDrain(execution, attempt) {
+		return m.drainAfterReap(ctx, execution, client, attempt)
 	}
 	next := *attempt
 	next.Confirmed = true
-	next.AgentStopFailed = fallback || attempt.Request.Intent == types.TeardownDrainOnly
+	next.AgentStopFailed = fallback || retainCleanupFailed || attempt.Request.Intent == types.TeardownDrainOnly
 	if err := m.persistExecutionTeardown(ctx, execution, &next); err != nil {
 		m.armExecutionTeardownWaiter(execution)
 		return false, err
@@ -555,6 +545,25 @@ func (m *Manager) completeExecutionTeardown(
 	}
 	execution.agentctlLifecycleMu.Unlock()
 	return next.AgentStopFailed, nil
+}
+
+func needsTerminalDrain(execution *AgentExecution, attempt *executionTeardownAttempt) bool {
+	return !exactDockerTeardownTarget(execution) || attempt.Force || shouldRunExecutorCleanup(attempt.Reason)
+}
+
+func (m *Manager) drainAfterReap(ctx context.Context, execution *AgentExecution, client *agentctl.Client, attempt *executionTeardownAttempt) (bool, error) {
+	drainOnly := *attempt
+	drainOnly.Request.AttemptID = uuid.NewString()
+	drainOnly.RetainedState = ""
+	drainOnly.Request.Intent = types.TeardownDrainOnly
+	if err := m.persistExecutionTeardown(ctx, execution, &drainOnly); err != nil {
+		m.armExecutionTeardownWaiter(execution)
+		return false, err
+	}
+	callCtx, cancel := context.WithTimeout(ctx, types.TeardownDrainBudget)
+	defer cancel()
+	result, err := m.resolveExecutionTeardown(callCtx, client, &drainOnly, true)
+	return m.completeExecutionTeardown(ctx, execution, client, &drainOnly, result, err)
 }
 
 func executionTeardownCanForceContainer(execution *AgentExecution, attempt *executionTeardownAttempt, stopErr error) bool {
@@ -579,11 +588,20 @@ func executionTeardownFallbackEligible(execution *AgentExecution, attempt *execu
 	if attempt.PendingDockerOwner != nil && stopErr != nil && !teardownAttemptUnreported(stopErr) {
 		return false
 	}
+	if attempt.Request.Intent == types.TeardownDrainOnly {
+		return dockerDrainFallbackAuthorized(attempt, stopErr)
+	}
 	if remoteDockerRetainBlocksFallback(execution, attempt) {
 		return false
 	}
 	return attempt.Request.Intent != types.TeardownRetained ||
 		(attempt.StopReport == retainedStopUnavailable && teardownAttemptUnreported(stopErr))
+}
+
+func dockerDrainFallbackAuthorized(attempt *executionTeardownAttempt, stopErr error) bool {
+	return (attempt.Force || shouldRunExecutorCleanup(attempt.Reason)) &&
+		attempt.StopReport != retainedStopRejected && attempt.RetainedState == "" &&
+		!remoteDockerRetainRefused(stopErr) && teardownAttemptUnreported(stopErr)
 }
 
 func exactDockerTeardownTarget(execution *AgentExecution) bool {
@@ -810,25 +828,6 @@ func (m *Manager) commitDockerTeardownAbsence(ctx context.Context, row *models.E
 	observed.Metadata = maps.Clone(row.Metadata)
 	observed.Metadata[executionTeardownMetadataKey] = attempt
 	return store.CompleteExecutorRunningTeardownIfCurrent(ctx, &observed)
-}
-
-func (m *Manager) restoreLocalDockerTeardown(ctx context.Context, instance *ExecutorInstance) error {
-	row, _, err := m.readRetainedInventory(ctx, instance.SessionID)
-	if err != nil {
-		return err
-	}
-	if instance.recoveredContainerAbsent {
-		return m.commitDockerTeardownAbsence(ctx, row, instance)
-	}
-	execution, err := buildDockerTeardownContinuation(row, instance)
-	if err != nil {
-		return err
-	}
-	if err := m.executionStore.Add(execution); err != nil {
-		return err
-	}
-	m.armExecutionTeardownWaiter(execution)
-	return nil
 }
 
 func (m *Manager) finishRetainedExecutionTeardown(ctx context.Context, execution *AgentExecution, attempt *executionTeardownAttempt) error {

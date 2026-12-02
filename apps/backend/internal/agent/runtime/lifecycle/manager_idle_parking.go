@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"strings"
 	"time"
 
@@ -292,10 +293,10 @@ func (m *Manager) stopAndPersistIdleSuspension(
 }
 
 func (m *Manager) pendingIdleSuspensionRow(ctx context.Context, attempt *executionTeardownAttempt, identity IdleSuspensionIdentity) (*models.ExecutorRunning, error) {
-	if attempt == nil || attempt.PendingDockerOwner == nil || attempt.Request.Intent != types.TeardownRetained {
+	if attempt == nil || attempt.PendingDockerOwner == nil {
 		return nil, nil
 	}
-	if !attempt.Confirmed || attempt.Reason != StopReasonIdleSuspension || attempt.IdleSuspension == nil ||
+	if !attempt.Confirmed || !attempt.retainsDockerContainer() || attempt.Reason != StopReasonIdleSuspension || attempt.IdleSuspension == nil ||
 		attempt.IdleSuspension.SessionID != identity.SessionID || attempt.IdleSuspension.ExecutionID != identity.ExecutionID {
 		return nil, ErrExecutionTeardownClosing
 	}
@@ -303,7 +304,8 @@ func (m *Manager) pendingIdleSuspensionRow(ctx context.Context, attempt *executi
 	if err != nil {
 		return nil, err
 	}
-	if row.IdleSuspensionState != models.ExecutorIdleSuspensionAgentStopped {
+	if row.IdleSuspensionState != models.ExecutorIdleSuspensionAgentStopped &&
+		row.IdleSuspensionState != models.ExecutorIdleSuspensionInProgress {
 		return nil, models.ErrExecutionRotated
 	}
 	return row, nil
@@ -323,8 +325,21 @@ func (m *Manager) persistIdleSuspensionResult(ctx context.Context, store idleSus
 			return err
 		}
 		row = current
-	} else {
-		delete(row.Metadata, executionTeardownMetadataKey)
+	}
+	return completeDockerIdleSuspension(ctx, store, row, completed)
+}
+
+func completeDockerIdleSuspension(ctx context.Context, store any, row *models.ExecutorRunning, attempt *executionTeardownAttempt) error {
+	if !matchesIdleTeardown(row, attempt) {
+		return ErrIdleSuspensionRejected
+	}
+	if !dockerTeardownClaimMatchesRow(row, attempt) {
+		return models.ErrExecutionRotated
+	}
+	completed := *row
+	if !attempt.Disposed {
+		completed.Metadata = maps.Clone(row.Metadata)
+		delete(completed.Metadata, executionTeardownMetadataKey)
 	}
 	writer, ok := store.(interface {
 		CompleteDockerIdleSuspensionIfCurrent(context.Context, *models.ExecutorRunning, string) error
@@ -332,7 +347,7 @@ func (m *Manager) persistIdleSuspensionResult(ctx context.Context, store idleSus
 	if !ok {
 		return errors.New("retained Docker suspension needs exact runtime completion persistence")
 	}
-	return writer.CompleteDockerIdleSuspensionIfCurrent(ctx, row, completed.PendingDockerOwner.IncarnationID)
+	return writer.CompleteDockerIdleSuspensionIfCurrent(ctx, &completed, dockerTeardownIncarnation(attempt))
 }
 
 func (m *Manager) stopIdleACPProcess(
@@ -365,6 +380,11 @@ func (m *Manager) stopIdleACPProcess(
 			return errors.Join(fmt.Errorf("stop ACP process for idle suspension: agentctl rejected stop"), resetErr)
 		}
 		execution.idleSuspensionAgentStopped.Store(true)
+	}
+	// The guarded checkpoint already records the reap under the exact owner.
+	// Commit the idle phase only with the verified runtime disposition.
+	if attempt := execution.teardownAttempt.Load(); attempt != nil && attempt.PendingDockerOwner != nil {
+		return nil
 	}
 	if running.IdleSuspensionState != models.ExecutorIdleSuspensionInProgress {
 		return nil
@@ -517,14 +537,18 @@ func (m *Manager) finishPersistedIdleSuspension(
 		return fmt.Errorf("read persisted idle suspension: %w", err)
 	}
 	if running == nil || running.AgentExecutionID != identity.ExecutionID || running.TaskID == "" ||
-		!running.Resumable || strings.TrimSpace(running.ResumeToken) == "" ||
-		(running.IdleSuspensionState != models.ExecutorIdleSuspensionInProgress &&
-			running.IdleSuspensionState != models.ExecutorIdleSuspensionAgentStopped) {
+		!running.Resumable || strings.TrimSpace(running.ResumeToken) == "" || !isIdleSuspensionCompletionPhase(running.IdleSuspensionState) {
 		return fmt.Errorf("persisted idle suspension identity changed: %w", ErrIdleSuspensionRejected)
 	}
 	attempt, err := loadExecutionTeardown(running)
 	if err != nil {
 		return errors.Join(ErrExecutionTeardownClosing, err)
+	}
+	if running.IdleSuspensionState == models.ExecutorIdleSuspensionSuspended {
+		if !completedDockerIdleSuspension(running, attempt) {
+			return ErrIdleSuspensionRejected
+		}
+		return completeDockerIdleSuspension(ctx, store, running, attempt)
 	}
 	if attempt != nil {
 		return finishGuardedIdleSuspension(ctx, store, running, attempt)
@@ -570,32 +594,50 @@ func (m *Manager) finishPersistedIdleSuspension(
 	return nil
 }
 
+func isIdleSuspensionCompletionPhase(phase string) bool {
+	return phase == models.ExecutorIdleSuspensionInProgress || phase == models.ExecutorIdleSuspensionAgentStopped ||
+		phase == models.ExecutorIdleSuspensionSuspended
+}
+
 func finishGuardedIdleSuspension(
 	ctx context.Context, store idleSuspensionInventory, running *models.ExecutorRunning, attempt *executionTeardownAttempt,
 ) error {
-	identity := attempt.IdleSuspension
-	if identity == nil || identity.SessionID != running.SessionID || identity.ExecutionID != running.AgentExecutionID {
+	if !matchesIdleTeardown(running, attempt) {
 		return ErrIdleSuspensionRejected
 	}
-	if !attempt.Disposed && !verifiedRetainedDockerIdleStop(running, attempt) {
+	if !attempt.Confirmed {
 		return ErrExecutionTeardownClosing
 	}
-	// Confirmed teardown can win after policy changes, but only for this row.
+	if running.Runtime == executor.NameDocker || running.Runtime == executor.NameRemoteDocker {
+		if !attempt.Disposed && !verifiedRetainedDockerIdleStop(running, attempt) {
+			return ErrExecutionTeardownClosing
+		}
+		return completeDockerIdleSuspension(ctx, store, running, attempt)
+	}
+	if !attempt.Disposed {
+		return ErrExecutionTeardownClosing
+	}
 	return store.CompareAndSetExecutorRunningIdleSuspension(
-		ctx, identity.SessionID, identity.ExecutionID, running.UpdatedAt,
+		ctx, running.SessionID, running.AgentExecutionID, running.UpdatedAt,
 		running.IdleSuspensionState, models.ExecutorIdleSuspensionSuspended,
 	)
 }
 
+func matchesIdleTeardown(row *models.ExecutorRunning, attempt *executionTeardownAttempt) bool {
+	return attempt != nil && attempt.IdleSuspension != nil && attempt.Reason == StopReasonIdleSuspension &&
+		attempt.IdleSuspension.ExecutionID == row.AgentExecutionID && attempt.IdleSuspension.SessionID == row.SessionID
+}
+
 func verifiedRetainedDockerIdleStop(row *models.ExecutorRunning, attempt *executionTeardownAttempt) bool {
 	return (row.Runtime == executor.NameDocker || row.Runtime == executor.NameRemoteDocker) &&
-		attempt != nil && attempt.IdleSuspension != nil && attempt.IdleSuspension.ExecutionID == row.AgentExecutionID &&
-		attempt.IdleSuspension.SessionID == row.SessionID && attempt.Reason == StopReasonIdleSuspension &&
-		attempt.Confirmed && !attempt.AgentStopFailed && attempt.Request.Intent == types.TeardownRetained
+		matchesIdleTeardown(row, attempt) && attempt.retainsDockerContainer() &&
+		attempt.Confirmed && !attempt.AgentStopFailed && attempt.Request.Intent == types.TeardownRetained &&
+		dockerTeardownClaimMatchesRow(row, attempt)
 }
 
 func completedDockerIdleSuspension(row *models.ExecutorRunning, attempt *executionTeardownAttempt) bool {
-	if row.Status != models.ExecutorRunningStatusStopped || row.IdleSuspensionState != models.ExecutorIdleSuspensionSuspended {
+	if attempt == nil || attempt.Disposed || row.Status != models.ExecutorRunningStatusStopped ||
+		row.IdleSuspensionState != models.ExecutorIdleSuspensionSuspended {
 		return false
 	}
 	if verifiedRetainedDockerIdleStop(row, attempt) {
@@ -604,10 +646,7 @@ func completedDockerIdleSuspension(row *models.ExecutorRunning, attempt *executi
 	// Older backends wrote Suspended after exact Engine readback but left
 	// the authorized fallback attempt in metadata.
 	return isRemoteDockerRetain(row, attempt) && attempt.PendingDockerOwner != nil && qualifiedRemoteDockerRetain(row, attempt) &&
-		attempt.IdleSuspension != nil && attempt.IdleSuspension.ExecutionID == row.AgentExecutionID &&
-		attempt.IdleSuspension.SessionID == row.SessionID && attempt.Reason == StopReasonIdleSuspension &&
-		attempt.Confirmed && attempt.AgentStopFailed && attempt.StopReport == retainedStopUnavailable &&
-		attempt.RetainedState == ""
+		matchesIdleTeardown(row, attempt) && authorizedDockerStopOnly(attempt) && unreportedDockerFallback(attempt)
 }
 
 func dockerTeardownNeedsRecovery(row *models.ExecutorRunning) bool {

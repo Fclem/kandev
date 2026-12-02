@@ -878,6 +878,7 @@ type ExecutorInstance struct {
 	recoveredControlOffline       bool
 	verifyContainerTeardown       bool
 	recoveredDockerVersion        time.Time
+	recoveredDockerRowID          string
 	recoveredDockerIncarnation    string
 	validateTeardownTarget        func(context.Context) error
 	cleanupRecoveredDockerAbsence func(context.Context, func(context.Context) error) error

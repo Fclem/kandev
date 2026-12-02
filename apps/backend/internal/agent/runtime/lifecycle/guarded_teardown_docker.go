@@ -68,6 +68,76 @@ func validateDockerTeardownRecovery(row *models.ExecutorRunning, instance *Execu
 	}
 	return current, nil
 }
+
+func (a *executionTeardownAttempt) dockerRetainPhase() bool {
+	return a.Request.Intent == types.TeardownRetained || a.Request.Intent == types.TeardownDrainOnly
+}
+
+// The saved stop reason and force decision select Engine removal. The RPC
+// phase only identifies which agentctl receipt can advance the attempt.
+func (a *executionTeardownAttempt) retainsDockerContainer() bool {
+	return a.dockerRetainPhase() && !a.Force && !shouldRunExecutorCleanup(a.Reason)
+}
+
+func qualifiedDockerDrainOnly(row *models.ExecutorRunning, attempt *executionTeardownAttempt) bool {
+	return attempt.Request.Intent == types.TeardownDrainOnly && !attempt.CaptureChild &&
+		attempt.Request.ChildGeneration != 0 && dockerTeardownClaimMatchesRow(row, attempt)
+}
+
+func retainsStoppedRuntime(execution *AgentExecution, attempt *executionTeardownAttempt) bool {
+	if exactDockerTeardownTarget(execution) {
+		return attempt.retainsDockerContainer()
+	}
+	return attempt.Request.Intent == types.TeardownRetained
+}
+
+func authorizedDockerStopOnly(attempt *executionTeardownAttempt) bool {
+	return attempt.Confirmed && attempt.AgentStopFailed && attempt.retainsDockerContainer()
+}
+
+func (m *Manager) restoreLocalDockerTeardown(ctx context.Context, instance *ExecutorInstance) error {
+	row, _, err := m.readRetainedInventory(ctx, instance.SessionID)
+	if err != nil {
+		return err
+	}
+	if row == nil {
+		return models.ErrExecutionRotated
+	}
+	if instance.recoveredDockerExited {
+		return m.completeRecoveredLocalDockerStop(ctx, row, instance)
+	}
+	if instance.recoveredContainerAbsent {
+		return m.commitDockerTeardownAbsence(ctx, row, instance)
+	}
+	execution, err := buildDockerTeardownContinuation(row, instance)
+	if err != nil {
+		return err
+	}
+	if err := m.executionStore.Add(execution); err != nil {
+		return err
+	}
+	m.armExecutionTeardownWaiter(execution)
+	return nil
+}
+
+func (m *Manager) completeRecoveredLocalDockerStop(ctx context.Context, row *models.ExecutorRunning, instance *ExecutorInstance) error {
+	if row.ID != instance.recoveredDockerRowID || !row.UpdatedAt.Equal(instance.recoveredDockerVersion) {
+		return models.ErrExecutionRotated
+	}
+	attempt, err := validateDockerTeardownRecovery(row, instance)
+	if err != nil {
+		return err
+	}
+	if !authorizedDockerStopOnly(attempt) || !dockerTeardownClaimMatchesRow(row, attempt) {
+		return models.ErrExecutionRotated
+	}
+	if attempt.IdleSuspension != nil {
+		return completeDockerIdleSuspension(ctx, m.runningWriter, row, attempt)
+	}
+	delete(row.Metadata, executionTeardownMetadataKey)
+	return m.completePendingDockerRow(ctx, row, dockerTeardownIncarnation(attempt))
+}
+
 func (m *Manager) dockerStopTargetValidator(execution *AgentExecution, instance *ExecutorInstance, attempt *executionTeardownAttempt) func(context.Context) error {
 	if attempt != nil && attempt.PendingDockerOwner != nil {
 		return func(ctx context.Context) error { return m.checkPendingDockerDispatch(ctx, attempt) }

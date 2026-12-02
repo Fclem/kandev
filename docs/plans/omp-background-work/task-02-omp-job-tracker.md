@@ -2670,3 +2670,84 @@ Changed Go files were formatted. The normal pre-commit Go lint uses the
 unchanged package selection, comparison base, and rule configuration; its
 invocation-local timeout is extended from five to 25 minutes. No browser,
 live Docker/provider run, or broad conformance claim.
+
+### Code review round 12
+
+Base: `840863364c6c029c23e98bca11bc1a7d67b5c82f`.
+Scope: AC-AGENTS-BACKGROUND-WORK-012.6 and the
+[owning teardown design](../../specs/agents/system-design/background-work-omp-teardown.md).
+
+1. `TestRound12DetachedIdleCompletionRefusesRotatedIncarnation` drives
+   public `SuspendIdle` and the cold Resume entry point through real SQLite.
+   The exact row/version/incarnation transaction publishes `Suspended` and
+   consumes a non-disposed guard together. The same transaction reconciles
+   an already suspended upgrade-shaped row before Resume may pass. A
+   rotated session or target cannot reuse the old attempt.
+2. `TestRound12CancelledDrainOnlyRecovery` exercises public Stop and the
+   task-service snapshot with inline and deferred startup. The exact
+   terminal drain successor owns teardown only, even after `CANCELLED`.
+   `TestRound12DrainOnlyStopCompletesDurableDisposition` covers ordinary and
+   idle retries after the drain checkpoint and after Engine readback;
+   `TestRound12DrainOnlyDisposalRequiresEngineAbsence` distinguishes an
+   authorized removal from exit or an in-progress removal. A stop-only
+   executor decision does not issue a terminal drain on a verified reap
+   with an auxiliary cleanup error.
+3. `TestRound12LocalStopOnlyCrashRestoresDisposition` crosses Engine Stop,
+   backend restart, the SQLite completion transaction and the public
+   resume-admission fence. Engine `exited` completes only the qualified
+   stop-only claim on the observed row, with the resume data intact and
+   without another stop, removal, or producer fence. Target and incarnation
+   rotation controls leave their rows unchanged.
+4. `TestRound12NonceOnlyControlHandshakeAvailability` uses real HTTP
+   nonce-only bootstrap. Structured and unstructured error bodies retain
+   typed status; at expiry an unreported 503 permits stop-only handling,
+   while a 403 survives later 503s and restart. An authenticated exact
+   receipt resolves the refusal without legacy fallback or Engine mutation.
+   The drain-only disposal control also retains a saved refusal across
+   an expired attempt's 503; RED previously allowed exact removal.
+
+Local RED reproduced the stale idle phase/Resume admission, missing
+`CANCELLED` drain recovery, success with uncommitted drain-only disposition,
+the unresolved local Docker exit, and lost typed handshake statuses. The
+auxiliary-cleanup control also failed to finish a qualified stop-only reap.
+
+`go run -trimpath ./cmd/sqlguard ./internal` passed. The focused
+`-trimpath -race -p=4 -count=1 -tags fts5` ownership run passed on real
+SQLite and disposable PostgreSQL 18.6: metadata checkpoint and rotation,
+both idle completion tests, qualified recovered-producer checkpoint, and
+`TestExecutorOwnershipStoreConformance`. No schema or migration changed.
+
+`make fmt` and `make typecheck` passed with Node 24; typecheck required an
+8 GiB Node heap after the default heap exhausted. Generated typecheck
+inputs and build-info used verified cache-drive storage. Web, harness,
+specification, and architecture lint and the documentation catalog
+validator passed. No UI contract changed; the Go integration checks own
+the restart, Engine, and durable admission boundaries. No new Playwright
+case or live Docker/SSH/provider run.
+
+The focused race matrix passed. From `apps/backend`:
+
+```bash
+cases='Round12|Round11|Handshake|UnreportedRetainedStop|SealedRetainedStop'
+cases+='|RestartedIdleSuspension|RetainedDockerStopReleases|TerminalContainerFallback'
+cases+='|GuardedDockerFallback|LocalDockerRecoversExactTeardown|DeleteSessionWaitsForPendingRemoteDockerDisposal'
+go test -trimpath -race -p=4 -count=1 -tags fts5 -timeout=5m \
+  ./internal/agent/runtime/lifecycle ./internal/agent/runtime/agentctl \
+  ./internal/orchestrator -run "^Test($cases)"
+```
+
+An earlier 90-second combined race run timed out
+while Round 9 was creating a SQLite fixture; that broader run is not a pass.
+
+The separate repository-wide `make test` attempt did not pass. Backend
+packages reported assertion failures and package timeouts, and the invocation
+timed out before the web, CLI, and script targets. This does not certify the
+full suite or broad persistence conformance.
+An isolated race check also failed to observe the STOPPED row within the
+existing five-second assertion in `TestStandaloneStartupFinishesPersistedGuardedTeardown`;
+baseline attribution was not established.
+
+The normal commit hook initially reported Go complexity and file-size
+violations. The teardown helpers were split without changing the owner or
+disposition checks. The retry changes only the local Go lint deadline;
+the hook set, package selection, comparison base and rules are unchanged.

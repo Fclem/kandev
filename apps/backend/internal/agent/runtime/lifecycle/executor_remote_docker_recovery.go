@@ -139,7 +139,8 @@ func (r *RemoteDockerExecutor) attachRemoteDockerRecord(
 	if err != nil || (attempt != nil && attempt.Disposed) {
 		return nil, nil, RecoveryOutcomeUnknown
 	}
-	if attempt != nil && !pendingDockerTeardownMatchesRow(attempt, record) {
+	if attempt != nil && (!pendingDockerTeardownMatchesRow(attempt, record) ||
+		(attempt.Request.Intent == types.TeardownDrainOnly && !qualifiedDockerDrainOnly(record, attempt))) {
 		return nil, nil, RecoveryOutcomeUnknown
 	}
 	if outcome := verifyLiveRemoteDockerContainer(ctx, session.dockerClient, containerID); outcome != "" {
@@ -217,7 +218,7 @@ func classifyRemoteDockerControlRecovery(ctx context.Context, control *agentctl.
 func recoverMissingRemoteDockerTeardown(ctx context.Context, control *agentctl.ControlClient, req *ExecutorCreateRequest,
 	record *models.ExecutorRunning, containerID string, attempt *executionTeardownAttempt,
 ) *ExecutorInstance {
-	retained := attempt.Request.Intent == types.TeardownRetained
+	retained := isRemoteDockerRetain(record, attempt)
 	if !retained && attempt.Request.Intent != types.TeardownTerminal {
 		return nil
 	}
@@ -264,12 +265,13 @@ func classifyRemoteDockerEngineRecovery(record *models.ExecutorRunning, containe
 		return dockerTeardownAbsence(record, containerID), ""
 	}
 	if outcome == RecoveryOutcomeRecordedResourceStopped && isRemoteDockerRetain(record, attempt) {
-		if qualifiedRemoteDockerRetain(record, attempt) {
-			instance := dockerTeardownOfflineCandidate(record, containerID)
-			instance.recoveredDockerExited = true
-			return instance, ""
+		if !qualifiedRemoteDockerRetain(record, attempt) ||
+			(attempt.Request.Intent == types.TeardownDrainOnly && (!attempt.Confirmed || !attempt.AgentStopFailed)) {
+			return nil, RecoveryOutcomeUnknown
 		}
-		return nil, RecoveryOutcomeUnknown
+		instance := dockerTeardownOfflineCandidate(record, containerID)
+		instance.recoveredDockerExited = true
+		return instance, ""
 	}
 	if outcome == RecoveryOutcomeRecordedResourceStopped && attempt.PendingDockerOwner != nil {
 		if offline := dockerTeardownControlOffline(record, containerID, attempt, errDockerTeardownControlOffline); offline != nil {

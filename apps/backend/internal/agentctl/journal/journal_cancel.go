@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"time"
 
 	bolt "go.etcd.io/bbolt"
 )
@@ -23,22 +22,7 @@ func (j *Journal) CancelSubmission(ctx context.Context, id string, event Event) 
 		return err
 	}
 	event = events[0]
-	alreadyTerminal := false
-	err = j.viewLocked(func(tx *bolt.Tx) error {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		raw := tx.Bucket(bucketSubmissions).Get([]byte(id))
-		if raw == nil {
-			return ErrSubmissionNotFound
-		}
-		var submission Submission
-		if err := json.Unmarshal(raw, &submission); err != nil {
-			return ErrJournalCorrupt
-		}
-		alreadyTerminal = submission.TerminalEventRetained || submission.State == SubmissionCompleted || submission.State == SubmissionFailed
-		return nil
-	})
+	alreadyTerminal, err := j.cancellationSettled(ctx, id, event)
 	if err != nil || alreadyTerminal {
 		return err
 	}
@@ -54,31 +38,16 @@ func (j *Journal) CancelSubmission(ctx context.Context, id string, event Event) 
 		return err
 	}
 	changed := false
+	event.TerminalCancellation = true
+	// appendEventTx revalidates the exact owner and winning terminal.
 	err = j.updateLocked(func(tx *bolt.Tx) error {
 		if err := ctx.Err(); err != nil {
-			return err
-		}
-		raw := tx.Bucket(bucketSubmissions).Get([]byte(id))
-		if raw == nil {
-			return ErrSubmissionNotFound
-		}
-		var submission Submission
-		if err := json.Unmarshal(raw, &submission); err != nil {
-			return ErrJournalCorrupt
-		}
-		if submission.TerminalEventRetained || submission.State == SubmissionCompleted || submission.State == SubmissionFailed {
-			return nil
-		}
-		if !cancelEventMatchesSubmission(event, submission) {
-			return ErrOwnerMismatch
-		}
-		if _, err := j.transitionSubmissionTx(ctx, tx, id, SubmissionCancelled, time.Now().UTC()); err != nil {
 			return err
 		}
 		if err := j.appendEventTx(ctx, tx, &event); err != nil {
 			return err
 		}
-		changed = true
+		changed = event.Type != ""
 		return nil
 	})
 	j.finishDiskCapacityReservation(diskReservation, err == nil && changed)
@@ -88,6 +57,43 @@ func (j *Journal) CancelSubmission(ctx context.Context, id string, event Event) 
 		RecordJournalError(classifyJournalError(err))
 	}
 	return err
+}
+
+func (j *Journal) cancellationSettled(ctx context.Context, id string, event Event) (bool, error) {
+	var settled bool
+	err := j.viewLocked(func(tx *bolt.Tx) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		var err error
+		settled, err = cancellationSettledTx(tx, id, event)
+		return err
+	})
+	return settled, err
+}
+
+func cancellationSettledTx(tx *bolt.Tx, id string, event Event) (bool, error) {
+	raw := tx.Bucket(bucketSubmissions).Get([]byte(id))
+	if raw == nil {
+		return false, ErrSubmissionNotFound
+	}
+	var submission Submission
+	if err := json.Unmarshal(raw, &submission); err != nil {
+		return false, ErrJournalCorrupt
+	}
+	if !cancelEventMatchesSubmission(event, submission) {
+		return false, ErrOwnerMismatch
+	}
+	if submission.TerminalEventRetained {
+		if event.Sequence != 0 && event.Sequence != submission.TerminalSequence {
+			return false, ErrSequenceConflict
+		}
+		return true, nil
+	}
+	if submission.Retired {
+		return false, ErrSubmissionState
+	}
+	return submission.State == SubmissionFailed, nil
 }
 
 func cancelEventMatchesSubmission(event Event, submission Submission) bool {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -127,6 +128,103 @@ func TestOMPCancelSuccessorWaitingForFullNotificationFIFO(t *testing.T) {
 	})
 }
 
+func TestOMPCommittedPromptCancelRefusesExactQueuedWrite(t *testing.T) {
+	parked, unpark := make(chan struct{}), make(chan struct{})
+	var release, firstWrite sync.Once
+	a, wire := newOMPPromptWireWithWriter(t, func(w io.Writer) io.Writer {
+		return ompParkFirstWrite{w: w, park: func() {
+			firstWrite.Do(func() { close(parked); <-unpark })
+		}}
+	})
+	defer release.Do(func() { close(unpark) })
+	modeDone := make(chan error, 1)
+	go func() {
+		_, err := a.acpConn.SetSessionMode(t.Context(), acpsdk.SetSessionModeRequest{SessionId: "native-1", ModeId: "mode"})
+		modeDone <- err
+	}()
+	awaitOMPStage(t, parked)
+
+	first := startOMPPrompt(a, 1)
+	requireOMPCommitted(t, a, 1)
+	var refusedRPC <-chan struct{}
+	require.Eventually(t, func() bool {
+		a.promptTurnMu.Lock()
+		defer a.promptTurnMu.Unlock()
+		if turn := a.omp.request; turn != nil && turn.promptGeneration == 1 {
+			refusedRPC = turn.rpcDone
+			return true
+		}
+		return false
+	}, time.Second, time.Millisecond, "first prompt never registered its exact write claim")
+	require.NoError(t, awaitOMPWireResult(t, startOMPWireCancel(a)))
+	require.ErrorIs(t, awaitOMPWireResult(t, first), errPromptAbandonedAfterCancel)
+
+	a.SetPendingContext("successor only")
+	second := startOMPPrompt(a, 2)
+	requireOMPCommitted(t, a, 2)
+	release.Do(func() { close(unpark) })
+	wire.reply(t, wire.read(t, acpsdk.AgentMethodSessionSetMode))
+	require.NoError(t, awaitOMPWireResult(t, modeDone))
+	select {
+	case req := <-wire.in:
+		require.Equal(t, acpsdk.AgentMethodSessionPrompt, req.Method)
+		require.Equal(t, "successor only", req.Params.Prompt[0].Text.Text)
+		wire.reply(t, req.ID)
+	case <-time.After(time.Second):
+		t.Fatal("successor did not write after the SDK lock released")
+	}
+	drained := drainOMPWireEvents(a)
+	require.NoError(t, awaitOMPWireResult(t, second))
+	awaitOMPStage(t, refusedRPC)
+	require.NoError(t, wire.closeClientOutput())
+	require.NoError(t, a.Close())
+	starts := 0
+	for _, event := range <-drained {
+		if event.Type == streams.EventTypeTurnStarted {
+			starts++
+		}
+	}
+	require.Equal(t, 1, starts)
+	require.Empty(t, collectOMPRequests(wire.in), "neither A's prompt nor a cancel may reach the peer")
+}
+
+func collectOMPRequests(in <-chan ompWireRequest) []string {
+	var methods []string
+	for req := range in {
+		methods = append(methods, req.Method)
+	}
+	return methods
+}
+
+func awaitOMPStage(t *testing.T, reached <-chan struct{}) {
+	t.Helper()
+	select {
+	case <-reached:
+	case <-time.After(time.Second):
+		t.Fatal("SDK writer did not reach the barrier")
+	}
+}
+
+func requireOMPCommitted(t *testing.T, a *Adapter, generation uint64) {
+	t.Helper()
+	require.Eventually(t, func() bool {
+		a.promptTurnMu.Lock()
+		defer a.promptTurnMu.Unlock()
+		turn := a.promptTurn
+		return turn != nil && turn.promptGeneration == generation && turn.ompDispatch.committed
+	}, time.Second, time.Millisecond)
+}
+
+type ompParkFirstWrite struct {
+	w    io.Writer
+	park func()
+}
+
+func (w ompParkFirstWrite) Write(frame []byte) (int, error) {
+	w.park()
+	return w.w.Write(frame)
+}
+
 func TestOMPCancelCannotWaitForToolCardOutput(t *testing.T) {
 	t.Run("abandoned", func(t *testing.T) { testOMPCancelWithParkedToolCard(t, false) })
 	t.Run("acknowledged", func(t *testing.T) { testOMPCancelWithParkedToolCard(t, true) })
@@ -149,7 +247,7 @@ func testOMPCancelWithParkedToolCard(t *testing.T, acknowledge bool) {
 		if acknowledge {
 			wire.replyWithStopReason(t, firstID, acpsdk.StopReasonCancelled)
 			require.NoError(t, awaitOMPWireResult(t, cancelled))
-			require.NoError(t, awaitOMPWireResult(t, first))
+			require.ErrorIs(t, awaitOMPWireResult(t, first), streams.ErrPromptCancellationTerminalPending)
 			release, err := a.ClaimNativeRestore(t.Context(), "native-1")
 			require.NoError(t, err, "an acknowledged cancellation does not fence same-handle restore")
 			release()
@@ -168,8 +266,14 @@ func testOMPCancelWithParkedToolCard(t *testing.T, acknowledge bool) {
 		for _, event := range <-drained {
 			switch {
 			case event.Type == streams.EventTypeTurnStarted:
+				require.NotZero(t, event.PromptGeneration)
+				require.NotEmpty(t, event.DeliverySubmissionID)
 				ordered = append(ordered, "start")
 			case event.ToolCallID == "foreground":
+				if event.ToolStatus == toolStatusCancelled {
+					require.Equal(t, uint64(1), event.PromptGeneration)
+					require.Equal(t, "submission-1", event.DeliverySubmissionID)
+				}
 				ordered = append(ordered, event.ToolStatus)
 			case event.Type == streams.EventTypeComplete && event.PromptGeneration == 1:
 				require.Equal(t, string(acpsdk.StopReasonCancelled), event.Data["stop_reason"])
@@ -247,13 +351,20 @@ func assertOMPPromptWireOffers(t *testing.T, offers []streams.WorkloadRunObserva
 
 func startOMPPrompt(a *Adapter, generation uint64) <-chan error {
 	done := make(chan error, 1)
-	go func() { done <- a.Prompt(context.Background(), "work", nil, generation) }()
+	go func() {
+		id := "submission-1"
+		if generation != 1 {
+			id = "submission-successor"
+		}
+		done <- a.Prompt(streams.WithPromptSubmissionID(context.Background(), id), "work", nil, generation)
+	}()
 	return done
 }
 
 type ompPromptWire struct {
-	in  <-chan ompWireRequest
-	out *json.Encoder
+	in                <-chan ompWireRequest
+	out               *json.Encoder
+	closeClientOutput func() error
 }
 
 type ompWireRequest struct {
@@ -263,6 +374,11 @@ type ompWireRequest struct {
 }
 
 func newOMPPromptWire(t *testing.T) (*Adapter, ompPromptWire) {
+	t.Helper()
+	return newOMPPromptWireWithWriter(t, nil)
+}
+
+func newOMPPromptWireWithWriter(t *testing.T, wrapWriter func(io.Writer) io.Writer) (*Adapter, ompPromptWire) {
 	t.Helper()
 	a := newOMPTestAdapter(t, true)
 	a.cancelJoinTimeout = 20 * time.Millisecond
@@ -275,7 +391,11 @@ func newOMPPromptWire(t *testing.T) (*Adapter, ompPromptWire) {
 		_ = agentOut.Close()
 	})
 	client := acpclient.NewClient(acpclient.WithUpdateHandler(a.enqueueACPUpdate))
-	a.acpConn = acpsdk.NewClientSideConnection(client, a.ompPromptWriter(clientOut), clientIn)
+	var writer io.Writer = clientOut
+	if wrapWriter != nil {
+		writer = wrapWriter(writer)
+	}
+	a.acpConn = acpsdk.NewClientSideConnection(client, a.ompPromptWriter(writer), clientIn)
 	in := make(chan ompWireRequest, 8)
 	go func() {
 		defer close(in)
@@ -288,7 +408,7 @@ func newOMPPromptWire(t *testing.T) (*Adapter, ompPromptWire) {
 			in <- req
 		}
 	}()
-	return a, ompPromptWire{in: in, out: json.NewEncoder(agentOut)}
+	return a, ompPromptWire{in: in, out: json.NewEncoder(agentOut), closeClientOutput: clientOut.Close}
 }
 
 func (w ompPromptWire) read(t *testing.T, method string) json.RawMessage {

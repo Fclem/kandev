@@ -247,6 +247,10 @@ type AgentEvent struct {
 	// when agentctl can establish that association.
 	DeliverySubmissionID string `json:"delivery_submission_id,omitempty"`
 
+	// DeferredPromptCancellation is agentctl-local proof of an acknowledged
+	// cancel emitted by the ordered ACP worker.
+	DeferredPromptCancellation bool `json:"-"`
+
 	// DetachedAtCommit is stamped on a terminal event when the instance had no
 	// live backend stream at the moment agentctl committed it, and CommittedAt
 	// is the agentctl clock at that moment.

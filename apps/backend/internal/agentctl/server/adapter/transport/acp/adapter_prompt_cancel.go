@@ -143,6 +143,9 @@ func (a *Adapter) invalidatePromptTurnOwnership(turn *promptTurnState) {
 		return
 	}
 	a.promptTurn = nil
+	if turn.ompDispatch != nil {
+		turn.ompDispatch.refuseWrite()
+	}
 	releaseGate := turn.gateOwned
 	if dispatch := turn.ompDispatch; dispatch != nil && (turn.finishing || dispatch.committed && !dispatch.written) {
 		// The SDK writer and the deferred foreground marker must finish
@@ -309,6 +312,9 @@ func (a *Adapter) waitForPromptRPCAfterUserCancel(turn *promptTurnState, session
 				return providerErr
 			}
 		case <-turn.abortCh:
+			if turn.ompDispatch != nil && !turn.ompDispatch.written {
+				return errPromptAbandonedAfterCancel
+			}
 			select {
 			case <-turn.rpcDone:
 				return nil

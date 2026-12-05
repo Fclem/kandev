@@ -9,6 +9,7 @@ import (
 
 	acp "github.com/coder/acp-go-sdk"
 	"github.com/kandev/kandev/internal/agentctl/journal"
+	"github.com/kandev/kandev/internal/agentctl/types/streams"
 )
 
 var ErrSubmissionUncertain = errors.New("agent delivery submission outcome is uncertain")
@@ -75,6 +76,11 @@ func (d *SubmissionDelivery) Dispatch(ctx context.Context, id string, call func(
 		return submission, nil
 	}
 	if err := call(ctx); err != nil {
+		if errors.Is(err, streams.ErrPromptCancellationTerminalPending) {
+			// Only the ordered terminal or exact explicit settlement can
+			// release admission for this acknowledged cancellation.
+			return d.Journal.GetSubmission(ctx, id)
+		}
 		return d.handleDispatchError(ctx, id, err)
 	}
 	completed, err := d.Journal.TransitionSubmission(ctx, id, journal.SubmissionCompleted, d.now())

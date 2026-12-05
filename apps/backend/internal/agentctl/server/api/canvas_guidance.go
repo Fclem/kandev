@@ -2,11 +2,13 @@ package api
 
 import (
 	"context"
+	"errors"
 	"slices"
 	"strings"
 
 	"github.com/kandev/kandev/internal/agentctl/server/adapter"
 	"github.com/kandev/kandev/internal/agentctl/types"
+	"github.com/kandev/kandev/internal/agentctl/types/streams"
 	mcpprofile "github.com/kandev/kandev/internal/mcp/profile"
 	"github.com/kandev/kandev/internal/sysprompt"
 )
@@ -29,7 +31,7 @@ func (s *Server) promptWithCanvasGuidance(ctx context.Context, adpt adapter.Agen
 	}
 	req.Text = sysprompt.WithCanvasGuidance(req.Text)
 	err := promptOrSteer(ctx, adpt, req)
-	if err == nil {
+	if err == nil || errors.Is(err, streams.ErrPromptCancellationTerminalPending) {
 		// A late completion cannot acknowledge a newer session attachment.
 		s.pendingCanvasGuidance.CompareAndSwap(pending, nil)
 	}

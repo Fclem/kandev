@@ -266,7 +266,7 @@ func (a *Adapter) emitCurrentAsyncTurnComplete(sessionID string, seq uint64, pro
 func (a *Adapter) beginPromptTurn(sessionID string) {
 	a.recordPromptDispatchTime(sessionID)
 	a.recordPromptTurnStart(sessionID)
-	a.emitPromptTurnStarted(sessionID)
+	a.emitPromptTurnStarted(sessionID, nil)
 }
 
 func (a *Adapter) recordPromptDispatchTime(sessionID string) {
@@ -284,10 +284,10 @@ func (a *Adapter) recordPromptTurnStart(sessionID string) {
 	a.asyncTurnMu.Unlock()
 }
 
-func (a *Adapter) emitPromptTurnStarted(sessionID string) {
+func (a *Adapter) emitPromptTurnStarted(sessionID string, turn *promptTurnState) {
 	// The backend clears its background-launch attestation on every real
 	// prompt dispatch, including a synthetic ScheduleWakeup self-resume.
-	a.sendUpdate(AgentEvent{Type: streams.EventTypeTurnStarted, SessionID: sessionID})
+	a.sendUpdate(qualifiedOMPPromptEvent(turn, AgentEvent{Type: streams.EventTypeTurnStarted, SessionID: sessionID}))
 }
 
 // RecordedTurnStart returns the time agentctl last dispatched session/prompt

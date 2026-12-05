@@ -466,6 +466,7 @@ func (m *Manager) escalateStuckCancel(
 	ch <-chan struct{},
 	client *agentctlclient.Client,
 ) error {
+	submissionID := execution.deliverySubmissionIDSnapshot()
 	promptGeneration := execution.promptGenerationSnapshot()
 	if promptGeneration != 0 {
 		// The agentctl stream can close after the local cancellation release.
@@ -521,7 +522,7 @@ func (m *Manager) escalateStuckCancel(
 	default:
 	}
 
-	if submissionID := execution.deliverySubmissionIDSnapshot(); submissionID != "" && client != nil {
+	if submissionID != "" && client != nil {
 		settleCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), durableSubmissionSettlementTimeout)
 		settleErr := client.CancelDeliverySubmission(settleCtx, submissionID)
 		cancel()

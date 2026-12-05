@@ -3252,3 +3252,73 @@ tooling evidence is recorded here to leave the dirty WO01 file untouched.
 No live Engine, provider capture, browser run, broad application suite, or
 steering validation. The separate WO01/04 release gates and previously
 recorded broad conformance limit are unchanged.
+
+### Round 20: exact cancellation admission, replay, and card ownership
+
+Visibility only (`AC-AGENTS-BACKGROUND-WORK-012.3`–`.7`). The native OMP
+wake, existing queue policy, and WO01/03/04 gates are unchanged.
+
+1. **Pre-write refusal.** `TestOMPCommittedPromptCancelRefusesExactQueuedWrite`
+   reproduced A retaining its gate behind an unrelated outbound SDK write.
+   The pending SDK call now owns its own write claim. Unwritten cancellation
+   refuses A and resolves its FIFO marker without acquiring the SDK write
+   lock. B can commit before the lock is released; the peer sees B's prompt
+   and neither A's prompt nor a session-wide cancel. A written prompt still
+   uses `session/cancel`, and only a peer response clears the restore fence.
+2. **Replayable cancellation.** The real ACP peer-acknowledgement regression
+   found `Completed` without a terminal while process forwarding was parked.
+   The public cancellation route also returned success for that old state
+   while replay returned `STREAM_NOT_FOUND`. Acknowledgement now leaves
+   `Dispatching` until the ordered cancellation terminal or explicit
+   settlement atomically commits `Cancelled` and its sequence. The fallback
+   can repair a completed record without terminal proof; an already retained
+   terminal wins. The losing ordered cancellation writes no new sequence,
+   including when it drains during B. Closing before the marker drains and
+   reopening the journal classifies the exact dispatch as
+   `InterruptedUnknown` until explicit settlement. No instruction is
+   automatically replayed.
+3. **Predecessor identity.** RED was generation zero at the ACP start marker,
+   A replacing B's lifecycle submission owner, and A disarming B's
+   clarification watchdog. Deferred start, cancellation sweep, and terminal
+   emissions now keep the originating generation and submission ID. With
+   real process forwarding held until B is active, A's card is journaled as
+   A's. Lifecycle does not replace B's owner or active tool; the orchestrator
+   can update an existing predecessor card but cannot create one on B,
+   disarm B's watchdog, or record B prompt evidence. Same-generation activity
+   still disarms the watchdog.
+
+Focused Go race checks passed for ACP, process, the public agentctl API, the
+bbolt journal, and lifecycle. They covered two-pipe FIFO and restore controls,
+ordered drain, explicit settlement before a successor, close/reopen before
+settlement, replay and repeat requests after ACK, terminal reserve, and pending
+terminal native resume. Selection for those packages from `apps/backend`:
+
+```bash
+pattern='^(TestOMP.*|TestDeliveryCancelAPIRepairsUnretainedCompletion|TestDeliveryAPIRejectsForeignStreamIdentity'
+pattern+='|TestCancelSubmission.*|TestCancelledDeliveryRetainsOneTerminalForBackendSettlement|TestPressureCancelled.*'
+pattern+='|TestNewManagerReopenClassifiesAbandonedDispatch|TestSubmissionGracefulStopPreservesUnknownRequestOutcome'
+pattern+='|TestStopDrainsTerminalBeforeClosingJournalWriter|TestWaitForPromptRPCAfterUserCancel.*'
+pattern+='|TestSendPrompt_HumanPathEmitsTurnStarted|TestFireWakeup_EmitsTurnStarted|TestNativeResumePendingTerminal.*)$'
+go test -trimpath -race -p=6 -count=1 -timeout=90s -run "$pattern" \
+  ./internal/agentctl/server/adapter/transport/acp ./internal/agentctl/server/process \
+  ./internal/agentctl/server/api ./internal/agentctl/journal ./internal/agent/runtime/lifecycle
+```
+
+The orchestrator regression and watchdog, retained-cancellation replay,
+turn-start, and card projection controls passed separately:
+
+```bash
+pattern='^(TestOMPPredecessorMarkersReconcileWithoutSuccessorActivity|TestAutomaticRestartReplaysRetainedCancellation'
+pattern+='|TestHandleAgentStreamEvent_CancelsClarificationWatchdogs|TestClarificationWatchdogRecovery.*'
+pattern+='|TestHandleAgentStreamEvent_TurnStarted.*|TestLateTerminalToolUpdateDoesNotCreateTurnOrWakeWaitingSession'
+pattern+='|TestIncrementalShellProjectionDoesNotPersistAgain)$'
+go test -trimpath -race -p=6 -count=1 -timeout=90s -run "$pattern" ./internal/orchestrator
+```
+
+After the changed-package Go lint findings were fixed, all three regressions
+and their closest controls passed again with `-trimpath -race -p=6 -count=1
+-timeout=90s` across the six packages above. The lint deadline extension was
+one-off; the repository hook keeps its default deadline.
+
+No SQL changes: PostgreSQL and SQL guard were not triggered. No broad suite,
+browser, live provider, or steering validation was run for these backend fixes.

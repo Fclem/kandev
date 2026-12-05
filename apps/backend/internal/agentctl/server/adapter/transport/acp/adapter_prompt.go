@@ -92,7 +92,9 @@ func (a *Adapter) sendPrompt(
 		humanPrompt && a.supportsPromptHandoff() && promptGeneration != 0,
 	)
 	if a.omp != nil {
-		turn.ompDispatch = &ompPromptDispatch{ctx: promptCtx, ready: make(chan struct{})}
+		turn.ompDispatch = &ompPromptDispatch{
+			ctx: promptCtx, ready: make(chan struct{}), submissionID: streams.PromptSubmissionID(ctx),
+		}
 	}
 	// A steer initiates the handoff itself rather than waiting for a provider
 	// foreground-idle event. Best-effort by design: if there is no handoff-eligible
@@ -161,11 +163,7 @@ func (a *Adapter) sendPrompt(
 		if err := a.admitOMPPromptStart(turn, sessionID); err != nil {
 			return err
 		}
-		defer func() {
-			if !turn.ompDispatch.written {
-				close(turn.ompDispatch.ready)
-			}
-		}()
+		defer a.resolveUnwrittenOMPPrompt(turn)
 	} else {
 		a.beginPromptTurn(sessionID)
 	}
@@ -232,7 +230,7 @@ func (a *Adapter) sendPrompt(
 	}
 	go func() {
 		defer close(turn.rpcDone)
-		resp, err = conn.Prompt(traceCtx, acp.PromptRequest{
+		resp, err = a.callPromptRPC(traceCtx, conn, turn, acp.PromptRequest{
 			SessionId: acp.SessionId(sessionID),
 			Prompt:    contentBlocks,
 		})
@@ -240,7 +238,9 @@ func (a *Adapter) sendPrompt(
 
 	waitErr := a.waitForPromptRPCAfterUserCancel(turn, sessionID)
 	if finished, result := a.finishOMPPromptRPC(turn, sessionID, &resp, waitErr, &err); finished {
-		if result != nil {
+		if result == streams.ErrPromptCancellationTerminalPending {
+			promptSpan.SetAttributes(attribute.String("stop_reason", string(acp.StopReasonCancelled)))
+		} else if result != nil {
 			promptSpan.RecordError(result)
 		}
 		promptSpan.End()
@@ -435,12 +435,11 @@ func (a *Adapter) sendPrompt(
 		return nil
 	}
 
-	a.emitPromptCompletion(turn, sessionID, stopReason, &resp)
+	a.sendUpdate(a.promptCompletionEvent(turn, sessionID, stopReason, &resp))
 	return nil
 }
 
-func (a *Adapter) emitPromptCompletion(turn *promptTurnState, sessionID, stopReason string, resp *acp.PromptResponse) {
-	// Emit complete event via the stream, including the StopReason from the agent.
+func (a *Adapter) promptCompletionEvent(turn *promptTurnState, sessionID, stopReason string, resp *acp.PromptResponse) AgentEvent {
 	a.logger.Debug("emitting complete event after prompt",
 		zap.String("session_id", sessionID),
 		zap.String("stop_reason", stopReason))
@@ -470,7 +469,7 @@ func (a *Adapter) emitPromptCompletion(turn *promptTurnState, sessionID, stopRea
 	if stopReason == string(acp.StopReasonEndTurn) {
 		configurationResult = a.configurationCommandResult(turn, sessionID)
 	}
-	a.sendUpdate(AgentEvent{
+	return qualifiedOMPPromptEvent(turn, AgentEvent{
 		Type:                       streams.EventTypeComplete,
 		SessionID:                  sessionID,
 		PromptGeneration:           turn.promptGeneration,
@@ -827,19 +826,20 @@ func (a *Adapter) prepareSessionCancel(sessionID string) {
 // when the subagent finishes seconds later. Leaving the entry in
 // activeToolCalls lets that authoritative terminal update land naturally.
 func (a *Adapter) cancelActiveToolCalls(sessionID string) {
-	a.cancelActiveToolCallsPreservingHandoff(sessionID, false)
+	a.cancelActiveToolCallsPreservingHandoff(sessionID, false, nil)
 }
 
 // cancelPromptEndToolCalls preserves background work inherited from a
 // handed-off predecessor. Explicit cancellation also preserves work with an
 // exact terminal binding while cancelling ordinary active calls.
 func (a *Adapter) cancelPromptEndToolCalls(sessionID string) {
-	a.cancelActiveToolCallsPreservingHandoff(sessionID, true)
+	a.cancelActiveToolCallsPreservingHandoff(sessionID, true, nil)
 }
 
 func (a *Adapter) cancelActiveToolCallsPreservingHandoff(
 	sessionID string,
 	preserveHandoff bool,
+	turn *promptTurnState,
 ) {
 	a.mu.Lock()
 	if a.omp != nil && a.sessionID != sessionID {
@@ -892,14 +892,14 @@ func (a *Adapter) cancelActiveToolCallsPreservingHandoff(
 		a.logger.Debug("cancelling active tool call",
 			zap.String("session_id", sessionID),
 			zap.String("tool_call_id", toolCallID))
-		a.sendUpdate(AgentEvent{
+		a.sendUpdate(qualifiedOMPPromptEvent(turn, AgentEvent{
 			Type:              streams.EventTypeToolUpdate,
 			SessionID:         sessionID,
 			ToolCallID:        toolCallID,
 			ToolStatus:        toolStatusCancelled,
 			NormalizedPayload: cancelled.payload,
 			BackgroundWork:    cancelled.backgroundWork,
-		})
+		}))
 	}
 }
 

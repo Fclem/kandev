@@ -18,11 +18,11 @@ func TestIncrementalShellProjectionDoesNotPersistAgain(t *testing.T) {
 	creator := &mockMessageCreator{}
 	svc.messageCreator = creator
 	payload := &lifecycle.AgentStreamEventPayload{TaskID: "task", SessionID: "session", Data: &lifecycle.AgentStreamEventData{Type: "tool_update", ToolCallID: "tool", ToolStatus: "in_progress"}}
-	svc.persistToolUpdateMessage(context.Background(), payload)
+	svc.persistToolUpdateMessage(context.Background(), payload, false)
 	require.Equal(t, 1, creator.toolUpdateWrites)
 	payload.Data.CanonicalProjection = true
 	payload.Data.MessageID = "committed-message"
-	svc.persistToolUpdateMessage(context.Background(), payload)
+	svc.persistToolUpdateMessage(context.Background(), payload, false)
 	require.Equal(t, 1, creator.toolUpdateWrites)
 }
 

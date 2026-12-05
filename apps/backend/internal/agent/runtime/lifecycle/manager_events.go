@@ -1781,6 +1781,8 @@ func (m *Manager) handleAgentEventState(execution *AgentExecution, event agentct
 	case "tool_update":
 		if event.PromptGeneration == 0 {
 			event.PromptGeneration = execution.promptGenerationSnapshot()
+		} else if reconcileOlderOMPToolCancellation(execution, &event) {
+			return event
 		}
 		m.handleToolUpdateEvent(execution, event)
 	case "plan":
@@ -1819,6 +1821,21 @@ func (m *Manager) handleAgentEventState(execution *AgentExecution, event agentct
 		m.handlePromptHandoffEvent(execution, event)
 	}
 	return event
+}
+
+func reconcileOlderOMPToolCancellation(execution *AgentExecution, event *agentctl.AgentEvent) bool {
+	if execution.AgentID != ompAgentID || event.ToolStatus != "cancelled" {
+		return false
+	}
+	execution.promptLifecycleMu.Lock()
+	defer execution.promptLifecycleMu.Unlock()
+	if !execution.olderOMPPromptLocked(event.PromptGeneration) {
+		return false
+	}
+	if event.TurnID == "" {
+		event.TurnID = execution.promptTurnIDs[event.PromptGeneration]
+	}
+	return true
 }
 
 func (m *Manager) handleResponseAttemptReset(

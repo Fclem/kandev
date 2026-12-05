@@ -986,6 +986,18 @@ func (m *Manager) submissionForGeneration(generation uint64) string {
 	return m.deliverySubmissionHistory[generation]
 }
 
+func (m *Manager) generationForSubmission(id string) uint64 {
+	m.deliveryPromptMu.Lock()
+	defer m.deliveryPromptMu.Unlock()
+	for i := len(m.deliverySubmissionOrder) - 1; i >= 0; i-- {
+		generation := m.deliverySubmissionOrder[i]
+		if m.deliverySubmissionHistory[generation] == id {
+			return generation
+		}
+	}
+	return 0
+}
+
 func (m *Manager) deliverySubmissionIDForEvent(update adapter.AgentEvent) string {
 	if update.Type == streams.EventTypeMCPStartupWarning || isInspectionEvent(update) {
 		return ""
@@ -1131,9 +1143,8 @@ func (m *Manager) CancelDeliverySubmission(ctx context.Context, id string) error
 	if err != nil {
 		return err
 	}
-	// The cancel's reads, transition, and terminal are one foreground append.
-	release := m.acquireForegroundAppend()
-	defer release()
+	// Settlement uses the terminal reserve even when the ordered producer
+	// is parked on nonterminal capacity. The journal arbitrates the winner.
 	submission, err := deliveryJournal.GetSubmission(ctx, id)
 	if err != nil {
 		return err
@@ -1142,6 +1153,7 @@ func (m *Manager) CancelDeliverySubmission(ctx context.Context, id string) error
 		Type:                 adapter.EventTypeComplete,
 		SessionID:            submission.SessionID,
 		DeliverySubmissionID: id,
+		PromptGeneration:     m.generationForSubmission(id),
 		Data:                 map[string]any{"stop_reason": stopReasonCancelled},
 	})
 	if err != nil {
@@ -3545,15 +3557,16 @@ func (m *Manager) persistDeliveryBatchRaw(ctx context.Context, updates []adapter
 			submissionID = m.deliverySubmissionIDForEvent(update)
 		}
 		events[i] = journal.Event{
-			SessionID:         sessionID,
-			IncarnationID:     incarnationID,
-			HarnessGeneration: harnessGeneration,
-			StreamID:          streamID,
-			SubmissionID:      submissionID,
-			Identity:          update.DeliveryEventID,
-			Type:              update.Type,
-			Payload:           payload,
-			Terminal:          update.Type == adapter.EventTypeComplete || update.Type == adapter.EventTypeError,
+			SessionID:            sessionID,
+			IncarnationID:        incarnationID,
+			HarnessGeneration:    harnessGeneration,
+			StreamID:             streamID,
+			SubmissionID:         submissionID,
+			Identity:             update.DeliveryEventID,
+			Type:                 update.Type,
+			Payload:              payload,
+			Terminal:             update.Type == adapter.EventTypeComplete || update.Type == adapter.EventTypeError,
+			TerminalCancellation: update.DeferredPromptCancellation,
 		}
 	}
 	var committed []journal.Event
@@ -3569,6 +3582,10 @@ func (m *Manager) persistDeliveryBatchRaw(ctx context.Context, updates []adapter
 		return updates, err
 	}
 	for i := range updates {
+		if committed[i].Type == "" {
+			updates[i] = adapter.AgentEvent{}
+			continue
+		}
 		updates[i].DeliveryStreamID = committed[i].StreamID
 		updates[i].DeliveryIncarnationID = committed[i].IncarnationID
 		updates[i].DeliveryHarnessGeneration = committed[i].HarnessGeneration

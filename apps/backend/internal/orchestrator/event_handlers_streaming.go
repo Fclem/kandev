@@ -90,12 +90,21 @@ func (s *Service) handleAgentStreamEvent(ctx context.Context, payload *lifecycle
 			zap.String("attempt_id", payload.AttemptID))
 		return
 	}
+	staleOMPMarker := s.staleOMPPromptMarker(payload)
+	if staleOMPMarker && eventType != agentEventComplete {
+		if eventType == agentEventToolUpdate && !s.shouldDropCompletedExecutionStreamEvent(payload) {
+			// A sweep can reconcile an existing predecessor card, not create
+			// a card or attach any activity to the current turn.
+			s.persistToolUpdateMessage(ctx, payload, true)
+		}
+		return
+	}
 	if !s.cancellationOwnsStreamEvent(
 		payload.SessionID,
 		eventExecutionID,
 		payload.Data.PromptGeneration,
 	) {
-		if eventType != streams.EventTypeMCPStartupWarning && !isWorkloadOnlyStreamEvent(eventType) {
+		if !staleOMPMarker && eventType != streams.EventTypeMCPStartupWarning && !isWorkloadOnlyStreamEvent(eventType) {
 			s.cancelClarificationWatchdogsForSession(payload.SessionID, eventType, payload)
 		}
 		s.logger.Debug("ignoring stream event for execution outside cancellation identity",
@@ -190,7 +199,7 @@ func (s *Service) handleAgentStreamEvent(ctx context.Context, payload *lifecycle
 			true,
 		)
 	}
-	if eventType != agentEventToolCall && !isWorkloadOnlyStreamEvent(eventType) {
+	if !staleOMPMarker && eventType != agentEventToolCall && !isWorkloadOnlyStreamEvent(eventType) {
 		s.observeContinuationActivity(ctx, taskID, sessionID, eventExecutionID, continuationActivityEventFrom(payload.Data))
 	}
 	if observedOutput || observedEffect {
@@ -214,7 +223,7 @@ func (s *Service) handleAgentStreamEvent(ctx context.Context, payload *lifecycle
 		)
 	}
 
-	if !terminalCompleteStream && !isWorkloadOnlyStreamEvent(eventType) {
+	if !staleOMPMarker && !terminalCompleteStream && !isWorkloadOnlyStreamEvent(eventType) {
 		// Any live agent stream activity means the agent resumed after clarification.
 		// Cancel primary-path clarification watchdogs for this session. Late terminal
 		// completes are excluded because they belong to an already-finished execution.
@@ -504,6 +513,26 @@ func (s *Service) streamEventIsStalePrompt(payload *lifecycle.AgentStreamEventPa
 	return !generationOwner.OwnsPromptGeneration(
 		payload.SessionID, executionID, payload.Data.PromptGeneration,
 	)
+}
+
+func (s *Service) staleOMPPromptMarker(payload *lifecycle.AgentStreamEventPayload) bool {
+	if payload.AgentType != "omp-acp" {
+		return false
+	}
+	switch payload.Data.Type {
+	case streams.EventTypeTurnStarted:
+	case agentEventToolUpdate:
+		if payload.Data.ToolStatus != stopReasonCancelled {
+			return false
+		}
+	case agentEventComplete:
+		if extractStopReason(payload) != stopReasonCancelled {
+			return false
+		}
+	default:
+		return false
+	}
+	return s.streamEventIsStalePrompt(payload)
 }
 
 func (s *Service) completeTurnForStreamEvent(
@@ -1072,15 +1101,13 @@ func (s *Service) handleToolUpdateEvent(ctx context.Context, payload *lifecycle.
 	s.trackBackgroundToolUpdate(ctx, payload, ownership)
 	s.recordBackgroundWorkObservationFromToolPayload(ctx, payload)
 
-	s.persistToolUpdateMessage(ctx, payload)
+	s.persistToolUpdateMessage(ctx, payload, false)
 }
 
 // persistToolUpdateMessage handles the message-persistence half of a
 // tool_update event: updating (or fallback-creating) the tool call message and
 // waking the session for a terminal update that belongs to an active turn.
-// Split out of handleToolUpdateEvent to keep that function within the
-// package's function-length limits; no behavior change.
-func (s *Service) persistToolUpdateMessage(ctx context.Context, payload *lifecycle.AgentStreamEventPayload) {
+func (s *Service) persistToolUpdateMessage(ctx context.Context, payload *lifecycle.AgentStreamEventPayload, updateOnly bool) {
 	// Determine message type from normalized payload for fallback creation
 	msgType := toolKindToMessageType(payload.Data.Normalized)
 	status := payload.Data.ToolStatus
@@ -1090,37 +1117,13 @@ func (s *Service) persistToolUpdateMessage(ctx context.Context, payload *lifecyc
 		return
 	}
 	terminal := isTerminalToolStatus(status)
-	turnID := ""
-	if terminal {
-		if !isMonitorPresentationOnlyToolUpdate(payload) {
-			var err error
-			turnID, err = s.peekActiveTurnID(ctx, payload.SessionID)
-			if err != nil {
-				s.logger.Warn("failed to look up active turn for terminal tool update",
-					zap.String("task_id", payload.TaskID),
-					zap.String("session_id", payload.SessionID),
-					zap.String("tool_call_id", payload.Data.ToolCallID),
-					zap.Error(err))
-				// Fail closed: without a confirmed active turn, this must be an
-				// update-only reconciliation and cannot wake a settled session.
-				turnID = ""
-			}
-		}
-	} else if s.messageCreator != nil {
-		// Only message creation needs a turn to attach a fallback-created
-		// card to, which is why this branch alone may lazily start one.
-		// Recording subagent context must never create a turn merely to
-		// label a row — see nonCreatingActiveTurnID.
-		turnID = s.getActiveTurnID(payload.SessionID)
-	} else {
-		turnID = s.nonCreatingActiveTurnID(ctx, payload.SessionID)
-	}
+	turnID := s.toolUpdateTurnID(ctx, payload, terminal, updateOnly)
 
 	// Message persistence is optional (see SetMessageCreator); turn-id
 	// resolution and subagent-context recording below must not depend on it.
 	if s.messageCreator != nil {
 		fallbackMsgType := msgType
-		if terminal && turnID == "" {
+		if terminal && (updateOnly || turnID == "") {
 			// A late terminal update can update its existing card, but must not
 			// create a message (and implicitly a turn) after the turn settled.
 			fallbackMsgType = ""
@@ -1151,8 +1154,35 @@ func (s *Service) persistToolUpdateMessage(ctx context.Context, payload *lifecyc
 	// Terminal updates only wake an async turn that was established by prior
 	// substantive output. A standalone terminal reconciliation belongs to the
 	// already-settled turn that created the tool call.
-	if terminal && status != "cancelled" && turnID != "" {
+	if !updateOnly && terminal && status != stopReasonCancelled && turnID != "" {
 		s.setSessionRunningForExecution(ctx, payload.TaskID, payload.SessionID, payload.ExecutionID)
+	}
+}
+
+func (s *Service) toolUpdateTurnID(ctx context.Context, payload *lifecycle.AgentStreamEventPayload, terminal, updateOnly bool) string {
+	switch {
+	case updateOnly:
+		return payload.Data.TurnID
+	case terminal:
+		if isMonitorPresentationOnlyToolUpdate(payload) {
+			return ""
+		}
+		turnID, err := s.peekActiveTurnID(ctx, payload.SessionID)
+		if err != nil {
+			s.logger.Warn("failed to look up active turn for terminal tool update",
+				zap.String("task_id", payload.TaskID),
+				zap.String("session_id", payload.SessionID),
+				zap.String("tool_call_id", payload.Data.ToolCallID),
+				zap.Error(err))
+			// Without a confirmed turn, the update can only reconcile an existing card.
+			return ""
+		}
+		return turnID
+	case s.messageCreator != nil:
+		// Only fallback message creation can lazily start a turn.
+		return s.getActiveTurnID(payload.SessionID)
+	default:
+		return s.nonCreatingActiveTurnID(ctx, payload.SessionID)
 	}
 }
 

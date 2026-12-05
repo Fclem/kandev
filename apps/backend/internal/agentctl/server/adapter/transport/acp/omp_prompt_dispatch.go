@@ -7,6 +7,7 @@ import (
 	"io"
 
 	"github.com/coder/acp-go-sdk"
+	"github.com/kandev/kandev/internal/agentctl/types/streams"
 )
 
 // The prompt gate owns dispatch; promptTurnMu arbitrates its write against
@@ -15,8 +16,10 @@ type ompPromptDispatch struct {
 	ctx            context.Context
 	ready          chan struct{}
 	sessionID      string
+	submissionID   string
 	pendingContext string
 	committed      bool
+	refused        bool
 	written        bool
 	cancelWire     chan struct{}
 	cancelError    error
@@ -33,7 +36,7 @@ func (a *Adapter) admitOMPPromptStart(turn *promptTurnState, sessionID string) e
 		case <-dispatch.ready:
 			if dispatch.written {
 				a.recordPromptTurnStart(sessionID)
-				a.emitPromptTurnStarted(sessionID)
+				a.emitPromptTurnStarted(sessionID, turn)
 			}
 		case <-a.lifetimeCtx.Done():
 		}
@@ -46,6 +49,14 @@ func (a *Adapter) admitOMPPromptStart(turn *promptTurnState, sessionID string) e
 	case <-a.lifetimeCtx.Done():
 		return context.Cause(a.lifetimeCtx)
 	}
+}
+
+func qualifiedOMPPromptEvent(turn *promptTurnState, event AgentEvent) AgentEvent {
+	if turn != nil && turn.ompDispatch != nil {
+		event.PromptGeneration = turn.promptGeneration
+		event.DeliverySubmissionID = turn.ompDispatch.submissionID
+	}
+	return event
 }
 
 func (a *Adapter) waitOMPCancelAdmission(ctx context.Context, abort <-chan struct{}) error {
@@ -83,6 +94,52 @@ func (a *Adapter) commitOMPPromptDispatch(turn *promptTurnState, sessionID, pend
 	return nil
 }
 
+func (a *Adapter) callPromptRPC(ctx context.Context, conn *acp.ClientSideConnection,
+	turn *promptTurnState, req acp.PromptRequest,
+) (acp.PromptResponse, error) {
+	if turn.ompDispatch == nil {
+		return conn.Prompt(ctx, req)
+	}
+	select {
+	case a.omp.rpcSlot <- struct{}{}:
+	case <-turn.abortCh:
+		return acp.PromptResponse{}, errPromptAbandonedAfterCancel
+	case <-ctx.Done():
+		return acp.PromptResponse{}, ctx.Err()
+	case <-a.lifetimeCtx.Done():
+		return acp.PromptResponse{}, context.Cause(a.lifetimeCtx)
+	}
+	defer func() { <-a.omp.rpcSlot }()
+	a.promptTurnMu.Lock()
+	if turn.ompDispatch.refused {
+		a.promptTurnMu.Unlock()
+		return acp.PromptResponse{}, errPromptAbandonedAfterCancel
+	}
+	a.omp.request = turn
+	a.promptTurnMu.Unlock()
+	defer func() {
+		a.promptTurnMu.Lock()
+		a.omp.request = nil
+		a.promptTurnMu.Unlock()
+	}()
+	return conn.Prompt(ctx, req)
+}
+
+func (a *Adapter) resolveUnwrittenOMPPrompt(turn *promptTurnState) {
+	a.promptTurnMu.Lock()
+	turn.ompDispatch.refuseWrite()
+	a.promptTurnMu.Unlock()
+}
+
+// refuseWrite is guarded by promptTurnMu. Once the writer claims the request,
+// only it can release the start marker, after opening the inspection window.
+func (d *ompPromptDispatch) refuseWrite() {
+	if !d.written && !d.refused {
+		d.refused = true
+		close(d.ready)
+	}
+}
+
 // The SDK calls this writer with a complete frame under its outbound write
 // lock. Arbitrate here so a session/cancel cannot get ahead of an admitted
 // session/prompt (and a cancelled admission never writes a prompt at all).
@@ -112,13 +169,13 @@ func (w ompPromptWireWriter) Write(frame []byte) (int, error) {
 
 func (a *Adapter) startOMPPromptWrite() bool {
 	a.promptTurnMu.Lock()
-	turn := a.promptTurn
-	if turn == nil || turn.ompDispatch == nil || !turn.ompDispatch.committed {
+	turn := a.omp.request
+	if turn == nil {
 		a.promptTurnMu.Unlock()
 		return false
 	}
 	dispatch := turn.ompDispatch
-	if dispatch.cancelWire != nil || dispatch.ctx.Err() != nil || a.lifetimeCtx.Err() != nil {
+	if dispatch.refused || dispatch.ctx.Err() != nil || a.lifetimeCtx.Err() != nil {
 		a.promptTurnMu.Unlock()
 		return false
 	}
@@ -186,15 +243,17 @@ func (a *Adapter) cancelOMPPrompt(ctx context.Context, conn *acp.ClientSideConne
 		return a.joinOMPPromptCancel(turn)
 	}
 	dispatch.cancelWire = make(chan struct{})
-	committed, written := dispatch.committed, dispatch.written
+	if !dispatch.written {
+		dispatch.refuseWrite()
+		close(turn.abortCh)
+		close(dispatch.cancelWire)
+		a.promptTurnMu.Unlock()
+		return nil
+	}
 	a.promptTurnMu.Unlock()
 
-	if written {
-		dispatch.cancelError = conn.Cancel(ctx, acp.CancelNotification{SessionId: acp.SessionId(dispatch.sessionID)})
-	}
-	if written || !committed {
-		close(turn.abortCh)
-	}
+	dispatch.cancelError = conn.Cancel(ctx, acp.CancelNotification{SessionId: acp.SessionId(dispatch.sessionID)})
+	close(turn.abortCh)
 	close(dispatch.cancelWire)
 	return a.joinOMPPromptCancel(turn)
 }
@@ -253,14 +312,19 @@ func (a *Adapter) settleOMPPromptRPC(turn *promptTurnState, sessionID string, re
 		return false, waitErr
 	}
 	if !observed {
-		a.queueOMPCancelForeground(turn, func() { a.cancelActiveToolCalls(sessionID) })
+		a.queueOMPCancelForeground(turn, func() { a.cancelActiveToolCallsPreservingHandoff(sessionID, false, turn) })
 		return true, errPromptAbandonedAfterCancel
 	}
 	if rpcErr == nil && resp.StopReason == acp.StopReasonCancelled {
 		a.queueOMPCancelForeground(turn, func() {
-			a.cancelActiveToolCalls(sessionID)
-			a.emitPromptCompletion(turn, sessionID, string(resp.StopReason), resp)
+			a.cancelActiveToolCallsPreservingHandoff(sessionID, false, turn)
+			terminal := a.promptCompletionEvent(turn, sessionID, string(resp.StopReason), resp)
+			terminal.DeferredPromptCancellation = dispatch.submissionID != ""
+			a.sendUpdate(terminal)
 		})
+		if dispatch.submissionID != "" {
+			return true, streams.ErrPromptCancellationTerminalPending
+		}
 		return true, nil
 	}
 	return false, waitErr

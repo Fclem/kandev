@@ -124,11 +124,13 @@ type Event struct {
 	SubmissionID      string `json:"submission_id,omitempty"`
 	// Identity is an optional stable producer identity. A retry with the same
 	// identity returns the committed event without a second projection.
-	Identity  string    `json:"identity,omitempty"`
-	Type      string    `json:"type"`
-	Payload   []byte    `json:"payload"`
-	Terminal  bool      `json:"terminal,omitempty"`
-	CreatedAt time.Time `json:"created_at"`
+	Identity string `json:"identity,omitempty"`
+	Type     string `json:"type"`
+	Payload  []byte `json:"payload"`
+	Terminal bool   `json:"terminal,omitempty"`
+	// TerminalCancellation is an exact cancellation candidate, not wire data.
+	TerminalCancellation bool      `json:"-"`
+	CreatedAt            time.Time `json:"created_at"`
 }
 
 type Stream struct {
@@ -589,6 +591,18 @@ func (j *Journal) appendBatch(ctx context.Context, events []Event, inspection bo
 	if err := prepareAppendEvents(events, j.config.MaxEventBytes); err != nil {
 		return nil, err
 	}
+	// An ordered cancellation normally arrives alone. If explicit
+	// settlement already won, do not charge disk headroom for its retry.
+	if len(events) == 1 && events[0].TerminalCancellation {
+		settled, err := j.cancellationSettled(ctx, events[0].SubmissionID, events[0])
+		if err != nil {
+			return nil, err
+		}
+		if settled {
+			events[0] = Event{}
+			return events, nil
+		}
+	}
 	writeBytes, err := estimateEncodedEventBytes(events)
 	if err != nil {
 		return nil, err
@@ -598,15 +612,7 @@ func (j *Journal) appendBatch(ctx context.Context, events []Event, inspection bo
 		recordAppendJournalError(err)
 		return nil, err
 	}
-	err = j.updateLocked(func(tx *bolt.Tx) error {
-		for i := range events {
-			if err := j.appendEventTx(ctx, tx, &events[i]); err != nil {
-				return err
-			}
-		}
-		return nil
-	})
-	j.finishDiskCapacityReservation(diskReservation, err == nil)
+	err = j.updateAppendBatch(ctx, events, diskReservation)
 	if err != nil {
 		if errors.Is(err, ErrSequenceConflict) || errors.Is(err, ErrOwnerMismatch) {
 			RecordSequenceError(classifyJournalError(err))
@@ -616,6 +622,21 @@ func (j *Journal) appendBatch(ctx context.Context, events []Event, inspection bo
 	}
 	j.refreshMetricsLocked()
 	return events, nil
+}
+
+func (j *Journal) updateAppendBatch(ctx context.Context, events []Event, reservation diskCapacityReservation) error {
+	changed := false
+	err := j.updateLocked(func(tx *bolt.Tx) error {
+		for i := range events {
+			if err := j.appendEventTx(ctx, tx, &events[i]); err != nil {
+				return err
+			}
+			changed = changed || events[i].Type != ""
+		}
+		return nil
+	})
+	j.finishDiskCapacityReservation(reservation, err == nil && changed)
+	return err
 }
 
 // batchPreservesReserve reports a batch with any nonterminal event, which must
@@ -659,6 +680,16 @@ func (j *Journal) appendEventTx(ctx context.Context, tx *bolt.Tx, event *Event) 
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	if event.TerminalCancellation {
+		settled, err := cancellationSettledTx(tx, event.SubmissionID, *event)
+		if err != nil {
+			return err
+		}
+		if settled {
+			*event = Event{}
+			return nil
+		}
+	}
 	if event.Identity != "" {
 		receipt, found, err := lookupEventIdentityTx(tx, event.Identity)
 		if err != nil {
@@ -673,6 +704,10 @@ func (j *Journal) appendEventTx(ctx context.Context, tx *bolt.Tx, event *Event) 
 			return nil
 		}
 	}
+	return j.commitEventTx(ctx, tx, event)
+}
+
+func (j *Journal) commitEventTx(ctx context.Context, tx *bolt.Tx, event *Event) error {
 	stream, err := appendStream(tx, *event)
 	if err != nil {
 		return err

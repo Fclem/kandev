@@ -1,6 +1,9 @@
 package streams
 
-import "context"
+import (
+	"context"
+	"errors"
+)
 
 type promptSubmissionKey struct{}
 
@@ -12,6 +15,10 @@ func PromptSubmissionID(ctx context.Context) string {
 	id, _ := ctx.Value(promptSubmissionKey{}).(string)
 	return id
 }
+
+// ErrPromptCancellationTerminalPending reports a peer-acknowledged cancel
+// whose terminal is owned by the ordered stream, not the prompt call.
+var ErrPromptCancellationTerminalPending = errors.New("acknowledged prompt cancellation pending ordered terminal")
 
 // ReportedPromptFailure is an accepted turn failure already emitted on the
 // adapter's ordered event stream.

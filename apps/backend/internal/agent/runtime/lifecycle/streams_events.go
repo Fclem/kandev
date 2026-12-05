@@ -15,6 +15,8 @@ import (
 	"github.com/kandev/kandev/internal/task/repository/repoerrors"
 )
 
+const ompAgentID = "omp-acp"
+
 type preparedAgentEvent struct {
 	event               agentctl.AgentEvent
 	durableEvent        *models.AgentDeliveryEvent
@@ -103,16 +105,13 @@ func (sm *StreamManager) prepareAgentEventWithReceipt(
 	// A replayed event keeps its own prompt-attempt identity. Do not let it
 	// overwrite the live execution's submission before completion claims run.
 	staleSubmission := event.Recovered && deliverySubmissionIdentityMismatch(execution, event.DeliverySubmissionID)
-	staleTerminal := staleSubmission && durableEvent.Terminal
 	process, skipCallback, effect, deferred, err := sm.prepareDurableAgentDeliveryEvent(
 		ctx, execution, durableEvent, delivery, client, deferReceipt, attempt,
 	)
 	if err != nil {
 		return preparedAgentEvent{}, fmt.Errorf("durable agent event ownership check for %q: %w", event.Type, err)
 	}
-	if event.DeliverySubmissionID != "" && !staleSubmission && !isCodexMCPStartupToolCall(execution, event) {
-		execution.setDeliverySubmissionID(event.DeliverySubmissionID)
-	}
+	staleSubmission = recordStreamDeliverySubmission(execution, event, staleSubmission)
 	if !process {
 		if err := sm.acknowledgeDuplicateDurableEvent(ctx, client, event); err != nil {
 			return preparedAgentEvent{}, err
@@ -126,15 +125,32 @@ func (sm *StreamManager) prepareAgentEventWithReceipt(
 		receiptDeferred:     deferred,
 		skipCallback:        skipCallback,
 		staleOwnerOrApplied: skipCallback,
-		staleTerminal:       staleTerminal,
+		staleTerminal:       staleSubmission && durableEvent.Terminal,
 	}, nil
 }
 
 func preparedLegacyAgentEvent(execution *AgentExecution, event agentctl.AgentEvent) preparedAgentEvent {
-	if event.DeliverySubmissionID != "" && !isCodexMCPStartupToolCall(execution, event) {
-		execution.setDeliverySubmissionID(event.DeliverySubmissionID)
-	}
+	recordStreamDeliverySubmission(execution, event, false)
 	return preparedAgentEvent{event: event}
+}
+
+func recordStreamDeliverySubmission(execution *AgentExecution, event agentctl.AgentEvent, stale bool) bool {
+	if stale || execution == nil || event.DeliverySubmissionID == "" || isCodexMCPStartupToolCall(execution, event) {
+		return stale
+	}
+	if execution.AgentID == ompAgentID && event.PromptGeneration != 0 {
+		execution.promptLifecycleMu.Lock()
+		defer execution.promptLifecycleMu.Unlock()
+		if execution.olderOMPPromptLocked(event.PromptGeneration) {
+			return true
+		}
+	}
+	execution.setDeliverySubmissionID(event.DeliverySubmissionID)
+	return false
+}
+
+func (e *AgentExecution) olderOMPPromptLocked(generation uint64) bool {
+	return generation != 0 && generation < e.promptGeneration && !e.recoveredPromptGenerationPending.Load()
 }
 
 func (sm *StreamManager) acknowledgeDuplicateDurableEvent(

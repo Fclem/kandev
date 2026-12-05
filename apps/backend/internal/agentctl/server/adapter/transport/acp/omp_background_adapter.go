@@ -40,6 +40,11 @@ type ompAdapterState struct {
 
 	// Only the prompt-gate owner reads or replaces this admission fence.
 	cancelQueued <-chan struct{}
+
+	// One SDK prompt may be awaiting the writer, even after its turn has
+	// released the foreground gate. promptTurnMu guards the exact request.
+	rpcSlot chan struct{}
+	request *promptTurnState
 }
 
 // An abandoned load can still emit replay on this transport. Only the exact
@@ -62,7 +67,7 @@ func newOMPAdapterState(agentID string, backgroundWorkEnabled bool) *ompAdapterS
 	if !ompTrackerEnabled(agentID, backgroundWorkEnabled) {
 		return nil
 	}
-	state := &ompAdapterState{wake: make(chan struct{}, 1), responseSeen: true}
+	state := &ompAdapterState{wake: make(chan struct{}, 1), responseSeen: true, rpcSlot: make(chan struct{}, 1)}
 	state.tracker = newOMPJobTracker(uuid.NewString(), nil, state.launchReference, state.signal)
 	return state
 }

@@ -30,7 +30,8 @@ const (
 	inspectionRecordAllowance = 1024
 )
 
-// appendArbiter owns every journal append of the agentctl instance.
+// appendArbiter orders the stream and inspection writers. Exact explicit
+// cancellation uses the journal's terminal transaction independently.
 // Foreground appends wait for at most one inspection append already in
 // flight; an inspection append starts only when no foreground append waits.
 type appendArbiter struct {

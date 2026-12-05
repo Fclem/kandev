@@ -383,7 +383,9 @@ func markSubmissionTerminalTx(ctx context.Context, tx *bolt.Tx, event Event, max
 	}
 	// Terminal outcomes release admission in the same commit that makes the
 	// event replayable. Preserve outcomes recorded before terminal persistence.
-	if submission.State == SubmissionDispatching && !submission.Retired {
+	if event.TerminalCancellation {
+		submission.State = SubmissionCancelled
+	} else if submission.State == SubmissionDispatching && !submission.Retired {
 		switch event.Type {
 		case "complete":
 			submission.State = SubmissionCompleted

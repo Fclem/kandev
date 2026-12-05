@@ -141,6 +141,11 @@ settle the exact claim without waiting for restart, distinguishing
 capacity fallback, proven no-send and ambiguous delivery. GitLab's
 re-enable reset clears settled suppression but not in-flight ownership.
 
+Round 12 reviewed `a9f4f85c0a`: two findings. `promptTask` reports whether
+delivery was possible across all send paths, preserving retries for early
+refusals. The orchestrator retries retained settlement outcomes on the next
+association pass or a background timer, without resending the prompt.
+
 ## Verification results
 
 The SQLite diagnostic probe used `seedTaskTransferFixture` and the real

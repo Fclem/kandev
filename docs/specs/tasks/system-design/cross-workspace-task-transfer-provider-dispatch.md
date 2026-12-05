@@ -151,18 +151,31 @@ with a bounded, cancellation-independent context. Never use any non-nil
 `promptErr` as a no-send signal; remove the unconditional `OnRejected`
 call before capacity fallback.
 
+Add process-local delivery evidence to `promptTaskOptions`, alongside ACK
+tracking. Carry it through normal executor dispatch, missing-execution
+fresh-launch fallback and model-switch relaunch. Mark possible delivery
+immediately before a path hands this prompt to the executor or a launch
+that carries it; promptless startup and admission checks do not mark it.
+`lifecycle.ErrPromptNotDispatched` proves that a specific call did not
+reach transport; it cannot erase evidence from an earlier possible send.
+At return, no-send means a failed call with no observed ACK, no
+`acceptedPromptDispatchError`, and all attempted delivery paths proven
+unsent (or no delivery path entered). Do not maintain a list of early
+error strings. A nil error or an ACK whose identity check failed cannot
+prove no send.
+
 | What the exact attempt proves | Return-path action |
 | --- | --- |
 | `onAccepted` already committed settlement | No-op; do not write another result or charge again. A late callback or return cannot change a successor's claim. |
-| `IsMessageTurnCapacityRefusal`, with no acceptance | Keep the claim and marker through the fallback queue transaction. Success settles there. A confirmed rollback or refusal settles as not sent; use the existing GitHub fallback-failure turn handling and clear only this attempt's GitLab marker. Resolve a lost queue commit response from the exact claim/result; do not enqueue again. |
-| `errors.Is(promptErr, lifecycle.ErrPromptNotDispatched)`, with no acceptance | Settle as not sent, clearing only this GitLab marker; apply GitHub's exact pre-send rejection transition. Other `OnRejected` calls must not release the claim or mark a booked turn retryable on error alone. |
+| `IsMessageTurnCapacityRefusal` with no-send proof | Keep the claim and marker through the fallback queue transaction. Success settles there. A confirmed rollback or refusal settles as not sent; use the existing GitHub fallback-failure turn handling and clear only this attempt's GitLab marker. Resolve a lost queue commit response from the exact claim/result; do not enqueue again. |
+| Other failed return with no-send proof | Settle as not sent, clearing only this GitLab marker and making GitHub's exact booked turn retryable without waiting for restart. This includes ordinary pre-delivery profile, ceiling, ownership and foreground admission failures. `OnRejected` cannot infer no send from an error alone. |
 | No committed acceptance or proof of no send | Settle unknown delivery, including `acceptedPromptDispatchError` without a recorded ACK and a successful return whose identity guard skipped `onAccepted`. Preserve GitHub's booked attempt for its reconciler; retain GitLab's marker and charge no round. |
 
 If the identity-validated ACK was observed but the result write failed,
 retry the same exact settlement with that ACK in the live return path.
-If the database remains unavailable, retain the exact outcome for the
-running reconciliation loop. Reconcile results, never resend prompts.
-A crash can lose an uncommitted ACK, so startup then uses unknown delivery.
+If the database remains unavailable, hand the exact outcome to the
+orchestrator settlement worker below. A crash can lose an uncommitted ACK;
+startup then relies on durable evidence and otherwise uses unknown delivery.
 Remove the post-dispatch `RecordTaskMRFixAttempt` from
 `handleTaskMRCIAutoFix`. Only the queue transaction or confirmed ACK
 settlement records a GitLab accepted fix and charges its round.
@@ -212,12 +225,25 @@ Opening the same PostgreSQL store from two active homes is not supported.
 Copying an entire volume is not a way to transfer lock ownership.
 The lock spans admission, dispatch and worker drain, including shutdown.
 
-On startup and during normal operation, retry known result writes without
-sending again. Within the same incarnation, synchronize with the exact
-attempt owner. After restart, holding the same target under a new boot ID
-proves that the old backend cannot start another local send, including on
-a recreated container using the same volume. It does not prove a provider
-stopped processing a request it already received. No old PID check is needed.
+The orchestrator owns live settlement retries. Retain the result and
+settlement inputs by exact claim ref, without retaining prompt bodies or
+credentials. `handleTaskPRCIAutomationWithRefresh` and
+`handleTaskMRCIAutomation` try due settlement for their association before
+new admission, even if its options no longer allow dispatch. A single
+timer under `Service.startBackgroundRecovery` drains due entries when
+there are no provider events. Use bounded attempts and backoff with a
+maximum delay, not a maximum attempt count. Cancel and join this worker
+with orchestrator shutdown. Serialize competing retries of the same ref;
+drop its retained result only after commit or a stale CAS. This worker
+calls `settleProviderDispatchTx`, never a dispatch path or provider send.
+
+Startup reconciles durable claims before pollers and queue drain; it
+cannot recover a lost process-local result. Within the same incarnation,
+synchronize with the exact attempt owner. After restart, holding the same
+target under a new boot ID proves that the old backend cannot start
+another local send, including on a recreated container using the same volume.
+It does not prove a provider stopped processing a request it already received.
+No old PID check is needed.
 Use `processidentity` only for supplementary same-host diagnostics; an empty
 cache, host label, database reconnect or elapsed timeout proves nothing.
 Do not treat PostgreSQL's home lock as exclusivity over the database.

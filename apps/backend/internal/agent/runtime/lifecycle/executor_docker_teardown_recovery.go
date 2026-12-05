@@ -143,10 +143,10 @@ func advancesDockerActiveEvidence(prior agentctltypes.TeardownState, result *age
 }
 
 func localDockerControlObservation(info *agentctl.InstanceInfo, attempt *executionTeardownAttempt, exact bool) (*agentctltypes.TeardownResult, error) {
-	if !exact || !attempt.dockerRetainPhase() {
+	if !exact {
 		return nil, nil
 	}
-	if !matchesRemoteDockerRetainInventory(info, attempt) || !matchesRetainedDockerChild(info.ChildGeneration, attempt) {
+	if !matchesDockerTeardownControlOwner(info, attempt, true) || !matchesDockerTeardownChild(info.ChildGeneration, attempt) {
 		return nil, errTeardownPeerChanged
 	}
 	return retainedDockerResult(info.TeardownInventory, info.ID, attempt)
@@ -184,7 +184,7 @@ func (r *DockerExecutor) attachDockerTeardownPeer(ctx context.Context, client *d
 	}
 	peer, observed, _, inventory, err := recoverDockerTeardownClient(ctx, r.logger, host, port, control, req, record, info, token, attempt)
 	exact := dockerTeardownClaimMatchesRow(record, attempt)
-	if exact && attempt.dockerRetainPhase() {
+	if exact {
 		result, err = mergeLocalDockerTeardownEvidence(info, observed, inventory, attempt, result, err)
 		if remoteDockerRetainRefused(err) && peer != nil {
 			peer.Close()

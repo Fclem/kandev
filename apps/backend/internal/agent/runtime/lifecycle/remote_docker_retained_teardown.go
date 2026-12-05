@@ -26,8 +26,11 @@ func qualifiedRemoteDockerRetain(row *models.ExecutorRunning, attempt *execution
 		!shouldTeardownDockerContainer(attempt.Reason) && (attempt.Request.ChildGeneration != 0 || attempt.CaptureChild)
 }
 
-func matchesRetainedDockerChild(generation uint64, attempt *executionTeardownAttempt) bool {
-	return attempt.CaptureChild || (attempt.Request.ChildGeneration != 0 && generation == attempt.Request.ChildGeneration)
+func matchesDockerTeardownChild(generation uint64, attempt *executionTeardownAttempt) bool {
+	expected := attempt.Request.ChildGeneration
+	// A terminal stop can name the producer without pinning its child.
+	return attempt.CaptureChild || (expected == 0 && attempt.Request.Intent == types.TeardownTerminal) ||
+		(expected != 0 && generation == expected)
 }
 
 func matchesRemoteDockerRetainInventory(info *agentctl.InstanceInfo, attempt *executionTeardownAttempt) bool {
@@ -149,7 +152,7 @@ func recoverRemoteDockerRetainWithoutForward(row *models.ExecutorRunning, contai
 }
 
 func retainedDockerResult(inventory types.TeardownInventory, instanceID string, attempt *executionTeardownAttempt) (*types.TeardownResult, error) {
-	if !matchesRetainedDockerChild(inventory.ChildGeneration, attempt) {
+	if !matchesDockerTeardownChild(inventory.ChildGeneration, attempt) {
 		return nil, nil
 	}
 	return findRemoteDockerRetainResult(inventory.TeardownAttempts, instanceID, attempt, false)

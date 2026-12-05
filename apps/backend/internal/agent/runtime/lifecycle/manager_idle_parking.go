@@ -255,7 +255,7 @@ func (m *Manager) stopAndPersistIdleSuspension(
 		attempt = execution.teardownAttempt.Load()
 	}
 	*stage = "runtime_stop"
-	stoppedRow, err := m.pendingIdleSuspensionRow(ctx, attempt, identity)
+	stoppedRow, err := m.idleDockerSuspensionRow(ctx, execution, attempt, identity)
 	if err != nil {
 		return err
 	}
@@ -270,7 +270,7 @@ func (m *Manager) stopAndPersistIdleSuspension(
 	execution.detachAgentctlClient()
 	execution.agentctlLifecycleMu.Unlock()
 	*stage = "suspension_persistence"
-	if err := m.persistIdleSuspensionResult(ctx, store, identity, stoppedRow, execution.teardownAttempt.Load()); err != nil {
+	if err := m.persistIdleSuspensionResult(ctx, store, execution, identity, stoppedRow); err != nil {
 		if attempt != nil {
 			m.armExecutionTeardownWaiter(execution)
 		}
@@ -292,15 +292,28 @@ func (m *Manager) stopAndPersistIdleSuspension(
 	return nil
 }
 
-func (m *Manager) pendingIdleSuspensionRow(ctx context.Context, attempt *executionTeardownAttempt, identity IdleSuspensionIdentity) (*models.ExecutorRunning, error) {
-	if attempt == nil || attempt.PendingDockerOwner == nil {
+func ownsExactDockerIdleSuspension(execution *AgentExecution, attempt *executionTeardownAttempt) bool {
+	return attempt != nil && (attempt.PendingDockerOwner != nil ||
+		execution.RuntimeName == executor.NameDocker && attempt.ControlIncarnationID != "")
+}
+
+func (m *Manager) idleDockerSuspensionRow(ctx context.Context, execution *AgentExecution, attempt *executionTeardownAttempt,
+	identity IdleSuspensionIdentity,
+) (*models.ExecutorRunning, error) {
+	if !ownsExactDockerIdleSuspension(execution, attempt) {
 		return nil, nil
 	}
 	if !attempt.Confirmed || !attempt.retainsDockerContainer() || attempt.Reason != StopReasonIdleSuspension || attempt.IdleSuspension == nil ||
 		attempt.IdleSuspension.SessionID != identity.SessionID || attempt.IdleSuspension.ExecutionID != identity.ExecutionID {
 		return nil, ErrExecutionTeardownClosing
 	}
-	row, err := m.pendingDockerTeardownRow(ctx, attempt)
+	var row *models.ExecutorRunning
+	var err error
+	if attempt.PendingDockerOwner != nil {
+		row, err = m.pendingDockerTeardownRow(ctx, attempt)
+	} else {
+		row, err = m.trackedDockerTeardownRow(ctx, execution, attempt)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -311,16 +324,17 @@ func (m *Manager) pendingIdleSuspensionRow(ctx context.Context, attempt *executi
 	return row, nil
 }
 
-func (m *Manager) persistIdleSuspensionResult(ctx context.Context, store idleSuspensionInventory, identity IdleSuspensionIdentity,
-	row *models.ExecutorRunning, completed *executionTeardownAttempt,
+func (m *Manager) persistIdleSuspensionResult(ctx context.Context, store idleSuspensionInventory, execution *AgentExecution,
+	identity IdleSuspensionIdentity, row *models.ExecutorRunning,
 ) error {
 	if row == nil {
 		return store.CompareAndSetExecutorRunningIdleSuspension(ctx, identity.SessionID, identity.ExecutionID, time.Time{},
 			models.ExecutorIdleSuspensionAgentStopped, models.ExecutorIdleSuspensionSuspended)
 	}
+	completed := execution.teardownAttempt.Load()
 	if completed.Disposed {
 		// Exact absence already committed under this claim. Retain the receipt.
-		current, err := m.pendingDockerTeardownRow(ctx, completed)
+		current, err := m.idleDockerSuspensionRow(ctx, execution, completed, identity)
 		if err != nil {
 			return err
 		}
@@ -391,7 +405,7 @@ func (m *Manager) persistIdleAgentStopped(ctx context.Context, store idleSuspens
 ) error {
 	// The guarded checkpoint already records the reap under the exact owner.
 	// Commit the idle phase only with the verified runtime disposition.
-	if attempt := execution.teardownAttempt.Load(); attempt != nil && attempt.PendingDockerOwner != nil {
+	if ownsExactDockerIdleSuspension(execution, execution.teardownAttempt.Load()) {
 		return nil
 	}
 	if running.IdleSuspensionState != models.ExecutorIdleSuspensionInProgress {

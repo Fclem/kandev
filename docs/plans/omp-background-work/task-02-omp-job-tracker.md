@@ -3026,3 +3026,56 @@ go test -trimpath -race -v -count=1 \
 The SQLite checks passed. No production SQL changed; SQL guard was not
 required, and the PostgreSQL subtests were skipped without a DSN. No live Docker,
 SSH, provider capture or browser run. Known broad-suite failures were not rerun.
+
+### Round 17: terminal Docker evidence and tracked idle exit
+
+Base: `5dd66be9f69496f85c51aa32ccc7a8faa5761d73`. Acceptance:
+`AC-AGENTS-BACKGROUND-WORK-012.6`. Visibility only.
+
+1. **Terminal control evidence.** RED: through startup and forced Stop,
+   an expired terminal attempt with authenticated `Running`, `Closing`,
+   or a conflicting attempt receipt was treated as unreported and Stop
+   succeeded while the instance forward returned 503. GREEN:
+   local Docker checkpoints qualified control and forward observations
+   through the exact owner CAS for retain, terminal, and drain-only.
+   The first response and seal/drain successor use the same monotone
+   checkpoint. An unpinned terminal request does not require the reported
+   current child generation to be zero, but the receipt must match the
+   request exactly. Active and refused evidence survive a second startup
+   and another 503; matching reap advances the same attempt. Only the truly
+   unreported control can fall back after the deadline. Removal still
+   needs exact Engine absence before the producer fence or disposal receipt.
+2. **Tracked idle exit without a pending owner.** RED: public
+   `SuspendIdle` left the guard on `Suspended` for both starting phases,
+   and the `suspending` case advanced the phase before validating rotated
+   Engine readback. GREEN: use the exact tracked row/version, attempt,
+   target and queue incarnation to atomically finish suspension and retire
+   the non-disposed guard. The resume token, container and producer remain;
+   exact `exited` is stop-only. From `suspending` and `agent_stopped`,
+   a fresh manager reaches profile resolution through the cold Resume
+   launch path, without a startup repair. Target or incarnation rotation
+   refuses completion. No Engine mutation or producer fence in these cases.
+
+RED: `go test -trimpath -count=1 -run '^TestReview17' ./internal/agent/runtime/lifecycle`
+from `apps/backend`, against SQLite and controlled HTTP before production edits.
+GREEN: the corresponding `-race` matrix covered all Round 17 cases, the
+neighboring retained/drain-only/terminal recovery and fallback paths, and
+the SQLite exact-owner checkpoint, suspension CAS and fence tests.
+
+Final pass after the owner-validator extraction:
+
+```bash
+pattern='^(TestReview17.*|TestReview15LocalAbsenceDeletionRetainsStartupVeto|TestLocalDockerRetainedControlEvidenceSurvivesUnavailablePeer'
+pattern+='|TestRound16Local(Seal|Drain)SuccessorKeeps.*|TestTerminalContainerFallbackFencesProducerOnlyAfterExactStop|TestDetachedDockerDeletionRequiresExactTerminalDisposition)$'
+go test -trimpath -race -count=1 -run "$pattern" \
+  -skip '^TestDetachedDockerDeletionRequiresExactTerminalDisposition$/^remote_docker$' \
+  ./internal/agent/runtime/lifecycle
+```
+
+An intermediate run exposed the unrelated
+`TestDetachedDockerDeletionRequiresExactTerminalDisposition/remote_docker`
+retry failure: `execution not found` after successful removal. Remote Docker
+without a pending owner does not keep its terminal receipt in that path.
+Not changed or rerun; the local Docker subtest passed in the focused matrix.
+No production SQL changed, so PostgreSQL and SQL guard were not required.
+No broad suite, live Docker/SSH, provider capture, or browser run.

@@ -287,14 +287,10 @@ func recoverDockerTeardownClient(
 	req *ExecutorCreateRequest, record *models.ExecutorRunning, info *agentctl.InstanceInfo,
 	token string, attempt *executionTeardownAttempt,
 ) (*agentctl.Client, *agentctl.InstanceInfo, string, types.TeardownInventory, error) {
-	retained := isDockerRetainProbe(record, attempt)
+	exact := requiresQualifiedDockerForward(record, attempt)
 	forwardedPort := info.Port
 	for pass := range 2 {
-		matches := matchesDockerTeardownInventory(info, attempt)
-		if retained {
-			matches = matchesRemoteDockerRetainInventory(info, attempt)
-		}
-		if !matches {
+		if !matchesDockerTeardownControlOwner(info, attempt, exact) {
 			return nil, nil, "", types.TeardownInventory{}, errTeardownPeerChanged
 		}
 		if info.Port != forwardedPort {
@@ -303,14 +299,14 @@ func recoverDockerTeardownClient(
 		client := agentctl.NewClient(host, port, log,
 			agentctl.WithExecutionID(info.ID), agentctl.WithSessionID(record.SessionID), agentctl.WithAuthToken(token),
 			agentctl.WithBuiltinMCPScopedRoutes(info.ScopedMCPRoutes))
-		inventory, err := readDockerTeardownForward(ctx, client, attempt, retained)
+		inventory, err := readDockerTeardownForward(ctx, client, attempt, exact)
 		if err == nil {
 			return client, info, token, inventory, nil
 		}
 		// The authenticated control inventory already pins the producer.
 		// With no completed stop to reuse, let its waiter retry the
 		// producer-qualified route instead of abandoning the attempt.
-		if !retained && ctx.Err() == nil && !attempt.Confirmed && teardownAttemptUnreported(err) {
+		if !exact && ctx.Err() == nil && !attempt.Confirmed && teardownAttemptUnreported(err) {
 			return client, info, token, types.TeardownInventory{}, nil
 		}
 		client.Close()
@@ -326,23 +322,32 @@ func recoverDockerTeardownClient(
 	return nil, nil, "", types.TeardownInventory{}, nil
 }
 
-func isDockerRetainProbe(row *models.ExecutorRunning, attempt *executionTeardownAttempt) bool {
-	return attempt.dockerRetainPhase() &&
-		(row.Runtime == agentruntime.RuntimeRemoteDocker || dockerTeardownClaimMatchesRow(row, attempt))
+func requiresQualifiedDockerForward(row *models.ExecutorRunning, attempt *executionTeardownAttempt) bool {
+	if row.Runtime == agentruntime.RuntimeRemoteDocker {
+		return attempt.dockerRetainPhase()
+	}
+	return dockerTeardownClaimMatchesRow(row, attempt)
 }
 
 func readDockerTeardownForward(ctx context.Context, client *agentctl.Client, attempt *executionTeardownAttempt,
-	retained bool,
+	exact bool,
 ) (types.TeardownInventory, error) {
 	inventory, err := client.GetTeardownInventory(ctx)
 	if err != nil {
 		return inventory, err
 	}
 	if !inventory.GuardedDispose || inventory.ProducerID != attempt.Request.ProducerID ||
-		(retained && !matchesRetainedDockerChild(inventory.ChildGeneration, attempt)) {
+		(exact && !matchesDockerTeardownChild(inventory.ChildGeneration, attempt)) {
 		return types.TeardownInventory{}, errTeardownPeerChanged
 	}
 	return inventory, nil
+}
+
+func matchesDockerTeardownControlOwner(info *agentctl.InstanceInfo, attempt *executionTeardownAttempt, qualified bool) bool {
+	if qualified && attempt.dockerRetainPhase() {
+		return matchesRemoteDockerRetainInventory(info, attempt)
+	}
+	return matchesDockerTeardownInventory(info, attempt)
 }
 
 func matchesDockerTeardownInventory(info *agentctl.InstanceInfo, attempt *executionTeardownAttempt) bool {

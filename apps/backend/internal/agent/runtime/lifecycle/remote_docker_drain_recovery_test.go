@@ -94,6 +94,32 @@ func testRound12DrainOnlyStop(t *testing.T, state string, idle, rotate bool) {
 	}
 }
 
+func TestRemoteDockerRecoversPreviouslySuspendedDrainOnly(t *testing.T) {
+	ctx := t.Context()
+	repo, _ := runOwnerTestRepository(t)
+	peer := remoteDockerProducerProof()
+	fixture := newRemoteDockerRecoveryFixture(t, "exited", peer)
+	attempt := round12DrainAttempt(peer.producer, "exited")
+	row := round10RetainedRow(fixture, attempt)
+	row.Resumable, row.ResumeToken = true, "retained-native-session"
+	row.Status = models.ExecutorRunningStatusStopped
+	row.IdleSuspensionState = models.ExecutorIdleSuspensionSuspended
+	attempt.Reason = StopReasonIdleSuspension
+	attempt.IdleSuspension = &IdleSuspensionIdentity{SessionID: row.SessionID, ExecutionID: row.AgentExecutionID}
+	attempt.PendingDockerOwner = capturePendingDockerTeardownOwner(row, "incarnation")
+	seedLaunchProducerSession(t, repo, row)
+	manager := round10DockerManager(t, repo, fixture, row)
+
+	require.NoError(t, manager.Start(ctx))
+	require.NoError(t, manager.ensureDurableExecutionSelectionCompatible(ctx, row.SessionID, "", "remote_docker", true))
+	current, saved := readRound9DockerAttempt(t, repo, row.SessionID)
+	require.Nil(t, saved)
+	require.Equal(t, models.ExecutorIdleSuspensionSuspended, current.IdleSuspensionState)
+	require.Equal(t, row.ContainerID, current.ContainerID)
+	require.Equal(t, row.ResumeToken, current.ResumeToken)
+	require.Zero(t, fixture.engine.mutationCalls())
+}
+
 func round12DrainAttempt(producer, engineState string) *executionTeardownAttempt {
 	attempt := round10ExpiredRetainedStop(producer)
 	attempt.Request.Intent = types.TeardownDrainOnly

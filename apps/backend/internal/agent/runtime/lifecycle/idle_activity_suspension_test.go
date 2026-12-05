@@ -65,6 +65,25 @@ func newIdleActivitySuspensionFixture(t *testing.T) (*Manager, *AgentExecution, 
 		WorkspaceID: workspace.ID, PolicyUpdatedAt: workspace.UpdatedAt, PromptGeneration: 3, ActivityEpoch: 5}
 }
 
+func TestGuardedNonDockerIdleResumeRequiresCompletedSuspension(t *testing.T) {
+	mgr, e, _, identity := newIdleActivitySuspensionFixture(t)
+	ctx := t.Context()
+	store := mgr.runningWriter.(idleSuspensionInventory)
+	e.teardownAttempt.Store(&executionTeardownAttempt{
+		Request: types.TeardownRequest{AttemptID: "idle-stop", ProducerID: "child", Intent: types.TeardownRetained},
+		Reason:  StopReasonIdleSuspension, HardDeadline: time.Now().Add(time.Minute), IdleSuspension: &identity,
+		Confirmed: true,
+	})
+	require.NoError(t, mgr.persistExecutorRunningResult(ctx, e))
+	require.NoError(t, store.CompareAndSetExecutorRunningIdleSuspension(ctx, e.SessionID, e.ID, time.Time{},
+		models.ExecutorIdleSuspensionNone, models.ExecutorIdleSuspensionInProgress))
+	require.ErrorIs(t, mgr.ensureDurableExecutionSelectionCompatible(ctx, e.SessionID, "", "", true), ErrExecutionTeardownClosing)
+
+	require.NoError(t, store.CompareAndSetExecutorRunningIdleSuspension(ctx, e.SessionID, e.ID, time.Time{},
+		models.ExecutorIdleSuspensionInProgress, models.ExecutorIdleSuspensionSuspended))
+	require.NoError(t, mgr.ensureDurableExecutionSelectionCompatible(ctx, e.SessionID, "", "", true))
+}
+
 func TestRestartedIdleSuspensionUsesPersistedDisposal(t *testing.T) {
 	t.Run("closing", func(t *testing.T) { testRestartedIdleSuspension(t, types.TeardownTerminal, false) })
 	t.Run("disposed", func(t *testing.T) { testRestartedIdleSuspension(t, types.TeardownTerminal, true) })

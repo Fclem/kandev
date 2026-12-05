@@ -336,6 +336,17 @@ func (m *Manager) restorePresentRemoteDockerTeardown(ctx context.Context, entry 
 	if err != nil {
 		return err
 	}
+	if instance.recoveredDockerExited && previouslySuspendedRemoteDockerDrain(row, attempt) {
+		if dockerTeardownIncarnation(attempt) != entry.snapshot.SessionIncarnationID {
+			return models.ErrExecutionRotated
+		}
+		defer m.discardRemoteRecoveryInstance(instance)
+		if err := completeDockerIdleSuspension(ctx, m.runningWriter, row, attempt); err != nil {
+			return err
+		}
+		m.completeRemoteRecovery(entry)
+		return nil
+	}
 	if isRemoteDockerRetain(row, attempt) {
 		if dockerTeardownIncarnation(attempt) != entry.snapshot.SessionIncarnationID {
 			return models.ErrExecutionRotated
@@ -354,6 +365,13 @@ func (m *Manager) restorePresentRemoteDockerTeardown(ctx context.Context, entry 
 	execution.WorkspaceID = entry.snapshot.TaskWorkspaceID
 	execution.TaskEnvironmentID = entry.snapshot.TaskEnvironmentID
 	return m.registerRemoteDockerTeardown(entry, execution, attempt)
+}
+
+func previouslySuspendedRemoteDockerDrain(row *models.ExecutorRunning, attempt *executionTeardownAttempt) bool {
+	return row.Status == models.ExecutorRunningStatusStopped &&
+		row.IdleSuspensionState == models.ExecutorIdleSuspensionSuspended &&
+		attempt.StopReport == retainedStopAnswered && authorizedDockerStopOnly(attempt) &&
+		isRemoteDockerRetain(row, attempt) && qualifiedDockerDrainOnly(row, attempt)
 }
 
 func (m *Manager) checkpointProvenRemoteDocker(ctx context.Context, entry *remoteRecoveryRetry, ri *ExecutorInstance) error {

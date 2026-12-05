@@ -2768,3 +2768,20 @@ The normal commit hook initially reported Go complexity and file-size
 violations. The teardown helpers were split without changing the owner or
 disposition checks. The retry changes only the local Go lint deadline;
 the hook set, package selection, comparison base and rules are unchanged.
+
+### Round 13: idle Resume
+
+- Non-Docker Resume accepts the saved confirmed, suspended idle stop and
+  still refuses its in-progress predecessor. Docker Resume still requires
+  exact disposition reconciliation.
+- Remote Docker startup consumes an upgrade-shaped STOPPED/Suspended
+  `DrainOnly` attempt with an answered report only after the pinned Engine
+  reports exit and the existing owner/version/incarnation CAS succeeds.
+  The container and resume token are preserved; the test observes no
+  Engine mutation.
+- The new non-Docker case reached the closing gate on the original code;
+  final fixture uses the repository phase CAS to persist suspension.
+  The remote Docker case failed with `ErrExecutionTeardownClosing` before
+  the fix. Both passed under `-race` with
+  `TestRestartedIdleSuspensionUsesPersistedDisposal` and
+  `TestRound12DrainOnlyStopCompletesDurableDisposition`.

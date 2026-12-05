@@ -448,11 +448,18 @@ func (m *Manager) ensureDurableExecutionSelectionCompatible(
 		return errors.Join(ErrExecutionTeardownClosing, err)
 	}
 	if attempt != nil && !attempt.Disposed {
-		if !completedDockerIdleSuspension(row, attempt) {
-			return ErrExecutionTeardownClosing
-		}
-		if err := completeDockerIdleSuspension(ctx, m.runningWriter, row, attempt); err != nil {
-			return errors.Join(ErrExecutionTeardownClosing, err)
+		switch row.Runtime {
+		case executor.NameDocker, executor.NameRemoteDocker:
+			if !completedDockerIdleSuspension(row, attempt) {
+				return ErrExecutionTeardownClosing
+			}
+			if err := completeDockerIdleSuspension(ctx, m.runningWriter, row, attempt); err != nil {
+				return errors.Join(ErrExecutionTeardownClosing, err)
+			}
+		default:
+			if !attempt.Confirmed || row.IdleSuspensionState != models.ExecutorIdleSuspensionSuspended {
+				return ErrExecutionTeardownClosing
+			}
 		}
 	}
 	if executorRunningRowIsHistorical(row.Status) {

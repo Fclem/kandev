@@ -32,6 +32,7 @@ The repository shares one explicit reference catalog between inventory, reservat
 | `github_fork_ci_approval_claims` by mapped PR and workspace run-attempt key; `task_id` only for attribution | Preserve settled suppression in the source and install it under the destination key even if a sibling task claimed it. The selection, active claim check, and collision rules are below. |
 | `task_repository_action_claims` by `task_id` and stable association key | An unsettled send window blocks as busy. Do not copy or rebind the admission. |
 | `plugin_instances`, `workspace_inventory_recovery_receipts`, by task/session or environment | Reject repository-bound rows rather than rewrite plugin grants or inventory recovery receipts. Existing workspace-owned relation guards still apply. |
+| `.kandev-workspace.json` on retained task and scratch roots | Rebind the `OwnershipMarker.WorkspaceID` in place through the committed root handoff below. A foreign or invalid marker is not a source root. Paths, task identity and layout do not change. |
 
 Extend discovery to flag a row with an unclassified nonempty `repository_id` (including an actual FK to `repositories.id` under another name) reachable by `task_id`, `owner_task_id`, `task_environment_id`, `session_id`, or `change_set_id`. Use fixed join predicates, not arbitrary graph traversal or guessed JSON keys. Declare known operational references embedded in JSON in the catalog; do not scan immutable transcripts or history blobs for ID strings. Register other task ownership paths explicitly when introducing them. Include present candidate relations and the required join tables in the same reservation set before validating or mutating; do not treat an unclassified table as safe because it was not in the old task-keyed census. Check a synthetic task-keyed and an indirect environment-keyed relation with another task's row as a negative control.
 
@@ -72,6 +73,66 @@ Extend the existing idle-reclaim admission if the workspace-only path is not
 classified there; do not make a move stop a process. Tests use an observable
 release or a controlled clock, not a sleep. Inventory ambiguity remains busy.
 
+### Retained root ownership markers
+
+Inventory semantic and preparation roots from the task's worktree and
+environment identities, plus any task-scoped scratch root from the retained
+locator, execution inventory or canonical scratch resolver. Do not infer
+ownership from a directory name. Pin each existing root with
+`OpenDirectoryNoFollow`; verify its durable physical identity, managed path,
+task ID, task-dir name, layout and exact marker against source placement.
+Reject missing markers on roots that must be retained, foreign or ambiguous
+roots, symlinks and invalid metadata as `repository_context_unsupported`.
+A root never materialized needs no rewrite. Keep Git inspection outside SQL
+locks; revalidate only pinned identities and marker state under the
+reservation before committing. A raced root change invalidates the proof.
+
+Commit a task-owned `task_transfer_root_bindings` row per retained root,
+keyed by task and managed-root-relative path, with placement and the transfer
+receipt. Store root kind, managed storage anchor, pinned identity, exact
+source and destination marker, operation ID and pending/completed state.
+Reserve it with the task inventory. It is not audit or authorization data.
+Multiple plausible scratch roots reject; never choose one by timestamp. Retain the completed
+scratch locator across stopped sessions and further moves. `scratchWorkspacePath`
+normally derives `<home>/tasks/<workspaceID>/<taskID>`; for a retained root,
+resolve the stored physical locator first. Do not create a second scratch
+directory, copy data, or fall back to launching without a workspace because
+its handoff is pending. Quick-chat and run-owned directories are not task
+scratch roots.
+
+After commit, first try the handoff in post-commit reconciliation. Startup
+and any admitted root consumer retry the same pending record before use.
+Under the task writer fence, re-read current placement and the exact pending
+operation, reopen and verify the same pinned root, and atomically replace
+only the matching marker's workspace ID. Add a dedicated handle-relative
+atomic replacement, not `WriteFile`'s in-place truncation. Sync the replacement
+before marking the record complete; an exact destination marker on that same
+root completes a retry after the replace/commit gap. Never adopt a replaced,
+missing or foreign root. No Git commands or checkout mutation run under
+this short marker fence. Reject a subsequent transfer while a handoff for
+the current placement is pending; replaying any old receipt never rewrites
+a successor's marker.
+
+Marker initialization, replacement and ownership-dependent cleanup use the
+same task fence and recheck placement before touching the pinned root.
+Longer operations (creation, adoption, restore and recovery) take durable
+admission before filesystem effects; they cannot overlap a transfer using
+stale placement. Do not stop a repository-free running session just to
+change its marker. Gate new launch, Add Branch, workspace attachment and
+adoption on completion; offline inventory repair reports a pending handoff
+and requires normal backend reconciliation before inspecting or writing
+that root. Storage inventory and workspace removal use the retained
+root binding, including pending handoffs, instead of treating a source
+scratch directory prefix as ownership. Source cleanup must not remove
+those roots or their parent containers. Actual task deletion captures the
+retained locator in cleanup inventory before the binding row cascades.
+
+A post-commit I/O error leaves the move committed and the root fenced;
+surface a workspace initialization error on use, not a transfer rejection or
+an empty-path fallback. Retry after storage is available. Scan pending records
+at startup before ownership-based cleanup; consumer retry also covers a
+failed startup reconciliation. Do not scan for unrelated historical drift.
+
 ## Commit and replay
 
 Bind preflight to the exact source/destination placement, ordered repository inventory, registration identity and revision, environment ownership generation, worktree handles, and runtime admission. Revalidate under the existing workspace-first transfer reservation. `repositories`, `task_environment_repos`, `executors_running`, recovery claim/operation/artifact relations, and all repository catalog query targets enter the existing PostgreSQL `NOWAIT` set, even when they have no direct `task_id`. Use SQLite's existing writer reservation. Atomically update the mapped IDs and placement; retain row identities. Keep Git/provider I/O outside the database transaction.
@@ -109,7 +170,7 @@ A preflight refusal is not a settled Web response. Preserve receipt precedence a
 | Observed cause | Web outcome | Durable barrier |
 | --- | --- | --- |
 | No unique active identity match in the destination (missing, deleted, wrong identity, duplicate, or changed candidate set), or missing destination configuration for the required provider host | `repository_mapping_required`; re-resolve all candidates on an exact retry | No |
-| Admitted launch or reconstruction, live runtime or unproven host quiescence, in-flight provider action, queued/in-flight work, pending binding mutation, active review or unfinished capture | `repository_runtime_busy` | No |
+| Admitted launch or reconstruction, live runtime or unproven host quiescence, in-flight provider action, queued/in-flight work, pending binding or root-marker handoff, active review or unfinished capture | `repository_runtime_busy` | No |
 | Cleanup, recovery or relocation claim still active | `cleanup_active` | No |
 | Invalid source ownership/identity, bound branch policy or unsupported binding (including source-only provider operation state), shared/foreign environment, verified different checkout backing, provider row origin inconsistent with the mapped repository identity, retained remote compute, or slot collision | `repository_context_unsupported` | Yes |
 | Task placement or caller generation changed | Existing `source_changed` path | Yes |

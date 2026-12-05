@@ -157,6 +157,11 @@ claims vanish and fork-CI settles only workspace-owned suppression.
 Round 15 reviewed `98d47e58f6`: one finding. The no-send contract now
 distinguishes Legacy and V1 Manager dispatch without adding new V1 guards.
 
+Round 16 was clean. Round 17 reviewed the same `9d7a834793` and found
+one missing filesystem binding: task-root and scratch ownership markers.
+Persist the handoff with the transfer, reconcile it without moving files,
+and retain the scratch locator across relaunch.
+
 ## Verification results
 
 The SQLite diagnostic probe used `seedTaskTransferFixture` and the real

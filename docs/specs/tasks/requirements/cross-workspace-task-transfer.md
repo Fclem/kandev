@@ -314,9 +314,9 @@ movement group, not a workspace-transfer implementation.
 - Resolving project membership, workspace groups, or labels across the
   boundary; transfers that carry them fail closed by
   REQ-TASKS-CROSS-WORKSPACE-TRANSFER-001.4 until a mapping contract exists.
-- Moving or auto-registering repository registrations, rebuilding or relocating
-  physical checkouts as part of transfer, and automatically repairing tasks
-  moved before repository validation was introduced.
+- Moving or auto-registering repositories, rebuilding or relocating physical
+  checkouts (in-place marker updates are allowed), or repairing tasks moved
+  before repository validation was introduced.
 - Changing same-workspace move behavior; the existing manual-move contract
   remains unchanged.
 

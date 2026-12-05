@@ -135,8 +135,9 @@ Cancellation boundary (MCP and Web): the repository uses the initiating context
 until commit, so caller cancellation before commit rolls back with no task or
 context change. Committed work runs its post-commit event and WIP reconciliation
 under a bounded `context.WithoutCancel` deadline, idempotently and exactly once.
-There is no shared background transfer worker or extra retry loop. Tests cover
-both sides of the boundary.
+There is no background retry of the transfer command. Retained root marker
+handoffs recover independently at startup or on workspace admission; they
+cannot change the committed outcome or republish the transfer.
 
 A caller must use a fresh key after its denied or failed attempt. Rejected
 attempts from another actor or session cannot poison that caller's key.

@@ -29,7 +29,8 @@ The repository shares one explicit reference catalog between inventory, reservat
 | `task_delivery_ledger` by `task_id` | Rebind `repository_id` and `workspace_id` with placement. Preserve row ID, evidence rank, timestamps, sequence and `reached_default_*`; the next sweep may refresh using the destination binding. Reject a destination key collision, not the mere existence of a ledger row. |
 | `github_pr_watches`, `github_task_prs`; `gitlab_task_mrs`, `gitlab_mr_watches`, by task/session | Rebind the existing observation and association IDs, repository ID, and workspace ID where stored. Require the exact provider resource origin and repository identity plus a destination provider configuration for the same host. For a local registered checkout derive origin using the same provider resolver as the watch writer; for legacy rows accept only that resolver's unambiguous canonical host. Preserve branch, PR/MR number, state, and watch retirement. A missing matching provider configuration is retryable; verified identity mismatch is not. |
 | `github_task_pr_automation_options`, `github_task_ci_pr_state`; `gitlab_task_mr_automation_options`, `gitlab_task_mr_state`, by task and provider association key | Rebind keys only through verified linked PR/MR mappings. Preserve options, counters, `last_fix_checkpoint_json` feedback signatures, `last_*_session_id` references to preserved sessions, and settled `fork_ci_approval_*` run/error identifiers. These are configuration or dedup history, not authority to dispatch. Unfinished local queue/turn reservations or an active provider admission block temporarily. Reauthorize new actions in the destination. |
-| `github_fork_ci_approval_claims` by `task_id` | A `claimed` row for the mapped run attempt blocks as busy. `approved` and `failed` are settled suppression records: preserve the old workspace's suppression for any other watcher, detach the moved task's IDs from it, and install the equivalent settled marker under the destination key and remapped association. Keep an existing destination marker on a key collision; never overwrite an in-flight claim or copy arbitrary source error text. Test no duplicate dispatch by either workspace. |
+| `github_fork_ci_approval_claims` by mapped PR and workspace run-attempt key; `task_id` only for attribution | Preserve settled suppression in the source and install it under the destination key even if a sibling task claimed it. The selection, active claim check, and collision rules are below. |
+| `task_repository_action_claims` by `task_id` and stable association key | An unsettled send window blocks as busy. Do not copy or rebind the admission. |
 | `plugin_instances`, `workspace_inventory_recovery_receipts`, by task/session or environment | Reject repository-bound rows rather than rewrite plugin grants or inventory recovery receipts. Existing workspace-owned relation guards still apply. |
 
 Extend discovery to flag a row with an unclassified nonempty `repository_id` (including an actual FK to `repositories.id` under another name) reachable by `task_id`, `owner_task_id`, `task_environment_id`, `session_id`, or `change_set_id`. Use fixed join predicates, not arbitrary graph traversal or guessed JSON keys. Declare known operational references embedded in JSON in the catalog; do not scan immutable transcripts or history blobs for ID strings. Register other task ownership paths explicitly when introducing them. Include present candidate relations and the required join tables in the same reservation set before validating or mutating; do not treat an unclassified table as safe because it was not in the old task-keyed census. Check a synthetic task-keyed and an indirect environment-keyed relation with another task's row as a negative control.
@@ -79,6 +80,23 @@ Use the shared task-row/writer fence on both sides. A writer inserting, upsertin
 
 Fence producers as well as manual association changes: delivery `Sweep` → `Repository.Upsert`, GitHub `Poller.reconcileWatches`/branch refresh → `EnsurePRWatchForWorkspace`/`Store.CreatePRWatch` and task PR association, and GitLab `EnsureMRWatch` and `Store.UpsertTaskMR`. Under the task-row lock, issue a fresh read of task placement and active registration/association ownership before writing, including on conflict-update and watch refresh. Do not create a new destination binding from a stale source snapshot or write its workspace ID back. A PostgreSQL read in an upsert evaluated before it waited on the lock is not a substitute for re-reading after acquiring it. Any provider action that publishes or mutates external state must hold the matching durable admission until it settles; purely read-only observation can run ahead, but cannot publish stale results.
 
+### Fork-CI suppression
+
+Select relevant source rows by the verified PR's canonical provider host,
+base repository, PR number and run-attempt identity under the source
+workspace, not by the task that originally won the claim. Use the claim's
+recorded PR and head with the provider's run-to-PR binding when needed.
+Verify host from the scoped association; use exact provider evidence for
+ambiguous legacy rows, not an owner/repo string match across hosts. Bind that
+proof to the PR and claim keys re-read under the reservation.
+
+A matching `claimed` row at either workspace key blocks as busy, including
+one owned by a sibling. For `approved` or `failed`, retain the source key,
+detach task and registration attribution only if it names the moved task,
+and install a settled destination marker with the remapped association.
+Keep an existing settled destination marker on collision. Do not copy raw
+error text or grant authority to retry the same run attempt.
+
 ### Provider dispatch admission
 
 Fence GitHub `handleTaskPRCIAutoMerge` (including queue mutation and manual
@@ -87,28 +105,48 @@ dispatch in both providers, and GitHub `ClaimForkCIApproval`. Name the final
 write/dispatch seams, including manual paths sharing those task associations.
 Do not treat merge retry flags or last-attempt time as admission.
 
-Use the existing durable fork-CI claim under a task placement/association
-check. For final dispatch paths without a durable claim, store only the
-outstanding admission in `task_repository_action_claims`: primary key
-`(task_id, action_kind, association_key)` with `attempt_id`, `workspace_id`,
-`repository_id`, normalized provider host/target identity, replayable
-operation evidence (such as head or queue entry identity), `state`
-(`pending` or `outcome_unknown`), and timestamps. `association_key` binds the
-stable PR/MR association, not a numeric PR/MR ID alone. No tokens or bodies.
-Create the row under the shared task lock after checking exact placement,
-association, and current provider policy, before allowing a network send or
-enqueue. Commit it before external I/O. Include it with `executors_running`
-and the fork-CI claims in the PostgreSQL reservation set. While present,
-transfer returns `repository_runtime_busy`.
+Reuse the fork-CI claim under the placement/association check. For final
+dispatch paths without a durable admission, store the send window in
+`task_repository_action_claims`: primary key
+`(task_id, action_kind, association_key)` with an exact `attempt_id`, backend
+process incarnation, `workspace_id`, `repository_id`, normalized provider
+host/target identity, exact operation evidence (such as head or queue entry
+identity), phase (`reserved` or `dispatching`), and timestamps. The
+association key binds the stable PR/MR link, not the PR/MR number alone.
+No tokens or bodies. Give new fork-CI claims equivalent attempt ownership
+and verified host provenance while preserving their workspace dedup key.
+Commit admission under the shared task lock after checking exact placement,
+association and current provider policy, before allowing a send or enqueue.
+Durably transition the exact reservation to `dispatching` before sending.
+Reserve both claim relations for transfer; an unsettled claim is busy.
 
-Delete only the exact attempt after writing its existing settled result or
-proving no dispatch occurred. A transport-ambiguous send stays
-`outcome_unknown`. After restart reconcile against exact provider or durable
-queue evidence under the still-bound scope; no blind resend, TTL expiry, or
-claim theft. If outcome remains unverifiable, fail closed and expose the
-existing integration diagnostics; don't assert it was never sent. Test both
-winner orders, crash before dispatch and after acceptance, and no replay after
-a lost response. Read-only polling does not create claims.
+On return from dispatch, record the existing accepted or failed automation
+result and settle the exact claim in one short transaction under the task
+lock. A lost response records failure with an unknown-delivery diagnostic,
+not a claim that nothing was sent. For GitHub/GitLab merge and queue actions
+use their existing attempt/error records; for fork-CI transition `claimed`
+to `approved`/`failed` and retain suppression. Keep existing GitHub manual
+retry and GitLab next-pass evaluation; do not make a returned error wait
+for restart. Use a cancellation-independent, bounded settlement context.
+If the result write fails, leave the claim visible until settlement succeeds.
+Read-only polling does not claim.
+
+On startup and during normal operation, reconcile unfinished settlements:
+retry a known result without sending again. For an orphan, first prove its
+owner cannot still dispatch. Within an incarnation synchronize with the
+exact attempt owner; across restarts require process-exit proof keyed by
+host/boot identity, PID and process start identity, or explicit verified
+shutdown of that backend. A different PID, empty cache or elapsed TTL
+alone is not proof; a backend unable to prove old ownership ended leaves
+the claim busy and reports the owning backend in integration diagnostics.
+Settle legacy ownerless fork-CI rows only after known shutdown of the
+pre-upgrade dispatchers. Treat them as `dispatching`. An orphan still in
+`reserved` never sent. Otherwise read exact provider or durable queue
+evidence while placement is fenced. Settle as accepted if confirmed;
+release without a result only when no send is proven;
+otherwise record the existing failed result with unknown-delivery
+diagnostics and settle. Do not replay an orphan's send. Use the same
+settlement and exact-attempt checks during recovery as on the normal path.
 
 ### Runtime handoff and outcome handling
 
@@ -128,20 +166,35 @@ A preflight refusal is not a settled Web response. Preserve receipt precedence a
 
 The request binds a destination, not a previewed registration ID, so a corrected destination mapping can complete the same request. `repository_mapping_required` and `repository_runtime_busy` are explicit additions to the non-terminal switch. A direct, definitive Web rejection may ask for a new reviewed submission; **Check result** retains the old exact key and treats neither retryable reason as proof of terminal failure.
 
-In the transfer transaction, mark a stopped host row as conversation-only with
-no reusable compute. After verified teardown, clear consumed runtime handles
-and retain only an explicit allowlist of conversation provenance in its metadata.
+In the transfer transaction, write a typed, predecessor-scoped handoff
+marker on the stopped host row, bound to the transfer operation ID,
+destination workspace and retained `agent_execution_id`. This row holds
+conversation identity but not reusable compute. After verified teardown,
+clear runtime handles and retain only allowlisted conversation provenance.
 Clear equivalent source-scoped state from any other persisted resume input, or
 reject when it cannot be separated from a required continuation handle.
 `executor_resume.go` retains `PreviousExecutionID` as predecessor provenance
 so `resumesSession()` and its consumers keep existing behavior, including
 non-replay of the initial prompt and resume-only push-preflight tolerance.
-Actual standalone reuse/reconnect must consult the conversation-only marker
-separately: an old same-session instance is a conflict, not a reusable owner.
-Do not carry `ShouldPersistMetadataKey` runtime fields from that row. The next
-launch obtains the existing `resume_token` through the same provider/profile
-validation and calls `session/load` in new host compute; it
-must not substitute `session/new` for a valid preserved conversation. Build
+Pass the handoff in the typed executor request, not carry-forward metadata.
+Enforce it in both workspace-only and agent launch/reconnect: it applies
+only while the row still names that predecessor. The predecessor cannot be
+adopted; another same-session instance may be adopted only if it has current
+destination admission, otherwise treat it as an ownership conflict. Do not
+stop an admitted destination owner by matching session ID alone.
+
+Consume the marker when the first admitted destination successor with a
+different execution ID durably replaces that exact row. Update ownership
+and clear the marker together; do not inherit it via
+`buildRunningFromExecution` or consume it before durable registration,
+on a stale write, or on transfer receipt replay. A Files/Changes successor
+can take ownership without consuming the native resume token. Subsequent
+launch and startup recovery treat that successor normally.
+
+Do not carry `ShouldPersistMetadataKey` runtime fields from the stopped
+source row. The next agent launch obtains `resume_token` through the same
+provider/profile validation and calls `session/load` on destination compute.
+It must not substitute `session/new` for a valid preserved conversation. Build
 repository environment, `env_secret_id_*`, proxy/MCP configuration and broker
 scope from the destination. Existing broker `Issue`, `Redeem`, and `Reissue`
 authorization must reject source scope after the switch; no credential token or

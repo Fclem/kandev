@@ -92,6 +92,13 @@ defines stopped standalone eligibility and passive workspace release, and
 preserves fork-CI deduplication in both workspaces. It specifies durable,
 restart-safe admission for provider dispatch paths that lack it.
 
+Round 4 reviewed `1dc6e88134`: three findings. The next revision scopes
+the runtime handoff to the predecessor and consumes it on exact successor
+registration. Provider sends settle through existing automation outcomes
+without changing retry behavior; recovery settles orphaned attempts
+without replaying them. Fork-CI suppression follows the verified PR and
+run attempt even if a sibling task claimed it.
+
 ## Verification results
 
 The SQLite diagnostic probe used `seedTaskTransferFixture` and the real

@@ -99,6 +99,12 @@ without changing retry behavior; recovery settles orphaned attempts
 without replaying them. Fork-CI suppression follows the verified PR and
 run attempt even if a sibling task claimed it.
 
+Round 5 reviewed `29a2ea3fed`: one finding. The next revision ties orphan
+recovery to the backend boot ID and the existing SQLite/home ownership
+lock, not container hostname or PID. Foreign-home claims surface an
+integration error and can be settled by the deployment operator after
+stopping all dispatchers. Recovery never resends the original mutation.
+
 ## Verification results
 
 The SQLite diagnostic probe used `seedTaskTransferFixture` and the real

@@ -244,7 +244,7 @@ Allowlist these proposed codes and translate their recovery copy in the client:
 | `destination_full` | Free destination capacity or choose another compatible step. |
 | `workspace_relation_unmapped` | Resolve workspace-scoped labels, project, group, or other associations before moving. |
 | `repository_mapping_required` | Register missing repositories, resolve duplicate registrations, or connect the destination to the required provider host, then retry. An unresolved check remains unresolved until commit or terminal rejection. |
-| `repository_runtime_busy` | Stop active sessions, close workspace tools, and wait for pending launches, cleanup, or provider operations before retrying. An unresolved check remains unresolved until commit or terminal rejection. |
+| `repository_runtime_busy` | Stop active sessions, close workspace tools, and wait for pending launches, cleanup, or provider operations. If integration diagnostics report an unresolved dispatch, ask the deployment operator to recover it before retrying. An unresolved move stays unresolved until commit or terminal rejection. |
 | `repository_context_unsupported` | This task's repository context cannot be preserved in the destination. Keep the existing task in its current workspace. |
 | `profile_mapping_required` | Use compatible globally available profiles; workspace-specific profile transfer is unsupported. |
 | `pending_step_unmapped` | Resolve the existing queued/deferred move or provide equivalent destination steps. |

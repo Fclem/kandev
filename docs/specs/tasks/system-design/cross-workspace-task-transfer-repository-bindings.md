@@ -109,7 +109,7 @@ Reuse the fork-CI claim under the placement/association check. For final
 dispatch paths without a durable admission, store the send window in
 `task_repository_action_claims`: primary key
 `(task_id, action_kind, association_key)` with an exact `attempt_id`, backend
-process incarnation, `workspace_id`, `repository_id`, normalized provider
+boot ID and held ownership target, `workspace_id`, `repository_id`, normalized provider
 host/target identity, exact operation evidence (such as head or queue entry
 identity), phase (`reserved` or `dispatching`), and timestamps. The
 association key binds the stable PR/MR link, not the PR/MR number alone.
@@ -131,22 +131,58 @@ for restart. Use a cancellation-independent, bounded settlement context.
 If the result write fails, leave the claim visible until settlement succeeds.
 Read-only polling does not claim.
 
-On startup and during normal operation, reconcile unfinished settlements:
-retry a known result without sending again. For an orphan, first prove its
-owner cannot still dispatch. Within an incarnation synchronize with the
-exact attempt owner; across restarts require process-exit proof keyed by
-host/boot identity, PID and process start identity, or explicit verified
-shutdown of that backend. A different PID, empty cache or elapsed TTL
-alone is not proof; a backend unable to prove old ownership ended leaves
-the claim busy and reports the owning backend in integration diagnostics.
-Settle legacy ownerless fork-CI rows only after known shutdown of the
-pre-upgrade dispatchers. Treat them as `dispatching`. An orphan still in
-`reserved` never sent. Otherwise read exact provider or durable queue
-evidence while placement is fenced. Settle as accepted if confirmed;
-release without a result only when no send is proven;
-otherwise record the existing failed result with unknown-delivery
-diagnostics and settle. Do not replay an orphan's send. Use the same
-settlement and exact-attempt checks during recovery as on the normal path.
+### Recover unfinished provider settlements
+
+Use the one backend incarnation from `system/info.NewBootID`, shared with
+`RuntimeOwner`. Stamp the claim with the ownership target actually held by
+`backendapp/ownershiplock`: the external SQLite database sidecar if present,
+otherwise the home sidecar. Retain the identity of the locked file, not just
+its canonical path. Compare the backing filesystem and file ID plus a
+persistent target nonce to distinguish a replaced or copied lock file.
+If the platform cannot verify a matching held lock object, treat it as a
+different target. A matching path in an independent container is not proof.
+The lock spans admission, dispatch and worker drain, including shutdown.
+
+On startup and during normal operation, retry known result writes without
+sending again. Within the same incarnation, synchronize with the exact
+attempt owner. After restart, holding the same target under a new boot ID
+proves the old dispatcher can no longer send, including on a recreated
+container using the same volume. Do not require old PID inspection there.
+Use `processidentity` only for supplementary same-host diagnostics; an empty
+cache, host label, database reconnect or elapsed timeout proves nothing.
+Do not treat PostgreSQL's home lock as exclusivity over the database.
+Legacy ownerless fork-CI claims may use startup reconciliation only when
+the held SQLite ownership target proves all prior writers stopped; after a
+restore or on PostgreSQL use the offline procedure below.
+
+For a proven orphan, `reserved` means no send. Treat a legacy claim as
+`dispatching`. Use exact provider or durable queue evidence while placement
+is fenced: settle as accepted if confirmed, release without a result only
+when no send is proven, otherwise record the existing failed result with an
+unknown-delivery diagnostic. Use the same exact-attempt settlement as on
+the normal path. Never resend during recovery.
+
+If ownership cannot be proved (for example a PostgreSQL backend restarted
+with a different home), skip subsequent dispatch for that key. Surface
+the existing integration error with an opaque claim reference and point
+the operator to offline recovery; the move remains retryably busy. Do not
+reveal host paths, connection details, or claim IDs in transfer errors.
+
+Provide an offline backend maintenance mode,
+`kandev __backend --settle-provider-dispatch <ref> --confirm-dispatchers-stopped`,
+not a Web or MCP bypass. It opens the configured store without starting
+listeners, runtime, or automation workers. The deployment operator must stop and prevent
+restart of **all** backends that can dispatch against the configured
+database, including old home targets. The command takes the configured
+ownership locks and requires the explicit operator attestation in addition
+to those locks; a local lock alone cannot verify foreign PostgreSQL homes.
+Use the configured database and the exact still-unsettled attempt (for
+legacy fork-CI, the workspace/run-attempt key and recorded row version).
+Reject a stale reference without changing any row. Use the existing result
+and atomic settlement transaction, recording an audited unknown-delivery
+failure, preserving fork-CI suppression and normal retry policy. This
+command makes no provider call, never changes task placement, and never
+releases a claim just because it is old.
 
 ### Runtime handoff and outcome handling
 

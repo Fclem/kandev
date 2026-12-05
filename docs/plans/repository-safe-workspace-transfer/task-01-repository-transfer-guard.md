@@ -24,7 +24,7 @@ system_design:
 
 ## Acceptance
 
-1. A task with no materialized worktree, valid source links, and unique destination registrations moves with the same task/link/branch identities and new destination repository IDs. Work order 02 proves in-place worktree, session and runtime admission before the whole fix ships. Repo-free and ordinary-folder controls continue to pass.
+1. A task with valid source links and unique verified destination registrations moves with the same task/link/branch identities and new destination IDs. The positive integration fixture includes a real evaluated delivery-ledger row and ordinary same-host PR watch/association and automation observations. Preserve ledger evidence and review/watch identity; reject a host mismatch, provider mutation authorization or state that cannot be rebound safely, not ordinary existing observations. Work order 02 proves in-place worktree and runtime admission.
 2. Reject invalid source ownership even if the destination owns the old ID; reject bound branch policy (including a complete frozen snapshot), slot collision and unsupported operational references. An unknown direct or environment-keyed repository reference for this task rejects while the same row for a different task does not. Revalidate mapping changes before mutation. Keep the receipt and stable identities independent of mutable mapping inputs.
 3. Authorized HTTP returns the safe reason and barrier class specified in the bindings design; MCP keeps its non-disclosing error. SQLite and PostgreSQL cover exact-key success after a missing/ambiguous mapping or busy runtime clears, terminal rejection, operational error/cancellation, and NOWAIT contention on a recovery claim relation. No rejected path mutates either workspace.
 

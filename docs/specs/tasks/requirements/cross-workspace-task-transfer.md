@@ -104,20 +104,22 @@ half-transferred state.
 - **AC-TASKS-CROSS-WORKSPACE-TRANSFER-001.7:** When every live repository
   reference has exactly one active, equivalent destination registration, no
   repository-backed execution can still use the old workspace, and all existing
-  checkouts can be retained safely, the move shall bind the task, sessions, and
-  environment slots to the destination registrations in the same commit as
-  placement. Preserve attachment, session, conversation, environment and
-  worktree identity, branch, checkout contents, and history. The same stopped
-  session shall be able to resume using the destination repository context.
-  Never copy source credentials, repository secrets, or leases to the destination.
+  checkouts can be retained safely, the move shall bind the task, sessions,
+  environment slots, delivery ledger, and supported PR/MR references to the
+  destination registrations in the same commit as placement. Preserve
+  attachment, session, conversation, environment and worktree identity, branch,
+  checkout contents, and history. A stopped host session with a valid resume
+  handle and no retained compute shall load the same conversation in a fresh
+  runtime using destination repository context. Never copy source credentials,
+  repository secrets, or leases to the destination.
   Supported cases include repository attachments without any materialized
   checkout and a local checkout whose backing is valid in both workspaces.
-- **AC-TASKS-CROSS-WORKSPACE-TRANSFER-001.8:** An attachment or launch racing
-  with transfer shall either be included in the move's revalidation or fail
-  without persisting any old-workspace binding after the move. A stale
-  operation shall not implicitly select a destination repository. A task with
-  no Git repository context remains eligible under the other transfer guards,
-  including with a running session or an ordinary folder attachment.
+- **AC-TASKS-CROSS-WORKSPACE-TRANSFER-001.8:** An attachment, launch, or
+  background repository observation or mutation racing with transfer shall
+  either be included in the move's revalidation or fail without persisting any
+  old-workspace binding after the move. A stale operation shall not implicitly
+  select a destination repository. A repository-free task remains eligible
+  under other transfer guards, including with a running session or an ordinary folder.
 - **AC-TASKS-CROSS-WORKSPACE-TRANSFER-001.9:** Reject the move if any repository
   match is missing or ambiguous, the runtime is still live or launching, an
   environment is shared outside the moving task, or a worktree or other

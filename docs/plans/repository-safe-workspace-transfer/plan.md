@@ -31,6 +31,7 @@ The task checkout was fast-forwarded from a pre-transfer base to `846befa760` (#
 - **Only retain checkouts proven reusable.** Reuse the read-only worktree checks from managed clone relocation. The current relocation writer publishes a new ID/path before the task transfer and is not composable here. A different backing clone, a shared environment, or a checkout that depends on the source workspace's cleanup ownership is not transferable. A stopped task with proven identical backing keeps its uncommitted changes untouched.
 - **Fence workspace reconstruction, launch, resume and stale repository writes.** Repository environment, credential, and process setup begin only after durable admission. Race normal attachments, the physical worktree upsert and both explicit and passive runtime starts against transfer. The destination session uses the normal credential broker and destination environment resolution; test that stale source scope cannot authorize after commit.
 - **Reuse the UI.** Keep the existing desktop dialog, phone drawer, and step-only compatibility read. Missing/ambiguous registration and active runtime are both retryable on the exact key. Distinguish unsupported context and verified different backing from transient I/O failure. No new public route or feature flag.
+- **Treat background projections and stopped sessions as normal production data.** Rebind evaluated delivery rows and compatible watch/PR/MR state under the same reservation, fence stale producers, and do not carry provider mutation authority. Preserve the stopped host conversation handle, not source execution metadata; next resume loads the token on fresh compute. Retained remote compute is a refusal.
 
 ## ASCII UI preview
 
@@ -50,8 +51,8 @@ The existing dialog and drawer render the same localized alert. The phone entry 
 ## Tests
 
 - **Resolution and transaction:** real SQLite, env-gated PostgreSQL and HTTP→service→repository tests. Cover exact/missing/ambiguous matches, stale destination candidates, invalid source ownership (including when destination owns the old ID), branch policy rejection, unknown direct/indirect references and concurrent recovery claims. Prove non-barrier recovery for missing mapping and busy runtime, rejection without mutation, and receipt precedence.
-- **Checkout and runtime boundary:** real host Git fixture with a dirty file and the same verified backing; separate test with actual workspace-scoped managed clone paths for the same provider identity. Deterministic two-order races with attachment, `CreateWorktree` upsert, workspace-only reconstruction and launch. Prove retained runtime absence, aborted-admission cleanup, history readability, source credential denial and destination resume.
-- **E2E:** move from the real Web dialog/drawer. Show actionable rejection and unchanged source on failure. Desktop successful case resumes the same stopped session in the destination and checks the original transcript and unchanged worktree; preserve repo-free running-session behavior. Use existing recovery UI semantics for same-key checks.
+- **Checkout and runtime boundary:** real host Git fixture with a dirty file and the same verified backing; separate workspace-scoped managed clone paths for the same provider identity. Race attachment, the `CreateWorktree` upsert, delivery and watch writes, workspace reconstruction and launch. Prove stopped host token preservation, source credential denial and destination `session/load`, plus busy/unsupported controls for live/unknown/remote compute.
+- **E2E:** move from the real Web dialog/drawer. Show actionable rejection and unchanged source on failure. Desktop success includes observed delivery and watch rows before transfer, preserves transcript and checkout, then resumes the same stopped session in the destination. Preserve repo-free running-session behavior. Use existing recovery UI semantics for same-key checks.
 
 Exact check commands are in each work order. After implementation of all work orders, run the requested `make fmt` first, then `make typecheck test lint`. Use cache-drive locations for Go scratch/cache, pnpm store, and E2E build/output. Compare the implementation to current upstream before making code changes; do not treat the reported release or a pre-existing generated bundle as the test checkout.
 
@@ -78,6 +79,12 @@ Round 1 reviewed `87603fc7c9`: seven findings. The next revision adds a
 closed-world reference catalog, physical writer and passive-runtime fencing,
 explicit managed-clone rejection coverage, source ownership and branch-policy
 checks, an outcome/barrier matrix, and corrected heading placement.
+
+Round 2 reviewed `68e3134821`: two findings. The next revision maps ordinary
+delivery and provider observation rows, fences background writers, and treats
+a proven-stopped host row as a conversation-only handle rather than live
+compute. It keeps provider mutation authority and source runtime config out
+of the destination.
 
 ## Verification results
 

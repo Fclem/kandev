@@ -243,7 +243,7 @@ Allowlist these proposed codes and translate their recovery copy in the client:
 | `step_incompatible` | Choose a step with the same saved behavior (its name may differ); ordinary workflow changes are separate. |
 | `destination_full` | Free destination capacity or choose another compatible step. |
 | `workspace_relation_unmapped` | Resolve workspace-scoped labels, project, group, or other associations before moving. |
-| `repository_mapping_required` | Register missing repositories or resolve duplicate registrations in the destination, then retry. An unresolved check remains unresolved until commit or terminal rejection. |
+| `repository_mapping_required` | Register missing repositories, resolve duplicate registrations, or connect the destination to the required provider host, then retry. An unresolved check remains unresolved until commit or terminal rejection. |
 | `repository_runtime_busy` | Stop active sessions and wait for pending launches or workspace operations, then retry. An unresolved check remains unresolved until commit or terminal rejection. |
 | `repository_context_unsupported` | This task's repository context cannot be preserved in the destination. Keep the existing task in its current workspace. |
 | `profile_mapping_required` | Use compatible globally available profiles; workspace-specific profile transfer is unsupported. |

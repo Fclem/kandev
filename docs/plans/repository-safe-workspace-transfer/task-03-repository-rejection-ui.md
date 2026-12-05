@@ -1,0 +1,63 @@
+---
+id: 03-repository-rejection-ui
+title: Explain and verify repository-backed transfers
+status: pending
+wave: 3
+depends_on: [01-repository-transfer-guard, 02-repository-write-fence]
+plan: plan.md
+spec: ../../specs/tasks/requirements/cross-workspace-task-transfer.md
+requirements:
+  - REQ-TASKS-CROSS-WORKSPACE-TRANSFER-001
+  - REQ-TASKS-CROSS-WORKSPACE-TRANSFER-005
+acceptance_criteria:
+  - AC-TASKS-CROSS-WORKSPACE-TRANSFER-001.7
+  - AC-TASKS-CROSS-WORKSPACE-TRANSFER-001.9
+  - AC-TASKS-CROSS-WORKSPACE-TRANSFER-005.2
+system_design:
+  - ../../specs/tasks/system-design/cross-workspace-task-transfer.md
+---
+
+# Task 03: Explain and verify repository-backed transfers
+
+**Inputs:** [plan UI-01](plan.md#ascii-ui-preview), requirements 001.7, 001.9 and 005.2, and design Safe conflict diagnostics. **Dependencies:** 01–02. **Parallelism:** sequential.
+
+## Acceptance
+
+1. The desktop dialog and existing phone drawer distinguish `repository_mapping_required`, `repository_runtime_busy`, and `repository_context_unsupported` with localized next actions. Preserve focus and alert rendering. Check-result/resubmit behavior uses the existing operation state machine; a busy original operation stays retryable, and a confirmed terminal rejection requires a new key. Public docs describe the same eligibility and actions.
+2. The real move flow on both layouts gives actionable rejection with unchanged source placement after reload. Desktop also moves an eligible repository-backed task with a stopped session, then sends a new prompt to that same session and observes an agent reply in the destination with the original transcript and worktree contents intact. Keep existing repo-free, running-session success coverage.
+
+## ASCII UI preview
+
+**UI-01: Existing workspace-move form, repository rejection**
+
+```text
+[Existing destination choices]
+No unique match for every repository in the destination.
+Register the missing repositories or resolve duplicate registrations.
+[Existing footer actions]
+```
+
+Same alert in the scroll body of the inset phone drawer and desktop dialog. Keep the phone's visible task-menu opener and existing safe-area/footer treatment.
+
+## Files likely touched
+
+- `apps/web/lib/kanban/task-workspace-move-operation.ts` and `task-workspace-move-operation.test.ts`: classify new domain 409s without settling a same-key check unless the backend confirms commit or terminal rejection. `apps/web/components/task/task-workspace-move-form-sections.tsx` maps each reason to `task.json` in shipped locales; regenerate `pseudo`. No layout or menu changes.
+- `apps/web/e2e/tests/kanban/task-workspace-move.spec.ts`, `mobile-task-workspace-move.spec.ts`, and `apps/web/e2e/helpers/workspace-move.ts` if shared setup is necessary. Register the same real local Git backing in two workspaces with distinct repository IDs for the success case. Use existing session controls to stop/quiesce before transfer, record session, transcript, and worktree sentinels, then send through the destination UI and observe the reply. Do not stub the transfer response. Use `WorkspaceMovePage` and `.tap()` on mobile. Use an actually absent/mismatched repository to exercise the failure copy.
+- `docs/public/tasks-and-workflows.md` and `docs/public/automation-and-mcp.md`: document verified rebind, staying in place on failure, and how to resolve missing/ambiguous matches or a busy runtime. Retain the same-owner, permission and replay guarantees. Conventional fix commit supplies the changelog entry.
+
+## Verification
+
+Bootstrap dependencies once for a fresh worktree: `cd apps && pnpm install --frozen-lockfile`. Run the new browser alerts and operation-classification assertions red before adding the UI mapping, then rerun green. The managed E2E command rebuilds production assets and backend; verify desktop and phone discovery and use isolated build/output paths on the cache drive.
+
+```sh
+(cd apps/web && pnpm run i18n:pseudo && pnpm run i18n:check)
+(cd apps/web && pnpm run test lib/kanban/task-workspace-move-operation.test.ts)
+(cd apps/web && pnpm e2e:run --host --retries=0 tests/kanban/task-workspace-move.spec.ts)
+(cd apps/web && pnpm e2e:run --host --no-build --project mobile-chrome --retries=0 tests/kanban/mobile-task-workspace-move.spec.ts)
+```
+
+Reuse `--no-build` for the phone command only after a successful fresh desktop build of the same tree. Record actual rendered evidence, cleanup and results here and in the plan.
+
+## Results
+
+Pending.

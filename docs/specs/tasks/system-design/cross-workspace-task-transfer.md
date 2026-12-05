@@ -97,6 +97,11 @@ workspace-owned relation blocks transfer when it contains rows for the selected
 task; unrelated or empty tables do not block other tasks. Such rows retain their
 original workspace fence until an explicit mapping contract exists.
 
+### Repository binding transfer
+
+The [repository bindings design](cross-workspace-task-transfer-repository-bindings.md)
+owns destination resolution, checkout reuse, and runtime fencing.
+
 The MCP error vocabulary maps stale, ambiguous, incompatible, unauthorized,
 or idempotency-mismatched outcomes to `task transfer conflict` at that boundary,
 without distinguishing task existence. The human Web adapter adds allowlisted
@@ -224,10 +229,9 @@ handler plus repository duplicate.
 
 Introduce a typed reason alongside `repoerrors.ErrTaskTransferConflict`, not
 string matching against Go error messages. Its `Unwrap`/`errors.Is` behavior
-must preserve existing MCP classification. Repository guard conditions stay
-unchanged. The Web operation's durable rejection rule in
-[Cross-workspace task transfer web submission recovery System Design](cross-workspace-task-transfer-web-recovery.md)
-additionally binds the outcome of a reviewed submission; it does not loosen any transfer guard.
+must preserve existing MCP classification. The Web operation's durable
+rejection rule in [Cross-workspace task transfer web submission recovery System Design](cross-workspace-task-transfer-web-recovery.md)
+binds the outcome of a reviewed submission; it does not loosen any transfer guard.
 
 The Web error body is `{ "error": "task transfer conflict", "code": "..." }`.
 Allowlist these proposed codes and translate their recovery copy in the client:
@@ -239,6 +243,9 @@ Allowlist these proposed codes and translate their recovery copy in the client:
 | `step_incompatible` | Choose a step with the same saved behavior (its name may differ); ordinary workflow changes are separate. |
 | `destination_full` | Free destination capacity or choose another compatible step. |
 | `workspace_relation_unmapped` | Resolve workspace-scoped labels, project, group, or other associations before moving. |
+| `repository_mapping_required` | Register each missing repository in the destination and resolve duplicate registrations before submitting a new move. |
+| `repository_runtime_busy` | Stop active sessions and wait for pending launches or workspace operations, then retry. An unresolved check remains unresolved until commit or terminal rejection. |
+| `repository_context_unsupported` | This task's repository context cannot be preserved in the destination. Keep the existing task in its current workspace. |
 | `profile_mapping_required` | Use compatible globally available profiles; workspace-specific profile transfer is unsupported. |
 | `pending_step_unmapped` | Resolve the existing queued/deferred move or provide equivalent destination steps. |
 | `cleanup_active` | Wait for task cleanup or recovery to finish. |

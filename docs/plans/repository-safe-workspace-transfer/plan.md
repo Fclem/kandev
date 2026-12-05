@@ -241,6 +241,10 @@ diagnostics on authorized task reads without a new Web badge. Give Office
 preparation parks a distinct persisted status and protect them from
 generic routing releases.
 
+Round 32 reviewed `6e33dbdc47`: one finding. Show a localized Office
+run notice on desktop and phone so a preparation park tells the
+operator to finish setup on the owning task.
+
 ## Verification results
 
 The SQLite diagnostic probe used `seedTaskTransferFixture` and the real

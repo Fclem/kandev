@@ -31,6 +31,7 @@ system_design:
 3. Repository-free root verification failures use `workspace_relation_unmapped`; pending root mutation/handoff uses retryable `cleanup_active`. Both layouts show the corresponding next action without repository-specific advice or filesystem paths.
 4. On desktop and phone, `workspace_preparation_required` says to start or resume a session in the task's current workspace to finish setup, then stop it, close workspace tools and retry. Show this guidance on original rejection and an unresolved result check, not the cleanup wait message. Dismissing and reopening the move preserves the unresolved key throughout preparation.
 5. A start/resume refusal for an inherited workspace with suspended preparation gives localized owner-task guidance, not a timed-wait, reset or restore message. Verify the recoverable launch conflict on Web without showing a task reference the caller cannot reach.
+6. Office run details on desktop and phone show the localized preparation badge and owner-task guidance while the run is parked. The status shows no retry action or internal reference. After the specific block clears, the notice disappears.
 
 ## ASCII UI preview
 
@@ -45,7 +46,19 @@ Register the missing repositories or resolve duplicate registrations.
 
 Same alert in the scroll body of the inset phone drawer and desktop dialog. Keep the phone's visible task-menu opener and existing safe-area/footer treatment.
 
+**UI-02: Existing Office run header, preparation block**
+
+```text
+[Queued] [Workspace setup required]
+Start or resume a session on the task that owns this workspace to finish setup.
+```
+
+Keep the guidance visible on desktop and phone without hover. The
+run's status does not carry an authorized link to the owning task.
+
 ## Files likely touched
+
+- Add the `workspace_preparation_required` branch to `RoutingBlockBadge` in `apps/web/app/office/agents/[id]/runs/components/run-header.tsx`. Localize the badge and guidance in the shipped Office locales and regenerate `pseudo`. Exercise desktop and phone in `apps/web/e2e/tests/office/workspace-preparation-required.spec.ts` using the run-detail pattern in `mobile-session-recovery-required.spec.ts`; verify the notice disappears when a refreshed run no longer has the block.
 
 - `apps/web/lib/kanban/task-workspace-move-operation.ts` and `task-workspace-move-operation.test.ts`: classify new domain 409s without settling a same-key check unless the backend confirms commit or terminal rejection. `apps/web/components/task/task-workspace-move-form-sections.tsx` maps each reason to `task.json` in shipped locales; regenerate `pseudo`. No layout or menu changes.
 - Update `workspaceMoveErrorRelationUnmapped` and the existing cleanup message in shipped `task.json` locales and regenerate `pseudo`. Exercise same-key recovery after root handoff and unchanged placement after an unverified root refusal.
@@ -70,6 +83,8 @@ Bootstrap dependencies once for a fresh worktree: `cd apps && pnpm install --fro
 (cd apps/web && pnpm run test lib/kanban/task-workspace-move-operation.test.ts)
 (cd apps/web && pnpm e2e:run --host --retries=0 tests/kanban/task-workspace-move.spec.ts)
 (cd apps/web && pnpm e2e:run --host --no-build --project mobile-chrome --retries=0 tests/kanban/mobile-task-workspace-move.spec.ts)
+(cd apps/web && pnpm e2e:run --host --no-build --retries=0 tests/office/workspace-preparation-required.spec.ts)
+(cd apps/web && pnpm e2e:run --host --no-build --project mobile-chrome --retries=0 tests/office/workspace-preparation-required.spec.ts)
 ```
 
 Reuse `--no-build` for the phone command only after a successful fresh desktop build of the same tree. Record actual rendered evidence, cleanup and results here and in the plan.

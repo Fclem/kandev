@@ -277,6 +277,11 @@ and exact block reference and clear both together. The routing DTO
 exposes the status, not the internal reference. `ClearRoutingBlock`,
 `ClearAllParkedRoutingForWorkspace` and the author-release listing and
 write predicates exclude this status, as they do session recovery.
+On desktop and phone, the Office run header shows a localized
+**Workspace setup required** badge and tells the operator to start or
+resume a session on the task that owns the workspace. Do not expose a
+task link, environment ID, retry countdown or retry action for this
+status.
 Keep existing session/checkout settlement rules. No timed retries,
 retry-count charge or CEO escalation while this condition persists.
 Re-evaluate the exact block on ready publication, in the scheduler

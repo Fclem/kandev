@@ -264,29 +264,29 @@ func (a *Adapter) emitCurrentAsyncTurnComplete(sessionID string, seq uint64, pro
 }
 
 func (a *Adapter) beginPromptTurn(sessionID string) {
-	a.asyncTurnMu.Lock()
-	a.asyncTurnEpochs[sessionID]++
-	a.cancelAsyncTurnCompleteLocked(sessionID)
-	a.turnStartedAt[sessionID] = time.Now()
-	a.asyncTurnMu.Unlock()
-
-	// D3: this is the single turn boundary for the whole feature, fired on
-	// both a human prompt and a synthetic ScheduleWakeup self-resume — the
-	// caller never distinguishes them here. The backend clears its
-	// background-launch attestation on this event.
-	if a.omp != nil {
-		// Keep the foreground start event ahead of this prompt's wire frames
-		// without making its inspection window wait for downstream delivery.
-		select {
-		case <-a.lifetimeCtx.Done():
-		case a.notifQueue <- notifWork{afterBarrier: func() { a.emitPromptTurnStarted(sessionID) }}:
-		}
-		return
-	}
+	a.recordPromptDispatchTime(sessionID)
+	a.recordPromptTurnStart(sessionID)
 	a.emitPromptTurnStarted(sessionID)
 }
 
+func (a *Adapter) recordPromptDispatchTime(sessionID string) {
+	a.mu.Lock()
+	if !a.closed {
+		a.turnStartedAt[sessionID] = time.Now()
+	}
+	a.mu.Unlock()
+}
+
+func (a *Adapter) recordPromptTurnStart(sessionID string) {
+	a.asyncTurnMu.Lock()
+	a.asyncTurnEpochs[sessionID]++
+	a.cancelAsyncTurnCompleteLocked(sessionID)
+	a.asyncTurnMu.Unlock()
+}
+
 func (a *Adapter) emitPromptTurnStarted(sessionID string) {
+	// The backend clears its background-launch attestation on every real
+	// prompt dispatch, including a synthetic ScheduleWakeup self-resume.
 	a.sendUpdate(AgentEvent{Type: streams.EventTypeTurnStarted, SessionID: sessionID})
 }
 
@@ -296,8 +296,8 @@ func (a *Adapter) emitPromptTurnStarted(sessionID string) {
 // against this value; both are read on this host in this process's clock, so
 // no timestamp needs to cross the process boundary.
 func (a *Adapter) RecordedTurnStart(sessionID string) (time.Time, bool) {
-	a.asyncTurnMu.Lock()
-	defer a.asyncTurnMu.Unlock()
+	a.mu.RLock()
+	defer a.mu.RUnlock()
 	t, ok := a.turnStartedAt[sessionID]
 	return t, ok
 }
@@ -321,7 +321,6 @@ func (a *Adapter) cancelAsyncTurnCompleteLocked(sessionID string) {
 
 func (a *Adapter) cancelAllAsyncTurnCompletes() {
 	a.asyncTurnMu.Lock()
-	defer a.asyncTurnMu.Unlock()
 	for sessionID, finalizer := range a.asyncTurnFinalizers {
 		if finalizer.timer != nil {
 			finalizer.timer.Stop()
@@ -331,7 +330,8 @@ func (a *Adapter) cancelAllAsyncTurnCompletes() {
 	for sessionID := range a.asyncTurnEpochs {
 		delete(a.asyncTurnEpochs, sessionID)
 	}
-	for sessionID := range a.turnStartedAt {
-		delete(a.turnStartedAt, sessionID)
-	}
+	a.asyncTurnMu.Unlock()
+	a.mu.Lock()
+	clear(a.turnStartedAt)
+	a.mu.Unlock()
 }

@@ -452,8 +452,7 @@ type Adapter struct {
 	// session/prompt for it (human or synthetic). It is agentctl's own clock
 	// and never crosses the process boundary; the background-workload
 	// liveness probe compares descendant process start times against it.
-	// Guarded by asyncTurnMu and cleared on the same lifecycle as the
-	// asyncTurn maps above (new session, adapter close).
+	// Guarded by mu and cleared on new session and adapter close.
 	turnStartedAt map[string]time.Time
 
 	// lifetimeCtx is cancelled by Close. Background work that may outlive
@@ -467,6 +466,7 @@ type Adapter struct {
 // promptTurnState holds synchronization for one in-flight session/prompt RPC.
 type promptTurnState struct {
 	endTurn                      context.CancelCauseFunc
+	ompDispatch                  *ompPromptDispatch
 	rpcDone                      chan struct{}
 	abortCh                      chan struct{}
 	handoffCh                    chan struct{}
@@ -718,7 +718,7 @@ func (a *Adapter) Initialize(ctx context.Context) error {
 	}
 	a.acpConn = acpclient.NewClientSideConnectionWithLogger(
 		sessionClient,
-		a.stdin,
+		a.ompPromptWriter(a.stdin),
 		a.stdout,
 		slog.Default().With("component", "acp-conn"),
 		connectionOptions...,

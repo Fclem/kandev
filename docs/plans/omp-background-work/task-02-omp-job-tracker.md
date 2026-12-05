@@ -3183,3 +3183,72 @@ Focused evidence:
 
 No live Docker daemon, paid provider capture, browser run, broad application
 suite, or steering validation. Existing WO01/04 release gates remain separate.
+
+### Round 19: prompt admission, archive disposal, and capture image identity
+
+Visibility only (`AC-AGENTS-BACKGROUND-WORK-012.1`, `.3`–`.7`). WO01 capture
+tooling evidence is recorded here to leave the dirty WO01 file untouched.
+
+1. **OMP prompt cancellation.** In the two-pipe RED tests, cancelling the
+   successor waiting behind a full FIFO returned not-acknowledged, and an
+   ordinary live card held the cancel path before it wrote `session/cancel`.
+   The exact OMP turn now arbitrates pre-wire cancellation at admission and
+   at the SDK write boundary. A refused prompt does not consume resume
+   context or change the prior peer-response fence. Dispatched cancellation
+   takes the wire path independently of forwarding; deferred card
+   cancellation and acknowledged completion are ordered before the next
+   start. An ordinary reply still drains the FIFO. The predecessor result
+   keeps its original launch; ambiguous and subsequently qualified launches
+   retain their existing attribution.
+2. **Tracked Remote Docker task archive.** RED on SQLite and PostgreSQL
+   left a settled producer after Engine readback rotated the attempt. The
+   successful retry also bypassed the committed-receipt notification. Atomic
+   qualification now depends on the exact task-owned removal claim, not on
+   whether the caller needs to retain the receipt. The stopped receipt and
+   producer fence commit together; archive may then discard the receipt.
+   Forced session deletion keeps its receipt. Guarded SSH cleanup remains
+   retryable, and Engine exit is not absence.
+3. **Capture image identity.** The interleaved Docker stub replaced the
+   first build's tag with the second build before the first `create`.
+   Each invocation now creates from its own quiet build's image ID, leaving
+   atomic export, capture status, and container cleanup unchanged.
+
+- ACP GREEN from `apps/backend`:
+
+  ```bash
+  pattern='^(TestOMP.*|TestWaitForPromptRPCAfterUserCancel.*|TestSendPromptCursorRetriableErrorSettlesAfterNotificationBarrier'
+  pattern+='|TestTurnStarted.*|TestAsyncTurnComplete_CancelledByPromptStart|Test.*(SessionTransition|PromptTurnOwnership|PromptHandoff).*)$'
+  go test -trimpath -race -p=4 -timeout=40s -count=1 -run "$pattern" \
+    ./internal/agentctl/server/adapter/transport/acp
+  ```
+
+  Includes the full FIFO, live tool with an abandoned or acknowledged
+  cancel, and late prompt and restore ordering.
+- Docker GREEN on SQLite and PostgreSQL 18.6: `go test -trimpath -race
+  -v -p=6 -timeout=120s -count=1 -run "$pattern"
+  ./internal/agent/runtime/lifecycle ./internal/task/repository/sqlite`
+  from `apps/backend`, with:
+
+  ```bash
+  pattern='^(TestRound19TrackedRemoteDockerArchive.*|TestDetachedDockerDeletionRequiresExactTerminalDisposition'
+  pattern+='|TestRemoteDockerAbsentCleanupFailureRetainsExactClaim|TestRound9RestartAfterEngineRemovalCleansTrackedRemoteLegacyBindSource'
+  pattern+='|TestRound11StopOnlyReadbackRefusesRotatedTarget|TestRound12DrainOnlyDisposalRequiresEngineAbsence'
+  pattern+='|TestRemoteDockerTerminalControlSurvivesUnavailableForward|TestDockerDisposalReceiptAndProducerFenceCommitTogether'
+  pattern+='|TestCheckpointExecutorRunningMetadataRejectsRotatedOwner|TestDockerIdleSuspensionCompletionIsAtomicAndOwnerQualified'
+  pattern+='|TestVerifiedDeathBeforeFirstReceiptFencesProducer)$'
+  ```
+
+  The fence-write refusal left the exact attempt and row version intact.
+  Retry used Engine NotFound without another removal and observed both the
+  receipt and fence before the archive cleaned up inventory.
+  Final lifecycle check (same engines): `go test -trimpath -race -v -p=6
+  -timeout=90s -count=1 -run '^(TestRound19TrackedRemoteDockerArchive.*|TestDetachedDockerDeletionRequiresExactTerminalDisposition|TestStopAgent.*Runtime.*|TestRemoteDockerAbsentCleanupFailureRetainsExactClaim)$'
+  ./internal/agent/runtime/lifecycle`. It also covered first-attempt
+  archive success and the existing forced-delete receipt retry.
+  `go run -trimpath ./cmd/sqlguard ./internal` passed.
+- Capture GREEN: `bash -n` on both scripts and `capture/run-capture.test.sh`
+  using the interleaved stub and the existing export/salvage checks.
+
+No live Engine, provider capture, browser run, broad application suite, or
+steering validation. The separate WO01/04 release gates and previously
+recorded broad conformance limit are unchanged.

@@ -52,8 +52,8 @@ python3 -c 'import json,sys; print(json.dumps(json.load(open(sys.argv[1])).get("
 omp_version=$("$ctx"/omp --version)
 [ "$omp_version" = "omp/19.0.0" ] || { echo "capture requires omp/19.0.0, found $omp_version" >&2; exit 2; }
 
-image=kandev-omp-capture:local
-docker build --quiet --tag "$image" "$ctx"
+# Keep this fixture's overlay pinned even if another capture builds concurrently.
+image=$(docker build --quiet "$ctx")
 
 timeout=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("metadata",{}).get("acpdbg_timeout","30s"))' "$steps")
 container=$(docker create --env-file "$key_env" \

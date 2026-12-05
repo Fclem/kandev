@@ -102,15 +102,18 @@ func needsDockerFallbackRecheck(execution *AgentExecution, attempt *executionTea
 }
 
 func keepsDockerTeardownReceipt(execution *AgentExecution, attempt *executionTeardownAttempt) bool {
-	return attempt != nil && (attempt.PendingDockerOwner != nil ||
-		(attempt.Disposed && attempt.ControlIncarnationID != "" && tracksDockerDisposalRow(execution, attempt)))
-}
-
-func tracksDockerDisposalRow(execution *AgentExecution, attempt *executionTeardownAttempt) bool {
+	if attempt == nil {
+		return false
+	}
+	if attempt.PendingDockerOwner != nil {
+		return true
+	}
+	if !attempt.Disposed || attempt.ControlIncarnationID == "" {
+		return false
+	}
 	return execution.RuntimeName == agentruntime.RuntimeDocker ||
 		(execution.RuntimeName == agentruntime.RuntimeRemoteDocker && execution.Owner.Kind != ExecutionOwnerRun &&
-			attempt.PendingDockerOwner == nil && attempt.Request.Intent == types.TeardownTerminal &&
-			attempt.Force && attempt.Reason == StopReasonSessionDeleted)
+			attempt.Request.Intent == types.TeardownTerminal && attempt.Force && attempt.Reason == StopReasonSessionDeleted)
 }
 
 func executionTeardownCanForceContainer(execution *AgentExecution, attempt *executionTeardownAttempt, stopErr error) bool {
@@ -298,15 +301,20 @@ func (m *Manager) persistTrackedDockerTeardown(ctx context.Context, execution *A
 func (m *Manager) prepareTrackedDockerStop(ctx context.Context, execution *AgentExecution, instance *ExecutorInstance,
 	attempt *executionTeardownAttempt,
 ) (*models.ExecutorRunning, error) {
-	if !instance.verifyContainerTeardown || dockerTeardownIncarnation(attempt) == "" ||
-		(attempt.PendingDockerOwner == nil && !tracksDockerDisposalRow(execution, attempt)) {
+	// A receipt and its producer fence commit together even when the caller
+	// will discard the receipt after a successful stop.
+	if !instance.verifyContainerTeardown || execution.Owner.Kind == ExecutionOwnerRun {
+		return nil, nil
+	}
+	incarnation := dockerTeardownIncarnation(attempt)
+	if incarnation == "" {
 		return nil, nil
 	}
 	row, err := m.trackedDockerTeardownRow(ctx, execution, attempt)
 	if err != nil {
 		return nil, err
 	}
-	identity := sessionDeletionIdentity{taskID: row.TaskID, sessionID: row.SessionID, incarnationID: dockerTeardownIncarnation(attempt)}
+	identity := sessionDeletionIdentity{taskID: row.TaskID, sessionID: row.SessionID, incarnationID: incarnation}
 	instance.validateTeardownTarget = func(ctx context.Context) error {
 		if current, ok := m.executionStore.Get(execution.ID); !ok || current != execution {
 			return models.ErrExecutionRotated

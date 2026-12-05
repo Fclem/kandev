@@ -37,6 +37,9 @@ type ompAdapterState struct {
 	intakeClosed     bool
 	promptGeneration uint64
 	unreduced        []*ompEvidence
+
+	// Only the prompt-gate owner reads or replaces this admission fence.
+	cancelQueued <-chan struct{}
 }
 
 // An abandoned load can still emit replay on this transport. Only the exact
@@ -148,14 +151,14 @@ func (a *Adapter) observeOMPFrame(n acp.SessionNotification, work notifWork) boo
 }
 
 // ompPromptOpened orders inspection at admission, not foreground delivery.
-func (a *Adapter) ompPromptOpened() {
+func (a *Adapter) ompPromptOpened(generation uint64) {
 	if a.omp == nil {
 		return
 	}
 	a.omp.claim.Lock()
 	defer a.omp.claim.Unlock()
 	a.ompReducePendingLocked()
-	a.omp.promptGeneration = a.currentPromptGeneration()
+	a.omp.promptGeneration = generation
 	a.omp.tracker.promptOpened()
 }
 
@@ -264,6 +267,10 @@ func (a *Adapter) ClaimNativeRestore(ctx context.Context, sessionID string) (fun
 	if !seen {
 		<-a.promptGate
 		return nil, errRestoreAfterUnobservedPrompt
+	}
+	if err := a.waitOMPCancelAdmission(ctx, nil); err != nil {
+		<-a.promptGate
+		return nil, err
 	}
 	var once sync.Once
 	return func() { once.Do(func() { <-a.promptGate }) }, nil

@@ -91,6 +91,9 @@ func (a *Adapter) sendPrompt(
 		promptGeneration,
 		humanPrompt && a.supportsPromptHandoff() && promptGeneration != 0,
 	)
+	if a.omp != nil {
+		turn.ompDispatch = &ompPromptDispatch{ctx: promptCtx, ready: make(chan struct{})}
+	}
 	// A steer initiates the handoff itself rather than waiting for a provider
 	// foreground-idle event. Best-effort by design: if there is no handoff-eligible
 	// turn in flight (idle session, or a synthetic wakeup holding the gate), this
@@ -122,7 +125,9 @@ func (a *Adapter) sendPrompt(
 	var pendingContext string
 	if !drop && expectSession == "" {
 		pendingContext = a.pendingContext
-		a.pendingContext = "" // Clear after use
+		if turn.ompDispatch == nil {
+			a.pendingContext = "" // Clear after use
+		}
 	}
 	a.mu.Unlock()
 
@@ -152,7 +157,18 @@ func (a *Adapter) sendPrompt(
 		turn.configurationCommand = tracker
 		turn.evidenceMu.Unlock()
 	}
-	a.beginPromptTurn(sessionID)
+	if turn.ompDispatch != nil {
+		if err := a.admitOMPPromptStart(turn, sessionID); err != nil {
+			return err
+		}
+		defer func() {
+			if !turn.ompDispatch.written {
+				close(turn.ompDispatch.ready)
+			}
+		}()
+	} else {
+		a.beginPromptTurn(sessionID)
+	}
 	// Every prompt-ending path must close the honest inspection window for a
 	// launch whose provider ends delivery with this prompt. Success settles
 	// before the complete event below; this covers error and cancel returns.
@@ -206,7 +222,14 @@ func (a *Adapter) sendPrompt(
 	var err error
 	monitorReaderPrompt := a.beginClaudeMonitorPrompt(sessionID)
 	defer a.endClaudeMonitorPrompt(sessionID, monitorReaderPrompt)
-	a.ompPromptOpened()
+	if turn.ompDispatch != nil {
+		if err := a.commitOMPPromptDispatch(turn, sessionID, pendingContext); err != nil {
+			promptSpan.RecordError(err)
+			promptSpan.End()
+			a.clearPromptTraceCtx(turn)
+			return err
+		}
+	}
 	go func() {
 		defer close(turn.rpcDone)
 		resp, err = conn.Prompt(traceCtx, acp.PromptRequest{
@@ -215,17 +238,21 @@ func (a *Adapter) sendPrompt(
 		})
 	}()
 
-	if waitErr := a.waitForPromptRPCAfterUserCancel(turn, sessionID); waitErr != nil {
-		a.ompPromptClosed(false, errors.Is(waitErr, errPromptAbandonedAfterCancel))
+	waitErr := a.waitForPromptRPCAfterUserCancel(turn, sessionID)
+	if finished, result := a.finishOMPPromptRPC(turn, sessionID, &resp, waitErr, &err); finished {
+		if result != nil {
+			promptSpan.RecordError(result)
+		}
+		promptSpan.End()
+		a.clearPromptTraceCtx(turn)
+		return result
+	}
+	if waitErr != nil {
 		promptSpan.RecordError(waitErr)
 		promptSpan.End()
 		a.clearPromptTraceCtx(turn)
 		return waitErr
 	}
-	// A locally abandoned request leaves the remote prompt possibly open, so it
-	// closes the launch window exactly as an unacknowledged cancel does.
-	responseObserved := promptResponseObserved(nil, err)
-	a.ompPromptClosed(responseObserved, !responseObserved)
 
 	ownsCompletion := a.claimPromptTurnCompletion(turn)
 	// Clear prompt context and end span regardless of outcome. A transferred
@@ -408,12 +435,17 @@ func (a *Adapter) sendPrompt(
 		return nil
 	}
 
+	a.emitPromptCompletion(turn, sessionID, stopReason, &resp)
+	return nil
+}
+
+func (a *Adapter) emitPromptCompletion(turn *promptTurnState, sessionID, stopReason string, resp *acp.PromptResponse) {
 	// Emit complete event via the stream, including the StopReason from the agent.
 	a.logger.Debug("emitting complete event after prompt",
 		zap.String("session_id", sessionID),
 		zap.String("stop_reason", stopReason))
 	a.cancelAsyncTurnComplete(sessionID)
-	usage := a.dialect.promptUsage(extractUsage(&resp), resp.Meta)
+	usage := a.dialect.promptUsage(extractUsage(resp), resp.Meta)
 	// Typed per-turn usage frames aren't universal — an adapter with no
 	// result.usage and no recognized _meta shape leaves usage nil here.
 	// usageBySession tracks cumulative context-window occupancy
@@ -441,13 +473,11 @@ func (a *Adapter) sendPrompt(
 	a.sendUpdate(AgentEvent{
 		Type:                       streams.EventTypeComplete,
 		SessionID:                  sessionID,
-		PromptGeneration:           promptGeneration,
+		PromptGeneration:           turn.promptGeneration,
 		Data:                       map[string]any{"stop_reason": stopReason},
 		ConfigurationCommandResult: configurationResult,
 		Usage:                      usage,
 	})
-
-	return nil
 }
 
 // fallbackUsageForNilTypedUsage synthesizes a usage frame from
@@ -720,6 +750,14 @@ func (a *Adapter) Cancel(ctx context.Context) error {
 
 	a.logger.Info("cancelling session", zap.String("session_id", sessionID))
 
+	if a.omp != nil {
+		err := a.cancelOMPPrompt(ctx, conn)
+		if err != nil {
+			span.RecordError(err)
+		}
+		return err
+	}
+
 	a.prepareSessionCancel(sessionID)
 	name, version := a.connectedAgentIdentity()
 	orderedClaudeCleanup := verifiedClaudeTerminalBridge(a.agentID, name, version)
@@ -804,6 +842,10 @@ func (a *Adapter) cancelActiveToolCallsPreservingHandoff(
 	preserveHandoff bool,
 ) {
 	a.mu.Lock()
+	if a.omp != nil && a.sessionID != sessionID {
+		a.mu.Unlock()
+		return
+	}
 	if !preserveHandoff {
 		a.clearPromptHandoffToolTrackingLocked()
 	}

@@ -51,7 +51,7 @@ func ompToolUpdate(callID string, status acp.ToolCallStatus, rawOutput map[strin
 // stamps frames with its generation, and opens the tracker window.
 func openOMPPrompt(a *Adapter, generation uint64) *promptTurnState {
 	_, turn := a.registerPromptTurn(context.Background(), generation)
-	a.ompPromptOpened()
+	a.ompPromptOpened(generation)
 	return turn
 }
 

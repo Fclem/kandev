@@ -144,7 +144,13 @@ func (a *Adapter) invalidatePromptTurnOwnership(turn *promptTurnState) {
 	}
 	a.promptTurn = nil
 	releaseGate := turn.gateOwned
-	turn.gateOwned = false
+	if dispatch := turn.ompDispatch; dispatch != nil && (turn.finishing || dispatch.committed && !dispatch.written) {
+		// The SDK writer and the deferred foreground marker must finish
+		// claiming this turn before another prompt can own the gate.
+		releaseGate = false
+	} else {
+		turn.gateOwned = false
+	}
 	a.promptTurnMu.Unlock()
 	if releaseGate {
 		<-a.promptGate

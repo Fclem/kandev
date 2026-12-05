@@ -2810,3 +2810,75 @@ the hook set, package selection, comparison base and rules are unchanged.
   instance forward. `TestRound12NonceOnlyControlHandshakeAvailability`,
   `TestLocalDockerRecoversExactTeardownWithoutStartingContainer`, and
   `TestLocalDockerRestartsAuthorizedRemovalOfExitedContainer` also passed.
+
+### Round 14: local Docker and unsequenced inspection
+
+The four corrections exercise AC-AGENTS-BACKGROUND-WORK-012.6 at the public
+Stop, startup recovery, and event application boundaries. No new UI flow,
+provider capture, steering, or prompt-admission behavior is included.
+
+1. **Authenticated control evidence.** RED: public Stop returned success with
+   an expired saved outage while exact running or closing evidence (or a
+   conflicting child receipt) was present and the instance forward was
+   missing. The local continuation now checkpoints new active evidence before
+   attempting that forward and persists refusal separately from outage. The
+   same SQLite attempt survives a 503 and backend restart without an Engine
+   mutation, disposal, or producer fence; a matching reap completes the
+   retained stop. `TestLocalDockerRetainedControlEvidenceSurvivesUnavailablePeer`.
+2. **First qualified outage.** RED: Health succeeded and the saved-nonce
+   handshake returned 503, but the exact recovered attempt stayed unobserved.
+   The existing row/incarnation/target/attempt CAS now persists the first
+   qualified outage without moving the deadline. The expired case commits
+   STOPPED after one exact Engine stop, without removal or death fencing.
+   The pre-expiry and active/refused cases do not mutate the Engine.
+   `TestLocalDockerFirstQualifiedOutageAfterRestart`.
+3. **Local cleanup after Engine absence.** RED: startup fenced the producer
+   and committed disposal while the populated session root still existed;
+   retention did not veto completion. Startup uses the exact absence
+   continuation to check retention and revalidate the captured row, target,
+   version, and incarnation before removing the root. The test checks the
+   filesystem before producer fencing and preserves files without fencing on
+   target/incarnation rotation, retention, and stop-only exit.
+   `TestLocalDockerRestartCleansExactAbsentSessionRoot`.
+4. **Legacy native binding.** RED: the real context reset committed before
+   the unsequenced event's authorized workload write. Legacy admission and the
+   conditional write now use the durable path's native-binding gate.
+   Publication of the committed projection runs after releasing the gate.
+   Stale native events cannot create or modify rows in the successor
+   context; same-binding observations and qualified retired-scope updates
+   still apply. `TestLegacyInspectionCommitSerializesWithNativeReset`.
+
+The red run used `go test -trimpath -race -count=1 -run` with the four named
+regressions in `./internal/agent/runtime/lifecycle`. Real SQLite, Engine and
+control HTTP fixtures, local files, and the native reset RPC were used where
+applicable; no live Docker executor or SSH environment is claimed.
+
+The existing storage boundaries also passed with `-trimpath -race -v -count=1`
+in `./internal/task/repository/sqlite`, with a disposable PostgreSQL 18 DSN:
+`TestCheckpointExecutorRunningMetadataRejectsRotatedOwner`,
+`TestDockerIdleSuspensionCompletionIsAtomicAndOwnerQualified`,
+`TestInspectionProjectorDisposition`,
+`TestInspectionProjectorUsesDeliveryOwnerNativeBindingWithoutLiveExecution`,
+and `TestPostgresBackgroundWorkInspectionColumnsAndApply`. SQLite and
+PostgreSQL subtests both ran where provided. No production SQL changed.
+
+GREEN on the final code in `apps/backend`:
+
+```bash
+pattern='^(TestLocalDockerRetainedControlEvidenceSurvivesUnavailablePeer|TestLocalDockerFirstQualifiedOutageAfterRestart'
+pattern+='|TestLocalDockerRestartCleansExactAbsentSessionRoot|TestLegacyInspectionCommitSerializesWithNativeReset'
+pattern+='|TestLegacyInspectionEventNeedsAuthorization|TestInspectionProjectionSerializesWithContextResetCommit'
+pattern+='|TestLocalDockerRetriesUnavailableNonceUntilExactControlReceipt|TestRound12LocalStopOnlyCrashRestoresDisposition'
+pattern+='|TestLocalDockerRestartsAuthorizedRemovalOfExitedContainer|TestLocalDockerRecoversExactTeardownWithoutStartingContainer'
+pattern+='|TestRound10RemoteDockerRetainedEvidenceSurvivesUnavailablePeer|TestRound12NonceOnlyControlHandshakeAvailability'
+pattern+='|TestRound9RestartAfterEngineRemovalCleansTrackedRemoteLegacyBindSource|TestDetachedDockerDeletionRequiresExactTerminalDisposition'
+pattern+='|TestUnreportedRetainedStopFencesUntilExactContainerFallback|TestUnverifiedReapIsRetriedUnderTheSameAttempt'
+pattern+='|TestRound12DrainOnlyStopCompletesDurableDisposition|TestRetainedDockerStopReleasesDurableResumeGateAfterRuntimeSucceeds)$'
+go test -trimpath -race -v -count=1 -run "$pattern" ./internal/agent/runtime/lifecycle
+```
+
+Backend formatting completed and final changed Go files were formatted.
+The repository-wide formatter timed out during web formatting; the separate
+TypeScript invocation with cache-backed build info also timed out. No
+repository-wide test or lint pass is claimed, and known broad-suite failures
+were not rerun.

@@ -32,6 +32,13 @@ func NewEventPublisher(eventBus bus.EventBus, log *logger.Logger) *EventPublishe
 	}
 }
 
+func (p *EventPublisher) publishLegacyInspection(ctx context.Context, obs streams.WorkloadRunObservation) {
+	if p.eventBus != nil {
+		subject := events.BuildBackgroundWorkUpdatedSubject(obs.SessionID)
+		_ = p.eventBus.Publish(ctx, subject, bus.NewEvent(events.BackgroundWorkUpdated, "agent-manager", &obs))
+	}
+}
+
 // PublishAgentEvent publishes an agent lifecycle event (started, stopped, ready, completed, failed).
 func (p *EventPublisher) PublishAgentEvent(ctx context.Context, eventType string, execution *AgentExecution) {
 	payload := newAgentEventPayload(execution)

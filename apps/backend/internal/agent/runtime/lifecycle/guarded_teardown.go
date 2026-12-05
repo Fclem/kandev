@@ -333,9 +333,9 @@ func (m *Manager) finishResolvedExecutionTeardown(
 	ctx context.Context, execution *AgentExecution, client *agentctl.Client, attempt *executionTeardownAttempt,
 	result types.TeardownResult, stopErr error, firstProbe bool,
 ) (bool, error) {
-	remoteRetain := execution.RuntimeName == executor.NameRemoteDocker && attempt.dockerRetainPhase()
+	trackedRetain := tracksDockerRetainEvidence(execution, attempt) && attempt.dockerRetainPhase()
 	if stopErr == nil && result.State == types.TeardownSealed {
-		if !remoteRetain || canReplaceSealedRemoteDockerRetain(attempt) {
+		if !trackedRetain || canReplaceSealedRemoteDockerRetain(attempt) {
 			return m.stopAfterSealedAttempt(ctx, execution, client, attempt)
 		}
 		m.armExecutionTeardownWaiter(execution)
@@ -592,7 +592,7 @@ func executionTeardownFallbackEligible(execution *AgentExecution, attempt *execu
 	if attempt.Request.Intent == types.TeardownDrainOnly {
 		return dockerDrainFallbackAuthorized(attempt, stopErr)
 	}
-	if remoteDockerRetainBlocksFallback(execution, attempt) {
+	if dockerRetainBlocksFallback(execution, attempt) {
 		return false
 	}
 	return attempt.Request.Intent != types.TeardownRetained ||
@@ -811,11 +811,21 @@ func (m *Manager) commitDockerTeardownAbsence(ctx context.Context, row *models.E
 	if err != nil {
 		return err
 	}
+	if row.Runtime == executor.NameDocker && !matchesLocalDockerRecoveryVersion(row, instance) {
+		return models.ErrExecutionRotated
+	}
 	if attempt.PendingDockerOwner != nil {
 		return m.completeRecoveredPendingDockerAbsence(ctx, attempt, instance)
 	}
 	if row.Runtime == executor.NameRemoteDocker {
-		return m.completeRecoveredTrackedRemoteDockerAbsence(ctx, row, instance, attempt)
+		return m.completeRecoveredTrackedDockerAbsence(ctx, row, instance, attempt)
+	}
+	if dockerTeardownClaimMatchesRow(row, attempt) {
+		identity := sessionDeletionIdentity{taskID: row.TaskID, sessionID: row.SessionID, incarnationID: dockerTeardownIncarnation(attempt)}
+		return m.completeRecoveredTrackedDockerAbsence(context.WithValue(ctx, sessionDeletionContextKey{}, identity), row, instance, attempt)
+	}
+	if instance.cleanupRecoveredDockerAbsence != nil {
+		return models.ErrExecutionRotated
 	}
 	store, ok := m.runningWriter.(persistedTeardownCompletionStore)
 	if !ok || m.backgroundWorkProducerDisposed == nil {

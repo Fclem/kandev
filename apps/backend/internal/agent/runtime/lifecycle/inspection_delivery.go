@@ -137,33 +137,61 @@ type legacyInspectionAuthorizer interface {
 	) (bool, error)
 }
 
-// processLegacyInspectionEvent evaluates the inspection disposition at the
-// legacy callback, where no journal, effect, sweeper, or stream fence exists:
-// only an authorized observation reaches the callback, which applies it
-// directly. A refused or rejected observation is not recovered.
+// SetLegacyInspectionRecorder wires the unsequenced workload writer before
+// streams start. The recorder commits the workload without publishing.
+func (m *Manager) SetLegacyInspectionRecorder(record func(context.Context, streams.WorkloadRunObservation, string, string) (streams.WorkloadRunObservation, error)) {
+	m.streamManager.recordLegacyInspection = record
+}
+
+// Legacy delivery has no durable effect. Commit the workload under the same
+// binding gate as the durable projector, then publish only its committed row.
 func (sm *StreamManager) processLegacyInspectionEvent(
 	ctx context.Context, execution *AgentExecution, delivery AgentDeliveryRepository,
 	prepared preparedAgentEvent, startupGeneration uint64,
 ) error {
 	authorizer, ok := delivery.(legacyInspectionAuthorizer)
-	if !ok || prepared.skipCallback {
+	if !ok || prepared.skipCallback || prepared.staleOwnerOrApplied || sm.recordLegacyInspection == nil {
 		return nil
 	}
-	obs := *prepared.event.BackgroundWork
-	authorized, err := authorizer.AuthorizeInspectionObservation(ctx, execution.SessionID, obs,
-		models.InspectionAdmission{LiveNativeSessionID: execution.ACPSessionID})
-	if err != nil {
-		sm.logger.Warn("legacy inspection observation dropped",
-			zap.String("execution_id", execution.ID), zap.Error(err))
-		return nil
-	}
-	if authorized {
-		// Legacy rows use ordinary process-end settlement.
-		obs.ProducerID = ""
-		prepared.event.BackgroundWork = &obs
-		sm.notifyAgentEvent(execution, prepared.event, startupGeneration)
+	var committed streams.WorkloadRunObservation
+	execution.withStartupAttempt(startupGeneration, func(string) {
+		if (sm.isExecutionCurrent != nil && !sm.isExecutionCurrent(execution)) ||
+			execution.idleSuspensionAgentStopped.Load() || agentEventBelongsToRetiredProcess(execution, prepared.event) {
+			return
+		}
+		var err error
+		committed, err = sm.commitLegacyInspection(ctx, execution, authorizer, *prepared.event.BackgroundWork)
+		if err != nil {
+			sm.logger.Warn("legacy inspection observation dropped",
+				zap.String("execution_id", execution.ID), zap.Error(err))
+		}
+	})
+	if committed.WorkID != "" && sm.publishLegacyInspection != nil {
+		sm.publishLegacyInspection(ctx, committed)
 	}
 	return nil
+}
+
+func (sm *StreamManager) commitLegacyInspection(ctx context.Context, execution *AgentExecution,
+	authorizer legacyInspectionAuthorizer, obs streams.WorkloadRunObservation,
+) (streams.WorkloadRunObservation, error) {
+	execution.nativeBinding.RLock()
+	defer execution.nativeBinding.RUnlock()
+	if execution.contextResetFencedState() {
+		return streams.WorkloadRunObservation{}, nil
+	}
+	authorized, err := authorizer.AuthorizeInspectionObservation(ctx, execution.SessionID, obs,
+		models.InspectionAdmission{LiveNativeSessionID: execution.ACPSessionID})
+	if err != nil || !authorized {
+		return streams.WorkloadRunObservation{}, err
+	}
+	// Legacy rows use ordinary process-end settlement.
+	obs.ProducerID = ""
+	obs.SessionID, obs.QueueIncarnationID = execution.SessionID, execution.DeliveryIncarnationID
+	if obs.OriginTurnID == "" {
+		obs.OriginTurnID = inspectionLaunchOrigin(execution, &obs)
+	}
+	return sm.recordLegacyInspection(ctx, obs, execution.TaskID, execution.SessionID)
 }
 
 func inspectionRetryDelay(attempt int32) time.Duration {

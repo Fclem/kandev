@@ -294,14 +294,18 @@ func (m *Manager) checkPendingDockerDispatch(ctx context.Context, attempt *execu
 
 func (m *Manager) completeRecoveredPendingDockerAbsence(ctx context.Context, attempt *executionTeardownAttempt, instance *ExecutorInstance) error {
 	if err := m.cleanupRecoveredDockerAbsence(ctx, instance, func(ctx context.Context) error {
-		return m.checkPendingDockerDispatch(ctx, attempt)
+		row, err := m.pendingDockerTeardownRow(ctx, attempt)
+		if err == nil && instance.RuntimeName == agentruntime.RuntimeDocker && !matchesLocalDockerRecoveryVersion(row, instance) {
+			return models.ErrExecutionRotated
+		}
+		return err
 	}); err != nil {
 		return err
 	}
 	return m.completePendingDockerAbsence(ctx, attempt)
 }
 
-func (m *Manager) completeRecoveredTrackedRemoteDockerAbsence(ctx context.Context, row *models.ExecutorRunning,
+func (m *Manager) completeRecoveredTrackedDockerAbsence(ctx context.Context, row *models.ExecutorRunning,
 	instance *ExecutorInstance, attempt *executionTeardownAttempt,
 ) error {
 	identity, _ := ctx.Value(sessionDeletionContextKey{}).(sessionDeletionIdentity)

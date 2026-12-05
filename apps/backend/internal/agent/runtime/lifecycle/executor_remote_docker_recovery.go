@@ -286,7 +286,7 @@ func recoverDockerTeardownClient(
 	req *ExecutorCreateRequest, record *models.ExecutorRunning, info *agentctl.InstanceInfo,
 	token string, attempt *executionTeardownAttempt,
 ) (*agentctl.Client, *agentctl.InstanceInfo, string, types.TeardownInventory, error) {
-	retained := isRemoteDockerRetain(record, attempt)
+	retained := isDockerRetainProbe(record, attempt)
 	forwardedPort := info.Port
 	for pass := range 2 {
 		matches := matchesDockerTeardownInventory(info, attempt)
@@ -323,6 +323,11 @@ func recoverDockerTeardownClient(
 		info, token = refreshed, newToken
 	}
 	return nil, nil, "", types.TeardownInventory{}, nil
+}
+
+func isDockerRetainProbe(row *models.ExecutorRunning, attempt *executionTeardownAttempt) bool {
+	return attempt.dockerRetainPhase() &&
+		(row.Runtime == agentruntime.RuntimeRemoteDocker || dockerTeardownClaimMatchesRow(row, attempt))
 }
 
 func readDockerTeardownForward(ctx context.Context, client *agentctl.Client, attempt *executionTeardownAttempt,

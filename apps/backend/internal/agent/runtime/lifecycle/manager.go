@@ -607,6 +607,7 @@ func NewManager(
 		return exists && current == execution && mgr.runtimeExecutionCurrent(execution)
 	}
 	mgr.streamManager.checkpointInspectionProducer = mgr.checkpointDockerInspectionProducer
+	mgr.streamManager.publishLegacyInspection = mgr.eventPublisher.publishLegacyInspection
 	mgr.streamManager.onDeliveryReconciliationPhase = mgr.recordDeliveryReconciliationPhase
 	mgr.streamManager.onRuntimeStorageProbe = mgr.applyRuntimeStorageProbe
 	mgr.streamManager.onRuntimeStoragePressure = mgr.applyRuntimeStoragePressure

@@ -283,6 +283,7 @@ func provideOrchestrator(
 	// Office feature.
 	orchestratorSvc.SetTaskDependencyReader(taskSvc)
 	orchestratorSvc.SetBackgroundWorkObserver(taskSvc)
+	lifecycleMgr.SetLegacyInspectionRecorder(taskSvc.RecordBackgroundWorkloadObservationWithResult)
 	// Every commit that leaves a pending observation effect arms the sweeper,
 	// whether or not a lifecycle callback follows.
 	taskRepo.SetBackgroundWorkObservationArm(orchestratorSvc.ArmBackgroundWorkObservations)

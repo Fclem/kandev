@@ -64,6 +64,8 @@ type StreamManager struct {
 	deliveryAttachments            sync.Map
 	isExecutionCurrent             func(*AgentExecution) bool
 	checkpointInspectionProducer   func(context.Context, *AgentExecution, string) error
+	recordLegacyInspection         func(context.Context, streams.WorkloadRunObservation, string, string) (streams.WorkloadRunObservation, error)
+	publishLegacyInspection        func(context.Context, streams.WorkloadRunObservation)
 	onDeliveryReconciliationPhase  func(*AgentExecution, DeliveryReconciliationIdentity, DeliveryReconciliationPhase)
 	deliverySubmissionSettler      func(context.Context, *AgentExecution, DeliveryReconciliationIdentity, *journal.Submission) (bool, error)
 	deliveryMu                     sync.RWMutex

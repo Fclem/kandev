@@ -139,14 +139,15 @@ func TestInspectionAttachStopsRefusedBoundaryWhenPeerDisconnects(t *testing.T) {
 	}
 }
 
-// A legacy (unsequenced) inspection observation reaches the callback only
-// when the inspection projector authorizes it.
+// Only authorized unsequenced observations reach the workload writer.
 func TestLegacyInspectionEventNeedsAuthorization(t *testing.T) {
 	for _, authorize := range []bool{true, false} {
 		called := false
-		sm := NewStreamManager(newTestLogger(), StreamCallbacks{
-			OnAgentEvent: func(*AgentExecution, agentctl.AgentEvent) { called = true },
-		}, nil, nil)
+		sm := NewStreamManager(newTestLogger(), StreamCallbacks{}, nil, nil)
+		sm.recordLegacyInspection = func(_ context.Context, obs streams.WorkloadRunObservation, _, _ string) (streams.WorkloadRunObservation, error) {
+			called = true
+			return obs, nil
+		}
 		execution := &AgentExecution{ID: "execution-1", SessionID: "session-1", ACPSessionID: "native-1"}
 		event := inspectionAgentEvent()
 		event.DeliveryStreamID, event.DeliverySequence = "", 0

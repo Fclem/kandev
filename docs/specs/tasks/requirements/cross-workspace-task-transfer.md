@@ -114,12 +114,11 @@ half-transferred state.
   repository secrets, or leases to the destination.
   Supported cases include repository attachments without any materialized
   checkout and a local checkout whose backing is valid in both workspaces.
-- **AC-TASKS-CROSS-WORKSPACE-TRANSFER-001.8:** An attachment, launch, or
-  background repository observation or mutation racing with transfer shall
-  either be included in the move's revalidation or fail without persisting any
-  old-workspace binding after the move. A stale operation shall not implicitly
-  select a destination repository. A repository-free task remains eligible
-  under other transfer guards, including with a running session or an ordinary folder.
+- **AC-TASKS-CROSS-WORKSPACE-TRANSFER-001.8:** Bindings from racing attachments,
+  launches, or background work shall either be revalidated for transfer or fail
+  before persisting source context. Stale operations shall not select a
+  destination repository. A repository-free task can move with a running
+  session or ordinary folder if retained roots and other guards are verified.
 - **AC-TASKS-CROSS-WORKSPACE-TRANSFER-001.9:** Reject the move if any repository
   match is missing or ambiguous, the runtime is still live or launching, an
   environment is shared outside the moving task, or a worktree or other
@@ -246,15 +245,12 @@ and explains failures without creating a new permission or exposing private data
   preservation-policy conditions. Read-only access shall not permit transfer.
   The server shall bind the actor; client-supplied authority shall be rejected.
 - **AC-TASKS-CROSS-WORKSPACE-TRANSFER-005.2:** When the caller has the required
-  access, unsupported transfers shall distinguish stale source placement,
-  unavailable destination, incompatible step settings, destination capacity,
-  unmapped workspace associations or profiles, pending-step mapping, active
-  cleanup, a missing or ambiguous repository match, an active repository
-  runtime, and repository context that cannot be preserved. Explain when to
-  register or disambiguate destination repositories, stop a running session,
-  or leave the task in its current workspace. Explanations shall not expose
-  internal table names, paths, prompts, or credentials. Missing reach and MCP
-  errors remain non-disclosing.
+  access, distinguish stale source, unavailable destination, incompatible step,
+  destination capacity, unmapped workspace relations or profiles, pending steps,
+  unverified local roots, active cleanup/root handoff, missing or ambiguous
+  repository matches, active repository runtime, and unsupported repository
+  context. Give the relevant next action without exposing table names, paths,
+  prompts or credentials. Missing reach and MCP errors remain non-disclosing.
 - **AC-TASKS-CROSS-WORKSPACE-TRANSFER-005.3:** Submission shall prevent duplicate
   requests. After an uncertain network outcome, the user shall be able to check
   the same submitted operation without creating another transfer. Choices and

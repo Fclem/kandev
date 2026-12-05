@@ -81,10 +81,16 @@ locator, execution inventory or canonical scratch resolver. Do not infer
 ownership from a directory name. Pin each existing root with
 `OpenDirectoryNoFollow`; verify its restart-stable physical identity, managed
 path, task ID, task-dir name, layout and exact marker against source placement.
-Use volume identity and a persistent directory ID with incarnation evidence
-(for example inode and birth time, or a persistent filesystem file handle).
-Do not treat Unix `st_dev` as durable identity or compare path/inode alone.
-Fail closed if that filesystem cannot prove root identity across reopen.
+Bind identity to a managed-storage anchor reopened no-follow. Use a
+Kandev-owned anchor nonce validated against its held directory file ID
+and birth time, or a persistent filesystem object handle. Within that
+anchor, require a root file ID with birth time or equivalent incarnation
+evidence. Neither `st_dev` nor `statfs.f_fsid` is a durable volume ID.
+Before commitment, refuse when this proof is unavailable; even a
+repository-free task must have verifiable ownership of a root it retains.
+After commitment, the expected volume is available only when the anchor
+reopens and matches its recorded identity. Rotate copied anchor identity
+records on independent storage restores; a path match alone is not proof.
 
 An unmarked legacy root qualifies only at the exact owned path: UUID
 `tasks/<sourceWorkspaceID>/<taskID>` for scratch, or the semantic root
@@ -92,13 +98,33 @@ identified by the task-owned environment's recorded `task_dir_name`.
 Verify the no-follow anchor, actual root identity and absence of another
 owner; name-pattern recognition alone is not proof. Record the expected
 marker as absent. An absent root that never materialized needs no handoff.
-Reject foreign, ambiguous, symlinked or invalid roots. For repository-free
-tasks use the existing `workspace_relation_unmapped` conflict for a verified
-unsafe root, not a repository-specific rejection. An I/O error is not proof
+A valid semantic marker with matching task ID, task-dir name and layout
+but empty `WorkspaceID` is source-compatible only with the same canonical
+ownership proof. Restore/recreate can write this form. Capture the exact
+bytes and replace that marker through the normal CAS, not the absent-marker
+create path. A nonempty foreign workspace ID never matches.
+Reject foreign, ambiguous, symlinked, invalid, or unverifiable roots. For
+repository-free tasks use `workspace_relation_unmapped`, not a
+repository-specific rejection. An operational I/O error is not proof
 of an unsafe root. Capture the task's root mutation epoch before filesystem
 inspection. Re-read it under the transfer reservation and refuse stale proof
 or an unfinished mutation; all root writers advance the epoch on admission,
 including for first creation. Do not do filesystem I/O in the reservation.
+
+Store the epoch in `task_root_mutations`, keyed by `task_id` and present
+independently of transfer. Keep the epoch after release. Active rows hold
+the exact attempt ID, expected placement, operation kind/reference,
+expected root and backend boot ID plus held ownership-target nonce. Advance on admission
+before any root I/O; release by exact CAS only after the writer stops.
+Include this relation and `task_transfer_root_bindings` in the SQLite
+writer and PostgreSQL `NOWAIT` transfer reservations. An active mutation
+is retryably busy; a stale epoch retries proof without a terminal barrier.
+At startup recover dead owners with the dispatch ownership proof before
+reconciling handoffs or starting ownership cleanup. Reconcile linked
+durable worktree/cleanup operations through their existing recovery path;
+do not release protection for unresolved physical effects. For a marker-only
+write, re-read the exact path and marker with no-follow ownership checks
+before clearing the dead attempt. Never steal on elapsed time alone.
 
 Commit a task-owned `task_transfer_root_bindings` row per retained root,
 keyed by task and managed-root-relative path, with placement and the transfer
@@ -151,18 +177,44 @@ retained locator in cleanup inventory before the binding row cascades.
 
 With the expected storage volume confirmed available, a definitively
 missing root or a proven different directory settles the record as
-`root_lost` without writing or deleting anything on disk. Release the
-handoff fence and stop using the lost locator. Existing destination scratch
-creation or missing-checkout recovery can proceed subject to their normal
-identity and collision checks; do not initialize over a replacement
-directory, and do not claim that lost files were recovered. An inaccessible
-volume, path lookup error, or unverifiable identity is not `root_lost`.
+`root_lost` without touching disk, releasing the handoff fence. The same CAS invalidates
+matching scratch environment and resume path projections; preserve
+conversation tokens and worktree history. Both explicit launch and
+workspace-only admission check the current root binding before using any
+cached environment `WorkspacePath`, `OriginalWorkspacePath`, or runtime
+path. A `root_lost` binding cannot supply a launch path or fall through
+to a stale resume candidate. Repo-free resume derives a new scratch path
+in the destination; worktree resume uses only the existing
+missing-checkout path. A replacement at the candidate path still fails
+the normal collision/identity checks. Retain the lost-path guard until
+an admitted creation/restore registers a verified successor; never route
+a stale session projection directly to it. An inaccessible volume,
+lookup error or unverifiable identity is not `root_lost`.
 
 Post-commit I/O failure leaves the move committed and the root fenced;
 surface workspace initialization failure on use, never a transfer rejection
 or empty-path fallback. Retry after storage is available. Scan pending
 and replacing records at startup before ownership-based cleanup; consumer
 retry covers incomplete startup reconciliation. Do not scan unrelated drift.
+
+For permanent loss or an unprovable old owner, use
+`kandev maintenance root-handoff`. Follow the provider-dispatch maintenance
+conventions: bounded read-only listing of pending/replacing handoffs and
+unfinished root mutations, opaque exact ref, `--home-dir`
+and `--json`, raw existing-store access, no schema migration, version and
+schema checks. `--settle <ref> --confirm-dispatchers-stopped` requires the
+operator to stop and prevent restart of all relevant backend/root writers.
+Under ownership locks and the exact operation/attempt CAS, return an
+abandoned `replacing` attempt to `pending`. With explicit
+`--declare-root-lost`, the operator instead attests that the root is no
+longer usable and applies the same lost-locator transaction. Neither
+operation opens or changes the root or uses a foreign directory. The
+workspace-initialization error directs an authorized operator to this
+procedure without disclosing paths or claim IDs in transfer errors.
+The same maintenance mode can attest an abandoned `task_root_mutations`
+owner stopped. Record that attestation against the exact attempt so normal
+startup can reconcile persisted effects. Do not clear the mutation or
+permit `--declare-root-lost` on a mutation reference.
 
 ## Commit and replay
 
@@ -201,8 +253,8 @@ A preflight refusal is not a settled Web response. Preserve receipt precedence a
 | Observed cause | Web outcome | Durable barrier |
 | --- | --- | --- |
 | No unique active identity match in the destination (missing, deleted, wrong identity, duplicate, or changed candidate set), or missing destination configuration for the required provider host | `repository_mapping_required`; re-resolve all candidates on an exact retry | No |
-| Admitted launch or reconstruction, live runtime or unproven host quiescence, in-flight provider action, queued/in-flight work, pending binding or root-marker handoff, active review or unfinished capture | `repository_runtime_busy` | No |
-| Cleanup, recovery or relocation claim still active | `cleanup_active` | No |
+| Admitted repository launch or reconstruction, live runtime or unproven host quiescence, in-flight provider action, queued/in-flight work, pending repository mutation, active review or unfinished capture | `repository_runtime_busy` | No |
+| Cleanup, recovery, relocation, active root mutation or pending/replacing root handoff | `cleanup_active`, including repository-free tasks | No |
 | Invalid source ownership/identity, bound branch policy or unsupported binding (including source-only provider operation state), shared/foreign environment, verified different checkout backing, provider row origin inconsistent with the mapped repository identity, retained remote compute, or slot collision | `repository_context_unsupported` | Yes |
 | Task placement or caller generation changed | Existing `source_changed` path | Yes |
 | Reservation contention | Existing `relations_busy` path | No |

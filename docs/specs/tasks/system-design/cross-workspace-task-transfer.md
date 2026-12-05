@@ -249,7 +249,7 @@ Allowlist these proposed codes and translate their recovery copy in the client:
 | `repository_context_unsupported` | This task's repository context cannot be preserved in the destination. Keep the existing task in its current workspace. |
 | `profile_mapping_required` | Use compatible globally available profiles; workspace-specific profile transfer is unsupported. |
 | `pending_step_unmapped` | Resolve the existing queued/deferred move or provide equivalent destination steps. |
-| `cleanup_active` | Wait for task cleanup or recovery to finish. |
+| `cleanup_active` | Wait for workspace cleanup, root update, or recovery to finish, then retry. |
 | `idempotency_conflict` | Review the operation identity; this alone cannot settle a previously uncertain move or enable a fresh key. |
 | `operation_rejected` | The caller-bound key is durably barred and has no committed receipt; review current placement before a fresh submission. |
 | `transfer_unsupported` | This attempt cannot safely transfer the task; a result check does not establish that the original attempt failed. |

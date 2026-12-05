@@ -167,6 +167,11 @@ restart-stable identity, releases a proven lost root without touching
 disk, and performs marker I/O outside SQL transactions. Canonically
 owned legacy roots can install a destination marker without replacement.
 
+Round 19 reviewed `feda073b25`: six findings. The design defines anchor
+identity, durable mutation recovery, and offline settlement. Lost roots
+invalidate launch locators. Verified workspace-less restore markers and
+repository-free root conflicts use explicit paths.
+
 ## Verification results
 
 The SQLite diagnostic probe used `seedTaskTransferFixture` and the real

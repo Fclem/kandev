@@ -162,6 +162,11 @@ one missing filesystem binding: task-root and scratch ownership markers.
 Persist the handoff with the transfer, reconcile it without moving files,
 and retain the scratch locator across relaunch.
 
+Round 18 reviewed `5be0abd6ad`: three findings. Root handoff uses
+restart-stable identity, releases a proven lost root without touching
+disk, and performs marker I/O outside SQL transactions. Canonically
+owned legacy roots can install a destination marker without replacement.
+
 ## Verification results
 
 The SQLite diagnostic probe used `seedTaskTransferFixture` and the real

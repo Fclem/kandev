@@ -79,18 +79,32 @@ Inventory semantic and preparation roots from the task's worktree and
 environment identities, plus any task-scoped scratch root from the retained
 locator, execution inventory or canonical scratch resolver. Do not infer
 ownership from a directory name. Pin each existing root with
-`OpenDirectoryNoFollow`; verify its durable physical identity, managed path,
-task ID, task-dir name, layout and exact marker against source placement.
-Reject missing markers on roots that must be retained, foreign or ambiguous
-roots, symlinks and invalid metadata as `repository_context_unsupported`.
-A root never materialized needs no rewrite. Keep Git inspection outside SQL
-locks; revalidate only pinned identities and marker state under the
-reservation before committing. A raced root change invalidates the proof.
+`OpenDirectoryNoFollow`; verify its restart-stable physical identity, managed
+path, task ID, task-dir name, layout and exact marker against source placement.
+Use volume identity and a persistent directory ID with incarnation evidence
+(for example inode and birth time, or a persistent filesystem file handle).
+Do not treat Unix `st_dev` as durable identity or compare path/inode alone.
+Fail closed if that filesystem cannot prove root identity across reopen.
+
+An unmarked legacy root qualifies only at the exact owned path: UUID
+`tasks/<sourceWorkspaceID>/<taskID>` for scratch, or the semantic root
+identified by the task-owned environment's recorded `task_dir_name`.
+Verify the no-follow anchor, actual root identity and absence of another
+owner; name-pattern recognition alone is not proof. Record the expected
+marker as absent. An absent root that never materialized needs no handoff.
+Reject foreign, ambiguous, symlinked or invalid roots. For repository-free
+tasks use the existing `workspace_relation_unmapped` conflict for a verified
+unsafe root, not a repository-specific rejection. An I/O error is not proof
+of an unsafe root. Capture the task's root mutation epoch before filesystem
+inspection. Re-read it under the transfer reservation and refuse stale proof
+or an unfinished mutation; all root writers advance the epoch on admission,
+including for first creation. Do not do filesystem I/O in the reservation.
 
 Commit a task-owned `task_transfer_root_bindings` row per retained root,
 keyed by task and managed-root-relative path, with placement and the transfer
 receipt. Store root kind, managed storage anchor, pinned identity, exact
-source and destination marker, operation ID and pending/completed state.
+source and destination marker, operation ID and handoff state. States are
+`pending`, `replacing`, `completed` and `root_lost`.
 Reserve it with the task inventory. It is not audit or authorization data.
 Multiple plausible scratch roots reject; never choose one by timestamp. Retain the completed
 scratch locator across stopped sessions and further moves. `scratchWorkspacePath`
@@ -102,23 +116,31 @@ scratch roots.
 
 After commit, first try the handoff in post-commit reconciliation. Startup
 and any admitted root consumer retry the same pending record before use.
-Under the task writer fence, re-read current placement and the exact pending
-operation, reopen and verify the same pinned root, and atomically replace
-only the matching marker's workspace ID. Add a dedicated handle-relative
-atomic replacement, not `WriteFile`'s in-place truncation. Sync the replacement
-before marking the record complete; an exact destination marker on that same
-root completes a retry after the replace/commit gap. Never adopt a replaced,
-missing or foreign root. No Git commands or checkout mutation run under
-this short marker fence. Reject a subsequent transfer while a handoff for
-the current placement is pending; replaying any old receipt never rewrites
-a successor's marker.
+In a short task-writer transaction, compare and set `pending` to `replacing`
+for the exact operation, recording an attempt token and backend owner. Both
+states block new transfers, ordinary root admissions and destructive cleanup.
+Only the admitted owner performs the no-follow reopen, pinned proof and
+handle-relative replacement **outside** the transaction. Atomically replace
+the exact source marker's workspace ID, or create the destination marker
+without replacement when the expected source marker was absent. Do not write
+to a symlink, overwrite a newly appeared foreign marker or truncate a marker
+in place. Sync the replacement and then CAS completion in a new transaction
+using the exact replacing attempt and current placement. An exact synced
+destination marker on the same root completes replay after the rename/commit
+gap. On a replacement error return to `pending` only after that attempt
+has stopped. Startup may reclaim a `replacing` attempt only after the
+same durable backend ownership proof used for dispatch recovery, not on
+timeout or a changed boot ID alone. Concurrent consumers cannot steal it.
 
-Marker initialization, replacement and ownership-dependent cleanup use the
-same task fence and recheck placement before touching the pinned root.
-Longer operations (creation, adoption, restore and recovery) take durable
-admission before filesystem effects; they cannot overlap a transfer using
-stale placement. Do not stop a repository-free running session just to
-change its marker. Gate new launch, Add Branch, workspace attachment and
+Marker initialization, replacement and ownership-dependent cleanup acquire
+durable task/root admission before filesystem effects and verify current
+placement under the task fence. Release SQL locks before any filesystem I/O.
+Keep that admission until the mutation ends. It serializes pre-commit proof
+with backend writers; outside modification is detected by the reopened
+no-follow path and identity checks. Replay of a completed transfer never
+rewrites a successor's marker.
+Do not stop a repository-free running session just to change its marker.
+Gate new launch, Add Branch, workspace attachment and
 adoption on completion; offline inventory repair reports a pending handoff
 and requires normal backend reconciliation before inspecting or writing
 that root. Storage inventory and workspace removal use the retained
@@ -127,11 +149,20 @@ scratch directory prefix as ownership. Source cleanup must not remove
 those roots or their parent containers. Actual task deletion captures the
 retained locator in cleanup inventory before the binding row cascades.
 
-A post-commit I/O error leaves the move committed and the root fenced;
-surface a workspace initialization error on use, not a transfer rejection or
-an empty-path fallback. Retry after storage is available. Scan pending records
-at startup before ownership-based cleanup; consumer retry also covers a
-failed startup reconciliation. Do not scan for unrelated historical drift.
+With the expected storage volume confirmed available, a definitively
+missing root or a proven different directory settles the record as
+`root_lost` without writing or deleting anything on disk. Release the
+handoff fence and stop using the lost locator. Existing destination scratch
+creation or missing-checkout recovery can proceed subject to their normal
+identity and collision checks; do not initialize over a replacement
+directory, and do not claim that lost files were recovered. An inaccessible
+volume, path lookup error, or unverifiable identity is not `root_lost`.
+
+Post-commit I/O failure leaves the move committed and the root fenced;
+surface workspace initialization failure on use, never a transfer rejection
+or empty-path fallback. Retry after storage is available. Scan pending
+and replacing records at startup before ownership-based cleanup; consumer
+retry covers incomplete startup reconciliation. Do not scan unrelated drift.
 
 ## Commit and replay
 

@@ -155,16 +155,20 @@ containment does not supervise them.
 
 The active durable attempt serializes root work for one task, from
 first root effect through materialization and its configured setup.
-Same-incarnation waiters observe an in-process completion signal keyed
-by the exact attempt. They wait without a SQL lock, task mutex or
-repository lock, then reload placement, environment, epoch and attempt
-before admitting or reusing the result. Acquire task admission before
+Same-incarnation root waiters observe an in-process completion signal
+keyed by the exact root attempt. They wait without a SQL lock, task
+mutex or repository lock, then reload placement, environment, epoch
+and attempt before admitting work. A root-settled result is not yet a
+reusable environment. For start/resume that needs a ready environment,
+follow the exact materialization launch signal described below instead
+of reusing after root completion. Acquire task admission before
 `repoLocks`; nested preparation uses the admitted token. Register
-completion/wakeup with admission so a waiter cannot miss it, and signal
-only after durable settlement. Stop waiting at caller cancellation or
-the workspace-preparation deadline, whichever comes first. The shared
-execution path carries that deadline explicitly when it detaches caller
-cancellation; expiry returns retryable busy and cannot cancel the owner.
+signals before exposing their claims and close them only after the
+corresponding durable transition. Stop waiting at caller cancellation
+or the workspace-preparation deadline, whichever comes first. The
+shared execution path carries that deadline explicitly when it detaches
+caller cancellation; expiry returns typed preparing and does not
+cancel the owner.
 Include a carried root attempt ID in `coalescedExecutionKey`, separate
 from the recovery-claim ID. Transfer does not wait: it returns
 `cleanup_active` for an active mutation. End the attempt before agent
@@ -196,9 +200,10 @@ are never replayed. Keep `task_environment_prepare_ledgers` keyed by
 proof to the exact environment and slots. When the writer has not
 handed off its live launch, leave the environment `creating`
 with that launch's `materialization_session_id`. Settle root work and
-the ledger without publishing `ready`. `persistTaskEnvironment` and
-`FinalizeTaskEnvironmentMaterialization` still publish `ready` and
-clear the materializer and active launch token in that transaction,
+the ledger without publishing `ready`. `persistTaskEnvironment` may
+publish it only through the token-checked
+`FinalizeTaskEnvironmentMaterialization`, which clears the materializer
+and active launch token in that transaction,
 including after nonfatal setup failure or a script timeout whose tree
 has been proven closed.
 
@@ -236,13 +241,44 @@ relinquishes finalization for recovery, or settles its verified result
 under the same rule; it must not mark the preserved environment failed
 just because launch stopped.
 
+While the ledger is suspended or owns a `creating` claim, only its
+token-checked finalizer or fenced recovery settlement may leave
+`creating` or clear the materializer or token. The successor election
+only installs a new owner on the unowned suspended claim. Reject
+generic persistence, including the non-materializer branch of
+`persistTaskEnvironment`, `UpdateTaskEnvironment` and
+`PersistTaskEnvironmentTransition`, with the typed workspace preparing
+error. Guard persisted state, not the incoming environment snapshot.
+In both generic repository transactions take the existing task cleanup
+barrier and environment materialization lock in finalizer order, then
+re-read the environment and ledger before changing the environment or
+its repository rows. Use the same transaction fence for other claim
+writers; no unguarded update by environment ID may promote a sibling
+or discard its claim. Preparation's inventory writes use the exact
+claim, not the generic persistence path.
+
 Only an authorized session start or resume in the current workspace
 can take a suspended claim. Under the successor root admission, CAS
 the exact environment/ledger, placement, slot identities and empty
 materializer to the same environment with the requesting session and
 its new launch token. Revalidate physical proof outside the SQL lock.
-Competing launches that lose election observe the typed workspace
-preparing error rather than poll for `ready` until launch timeout.
+Start and resume consult the ledger before `workspaceReuseAllowed`,
+request assembly, retained-runtime reuse or a replacement of the
+environment. Only the elected launch may proceed while it owns a
+protected `creating` claim. A same-incarnation sibling encountering
+that claim, including a loser of election, waits on a second local
+signal keyed by the exact materialization launch token (not the root
+attempt or session). Its owner registers it with claim election and
+signals after durable ready publication or relinquishment. Root
+settlement never signals launch completion. Attach using the exact
+observed token and reload after waking; if no matching signal exists,
+reload once for a racing commit and otherwise return the typed
+workspace preparing error. On relinquishment, reuse only if actually
+ready; a still-suspended claim needs normal authorized re-election
+and unsettled cleanup remains busy. An owner in another incarnation,
+an expired deadline, or an unavailable matching signal returns the
+typed preparing error, never legacy ready polling. Use the same wait budget and
+hold no locks across either wait.
 The winner reloads its claim and carries outstanding-step authority
 past existing-runtime fast paths; neither start nor resume may skip
 to attach or replace the verified preparing environment.

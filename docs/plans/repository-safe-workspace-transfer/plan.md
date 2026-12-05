@@ -210,6 +210,11 @@ claim rather than the empty-inventory re-election. A live launch still
 finalizes its own environment; only orphan settlement publishes ready
 without a launch.
 
+Round 26 reviewed `57987b6774`: two findings. Fence generic environment
+writers and sibling resumes against protected preparation. Wait for the
+exact launch's ready publication or relinquishment separately from root
+settlement, without polling or holding database locks.
+
 ## Verification results
 
 The SQLite diagnostic probe used `seedTaskTransferFixture` and the real

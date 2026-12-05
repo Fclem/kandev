@@ -146,6 +146,23 @@ for restart. Use a cancellation-independent, bounded settlement context.
 If the result write fails, leave the claim visible until settlement succeeds.
 Read-only polling does not claim.
 
+Use one settlement coordinator called by live dispatch, startup recovery
+and maintenance. The caller opens the transaction and takes the existing
+task/writer fence. `settleProviderDispatchTx(ctx, tx, exactRef, outcome)`
+then re-reads the exact claim, including expected phase, owner and
+association, and applies the result and claim transition on that same
+`*sqlx.Tx`. A stale claim or failed write rolls back both. Commit before
+publishing any live automation update.
+
+Extract transaction-taking result helpers in the owning GitHub and GitLab
+store packages; preserve GitHub's CI options-version bump in the same
+transaction as its result. The task repository owns generic claim SQL and
+GitHub owns fork-CI claim SQL. Keep pool-based methods as transaction
+entry points where still needed, delegating to the same SQL helpers. The
+coordinator invokes only helpers that use its supplied transaction; no
+nested transaction, pool write, schema initialization, or parallel
+maintenance copy of the SQL.
+
 ### Recover unfinished provider settlements
 
 Use the one backend incarnation from `system/info.NewBootID`, shared with
@@ -206,14 +223,20 @@ initialization, migrations, upgrade snapshots, or service startup. Use a
 read-only connection for preview. Before settlement, require the stored
 `kandev_meta.kandev_version` to match the command's build version and
 verify that the expected claim/result schema exists. Refuse missing or
-incompatible state; don't initialize it. The ref binds the exact pending
-attempt and boot ID; for a legacy fork-CI row bind the workspace run-attempt
-primary key, `state='claimed'`, `task_id`, `head_sha`, `created_at` and
-`updated_at`. Compare the expected state in the settlement transaction;
-reject a stale or missing selection in the configured store without writes.
-Record the audited unknown-delivery failure using the same settlement
-transaction as normal dispatch. Preserve fork-CI suppression and ordinary
-retry policy.
+incompatible state; don't initialize it. The maintenance caller supplies
+the raw connection's transaction to the shared settlement coordinator.
+Use `sqlite.NewWithInitializedDB` for task-repository access when needed;
+the provider result helpers need only their transaction, not `NewStore`.
+
+The ref binds the exact pending attempt, boot ID and phase; for a legacy
+fork-CI row bind the workspace run-attempt primary key, `state='claimed'`,
+`task_id`, `head_sha`, `created_at` and `updated_at`. Reject stale or missing
+selections without writes. Since the operator has stopped all dispatchers,
+a matching `reserved` claim is released as never sent, with no failed
+result, options-version change, or fork-CI suppression. A `dispatching`
+claim or ownerless legacy fork-CI claim is recorded as failed with unknown
+delivery; preserve fork-CI suppression. Audit the selected attempt and
+settlement outcome in that transaction whether released or failed.
 The command never calls a provider or changes task placement.
 
 ### Runtime handoff and outcome handling

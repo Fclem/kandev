@@ -111,6 +111,12 @@ identity record survives normal remounts without trusting a copied path.
 The existing maintenance CLI previews and settles exact claims without
 migrating the store; legacy ownerless claims require that offline path.
 
+Round 7 reviewed `952bca5186`: two findings. Live dispatch, restart
+recovery and maintenance share one transaction-scoped settlement path
+that does not run schema initialization. Offline recovery releases
+never-sent reservations without marking them failed; only attempts that
+may have sent are recorded as unknown delivery.
+
 ## Verification results
 
 The SQLite diagnostic probe used `seedTaskTransferFixture` and the real

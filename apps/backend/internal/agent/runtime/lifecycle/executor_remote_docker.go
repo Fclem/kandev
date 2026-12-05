@@ -569,9 +569,8 @@ const remoteSessionDirRemovalTimeout = 30 * time.Second
 // It runs on the same stop reasons the local Docker executor removes its own
 // session directory for. The path is composed here and shell-quoted: this is a
 // recursive delete on a machine Kandev does not own, so it must never be steered
-// by stored metadata. A failure is reported and does not fail the stop, because
-// stop runs inside archive and delete.
-func (r *RemoteDockerExecutor) removeLegacySessionDir(ctx context.Context, instance *ExecutorInstance, session, tracked *remoteDockerSession) error {
+// by stored metadata. Guarded teardown keeps its claim if cleanup fails.
+func (r *RemoteDockerExecutor) removeLegacySessionDir(ctx context.Context, instance *ExecutorInstance, session, tracked *remoteDockerSession, required bool) error {
 	if !shouldRunExecutorCleanup(instance.StopReason) || instance.InstanceID == "" {
 		return nil
 	}
@@ -594,7 +593,7 @@ func (r *RemoteDockerExecutor) removeLegacySessionDir(ctx context.Context, insta
 	if err != nil {
 		r.logger.Warn("remote docker: could not resolve the remote Kandev home to clean up",
 			zap.String("instance_id", instance.InstanceID), zap.Error(err))
-		return nil
+		return remoteDockerSessionCleanupError(required, "resolve", err)
 	}
 	dir := path.Join(root, "agent-sessions", agentctlInstanceID)
 	if instance.validateTeardownTarget != nil {
@@ -612,12 +611,19 @@ func (r *RemoteDockerExecutor) removeLegacySessionDir(ctx context.Context, insta
 			zap.String("path", dir),
 			zap.String("stderr", stderr),
 			zap.Error(err))
-		return nil
+		return remoteDockerSessionCleanupError(required, "remove", err)
 	}
 	r.logger.Info("remote docker: removed the remote agent session dir",
 		zap.String("instance_id", instance.InstanceID),
 		zap.String("path", dir))
 	return nil
+}
+
+func remoteDockerSessionCleanupError(required bool, operation string, err error) error {
+	if !required {
+		return nil
+	}
+	return fmt.Errorf("%s remote Docker session directory: %w", operation, err)
 }
 
 func (r *RemoteDockerExecutor) validateRemoteDockerSSHClaim(instance *ExecutorInstance, tracked *remoteDockerSession) error {
@@ -754,7 +760,7 @@ func (r *RemoteDockerExecutor) stopOnRemoteDockerConnection(ctx context.Context,
 	if !dispose {
 		return nil
 	}
-	return r.removeLegacySessionDir(ctx, instance, session, tracked)
+	return r.removeLegacySessionDir(ctx, instance, session, tracked, instance.verifyContainerTeardown)
 }
 
 func verifyDockerTeardownTarget(ctx context.Context, client *docker.Client, instance *ExecutorInstance) (RecoveryCandidateOutcome, error) {

@@ -65,7 +65,7 @@ func (r *DockerExecutor) recoverLiveDockerTeardown(ctx context.Context, client *
 	}
 	recovered, probeErr := r.recoverDockerTeardownPeer(ctx, client, req, record, containerID, containerIP, attempt)
 	if ctx.Err() == nil && dockerTeardownClaimMatchesRow(record, attempt) {
-		return qualifyLocalDockerControlRecovery(record, containerID, recovered, probeErr)
+		return qualifyDockerControlRecovery(record, containerID, recovered, probeErr)
 	}
 	if recovered != nil {
 		return recovered
@@ -73,7 +73,7 @@ func (r *DockerExecutor) recoverLiveDockerTeardown(ctx context.Context, client *
 	return dockerTeardownControlOffline(record, containerID, attempt, probeErr)
 }
 
-func qualifyLocalDockerControlRecovery(row *models.ExecutorRunning, containerID string, instance *ExecutorInstance, err error) *ExecutorInstance {
+func qualifyDockerControlRecovery(row *models.ExecutorRunning, containerID string, instance *ExecutorInstance, err error) *ExecutorInstance {
 	if instance == nil {
 		instance = dockerTeardownOfflineCandidate(row, containerID)
 	}
@@ -124,9 +124,9 @@ func (r *DockerExecutor) recoverDockerTeardownPeer(
 	}
 	result := completedDockerStopFromControl(info, attempt)
 	if exact && result != nil && !localDockerReapNeedsDrain(attempt, result) {
-		return recoveredLocalDockerReap(record, containerID, result, info.QueueIncarnationID), nil
+		return recoveredDockerReap(record, containerID, result, info.QueueIncarnationID), nil
 	}
-	result, err = localDockerControlObservation(info, attempt, exact)
+	result, err = dockerControlObservation(info, attempt, exact)
 	if err != nil {
 		return nil, err
 	}
@@ -142,7 +142,7 @@ func advancesDockerActiveEvidence(prior agentctltypes.TeardownState, result *age
 		(!retainedDockerActiveState(prior) || (prior == agentctltypes.TeardownRunning && result.State == agentctltypes.TeardownClosing))
 }
 
-func localDockerControlObservation(info *agentctl.InstanceInfo, attempt *executionTeardownAttempt, exact bool) (*agentctltypes.TeardownResult, error) {
+func dockerControlObservation(info *agentctl.InstanceInfo, attempt *executionTeardownAttempt, exact bool) (*agentctltypes.TeardownResult, error) {
 	if !exact {
 		return nil, nil
 	}
@@ -159,12 +159,12 @@ func recoverLocalDockerWithoutForward(record *models.ExecutorRunning, containerI
 		return nil
 	}
 	if retainedDockerReap(result) && !remoteDockerRetainRefused(probeErr) {
-		return recoveredLocalDockerReap(record, containerID, result, dockerTeardownIncarnation(attempt))
+		return recoveredDockerReap(record, containerID, result, dockerTeardownIncarnation(attempt))
 	}
 	return recoveredRemoteDockerRetain(record, containerID, result, nil)
 }
 
-func recoveredLocalDockerReap(row *models.ExecutorRunning, containerID string, result *agentctltypes.TeardownResult, incarnation string) *ExecutorInstance {
+func recoveredDockerReap(row *models.ExecutorRunning, containerID string, result *agentctltypes.TeardownResult, incarnation string) *ExecutorInstance {
 	instance := dockerTeardownOfflineCandidate(row, containerID)
 	instance.recoveredDockerStop, instance.recoveredDockerIncarnation = result, incarnation
 	return instance
@@ -185,7 +185,7 @@ func (r *DockerExecutor) attachDockerTeardownPeer(ctx context.Context, client *d
 	peer, observed, _, inventory, err := recoverDockerTeardownClient(ctx, r.logger, host, port, control, req, record, info, token, attempt)
 	exact := dockerTeardownClaimMatchesRow(record, attempt)
 	if exact {
-		result, err = mergeLocalDockerTeardownEvidence(info, observed, inventory, attempt, result, err)
+		result, err = mergeDockerTeardownEvidence(info, observed, inventory, attempt, result, err)
 		if remoteDockerRetainRefused(err) && peer != nil {
 			peer.Close()
 			peer = nil
@@ -195,7 +195,7 @@ func (r *DockerExecutor) attachDockerTeardownPeer(ctx context.Context, client *d
 		if peer != nil {
 			peer.Close()
 		}
-		return recoveredLocalDockerReap(record, containerID, result, dockerTeardownIncarnation(attempt)), nil
+		return recoveredDockerReap(record, containerID, result, dockerTeardownIncarnation(attempt)), nil
 	}
 	if peer == nil {
 		if !exact {
@@ -215,11 +215,11 @@ func (r *DockerExecutor) attachDockerTeardownPeer(ctx context.Context, client *d
 	return instance, nil
 }
 
-func mergeLocalDockerTeardownEvidence(initial, observed *agentctl.InstanceInfo, inventory agentctltypes.TeardownInventory,
+func mergeDockerTeardownEvidence(initial, observed *agentctl.InstanceInfo, inventory agentctltypes.TeardownInventory,
 	attempt *executionTeardownAttempt, result *agentctltypes.TeardownResult, probeErr error,
 ) (*agentctltypes.TeardownResult, error) {
 	if observed != nil && observed != initial {
-		refreshed, err := localDockerControlObservation(observed, attempt, true)
+		refreshed, err := dockerControlObservation(observed, attempt, true)
 		if err != nil {
 			return result, err
 		}

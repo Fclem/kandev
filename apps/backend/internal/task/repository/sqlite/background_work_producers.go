@@ -288,17 +288,8 @@ func (r *Repository) installBackgroundWorkOwnerFence(ctx context.Context, sessio
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	if err := lockAgentDeliveryWrites(ctx, tx, r.db.DriverName(), []string{sessionID}, nil); err != nil {
-		return err
-	}
-	streams, err := loadBackgroundWorkProducerStreamsTx(ctx, tx, sessionID, producerID)
+	streams, err := r.lockBackgroundWorkOwnerFenceTx(ctx, tx, sessionID, producerID)
 	if err != nil {
-		return err
-	}
-	if err := lockAgentDeliveryWrites(ctx, tx, r.db.DriverName(), nil, streams); err != nil {
-		return err
-	}
-	if err := r.lockBackgroundWorkOnTx(ctx, tx, sessionID); err != nil {
 		return err
 	}
 	incarnation, found, err := r.sessionQueueIncarnationTx(ctx, tx, sessionID)
@@ -315,6 +306,20 @@ func (r *Repository) installBackgroundWorkOwnerFence(ctx context.Context, sessio
 		return err
 	}
 	return tx.Commit()
+}
+
+func (r *Repository) lockBackgroundWorkOwnerFenceTx(ctx context.Context, tx *sqlx.Tx, sessionID, producerID string) ([]string, error) {
+	if err := lockAgentDeliveryWrites(ctx, tx, r.db.DriverName(), []string{sessionID}, nil); err != nil {
+		return nil, err
+	}
+	streams, err := loadBackgroundWorkProducerStreamsTx(ctx, tx, sessionID, producerID)
+	if err != nil {
+		return nil, err
+	}
+	if err := lockAgentDeliveryWrites(ctx, tx, r.db.DriverName(), nil, streams); err != nil {
+		return nil, err
+	}
+	return streams, r.lockBackgroundWorkOnTx(ctx, tx, sessionID)
 }
 
 func loadBackgroundWorkProducerStreamsTx(ctx context.Context, tx *sqlx.Tx, sessionID, producerID string) ([]string, error) {

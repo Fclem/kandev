@@ -102,10 +102,10 @@ func (t *ompJobTracker) startInvocationLocked(scope *ompScope, f ompFrame) {
 		return
 	}
 	inv := &ompInvocation{callID: f.callID, live: true, title: f.title, launchTitles: ompLaunchTitlesFrom(f.rawInput)}
-	if t.promptOpen {
+	if t.promptOpen && !f.outsidePrompt {
 		inv.promptToken = t.promptToken
 	}
-	if !t.windowClosed && f.generation != 0 && t.launchRef != nil {
+	if !f.outsidePrompt && !t.windowClosed && f.generation != 0 && t.launchRef != nil {
 		inv.launch = t.launchRef(f.generation)
 	}
 	if history != nil {

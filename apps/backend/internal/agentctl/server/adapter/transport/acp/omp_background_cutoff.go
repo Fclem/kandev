@@ -10,22 +10,28 @@ func (a *Adapter) ompReduceQueued(item notifWork) bool {
 	}
 	s.claim.Lock()
 	defer s.claim.Unlock()
-	if !item.ompEvidence.reduced {
-		a.ompReduceLocked(item.ompEvidence)
+	for !item.ompEvidence.reduced {
+		a.ompReduceNextLocked()
 	}
 	return item.ompEvidence.jobOnly
 }
 
-func (a *Adapter) ompReduceLocked(evidence *ompEvidence) {
+func (a *Adapter) ompReduceNextLocked() {
 	s := a.omp
-	evidence.jobOnly = a.observeOMPFrame(evidence.item.notif, evidence.item)
-	evidence.reduced = true
-	for i, pending := range s.unreduced {
-		if pending == evidence {
-			s.unreduced = append(s.unreduced[:i], s.unreduced[i+1:]...)
-			return
-		}
+	evidence := s.unreduced[0]
+	s.unreduced[0] = nil
+	if len(s.unreduced) == 1 {
+		s.unreduced = s.unreduced[:0]
+	} else {
+		s.unreduced = s.unreduced[1:]
 	}
+	a.ompReduceEvidenceLocked(evidence)
+}
+
+func (a *Adapter) ompReduceEvidenceLocked(evidence *ompEvidence) {
+	evidence.jobOnly = a.observeOMPFrame(evidence.item.notif, evidence.item)
+	evidence.item = notifWork{}
+	evidence.reduced = true
 }
 
 // ompCutoff closes inspection intake and reduces, in ingress order, the
@@ -42,7 +48,13 @@ func (a *Adapter) ompCutoff() {
 	s.claim.Lock()
 	defer s.claim.Unlock()
 	s.intakeClosed = true
-	for len(s.unreduced) > 0 {
-		a.ompReduceLocked(s.unreduced[0])
+	a.ompReducePendingLocked()
+}
+
+func (a *Adapter) ompReducePendingLocked() {
+	for _, evidence := range a.omp.unreduced {
+		a.ompReduceEvidenceLocked(evidence)
 	}
+	clear(a.omp.unreduced)
+	a.omp.unreduced = a.omp.unreduced[:0]
 }

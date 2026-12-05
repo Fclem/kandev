@@ -196,3 +196,63 @@ func assertDockerProducerFenceWriteRollsBack(t *testing.T, repo *Repository,
 	_, err = repo.db.ExecContext(ctx, `DROP INDEX reject_second_fence`)
 	require.NoError(t, err)
 }
+
+func TestDockerDisposalReceiptAndProducerFenceCommitTogether(t *testing.T) {
+	for _, engine := range []string{"SQLite", "Postgres"} {
+		t.Run(engine, func(t *testing.T) { testDockerDisposalReceiptAndProducerFence(t, engine) })
+	}
+}
+
+func testDockerDisposalReceiptAndProducerFence(t *testing.T, engine string) {
+	t.Helper()
+	ctx := t.Context()
+	repo, _, observed := seedRemoteRecoveryOwnerCASIn(t, newRetentionTestRepo(t, engine))
+	session, err := repo.GetTaskSession(ctx, observed.SessionID)
+	require.NoError(t, err)
+	const producer = "terminal-producer"
+	const attemptKey = "guarded_teardown"
+	observed.Metadata = map[string]any{dockerProducerMetadataKey: producer, attemptKey: "predecessor"}
+	require.NoError(t, repo.UpsertExecutorRunning(ctx, observed))
+	stale, err := repo.GetExecutorRunningBySessionID(ctx, observed.SessionID)
+	require.NoError(t, err)
+	observed.Metadata[attemptKey] = "successor"
+	require.NoError(t, repo.UpsertExecutorRunning(ctx, observed))
+	stale.Metadata[attemptKey] = "disposed predecessor"
+	require.ErrorIs(t, repo.CompleteDockerDisposalForIncarnationIfCurrent(ctx, stale, session.QueueIncarnationID, producer), models.ErrExecutionRotated)
+	durable, err := repo.GetExecutorRunningBySessionID(ctx, observed.SessionID)
+	require.NoError(t, err)
+	require.Equal(t, "successor", durable.Metadata[attemptKey])
+	fence, err := repo.GetBackgroundWorkProducer(ctx, session.ID, producer)
+	require.NoError(t, err)
+	require.Nil(t, fence)
+
+	receipt := *durable
+	receipt.Metadata = map[string]any{dockerProducerMetadataKey: producer, attemptKey: "disposed successor"}
+	require.ErrorIs(t, repo.CompleteDockerDisposalForIncarnationIfCurrent(ctx, &receipt, "rotated-incarnation", producer), models.ErrExecutionRotated)
+	require.NoError(t, repo.InstallBackgroundWorkOwnerFenceForIncarnation(ctx, session.ID, "other-dead-producer", session.QueueIncarnationID))
+	_, err = repo.db.ExecContext(ctx, `CREATE UNIQUE INDEX refuse_disposal_fence
+		ON task_session_background_producers ((1)) WHERE settled_at IS NOT NULL`)
+	require.NoError(t, err)
+	require.ErrorContains(t, repo.CompleteDockerDisposalForIncarnationIfCurrent(ctx, &receipt, session.QueueIncarnationID, producer), "refuse_disposal_fence")
+	current, err := repo.GetExecutorRunningBySessionID(ctx, observed.SessionID)
+	require.NoError(t, err)
+	require.Equal(t, durable.Metadata, current.Metadata)
+	require.Equal(t, durable.Status, current.Status)
+	require.True(t, current.UpdatedAt.Equal(durable.UpdatedAt))
+	fence, err = repo.GetBackgroundWorkProducer(ctx, session.ID, producer)
+	require.NoError(t, err)
+	require.Nil(t, fence)
+
+	_, err = repo.db.ExecContext(ctx, `DROP INDEX refuse_disposal_fence`)
+	require.NoError(t, err)
+	require.NoError(t, repo.CompleteDockerDisposalForIncarnationIfCurrent(ctx, &receipt, session.QueueIncarnationID, producer))
+	current, err = repo.GetExecutorRunningBySessionID(ctx, observed.SessionID)
+	require.NoError(t, err)
+	require.Equal(t, receipt.Metadata, current.Metadata)
+	require.Equal(t, models.ExecutorRunningStatusStopped, current.Status)
+	require.Equal(t, durable.ContainerID, current.ContainerID)
+	fence, err = repo.GetBackgroundWorkProducer(ctx, session.ID, producer)
+	require.NoError(t, err)
+	require.NotNil(t, fence)
+	require.NotNil(t, fence.SettledAt)
+}

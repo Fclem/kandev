@@ -138,6 +138,7 @@ type ompFrame struct {
 	rawOutput       any
 	generation      uint64
 	attachEpoch     uint64
+	outsidePrompt   bool
 }
 
 // ompLaunchRef identifies the prompt that started an invocation. It is

@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -68,13 +69,12 @@ func testRestartRemoteDockerBindCleanup(t *testing.T, scenario string) {
 		}
 		return connect(ctx, req)
 	}
-	manager.SetBackgroundWorkProducerDisposed(func(ctx context.Context, id, producer string) error {
+	manager.SetBackgroundWorkProducerFenced(func(id, producer string) {
 		if scenario == "startup" || scenario == "detached stopped" {
 			if _, removed := server.lastCommandContaining("rm -rf"); !removed {
 				t.Error("completion fenced the producer before issuing the SSH cleanup")
 			}
 		}
-		return repo.InstallBackgroundWorkOwnerFenceForIncarnation(ctx, id, producer, "incarnation")
 	})
 	if scenario == "detached stopped" {
 		session, err := repo.GetTaskSession(ctx, row.SessionID)
@@ -94,6 +94,79 @@ func testRestartRemoteDockerBindCleanup(t *testing.T, scenario string) {
 	require.Equal(t, "rm -rf '/home/captured/.kandev/agent-sessions/retired-helper'", call.Command)
 	require.True(t, saved.Disposed)
 	require.Equal(t, models.ExecutorRunningStatusStopped, current.Status)
+}
+
+// @covers AC-AGENTS-BACKGROUND-WORK-012.6
+func TestRemoteDockerAbsentCleanupFailureRetainsExactClaim(t *testing.T) {
+	ctx := t.Context()
+	repo, _ := runOwnerTestRepository(t)
+	config := remoteDockerProducerProof()
+	fixture := newRemoteDockerRecoveryFixture(t, "running", config)
+	fixture.engine.removed = true
+	row := fixture.recordWithIDs(fixture.backendExecutionID, "retired-helper", "", "")
+	row.Status = models.ExecutorRunningStatusStopped
+	row.Metadata[metadataAgentctlProducerID] = config.producer
+	attempt := newPendingDockerStop(config.producer, StopReasonSessionDeleted, true)
+	attempt.ControlIncarnationID, attempt.Confirmed = config.queueIncarnation, true
+	row.Metadata[executionTeardownMetadataKey] = attempt
+	seedLaunchProducerSession(t, repo, row)
+	manager := round10DockerManager(t, repo, fixture, row)
+	manager.closeStopCh()
+
+	var failHome, failRemoval atomic.Bool
+	failHome.Store(true)
+	failRemoval.Store(true)
+	server := newFakeSSHServer(t, func(command, _ string) sshExecResult {
+		switch {
+		case strings.Contains(command, remoteHomeCommand):
+			if failHome.Load() {
+				return sshFail("home unavailable")
+			}
+			return sshOut("/home/captured")
+		case strings.HasPrefix(command, "rm -rf"):
+			if failRemoval.Load() {
+				return sshFail("bind source busy")
+			}
+			return sshOK
+		default:
+			return sshFail("unexpected cleanup command")
+		}
+	})
+	t.Cleanup(server.Close)
+	old := fixture.remoteSession
+	fixture.executor.connect = func(context.Context, *ExecutorCreateRequest) (*remoteDockerSession, error) {
+		client := server.dial(t)
+		return &remoteDockerSession{dockerClient: old.dockerClient, endpoints: old.endpoints, sshClient: client}, nil
+	}
+	session, err := repo.GetTaskSession(ctx, row.SessionID)
+	require.NoError(t, err)
+	stop := func() error {
+		return manager.StopAgentWithReason(WithSessionDeletionIdentity(ctx, session), row.AgentExecutionID, StopReasonSessionDeleted, true)
+	}
+	assertPending := func() {
+		_, saved := readRound9DockerAttempt(t, repo, row.SessionID)
+		require.Equal(t, attempt.Request, saved.Request)
+		require.False(t, saved.Disposed)
+		producer, err := repo.GetBackgroundWorkProducer(ctx, row.SessionID, config.producer)
+		require.NoError(t, err)
+		require.Nil(t, producer)
+	}
+
+	require.Error(t, stop())
+	_, called := server.lastCommandContaining("rm -rf")
+	require.False(t, called)
+	assertPending()
+	failHome.Store(false)
+	require.Error(t, stop())
+	const remove = "rm -rf '/home/captured/.kandev/agent-sessions/retired-helper'"
+	_, called = server.lastCommandContaining(remove)
+	require.True(t, called)
+	assertPending()
+
+	failRemoval.Store(false)
+	require.NoError(t, stop())
+	require.Zero(t, fixture.engine.mutationCalls(), "the observed absent container must not be mutated on retry")
+	assertReview17TerminalDisposal(t, repo, fixture, row, attempt, false)
 }
 
 type round9RetainedBindSource struct{ *tasksqlite.Repository }

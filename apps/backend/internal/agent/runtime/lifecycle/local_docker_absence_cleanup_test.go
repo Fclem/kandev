@@ -1,7 +1,6 @@
 package lifecycle
 
 import (
-	"context"
 	"os"
 	"path/filepath"
 	"sync"
@@ -77,10 +76,9 @@ func testLocalDockerRestartCleanup(t *testing.T, scenario string) {
 	if scenario == "retained workspace" {
 		manager.SetExecutorRunningWriter(round9RetainedBindSource{Repository: repo})
 	}
-	manager.SetBackgroundWorkProducerDisposed(func(ctx context.Context, sessionID, producerID string) error {
+	manager.SetBackgroundWorkProducerFenced(func(sessionID, producerID string) {
 		_, err := os.Stat(root)
 		assertAbsentBeforeFence(t, err)
-		return repo.InstallBackgroundWorkOwnerFenceForIncarnation(ctx, sessionID, producerID, "incarnation")
 	})
 	require.NoError(t, manager.Start(ctx))
 	current, saved := readRound9DockerAttempt(t, repo, row.SessionID)

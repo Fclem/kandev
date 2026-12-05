@@ -3118,3 +3118,68 @@ The local/remote receipt retries and rotated-attempt case passed, along with
 legacy bind cleanup and retention, stop-only target rotation, absence
 qualification, and the SQLite CAS and producer fence cases. PostgreSQL was
 not run (no SQL change or DSN). No live Engine/SSH or broad-suite claim.
+
+### Round 18: terminal control, prompt release, and exact Docker disposition
+
+Visibility only (`AC-AGENTS-BACKGROUND-WORK-012.1`, `.4`–`.7`); capture
+tooling evidence for WO01 is here to leave the dirty WO01 file untouched.
+
+1. **Remote Docker terminal control.** The public forced-Stop regression
+   returned success for authenticated `Closing` and for an authenticated
+   conflicting receipt after the hard deadline. Exact control and instance
+   evidence now share the local monotone checkpoint. Detached Stop, startup,
+   and disconnected retry preserve it under the saved runtime version, queue
+   incarnation, producer, and attempt. A later 503 does not clear it. A matching
+   reap can qualify removal without a kill; only a genuinely unreported peer
+   can use the timeout fallback. A seal successor keeps its own `Closing`
+   evidence, original ownership, and deadline.
+2. **OMP abandoned prompt.** The two-pipe test reproduced a prompt that remained
+   behind the foreground worker after bounded cancel. Prompt inspection
+   boundaries now reduce the already-admitted prefix without waiting for
+   forwarding. The successor's foreground start still precedes its wire
+   updates in the FIFO, normal completion still drains that FIFO, and same-handle
+   restore still requires a peer response. The late predecessor result retains
+   its original launch; the first successor's ambiguous launch has no origin;
+   the next qualified prompt has its own generation.
+3. **Atomic Docker disposal.** Rotating the attempt at the storage call left
+   a producer-death notification even though the receipt CAS failed. The
+   queue-qualified pending and tracked local/remote paths now write the
+   stopped/disposed receipt and exact producer delivery fence in one
+   transaction. The completion callback only schedules settlement after
+   commit. Engine-readback rotation, storage-boundary rotation, and SQL
+   fence-write refusal all leave the successor or retry claim intact.
+4. **Remote bind cleanup.** Loopback SSH reproduced false success when
+   `$HOME` resolution failed. Guarded exact absence propagates both lookup
+   and removal failures; neither commits a fence or disposes the claim. The
+   same claim retries the exact `rm` successfully without another Engine
+   mutation. Target and retained-workspace vetoes still apply. Unguarded
+   legacy cleanup remains best-effort.
+5. **Capture export.** `capture/run-capture.test.sh` first observed an exit-zero
+   “recorded” message after a stub wrote partial bytes and returned 17. The
+   script now checks `docker cp`, publishes atomically only after the copy
+   succeeds, and removes the container on both export outcomes. The stub
+   matrix includes existing and missing artifacts, successful export, and a
+   successful export of a failed capture that retains the capture exit status.
+
+Focused evidence:
+
+- Lifecycle: `TestRemoteDockerTerminalControlSurvivesUnavailableForward`,
+  `TestRemoteDockerTerminalSealSuccessorRetainsClosingEvidence`,
+  `TestDetachedDockerDeletionRequiresExactTerminalDisposition`, and
+  `TestRemoteDockerAbsentCleanupFailureRetainsExactClaim`, with adjacent
+  local/remote teardown cases, passed under `go test -trimpath -race -v -count=1`
+  in `./internal/agent/runtime/lifecycle`.
+  The terminal, exact disposition, SSH cleanup, restart receipt, and retained
+  startup cases passed again after the lint refactor.
+- ACP: `go test -trimpath -race -count=1 -run '^(TestOMP.*|TestWaitForPromptRPCAfterUserCancel.*|TestSendPromptCursorRetriableErrorSettlesAfterNotificationBarrier|TestTurnStarted.*)$' ./internal/agentctl/server/adapter/transport/acp`
+  passed from `apps/backend`, including the two-pipe regression.
+- SQL: `TestDockerDisposalReceiptAndProducerFenceCommitTogether`, exact owner
+  checkpoint, idle suspend, and existing producer-fence controls passed under
+  `go test -trimpath -race` on real SQLite and PostgreSQL. SQL guard
+  (`go run -trimpath ./cmd/sqlguard ./internal` from `apps/backend`) passed.
+  `go test -trimpath -race ./internal/persistence/storeconformance -count=1`
+  hit its 300-second deadline without a result; no conformance pass claimed.
+- Capture: `bash -n` on both scripts and the stub export test passed.
+
+No live Docker daemon, paid provider capture, browser run, broad application
+suite, or steering validation. Existing WO01/04 release gates remain separate.

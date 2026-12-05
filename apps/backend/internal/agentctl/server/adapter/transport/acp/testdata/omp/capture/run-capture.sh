@@ -21,7 +21,22 @@ steps="$fixtures/$fixture.steps.json"
 
 scratch_root=${TMPDIR:-$HOME/.cache/tmp}
 ctx=$(mktemp -d "$scratch_root/omp-capture-XXXXXX")
-trap 'rm -rf "$ctx"' EXIT
+container=
+staged=
+cleanup() {
+	local status=$? remove_status=0
+	if [[ -n $container ]]; then
+		docker rm --force "$container" >/dev/null || remove_status=$?
+	fi
+	if [[ -n $staged ]]; then
+		rm -f -- "$staged"
+	fi
+	rm -rf -- "$ctx"
+	exit "$((status != 0 ? status : remove_status))"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 cp "$here"/Dockerfile "$here"/config.yml "$here"/kandev-capture.ts "$ctx"/
 cp -r "$here"/agents "$ctx"/agents
@@ -50,7 +65,13 @@ container=$(docker create --env-file "$key_env" \
 	--exec "omp acp --config /opt/capture/overlay.yml -e /opt/capture/kandev-capture.ts")
 status=0
 docker start --attach "$container" || status=$?
-docker cp "$container:/out/$fixture.jsonl" "$fixtures/$fixture.jsonl.unreviewed" || true
-docker rm --force "$container" >/dev/null
-echo "recorded $fixtures/$fixture.jsonl.unreviewed (exit $status); review before renaming to $fixture.jsonl"
+docker cp "$container:/out/$fixture.jsonl" "$ctx/export.jsonl"
+
+# Stage the output on its destination filesystem so publication is an atomic
+# replacement, even when the capture scratch and checkout are on different drives.
+artifact="$fixtures/$fixture.jsonl.unreviewed"
+staged=$(mktemp "$fixtures/.$fixture.jsonl.XXXXXX")
+cp "$ctx/export.jsonl" "$staged"
+python3 -c 'import os,sys; os.replace(sys.argv[1], sys.argv[2])' "$staged" "$artifact"
+echo "recorded $artifact (exit $status); review before renaming to $fixture.jsonl"
 exit "$status"

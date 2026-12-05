@@ -274,10 +274,20 @@ func (a *Adapter) beginPromptTurn(sessionID string) {
 	// both a human prompt and a synthetic ScheduleWakeup self-resume — the
 	// caller never distinguishes them here. The backend clears its
 	// background-launch attestation on this event.
-	a.sendUpdate(AgentEvent{
-		Type:      streams.EventTypeTurnStarted,
-		SessionID: sessionID,
-	})
+	if a.omp != nil {
+		// Keep the foreground start event ahead of this prompt's wire frames
+		// without making its inspection window wait for downstream delivery.
+		select {
+		case <-a.lifetimeCtx.Done():
+		case a.notifQueue <- notifWork{afterBarrier: func() { a.emitPromptTurnStarted(sessionID) }}:
+		}
+		return
+	}
+	a.emitPromptTurnStarted(sessionID)
+}
+
+func (a *Adapter) emitPromptTurnStarted(sessionID string) {
+	a.sendUpdate(AgentEvent{Type: streams.EventTypeTurnStarted, SessionID: sessionID})
 }
 
 // RecordedTurnStart returns the time agentctl last dispatched session/prompt

@@ -347,13 +347,8 @@ func (m *Manager) restorePresentRemoteDockerTeardown(ctx context.Context, entry 
 		m.completeRemoteRecovery(entry)
 		return nil
 	}
-	if isRemoteDockerRetain(row, attempt) {
-		if dockerTeardownIncarnation(attempt) != entry.snapshot.SessionIncarnationID {
-			return models.ErrExecutionRotated
-		}
-		if _, err := m.checkpointRecoveredRemoteDockerRetain(ctx, row, instance, attempt, false); err != nil {
-			return err
-		}
+	if err := m.checkpointRestoredDockerControl(ctx, entry.snapshot.SessionIncarnationID, row, instance, attempt); err != nil {
+		return err
 	}
 	execution, err := buildDockerTeardownContinuation(row, instance)
 	if err != nil {
@@ -365,6 +360,24 @@ func (m *Manager) restorePresentRemoteDockerTeardown(ctx context.Context, entry 
 	execution.WorkspaceID = entry.snapshot.TaskWorkspaceID
 	execution.TaskEnvironmentID = entry.snapshot.TaskEnvironmentID
 	return m.registerRemoteDockerTeardown(entry, execution, attempt)
+}
+
+func (m *Manager) checkpointRestoredDockerControl(ctx context.Context, incarnation string, row *models.ExecutorRunning,
+	instance *ExecutorInstance, attempt *executionTeardownAttempt,
+) error {
+	retained := isRemoteDockerRetain(row, attempt)
+	if !retained && !dockerTeardownClaimMatchesRow(row, attempt) {
+		return nil
+	}
+	if dockerTeardownIncarnation(attempt) != incarnation {
+		return models.ErrExecutionRotated
+	}
+	if retained {
+		_, err := m.checkpointRecoveredRemoteDockerRetain(ctx, row, instance, attempt, false)
+		return err
+	}
+	_, err := m.checkpointDockerControl(ctx, row, instance, attempt, false)
+	return err
 }
 
 func previouslySuspendedRemoteDockerDrain(row *models.ExecutorRunning, attempt *executionTeardownAttempt) bool {

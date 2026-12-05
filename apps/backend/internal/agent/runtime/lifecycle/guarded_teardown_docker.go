@@ -34,7 +34,7 @@ func buildDockerTeardownContinuation(row *models.ExecutorRunning, instance *Exec
 			return nil, err
 		}
 	}
-	if instance.recoveredDockerIncarnation != "" {
+	if instance.recoveredDockerIncarnation != "" && retainedDockerReap(instance.recoveredDockerStop) {
 		current.controlStopResult = instance.recoveredDockerStop
 	}
 	execution.teardownAttempt.Store(current)
@@ -176,7 +176,7 @@ func (m *Manager) restoreLocalDockerTeardown(ctx context.Context, instance *Exec
 	if err != nil {
 		return err
 	}
-	attempt, err := m.checkpointLocalDockerControl(ctx, row, instance, execution.teardownAttempt.Load(), false)
+	attempt, err := m.checkpointDockerControl(ctx, row, instance, execution.teardownAttempt.Load(), false)
 	if err != nil {
 		return err
 	}
@@ -188,14 +188,14 @@ func (m *Manager) restoreLocalDockerTeardown(ctx context.Context, instance *Exec
 	return nil
 }
 
-func matchesLocalDockerRecoveryVersion(row *models.ExecutorRunning, instance *ExecutorInstance) bool {
+func matchesDockerRecoveryVersion(row *models.ExecutorRunning, instance *ExecutorInstance) bool {
 	return row.ID == instance.recoveredDockerRowID && row.UpdatedAt.Equal(instance.recoveredDockerVersion)
 }
 
-func (m *Manager) validateLocalDockerControlRecovery(ctx context.Context, row *models.ExecutorRunning,
+func (m *Manager) validateDockerControlRecovery(ctx context.Context, row *models.ExecutorRunning,
 	instance *ExecutorInstance, attempt *executionTeardownAttempt,
 ) error {
-	if !matchesLocalDockerRecoveryVersion(row, instance) || !dockerTeardownClaimMatchesRow(row, attempt) {
+	if !matchesDockerRecoveryVersion(row, instance) || !dockerTeardownClaimMatchesRow(row, attempt) {
 		return models.ErrExecutionRotated
 	}
 	identity := sessionDeletionIdentity{taskID: row.TaskID, sessionID: row.SessionID, incarnationID: dockerTeardownIncarnation(attempt)}
@@ -203,7 +203,7 @@ func (m *Manager) validateLocalDockerControlRecovery(ctx context.Context, row *m
 }
 
 func (m *Manager) completeRecoveredLocalDockerStop(ctx context.Context, row *models.ExecutorRunning, instance *ExecutorInstance) error {
-	if !matchesLocalDockerRecoveryVersion(row, instance) {
+	if !matchesDockerRecoveryVersion(row, instance) {
 		return models.ErrExecutionRotated
 	}
 	attempt, err := validateDockerTeardownRecovery(row, instance)
@@ -298,7 +298,8 @@ func (m *Manager) persistTrackedDockerTeardown(ctx context.Context, execution *A
 func (m *Manager) prepareTrackedDockerStop(ctx context.Context, execution *AgentExecution, instance *ExecutorInstance,
 	attempt *executionTeardownAttempt,
 ) (*models.ExecutorRunning, error) {
-	if !instance.verifyContainerTeardown || dockerTeardownIncarnation(attempt) == "" || !tracksDockerDisposalRow(execution, attempt) {
+	if !instance.verifyContainerTeardown || dockerTeardownIncarnation(attempt) == "" ||
+		(attempt.PendingDockerOwner == nil && !tracksDockerDisposalRow(execution, attempt)) {
 		return nil, nil
 	}
 	row, err := m.trackedDockerTeardownRow(ctx, execution, attempt)
@@ -403,7 +404,7 @@ func dockerStopFallbackAuthorized(execution *AgentExecution, attempt *executionT
 		if execution.RuntimeName == agentruntime.RuntimeRemoteDocker && attempt.PendingDockerOwner == nil {
 			return false
 		}
-	} else if execution.RuntimeName != agentruntime.RuntimeDocker || dockerTeardownIncarnation(attempt) == "" {
+	} else if dockerTeardownIncarnation(attempt) == "" {
 		return true
 	}
 	return attempt.StopReport == retainedStopUnavailable && attempt.RetainedState == "" && teardownAttemptUnreported(stopErr)
@@ -445,8 +446,8 @@ func (m *Manager) retryDisconnectedDockerTeardown(
 func (m *Manager) refreshRecoveredDockerTeardown(ctx context.Context, execution *AgentExecution, row *models.ExecutorRunning,
 	recovered *ExecutorInstance, attempt *executionTeardownAttempt,
 ) (*executionTeardownAttempt, error) {
-	if row.Runtime == agentruntime.RuntimeDocker && !recovered.recoveredDockerVersion.IsZero() && !recovered.recoveredContainerAbsent {
-		next, err := m.checkpointLocalDockerControl(ctx, row, recovered, attempt, false)
+	if dockerTeardownClaimMatchesRow(row, attempt) && !recovered.recoveredContainerAbsent {
+		next, err := m.checkpointDockerControl(ctx, row, recovered, attempt, false)
 		if err == nil && next != attempt {
 			execution.teardownAttempt.Store(next)
 		}
@@ -474,7 +475,7 @@ func (m *Manager) applyRecoveredDockerTeardown(ctx context.Context, execution *A
 			State: types.TeardownRetainedState, Reaped: true,
 		}, nil)
 	case recovered.recoveredControlOffline:
-		if row.Runtime == agentruntime.RuntimeDocker && dockerTeardownClaimMatchesRow(row, attempt) &&
+		if dockerTeardownClaimMatchesRow(row, attempt) &&
 			(!recovered.recoveredDockerUnavailable || attempt.StopReport == retainedStopRejected) {
 			return false, ErrExecutionTeardownClosing
 		}
@@ -487,13 +488,13 @@ func (m *Manager) applyRecoveredDockerTeardown(ctx context.Context, execution *A
 	}
 }
 
-func (m *Manager) checkpointLocalDockerControl(ctx context.Context, row *models.ExecutorRunning,
+func (m *Manager) checkpointDockerControl(ctx context.Context, row *models.ExecutorRunning,
 	recovered *ExecutorInstance, attempt *executionTeardownAttempt, stage bool,
 ) (*executionTeardownAttempt, error) {
 	if recovered.recoveredDockerVersion.IsZero() {
 		return attempt, nil
 	}
-	if err := m.validateLocalDockerControlRecovery(ctx, row, recovered, attempt); err != nil {
+	if err := m.validateDockerControlRecovery(ctx, row, recovered, attempt); err != nil {
 		return nil, err
 	}
 	next := *attempt
@@ -503,7 +504,7 @@ func (m *Manager) checkpointLocalDockerControl(ctx context.Context, row *models.
 			return nil, models.ErrExecutionRotated
 		}
 	}
-	applyRecoveredLocalDockerControl(&next, recovered)
+	applyRecoveredDockerControl(&next, recovered)
 	if !stage && next == *attempt {
 		return attempt, nil
 	}
@@ -514,7 +515,7 @@ func (m *Manager) checkpointLocalDockerControl(ctx context.Context, row *models.
 	return &next, nil
 }
 
-func applyRecoveredLocalDockerControl(next *executionTeardownAttempt, recovered *ExecutorInstance) {
+func applyRecoveredDockerControl(next *executionTeardownAttempt, recovered *ExecutorInstance) {
 	if recovered.Client != nil && unreportedDockerFallback(next) {
 		next.Confirmed, next.AgentStopFailed = false, false
 	}
@@ -713,8 +714,8 @@ func (m *Manager) registerDetachedDockerTeardown(
 	if incarnation := execution.DeliveryIncarnationID; incarnation != "" && incarnation != identity.incarnationID {
 		return nil, models.ErrExecutionRotated
 	}
-	if row.Runtime == agentruntime.RuntimeDocker && !instance.recoveredDockerVersion.IsZero() {
-		attempt, err := m.checkpointLocalDockerControl(ctx, record, instance, execution.teardownAttempt.Load(), stage)
+	if dockerTeardownClaimMatchesRow(record, execution.teardownAttempt.Load()) && !instance.recoveredDockerVersion.IsZero() {
+		attempt, err := m.checkpointDockerControl(ctx, record, instance, execution.teardownAttempt.Load(), stage)
 		if err != nil {
 			return nil, err
 		}
@@ -830,14 +831,8 @@ func (m *Manager) finishGuardedDockerBackendStop(ctx context.Context, execution 
 	if trackedRow != nil {
 		return m.completeTrackedDockerAbsence(ctx, execution, trackedRow, instance, attempt)
 	}
-	if attempt.PendingDockerOwner == nil {
-		return m.recordExecutionTeardownEvidence(ctx, execution, instance.SessionID, attempt.Request.ProducerID, true)
+	if attempt.PendingDockerOwner != nil {
+		return models.ErrExecutionRotated
 	}
-	if err := m.completePendingDockerAbsence(ctx, attempt); err != nil {
-		return err
-	}
-	next := *attempt
-	next.Confirmed, next.Disposed = true, true
-	execution.teardownAttempt.Store(&next)
-	return nil
+	return m.recordExecutionTeardownEvidence(ctx, execution, instance.SessionID, attempt.Request.ProducerID, true)
 }

@@ -277,9 +277,12 @@ func (m *Manager) dispatchExecutionTeardown(ctx context.Context, execution *Agen
 func (m *Manager) finishDispatchedDockerTeardown(ctx context.Context, execution *AgentExecution, client *agentctl.Client,
 	attempt *executionTeardownAttempt, result types.TeardownResult, err error, firstProbe bool,
 ) (bool, error) {
-	if execution.RuntimeName == executor.NameRemoteDocker && result.State == "" && teardownAttemptUnreported(err) &&
-		executionTeardownFallbackEligible(execution, attempt, err) {
-		return m.retryDisconnectedDockerTeardown(ctx, execution, attempt)
+	if execution.RuntimeName == executor.NameRemoteDocker && result.State == "" && teardownAttemptUnreported(err) {
+		probe := *attempt
+		observeRemoteDockerRetain(&probe, result, err)
+		if executionTeardownFallbackEligible(execution, &probe, err) {
+			return m.retryDisconnectedDockerTeardown(ctx, execution, attempt)
+		}
 	}
 	return m.finishResolvedExecutionTeardown(ctx, execution, client, attempt, result, err, firstProbe)
 }
@@ -486,9 +489,8 @@ func (m *Manager) readOrSealExecutionTeardown(ctx context.Context, client *agent
 	if err := m.checkPendingDockerDispatch(ctx, pending); err != nil {
 		return types.TeardownResult{}, err
 	}
-	if pending.dockerRetainPhase() && pending.PendingDockerOwner != nil &&
-		pending.PendingDockerOwner.Runtime == executor.NameRemoteDocker {
-		return readOrSealRemoteDockerRetain(ctx, client, pending, inventory.TeardownAttempts)
+	if pending.PendingDockerOwner != nil && pending.PendingDockerOwner.Runtime == executor.NameRemoteDocker {
+		return readOrSealRemoteDockerAttempt(ctx, client, pending, inventory.TeardownAttempts)
 	}
 	for _, attempt := range inventory.TeardownAttempts {
 		if attempt.TeardownRequest != request {
@@ -778,7 +780,7 @@ func (m *Manager) commitDockerTeardownAbsence(ctx context.Context, row *models.E
 	if err != nil {
 		return err
 	}
-	if row.Runtime == executor.NameDocker && !matchesLocalDockerRecoveryVersion(row, instance) {
+	if !matchesDockerRecoveryVersion(row, instance) {
 		return models.ErrExecutionRotated
 	}
 	if attempt.PendingDockerOwner != nil {

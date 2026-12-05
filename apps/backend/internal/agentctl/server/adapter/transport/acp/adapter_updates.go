@@ -27,10 +27,8 @@ const (
 	normalizedSetConfigOptionActionKind = "set_config_option"
 )
 
-// notifWork is the item type carried on notifQueue. notif is populated for a
-// real SDK notification (the common case); sync identifies a barrier and may
-// carry afterBarrier state finalization. The worker closes sync after the
-// callback, releasing the waiter once everything queued ahead has completed.
+// notifWork carries SDK notifications, ordered foreground callbacks, and
+// caller barriers. A barrier closes sync after the queued callback runs.
 type notifWork struct {
 	notif            acp.SessionNotification
 	cursorChild      *cursorChildFrame
@@ -184,12 +182,14 @@ func (a *Adapter) runUpdateWorker() {
 		case <-snapshotTick:
 			a.flushDueShellSnapshot()
 		case item := <-a.notifQueue:
-			if item.sync != nil {
+			if item.sync != nil || item.afterBarrier != nil {
 				a.flushShellSnapshot()
 				if item.afterBarrier != nil && a.lifetimeCtx.Err() == nil {
 					item.afterBarrier()
 				}
-				close(item.sync)
+				if item.sync != nil {
+					close(item.sync)
+				}
 				continue
 			}
 			if item.cursorChild != nil {

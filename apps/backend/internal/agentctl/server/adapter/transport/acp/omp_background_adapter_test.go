@@ -84,6 +84,7 @@ func TestOMPAdapterTracksLiveJobAndKeepsJobFramesOffTerminalCard(t *testing.T) {
 		t.Fatalf("offer identity = %+v", offers[0])
 	}
 	// The tool_call and the launch result reach the card; the job frames do not.
+	a.syncNotifQueue()
 	if got := toolUpdatesFor(drainEvents(a), "call-a"); got != 2 {
 		t.Fatalf("card events for call-a = %d, want the tool_call and the launch result only", got)
 	}

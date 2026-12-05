@@ -82,7 +82,7 @@ func (r *RemoteDockerExecutor) recoverRemoteDockerConnection(parent context.Cont
 	if outcome != "" {
 		return nil, outcome
 	}
-	instance.recoveredDockerVersion = record.UpdatedAt
+	instance.recoveredDockerVersion, instance.recoveredDockerRowID = record.UpdatedAt, record.ID
 	if instance.recoveredContainerAbsent || instance.recoveredControlOffline {
 		keepSession = r.retainRemoteDockerAbsenceCleanup(record, instance, session)
 		return instance, ""
@@ -106,7 +106,7 @@ func (r *RemoteDockerExecutor) retainRemoteDockerAbsenceCleanup(record *models.E
 	instance.cleanupRecoveredDockerAbsence = func(ctx context.Context, validate func(context.Context) error) error {
 		exact := *instance
 		exact.validateTeardownTarget = validate
-		return r.removeLegacySessionDir(ctx, &exact, session, nil)
+		return r.removeLegacySessionDir(ctx, &exact, session, nil, true)
 	}
 	instance.DiscardRecovery = func() { _ = session.close() }
 	return true
@@ -152,6 +152,9 @@ func (r *RemoteDockerExecutor) attachRemoteDockerRecord(
 		if isRemoteDockerRetain(record, attempt) {
 			return recoverRemoteDockerRetainWithoutForward(record, containerID, attempt, nil, err)
 		}
+		if ctx.Err() == nil && attempt != nil && dockerTeardownClaimMatchesRow(record, attempt) {
+			return qualifyDockerControlRecovery(record, containerID, nil, err), nil, ""
+		}
 		if offline := dockerTeardownControlOffline(record, containerID, attempt, err); offline != nil {
 			return offline, nil, ""
 		}
@@ -173,14 +176,14 @@ func (r *RemoteDockerExecutor) attachRemoteDockerControl(ctx context.Context, re
 	if isRemoteDockerRetain(record, attempt) {
 		return r.attachRemoteDockerRetain(ctx, req, record, session, control, info, token, attempt)
 	}
+	if attempt != nil {
+		return r.attachRemoteDockerTeardown(ctx, req, record, session, control, info, token, attempt)
+	}
 	if !validRemoteDockerInstance(info, req, record) {
 		return nil, nil, RecoveryOutcomeUnknown
 	}
 	if info.GuardedDispose != (info.ProducerID != "") {
 		return nil, nil, RecoveryOutcomeUnknown
-	}
-	if attempt != nil {
-		return r.attachRemoteDockerTeardown(ctx, req, record, session, control, info, token, attempt)
 	}
 	client, info, token, outcome := r.authenticateRemoteDockerInstance(ctx, session.endpoints, control, req, record, info, token)
 	if outcome != "" {
@@ -197,6 +200,7 @@ func classifyRemoteDockerControlRecovery(ctx context.Context, control *agentctl.
 	record *models.ExecutorRunning, containerID string, attempt *executionTeardownAttempt, err error,
 ) (*ExecutorInstance, RecoveryCandidateOutcome) {
 	retained := isRemoteDockerRetain(record, attempt)
+	exact := attempt != nil && dockerTeardownClaimMatchesRow(record, attempt)
 	switch {
 	case retained && remoteDockerRetainRefused(err):
 		return rejectedRemoteDockerRetain(record, containerID), ""
@@ -211,6 +215,8 @@ func classifyRemoteDockerControlRecovery(ctx context.Context, control *agentctl.
 	case retained:
 		instance, _, outcome := recoverRemoteDockerRetainWithoutForward(record, containerID, attempt, nil, err)
 		return instance, outcome
+	case exact:
+		return qualifyDockerControlRecovery(record, containerID, nil, err), ""
 	}
 	return nil, RecoveryOutcomeUnknown
 }
@@ -228,9 +234,22 @@ func recoverMissingRemoteDockerTeardown(ctx context.Context, control *agentctl.C
 			instance, _, _ := recoverRemoteDockerRetainWithoutForward(record, containerID, attempt, nil, err)
 			return instance
 		}
+		if dockerTeardownClaimMatchesRow(record, attempt) {
+			return qualifyDockerControlRecovery(record, containerID, nil, err)
+		}
 		return dockerTeardownControlOffline(record, containerID, attempt, err)
 	}
 	if retained {
+		return recoverMissingRemoteDockerRetain(inventory, req, record, containerID, attempt)
+	}
+	if dockerTeardownClaimMatchesRow(record, attempt) {
+		if len(inventory.Instances) == 0 {
+			if receipt := remoteDockerDetachedDisposal(inventory, remoteDockerAgentctlInstanceID(req), attempt); receipt != nil {
+				instance := dockerTeardownOfflineCandidate(record, containerID)
+				instance.recoveredDisposal = receipt
+				return instance
+			}
+		}
 		return recoverMissingRemoteDockerRetain(inventory, req, record, containerID, attempt)
 	}
 	if len(inventory.Instances) != 0 {
@@ -276,6 +295,7 @@ func classifyRemoteDockerEngineRecovery(record *models.ExecutorRunning, containe
 	if outcome == RecoveryOutcomeRecordedResourceStopped && (attempt.PendingDockerOwner != nil ||
 		(attempt.Confirmed && unreportedDockerFallback(attempt) && dockerTeardownClaimMatchesRow(record, attempt))) {
 		if offline := dockerTeardownControlOffline(record, containerID, attempt, errDockerTeardownControlOffline); offline != nil {
+			offline.recoveredDockerUnavailable = true
 			return offline, ""
 		}
 	}
@@ -323,8 +343,8 @@ func recoverDockerTeardownClient(
 }
 
 func requiresQualifiedDockerForward(row *models.ExecutorRunning, attempt *executionTeardownAttempt) bool {
-	if row.Runtime == agentruntime.RuntimeRemoteDocker {
-		return attempt.dockerRetainPhase()
+	if row.Runtime == agentruntime.RuntimeRemoteDocker && attempt.dockerRetainPhase() {
+		return true
 	}
 	return dockerTeardownClaimMatchesRow(row, attempt)
 }
@@ -378,7 +398,10 @@ func (r *RemoteDockerExecutor) attachRemoteDockerTeardown(
 	control *agentctl.ControlClient, info *agentctl.InstanceInfo, token string, attempt *executionTeardownAttempt,
 ) (*ExecutorInstance, *agentctl.Client, RecoveryCandidateOutcome) {
 	containerID := getMetadataString(req.Metadata, MetadataKeyContainerID)
-	if !matchesDockerTeardownInventory(info, attempt) {
+	if dockerTeardownClaimMatchesRow(record, attempt) {
+		return r.attachQualifiedRemoteDockerTerminal(ctx, req, record, session, control, info, token, attempt)
+	}
+	if !validRemoteDockerInstance(info, req, record) || !matchesDockerTeardownInventory(info, attempt) {
 		return nil, nil, RecoveryOutcomeUnknown
 	}
 	if result := completedDockerStopFromControl(info, attempt); result != nil {
@@ -396,6 +419,45 @@ func (r *RemoteDockerExecutor) attachRemoteDockerTeardown(
 		return nil, nil, RecoveryOutcomeUnknown
 	}
 	return buildRemoteDockerRecoveredInstance(r, req, containerID, info, token, client), client, ""
+}
+
+func (r *RemoteDockerExecutor) attachQualifiedRemoteDockerTerminal(
+	ctx context.Context, req *ExecutorCreateRequest, row *models.ExecutorRunning, session *remoteDockerSession,
+	control *agentctl.ControlClient, info *agentctl.InstanceInfo, token string, attempt *executionTeardownAttempt,
+) (*ExecutorInstance, *agentctl.Client, RecoveryCandidateOutcome) {
+	containerID := getMetadataString(req.Metadata, MetadataKeyContainerID)
+	result, err := dockerControlObservation(info, attempt, true)
+	if err != nil || (result != nil && info.QueueIncarnationID != dockerTeardownIncarnation(attempt)) {
+		return rejectedRemoteDockerRetain(row, containerID), nil, ""
+	}
+	if retainedDockerReap(result) {
+		return recoveredDockerReap(row, containerID, result, info.QueueIncarnationID), nil, ""
+	}
+	if advancesDockerActiveEvidence(attempt.RetainedState, result) || !validRemoteDockerInstance(info, req, row) {
+		return recoveredRemoteDockerRetain(row, containerID, result, nil), nil, ""
+	}
+	host, port, err := session.endpoints.Resolve(ctx, containerID, info.Port, "")
+	if err != nil {
+		err = fmt.Errorf("%w: %w", errContainerEndpointResolution, err)
+		return qualifyDockerControlRecovery(row, containerID, recoveredRemoteDockerRetain(row, containerID, result, err), err), nil, ""
+	}
+	client, observed, token, inventory, err := recoverDockerTeardownClient(ctx, r.logger, host, port, control, req, row, info, token, attempt)
+	result, err = mergeDockerTeardownEvidence(info, observed, inventory, attempt, result, err)
+	if retainedDockerReap(result) && err == nil {
+		if client != nil {
+			client.Close()
+		}
+		return recoveredDockerReap(row, containerID, result, dockerTeardownIncarnation(attempt)), nil, ""
+	}
+	if client == nil || err != nil {
+		if client != nil {
+			client.Close()
+		}
+		return qualifyDockerControlRecovery(row, containerID, recoveredRemoteDockerRetain(row, containerID, result, err), err), nil, ""
+	}
+	instance := buildRemoteDockerRecoveredInstance(r, req, containerID, observed, token, client)
+	instance.recoveredDockerStop = result
+	return instance, client, ""
 }
 
 func verifyLiveRemoteDockerContainer(

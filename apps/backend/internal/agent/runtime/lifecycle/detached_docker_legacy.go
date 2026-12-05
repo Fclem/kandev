@@ -223,7 +223,7 @@ func (r *RemoteDockerExecutor) openUpgradedDockerPeer(
 		return r.removeLegacySessionDir(ctx, &ExecutorInstance{
 			InstanceID: req.InstanceID, Metadata: req.Metadata, StopReason: StopReasonSessionDeleted,
 			validateTeardownTarget: validate,
-		}, session, nil)
+		}, session, nil, false)
 	}
 	return access, func() { _ = session.close() }, nil
 }

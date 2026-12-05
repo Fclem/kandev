@@ -432,15 +432,18 @@ func testLocalDockerTeardownRecoveryAt(t *testing.T, removed, controlDown bool, 
 func TestDetachedDockerDeletionRequiresExactTerminalDisposition(t *testing.T) {
 	for _, name := range []executor.Name{executor.NameDocker, executor.NameRemoteDocker} {
 		t.Run(string(name), func(t *testing.T) {
-			testDetachedDockerDeletion(t, name, false)
+			testDetachedDockerDeletion(t, name, "")
 		})
 	}
 	t.Run("remote_docker_rotated_attempt", func(t *testing.T) {
-		testDetachedDockerDeletion(t, executor.NameRemoteDocker, true)
+		testDetachedDockerDeletion(t, executor.NameRemoteDocker, "readback")
+	})
+	t.Run("remote_docker_rotated_at_storage", func(t *testing.T) {
+		testDetachedDockerDeletion(t, executor.NameRemoteDocker, "storage")
 	})
 }
 
-func testDetachedDockerDeletion(t *testing.T, name executor.Name, rotate bool) {
+func testDetachedDockerDeletion(t *testing.T, name executor.Name, rotate string) {
 	ctx := t.Context()
 	fixture := newRemoteDockerRecoveryFixture(t, "running", remoteDockerRecoveryInstance{producer: "producer", allowTerminalStop: true})
 	fixture.engine.mu.Lock()
@@ -473,19 +476,35 @@ func testDetachedDockerDeletion(t *testing.T, name executor.Name, rotate bool) {
 		dead = append(dead, producer)
 		return nil
 	}
+	manager.SetBackgroundWorkProducerFenced(func(sessionID, producer string) {
+		t.Helper()
+		committed, receipt := readRound9DockerAttempt(t, repo, sessionID)
+		require.Equal(t, models.ExecutorRunningStatusStopped, committed.Status)
+		require.True(t, receipt.Disposed)
+		fence, err := repo.GetBackgroundWorkProducer(ctx, sessionID, producer)
+		require.NoError(t, err)
+		require.NotNil(t, fence)
+		dead = append(dead, producer)
+	})
 	session, err := repo.GetTaskSession(ctx, record.SessionID)
 	require.NoError(t, err)
 	deleteCtx := WithSessionDeletionIdentity(ctx, session)
-	if rotate {
+	switch rotate {
+	case "readback":
 		rotateDetachedDockerAttemptAtReadback(t, fixture, repo, record.SessionID)
+	case "storage":
+		manager.SetExecutorRunningWriter(rotateDockerDisposalAtStorage{Repository: repo, t: t})
 	}
 	stopErr := manager.StopAgentWithReason(deleteCtx, record.AgentExecutionID, StopReasonSessionDeleted, true)
-	if rotate {
+	if rotate != "" {
 		require.ErrorIs(t, stopErr, models.ErrExecutionRotated)
 		require.Empty(t, dead, "a rotated attempt must not inherit the previous Engine readback")
 		_, successor := readRound9DockerAttempt(t, repo, record.SessionID)
 		require.Equal(t, "successor-attempt", successor.Request.AttemptID)
 		require.False(t, successor.Disposed)
+		fence, err := repo.GetBackgroundWorkProducer(ctx, record.SessionID, "producer")
+		require.NoError(t, err)
+		require.Nil(t, fence)
 		return
 	}
 	require.NoError(t, stopErr)
@@ -508,6 +527,17 @@ func testDetachedDockerDeletion(t *testing.T, name executor.Name, rotate bool) {
 	require.Equal(t, requests, fixture.engine.requests(), "the exact receipt must suffice without contacting Docker")
 }
 
+type rotateDockerDisposalAtStorage struct {
+	*tasksqlite.Repository
+	t *testing.T
+}
+
+func (r rotateDockerDisposalAtStorage) CompleteDockerDisposalForIncarnationIfCurrent(ctx context.Context, row *models.ExecutorRunning, incarnation, producer string) error {
+	r.t.Helper()
+	rotateDetachedDockerAttempt(r.t, r.Repository, row.SessionID)
+	return r.Repository.CompleteDockerDisposalForIncarnationIfCurrent(ctx, row, incarnation, producer)
+}
+
 func rotateDetachedDockerAttemptAtReadback(t *testing.T, fixture *remoteDockerRecoveryFixture, repo *tasksqlite.Repository, sessionID string) {
 	t.Helper()
 	var once sync.Once
@@ -517,24 +547,27 @@ func rotateDetachedDockerAttemptAtReadback(t *testing.T, fixture *remoteDockerRe
 		if !fixture.containerRemoved() {
 			return
 		}
-		once.Do(func() {
-			ctx := t.Context()
-			current, err := repo.GetExecutorRunningBySessionID(ctx, sessionID)
-			if err != nil {
-				t.Error(err)
-				return
-			}
-			attempt, err := loadExecutionTeardown(current)
-			if err != nil || attempt == nil {
-				t.Errorf("no attempt for Engine readback: %v", err)
-				return
-			}
-			attempt.Request.AttemptID = "successor-attempt"
-			current.Metadata[executionTeardownMetadataKey] = attempt
-			if err := repo.UpsertExecutorRunning(ctx, current); err != nil {
-				t.Error(err)
-			}
-		})
+		once.Do(func() { rotateDetachedDockerAttempt(t, repo, sessionID) })
+	}
+}
+
+func rotateDetachedDockerAttempt(t *testing.T, repo *tasksqlite.Repository, sessionID string) {
+	t.Helper()
+	ctx := t.Context()
+	current, err := repo.GetExecutorRunningBySessionID(ctx, sessionID)
+	if err != nil {
+		t.Error(err)
+		return
+	}
+	attempt, err := loadExecutionTeardown(current)
+	if err != nil || attempt == nil {
+		t.Errorf("no attempt to rotate: %v", err)
+		return
+	}
+	attempt.Request.AttemptID = "successor-attempt"
+	current.Metadata[executionTeardownMetadataKey] = attempt
+	if err := repo.UpsertExecutorRunning(ctx, current); err != nil {
+		t.Error(err)
 	}
 }
 

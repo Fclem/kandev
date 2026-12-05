@@ -157,10 +157,9 @@ func testReview15LocalAbsenceDeletion(t *testing.T, scenario string) {
 
 	store := &review15DockerRetention{Repository: repo, retained: true}
 	manager.SetExecutorRunningWriter(store)
-	manager.SetBackgroundWorkProducerDisposed(func(ctx context.Context, sessionID, producerID string) error {
+	manager.SetBackgroundWorkProducerFenced(func(sessionID, producerID string) {
 		_, err := os.Stat(root)
 		assertAbsentBeforeFence(t, err)
-		return repo.InstallBackgroundWorkOwnerFenceForIncarnation(ctx, sessionID, producerID, "incarnation")
 	})
 	session, err := repo.GetTaskSession(ctx, row.SessionID)
 	require.NoError(t, err)

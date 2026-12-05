@@ -252,10 +252,9 @@ func testRound16TrackedDockerCleanup(t *testing.T, scenario string) {
 	require.NoError(t, os.MkdirAll(root, 0o700))
 	require.NoError(t, os.WriteFile(artifact, []byte("retained journal"), 0o600))
 	trackRound16LocalDocker(t, manager, repo, row, fixture, config.requiredToken)
-	manager.SetBackgroundWorkProducerDisposed(func(ctx context.Context, session, producer string) error {
+	manager.SetBackgroundWorkProducerFenced(func(session, producer string) {
 		_, err := os.Stat(root)
 		assertAbsentBeforeFence(t, err)
-		return repo.InstallBackgroundWorkOwnerFenceForIncarnation(ctx, session, producer, BackgroundWorkDisposalIncarnation(ctx, session))
 	})
 	manager.SetBackgroundWorkProducerInstanceResolved(func(_, _, _, _ string, absent bool) {
 		if absent {

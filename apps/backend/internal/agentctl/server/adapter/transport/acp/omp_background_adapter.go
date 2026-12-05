@@ -31,14 +31,12 @@ type ompAdapterState struct {
 	responseSeen bool
 	host         shared.InspectionHost
 
-	// claim is the one short lock for intake closure, frame admission, and
-	// reduction. It is never held while waiting for queue capacity or for the
-	// worker: every admitted frame's evidence stays in unreduced, in ingress
-	// order, until the worker or the cutoff reduces it, so the cutoff never
-	// needs a frame to reach or leave the queue.
-	claim        sync.Mutex
-	intakeClosed bool
-	unreduced    []*ompEvidence
+	// claim serializes frame admission, reduction, and inspection boundaries.
+	// Nothing under it waits for the foreground worker or queue capacity.
+	claim            sync.Mutex
+	intakeClosed     bool
+	promptGeneration uint64
+	unreduced        []*ompEvidence
 }
 
 // An abandoned load can still emit replay on this transport. Only the exact
@@ -51,9 +49,10 @@ type ompLoadReplay struct {
 // ompEvidence is one admitted frame's inspection evidence. reduced and
 // jobOnly are guarded by ompAdapterState.claim.
 type ompEvidence struct {
-	item    notifWork
-	reduced bool
-	jobOnly bool
+	item          notifWork
+	reduced       bool
+	outsidePrompt bool
+	jobOnly       bool
 }
 
 func newOMPAdapterState(agentID string, backgroundWorkEnabled bool) *ompAdapterState {
@@ -91,6 +90,8 @@ func (s *ompAdapterState) admit(item *notifWork) {
 	if s == nil {
 		return
 	}
+	s.claim.Lock()
+	defer s.claim.Unlock()
 	s.mu.Lock()
 	if replay, ok := s.replays[string(item.notif.SessionId)]; ok && (replay.open != 0 || replay.fenced) {
 		item.ompMode = ompIngressLoadReplay
@@ -100,20 +101,18 @@ func (s *ompAdapterState) admit(item *notifWork) {
 	}
 	s.mu.Unlock()
 	evidence := &ompEvidence{}
-	s.claim.Lock()
-	defer s.claim.Unlock()
 	item.ompEvidence = evidence
 	if s.intakeClosed {
 		evidence.reduced = true
 		return
 	}
 	evidence.item = *item
+	evidence.outsidePrompt = item.promptGeneration != s.promptGeneration
 	s.unreduced = append(s.unreduced, evidence)
 }
 
-// observeOMPFrame is the single raw tap. It runs on the update worker before
-// replay suppression and tool-state normalization, and reports whether the
-// frame must stay off the tool path.
+// observeOMPFrame reduces raw evidence before replay suppression and tool-state
+// normalization, and reports whether the frame must stay off the tool path.
 func (a *Adapter) observeOMPFrame(n acp.SessionNotification, work notifWork) bool {
 	if a.omp == nil {
 		return false
@@ -123,6 +122,7 @@ func (a *Adapter) observeOMPFrame(n acp.SessionNotification, work notifWork) boo
 		mode:            work.ompMode,
 		generation:      work.promptGeneration,
 		attachEpoch:     work.attachEpoch,
+		outsidePrompt:   work.ompEvidence.outsidePrompt,
 	}
 	switch {
 	case n.Update.ToolCall != nil:
@@ -147,34 +147,37 @@ func (a *Adapter) observeOMPFrame(n acp.SessionNotification, work notifWork) boo
 	return a.omp.tracker.observe(frame) == ompRouteJobOnly
 }
 
-// ompPromptOpened runs at the FIFO boundary before a prompt request is sent.
+// ompPromptOpened orders inspection at admission, not foreground delivery.
 func (a *Adapter) ompPromptOpened() {
 	if a.omp == nil {
 		return
 	}
-	if !a.syncNotifQueueThen(a.omp.tracker.promptOpened) {
-		a.omp.tracker.promptOpened()
-	}
+	a.omp.claim.Lock()
+	defer a.omp.claim.Unlock()
+	a.ompReducePendingLocked()
+	a.omp.promptGeneration = a.currentPromptGeneration()
+	a.omp.tracker.promptOpened()
 }
 
-// ompPromptClosed runs at the prompt-close notification barrier. An observed
-// response is the prompt's peer terminal boundary for restore gating; an
+// ompPromptClosed reduces the admitted prefix without waiting for forwarding.
+// An observed response is the prompt's peer terminal boundary for restore gating; an
 // abandoned cancel closes the launch window until a later prompt's response
 // proves no cancelled-prompt frame can still arrive.
 func (a *Adapter) ompPromptClosed(responseObserved, cancelAbandoned bool) {
 	if a.omp == nil {
 		return
 	}
+	a.omp.claim.Lock()
+	defer a.omp.claim.Unlock()
+	a.ompReducePendingLocked()
+	a.omp.promptGeneration = 0
 	a.omp.mu.Lock()
 	a.omp.responseSeen = responseObserved
 	a.omp.mu.Unlock()
 	if cancelAbandoned {
 		a.omp.tracker.cancelUnacknowledged()
 	}
-	closeTracker := func() { a.omp.tracker.promptClosed(responseObserved) }
-	if !a.syncNotifQueueThen(closeTracker) {
-		closeTracker()
-	}
+	a.omp.tracker.promptClosed(responseObserved)
 }
 
 // promptResponseObserved reports whether the RPC returned with a response the

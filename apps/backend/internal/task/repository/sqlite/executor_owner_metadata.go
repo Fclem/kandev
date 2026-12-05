@@ -25,13 +25,14 @@ type executorMetadataCompletion uint8
 const (
 	checkpointExecutorMetadata executorMetadataCompletion = iota
 	completeExecutorStop
+	completeExecutorDisposal
 	completeExecutorIdleSuspension
 )
 
 // CheckpointExecutorRunningMetadataIfCurrent changes only lifecycle metadata
 // on the observed runtime row while the session incarnation is locked.
 func (r *Repository) CheckpointExecutorRunningMetadataIfCurrent(ctx context.Context, observed *models.ExecutorRunning, incarnation string) error {
-	return r.checkpointExecutorRunningMetadata(ctx, observed, incarnation, nil, "", checkpointExecutorMetadata)
+	return r.checkpointExecutorRunningMetadata(ctx, observed, incarnation, nil, "", checkpointExecutorMetadata, "")
 }
 
 // CheckpointRecoveredDockerProducerIfCurrent atomically replaces the producer
@@ -41,22 +42,33 @@ func (r *Repository) CheckpointRecoveredDockerProducerIfCurrent(ctx context.Cont
 		observed == nil || generation.SessionID != observed.SessionID {
 		return models.ErrExecutionRotated
 	}
-	return r.checkpointExecutorRunningMetadata(ctx, observed, generation.IncarnationID, generation, streamID, checkpointExecutorMetadata)
+	return r.checkpointExecutorRunningMetadata(ctx, observed, generation.IncarnationID, generation, streamID, checkpointExecutorMetadata, "")
 }
 
-// CompleteDockerTeardownForIncarnationIfCurrent stores exact disposal with
-// the stopped state while the observed queue incarnation is still current.
+// CompleteDockerTeardownForIncarnationIfCurrent stores a retained stop with its
+// metadata while the observed queue incarnation is still current.
 func (r *Repository) CompleteDockerTeardownForIncarnationIfCurrent(ctx context.Context, observed *models.ExecutorRunning, incarnation string) error {
-	return r.checkpointExecutorRunningMetadata(ctx, observed, incarnation, nil, "", completeExecutorStop)
+	return r.checkpointExecutorRunningMetadata(ctx, observed, incarnation, nil, "", completeExecutorStop, "")
+}
+
+// CompleteDockerDisposalForIncarnationIfCurrent commits the exact stop receipt
+// and the producer's delivery fence together after verified container absence.
+func (r *Repository) CompleteDockerDisposalForIncarnationIfCurrent(ctx context.Context, observed *models.ExecutorRunning, incarnation, producer string) error {
+	if producer == "" || observed == nil || observed.Metadata[dockerProducerMetadataKey] != producer {
+		return models.ErrExecutionRotated
+	}
+	return r.checkpointExecutorRunningMetadata(ctx, observed, incarnation, nil, "", completeExecutorDisposal, producer)
 }
 
 // CompleteDockerIdleSuspensionIfCurrent commits retained stop metadata and
 // suspension together for the exact saved runtime row and queue incarnation.
 func (r *Repository) CompleteDockerIdleSuspensionIfCurrent(ctx context.Context, observed *models.ExecutorRunning, incarnation string) error {
-	return r.checkpointExecutorRunningMetadata(ctx, observed, incarnation, nil, "", completeExecutorIdleSuspension)
+	return r.checkpointExecutorRunningMetadata(ctx, observed, incarnation, nil, "", completeExecutorIdleSuspension, "")
 }
 
-func (r *Repository) checkpointExecutorRunningMetadata(ctx context.Context, observed *models.ExecutorRunning, incarnation string, generation *models.HarnessSessionGeneration, streamID string, completion executorMetadataCompletion) error {
+func (r *Repository) checkpointExecutorRunningMetadata(ctx context.Context, observed *models.ExecutorRunning, incarnation string,
+	generation *models.HarnessSessionGeneration, streamID string, completion executorMetadataCompletion, disposedProducer string,
+) error {
 	if !validExecutorMetadataCheckpoint(observed, incarnation) {
 		return errors.New("exact runtime row and session incarnation are required")
 	}
@@ -75,7 +87,10 @@ func (r *Repository) checkpointExecutorRunningMetadata(ctx context.Context, obse
 	if err := kandevdb.LockTaskRowInTx(ctx, tx, r.db.DriverName(), observed.TaskID); err != nil {
 		return err
 	}
-	fence, err := r.prepareRecoveredDockerProducerFenceTx(ctx, tx, observed, generation, streamID)
+	if err := r.ensureExecutorRunningAvailableTx(ctx, tx, observed.SessionID); err != nil {
+		return err
+	}
+	fence, err := r.prepareExecutorMetadataFenceTx(ctx, tx, observed, generation, streamID, disposedProducer)
 	if err != nil {
 		return err
 	}
@@ -85,9 +100,6 @@ func (r *Repository) checkpointExecutorRunningMetadata(ctx context.Context, obse
 	}
 	if !found || current != incarnation {
 		return models.ErrExecutionRotated
-	}
-	if err := r.ensureExecutorRunningAvailableTx(ctx, tx, observed.SessionID); err != nil {
-		return err
 	}
 	now := time.Now().UTC()
 	if err := r.updateExecutorRunningMetadataTx(ctx, tx, observed, metadata, now, completion); err != nil {
@@ -122,6 +134,10 @@ func (r *Repository) updateExecutorRunningMetadataTx(ctx context.Context, tx *sq
 		query += ` AND idle_suspension_state = ?`
 		args = append(args, observed.IdleSuspensionState)
 	}
+	if completion == completeExecutorDisposal {
+		query += ` AND COALESCE(container_id, '') = ?`
+		args = append(args, observed.ContainerID)
+	}
 	result, err := tx.ExecContext(ctx, r.db.Rebind(query), args...)
 	if err != nil {
 		return err
@@ -148,6 +164,16 @@ func dockerIdleCompletionPhase(phase string) bool {
 type recoveredDockerProducerFence struct {
 	producerID string
 	streams    []string
+}
+
+func (r *Repository) prepareExecutorMetadataFenceTx(ctx context.Context, tx *sqlx.Tx, observed *models.ExecutorRunning,
+	generation *models.HarnessSessionGeneration, streamID, disposedProducer string,
+) (recoveredDockerProducerFence, error) {
+	if disposedProducer == "" {
+		return r.prepareRecoveredDockerProducerFenceTx(ctx, tx, observed, generation, streamID)
+	}
+	streams, err := r.lockBackgroundWorkOwnerFenceTx(ctx, tx, observed.SessionID, disposedProducer)
+	return recoveredDockerProducerFence{producerID: disposedProducer, streams: streams}, err
 }
 
 func (r *Repository) prepareRecoveredDockerProducerFenceTx(ctx context.Context, tx *sqlx.Tx,

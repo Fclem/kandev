@@ -194,6 +194,14 @@ func (m *Manager) continuePendingDockerStop(ctx context.Context, entry *remoteRe
 		return false, err
 	}
 	if instance.recoveredContainerAbsent {
+		if stage {
+			// The initial claim CAS deliberately advanced the observed row.
+			staged, err := m.pendingDockerTeardownRow(ctx, attempt)
+			if err != nil {
+				return false, err
+			}
+			instance.recoveredDockerVersion = staged.UpdatedAt
+		}
 		return true, m.completeRecoveredPendingDockerAbsence(ctx, attempt, instance)
 	}
 	execution, err := buildDockerTeardownContinuation(record, instance)
@@ -220,6 +228,10 @@ func (m *Manager) checkpointPendingDockerRecovery(ctx context.Context, row, reco
 		_, err := m.checkpointRecoveredRemoteDockerRetain(ctx, record, instance, attempt, stage)
 		return err
 	}
+	if dockerTeardownClaimMatchesRow(record, attempt) && !instance.recoveredContainerAbsent {
+		_, err := m.checkpointDockerControl(ctx, record, instance, attempt, stage)
+		return err
+	}
 	if stage {
 		return m.checkpointPendingDockerTeardown(ctx, record, attempt.PendingDockerOwner.IncarnationID)
 	}
@@ -230,8 +242,8 @@ func (m *Manager) registerRemoteDockerTeardown(entry *remoteRecoveryRetry, execu
 	if err := m.registerRecoveredRemoteExecution(entry, execution); err != nil {
 		return err
 	}
-	// A fenced continuation is not evidence that the retained producer is live.
-	if attempt.dockerRetainPhase() {
+	// A fenced continuation is not evidence that the producer is live.
+	if dockerTeardownIncarnation(attempt) != "" {
 		m.removeRemoteRecovery(entry, true)
 	} else {
 		m.completeRemoteRecovery(entry)
@@ -293,16 +305,17 @@ func (m *Manager) checkPendingDockerDispatch(ctx context.Context, attempt *execu
 }
 
 func (m *Manager) completeRecoveredPendingDockerAbsence(ctx context.Context, attempt *executionTeardownAttempt, instance *ExecutorInstance) error {
-	if err := m.cleanupRecoveredDockerAbsence(ctx, instance, func(ctx context.Context) error {
-		row, err := m.pendingDockerTeardownRow(ctx, attempt)
-		if err == nil && instance.RuntimeName == agentruntime.RuntimeDocker && !matchesLocalDockerRecoveryVersion(row, instance) {
-			return models.ErrExecutionRotated
-		}
-		return err
-	}); err != nil {
+	row, err := m.pendingDockerTeardownRow(ctx, attempt)
+	if err != nil {
 		return err
 	}
-	return m.completePendingDockerAbsence(ctx, attempt)
+	if !matchesDockerRecoveryVersion(row, instance) {
+		return models.ErrExecutionRotated
+	}
+	next := *attempt
+	return m.completeRecoveredTrackedDockerAbsence(
+		context.WithValue(ctx, sessionDeletionContextKey{}, attempt.PendingDockerOwner.identity()), row, instance, &next,
+	)
 }
 
 func (m *Manager) completeRecoveredTrackedDockerAbsence(ctx context.Context, row *models.ExecutorRunning,
@@ -314,9 +327,6 @@ func (m *Manager) completeRecoveredTrackedDockerAbsence(ctx context.Context, row
 		getMetadataString(row.Metadata, metadataAgentctlProducerID) != attempt.Request.ProducerID {
 		return models.ErrExecutionRotated
 	}
-	if m.backgroundWorkProducerDisposed == nil {
-		return errors.New("cannot fence the disposed Docker producer")
-	}
 	validate := func(ctx context.Context) error { return m.validateObservedDockerRow(ctx, identity, row) }
 	if err := m.cleanupRecoveredDockerAbsence(ctx, instance, validate); err != nil {
 		return err
@@ -324,14 +334,7 @@ func (m *Manager) completeRecoveredTrackedDockerAbsence(ctx context.Context, row
 	if err := validate(ctx); err != nil {
 		return err
 	}
-	if err := m.backgroundWorkProducerDisposed(ctx, row.SessionID, attempt.Request.ProducerID); err != nil {
-		return err
-	}
-	attempt.Disposed, attempt.Confirmed = true, true
-	observed := *row
-	observed.Metadata = maps.Clone(row.Metadata)
-	observed.Metadata[executionTeardownMetadataKey] = attempt
-	return m.completePendingDockerRow(ctx, &observed, identity.incarnationID)
+	return m.commitExactDockerDisposal(ctx, identity, row, attempt)
 }
 
 func (m *Manager) cleanupRecoveredDockerAbsence(ctx context.Context, instance *ExecutorInstance, validate func(context.Context) error) error {
@@ -349,26 +352,28 @@ func (m *Manager) cleanupRecoveredDockerAbsence(ctx context.Context, instance *E
 	return instance.cleanupRecoveredDockerAbsence(ctx, validate)
 }
 
-func (m *Manager) completePendingDockerAbsence(ctx context.Context, attempt *executionTeardownAttempt) error {
-	row, err := m.pendingDockerTeardownRow(ctx, attempt)
-	if err != nil {
-		return err
-	}
-	if m.backgroundWorkProducerDisposed == nil {
-		return errors.New("cannot fence the disposed Docker producer")
-	}
-	owner := attempt.PendingDockerOwner
-	fenceCtx := context.WithValue(ctx, sessionDeletionContextKey{}, owner.identity())
-	if err := m.backgroundWorkProducerDisposed(fenceCtx, owner.SessionID, attempt.Request.ProducerID); err != nil {
-		return err
-	}
-	if err := m.checkPendingDockerDispatch(ctx, attempt); err != nil {
-		return err
+func (m *Manager) commitExactDockerDisposal(ctx context.Context, identity sessionDeletionIdentity,
+	row *models.ExecutorRunning, attempt *executionTeardownAttempt,
+) error {
+	store, ok := m.runningWriter.(interface {
+		CompleteDockerDisposalForIncarnationIfCurrent(context.Context, *models.ExecutorRunning, string, string) error
+	})
+	if !ok {
+		return errors.New("atomic runtime receipt and producer fence persistence required for Docker disposal")
 	}
 	next := *attempt
 	next.Disposed, next.Confirmed = true, true
-	row.Metadata[executionTeardownMetadataKey] = &next
-	return m.completePendingDockerRow(ctx, row, owner.IncarnationID)
+	observed := *row
+	observed.Metadata = maps.Clone(row.Metadata)
+	observed.Metadata[executionTeardownMetadataKey] = &next
+	if err := store.CompleteDockerDisposalForIncarnationIfCurrent(ctx, &observed, identity.incarnationID, attempt.Request.ProducerID); err != nil {
+		return err
+	}
+	*attempt = next
+	if notify := m.backgroundWorkProducerFenced; notify != nil {
+		notify(row.SessionID, attempt.Request.ProducerID)
+	}
+	return nil
 }
 
 func (m *Manager) finishRetainedStop(ctx context.Context, execution *AgentExecution, attempt *executionTeardownAttempt) error {

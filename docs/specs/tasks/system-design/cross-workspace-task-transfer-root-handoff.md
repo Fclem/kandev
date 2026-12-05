@@ -258,20 +258,29 @@ across either wait.
 Expose that launch error as a recoverable `workspace_preparation_required`
 conflict in Web start/resume and MCP `spawn_session`. MCP `create_task`
 still returns successful creation before async auto-start. Record a
-typed `workspace_preparation_required` result in its existing auto-start
-failure record and event, including for the initial prepare-only launch.
-Do not pass through raw error fields. Render localized Web guidance
-to finish setup on the owning task before retrying, not to wait, reset,
-or restore. Only include a task reference after checking the recipient's
-reach; shared persisted records and broadcast events carry no reference
-without recipient-scoped authorization. Never expose environment IDs.
+closed `code: workspace_preparation_required` and safe reason in its
+existing timestamped `auto_start_error` record, including for the
+initial prepare-only launch. This is diagnostic history for authorized
+task reads/events, not a live failure marker or a new Web projection.
+Do not pass through raw error fields. For explicit Web start/resume,
+localize guidance to finish setup on the owning task before retrying,
+not to wait, reset, or restore. Include its task reference only after
+checking recipient reach; persisted auto-start records and broadcast
+events carry no owner reference or environment ID.
 
-For Office direct and routed launch, park the exact run once with a
-preparation-required block bound to the owning environment and borrower
-binding. Keep the existing session/checkout settlement rules. No timed
-retries, retry-count charge or CEO escalation while this preparation
-condition persists. Re-evaluate the exact block on ready publication,
-in the scheduler lift pass, and on startup. Verified readiness, or
+For Office direct and routed launch, park the exact run once with
+distinct `routing_blocked_status = 'workspace_preparation_required'`.
+Persist an internal `workspace_preparation_block_ref` on the run with
+the unique park identity and exact owning environment and borrower
+binding. Use dedicated list and CAS-clear queries; compare the status
+and exact block reference and clear both together. The routing DTO
+exposes the status, not the internal reference. `ClearRoutingBlock`,
+`ClearAllParkedRoutingForWorkspace` and the author-release listing and
+write predicates exclude this status, as they do session recovery.
+Keep existing session/checkout settlement rules. No timed retries,
+retry-count charge or CEO escalation while this condition persists.
+Re-evaluate the exact block on ready publication, in the scheduler
+lift pass, and on startup. Verified readiness, or
 confirmed invalidation (environment missing, retired, failed or
 artifact-settled; owner archived; borrower binding changed), clears
 only that block by CAS and restores ordinary dispatch. Apply existing

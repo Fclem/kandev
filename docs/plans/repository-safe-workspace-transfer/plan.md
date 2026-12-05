@@ -236,6 +236,11 @@ asynchronous and sanitize the preparation refusal. Release parked
 Office runs when their dependency becomes ready or is invalidated.
 Link both root designs directly from the UI work order.
 
+Round 31 reviewed `f4d347cafc`: two findings. Keep async auto-start
+diagnostics on authorized task reads without a new Web badge. Give Office
+preparation parks a distinct persisted status and protect them from
+generic routing releases.
+
 ## Verification results
 
 The SQLite diagnostic probe used `seedTaskTransferFixture` and the real

@@ -110,6 +110,8 @@ half-transferred state.
   worktree identity, branch, checkout contents, and history. The same stopped
   session shall be able to resume using the destination repository context.
   Never copy source credentials, repository secrets, or leases to the destination.
+  Supported cases include repository attachments without any materialized
+  checkout and a local checkout whose backing is valid in both workspaces.
 - **AC-TASKS-CROSS-WORKSPACE-TRANSFER-001.8:** An attachment or launch racing
   with transfer shall either be included in the move's revalidation or fail
   without persisting any old-workspace binding after the move. A stale
@@ -119,11 +121,14 @@ half-transferred state.
 - **AC-TASKS-CROSS-WORKSPACE-TRANSFER-001.9:** Reject the move if any repository
   match is missing or ambiguous, the runtime is still live or launching, an
   environment is shared outside the moving task, or a worktree or other
-  repository reference cannot be safely rebound. A matching remote alone does
-  not make a worktree transferable. A rejected move shall leave placement,
-  references, sessions, worktrees, and history unchanged, apart from the redacted
-  attempt audit. Never drop repository context or recreate the worktree to
-  make a task eligible.
+  repository reference cannot be safely rebound. A task with a materialized
+  checkout backed by a workspace-scoped managed clone cannot move in place to
+  a different workspace's managed clone, even if both register the same remote
+  and the checkout is clean. Reject already mismatched source ownership; a
+  move is not a repair tool for an already inconsistent task. A rejected
+  move shall leave placement, references, sessions, worktrees, and history
+  unchanged, apart from the redacted attempt audit. Never drop repository context
+  or recreate the worktree to make a task eligible.
 
 ### REQ-TASKS-CROSS-WORKSPACE-TRANSFER-002: Server-attested authorization
 
@@ -264,11 +269,10 @@ and explains failures without creating a new permission or exposing private data
   later exact check with current access shall be able to establish terminal
   rejection and permit a new reviewed submission. Once terminal rejection is
   established, no concurrent or later attempt of that same operation shall
-  commit. A rejection whose cause can clear without the request changing
-  (destination unavailable, destination full, active cleanup, or a busy
-  repository runtime) shall leave the same operation retryable: a later exact
-  check may commit it once the cause clears, and until then its lost response
-  stays unresolved.
+  commit. Destination availability, destination capacity, active cleanup,
+  active repository runtime, and missing or ambiguous destination repository
+  matches shall leave the same operation retryable: a later exact check may
+  commit it once the cause clears. Until then its lost response stays unresolved.
 - **AC-TASKS-CROSS-WORKSPACE-TRANSFER-005.4:** Source-removal notifications shall
   remove only source-workspace listing membership, not delete the task's local
   transcript, sessions, drafts, plan, or selected-session state. Destination

@@ -20,17 +20,17 @@ legacy_specs: []
 
 The supported transfer path has the same defect. `sqlite.Repository.applyTaskTransfer` checks lane and workspace ownership, updates placement and selected workspace projections, and compares a before/after preservation census. That census hashes association row IDs and session identity, not ownership of the repository IDs they reference. `task_repositories` and `task_sessions` have no direct workspace column, and `task_environment_repos` is keyed by `task_environment_id`, not `task_id`. The transaction therefore misses the workspace mismatch. Runtime Git credential authorization (`githubBrokerScopeAuthorizer.authorizeRepositoryIdentity`) and repository environment resolution (`Manager.repositoryEnvironmentDefinitions`) correctly reject the retained source registration.
 
-Smallest RED: move an otherwise eligible task with one source registration to an equivalent same-owner lane and assert the live task link uses the destination registration. The reported shape adds multiple links, a retained session and a worktree; the positive case must prove all consumers agree and the same session can answer a follow-up. The negative control uses an equivalent remote backed by a different checkout.
+Smallest RED: move an otherwise eligible task with one source registration to an equivalent same-owner lane and assert the live task link uses the destination registration. The multi-repository positive case uses verified shared local backing and resumes the same session. Separately reproduce the provider layout with two workspace-scoped managed clones of one remote: a task with a materialized checkout there must be rejected before ownership changes, even when the checkout is clean. This prevents a repeat of the reported broken move; it does not migrate that checkout or repair the already-moved task.
 
 The task checkout was fast-forwarded from a pre-transfer base to `846befa760` (#5574), with no local edits to carry forward. The corresponding transfer implementation and error vocabulary were also inspected in the reported release `v0.106.0` and current upstream source. No partial production or permanent test implementation exists.
 
 ## Approach
 
 - **Reuse identity resolution, not initialization.** Extract the side-effect-free identity and scope rules shared with new task setup. Enumerate existing active destination candidates; require a unique one-to-one mapping. Never run `CreateTask`, auto-import, rerun setup scripts, recalculate branches, or copy secrets/policies. Preserve ordinary create-time behavior on its existing entry points.
-- **Atomic placement and binding.** Verify the complete operational repository graph, then revalidate and rewrite it inside the shared Web/MCP transfer transaction. Reservation covers `repositories`, `task_environment_repos`, task-scoped runtime writes and any operational integration projections touched, in the existing workspace-first order. Stable association IDs, worktree handles, conversation and plan history stay unchanged. Preserve existing outcome replay. Redacted conflict if any reference cannot be safely rebound.
+- **Atomic placement and binding.** Use the [repository reference catalog](../../specs/tasks/system-design/cross-workspace-task-transfer-repository-bindings.md#repository-reference-catalog) for live references, historical provenance, and explicit refusals. Reserve indirect recovery/checkout/integration relations in PostgreSQL workspace-first order; detect unclassified repository-bearing rows. Reject existing source-ownership drift and bound branch policies; do not silently repair them. Stable association IDs, worktree handles, conversation and plan history stay unchanged.
 - **Only retain checkouts proven reusable.** Reuse the read-only worktree checks from managed clone relocation. The current relocation writer publishes a new ID/path before the task transfer and is not composable here. A different backing clone, a shared environment, or a checkout that depends on the source workspace's cleanup ownership is not transferable. A stopped task with proven identical backing keeps its uncommitted changes untouched.
-- **Fence launch, resume and stale repository writes.** Validate scope while holding the durable task boundary. Race both attachment and runtime admission against transfer. The destination session uses the normal credential broker and destination environment resolution; test that stale source scope cannot authorize after commit. Never rely on runtime labels alone or on post-commit revocation to secure the ownership flip.
-- **Reuse the UI.** Keep the existing desktop dialog, phone drawer, and step-only compatibility read. Distinguish missing/ambiguous registration, an active runtime, and context that cannot be preserved. Only the active runtime conflict is newly retryable under the same key. No new page, route, or runtime flag. Previously corrupted tasks are not automatically repaired.
+- **Fence workspace reconstruction, launch, resume and stale repository writes.** Repository environment, credential, and process setup begin only after durable admission. Race normal attachments, the physical worktree upsert and both explicit and passive runtime starts against transfer. The destination session uses the normal credential broker and destination environment resolution; test that stale source scope cannot authorize after commit.
+- **Reuse the UI.** Keep the existing desktop dialog, phone drawer, and step-only compatibility read. Missing/ambiguous registration and active runtime are both retryable on the exact key. Distinguish unsupported context and verified different backing from transient I/O failure. No new public route or feature flag.
 
 ## ASCII UI preview
 
@@ -49,8 +49,8 @@ The existing dialog and drawer render the same localized alert. The phone entry 
 
 ## Tests
 
-- **Resolution and transaction:** real SQLite, env-gated PostgreSQL, and real HTTP handler/service/repository tests: exact identity, missing and ambiguous matches, stale destination registration, no mutation on veto, multi-repo atomic remap, no idempotent reapplication, and unchanged auth/MCP disclosure. Check operational integration IDs, not immutable transcript metadata.
-- **Checkout and runtime boundary:** real host Git fixture with a dirty file and the same verified backing; separate same-remote/different-clone refusal; externally referenced environment and running/launching/queued work refusal. Deterministic two-order races with attachment and launch. Real broker authorization denies old lease/reissue scope and permits destination lease after rebind; E2E mock agent does not substitute for the broker test.
+- **Resolution and transaction:** real SQLite, env-gated PostgreSQL and HTTP→service→repository tests. Cover exact/missing/ambiguous matches, stale destination candidates, invalid source ownership (including when destination owns the old ID), branch policy rejection, unknown direct/indirect references and concurrent recovery claims. Prove non-barrier recovery for missing mapping and busy runtime, rejection without mutation, and receipt precedence.
+- **Checkout and runtime boundary:** real host Git fixture with a dirty file and the same verified backing; separate test with actual workspace-scoped managed clone paths for the same provider identity. Deterministic two-order races with attachment, `CreateWorktree` upsert, workspace-only reconstruction and launch. Prove retained runtime absence, aborted-admission cleanup, history readability, source credential denial and destination resume.
 - **E2E:** move from the real Web dialog/drawer. Show actionable rejection and unchanged source on failure. Desktop successful case resumes the same stopped session in the destination and checks the original transcript and unchanged worktree; preserve repo-free running-session behavior. Use existing recovery UI semantics for same-key checks.
 
 Exact check commands are in each work order. After implementation of all work orders, run the requested `make fmt` first, then `make typecheck test lint`. Use cache-drive locations for Go scratch/cache, pnpm store, and E2E build/output. Compare the implementation to current upstream before making code changes; do not treat the reported release or a pre-existing generated bundle as the test checkout.
@@ -61,18 +61,23 @@ Exact check commands are in each work order. After implementation of all work or
 - [ ] [02 — Prove checkout reuse and fence runtime writes](task-02-repository-write-fence.md), after 01
 - [ ] [03 — Explain and verify repository-backed transfers](task-03-repository-rejection-ui.md), after 01–02
 
-## Post-implementation review
+## Opus design review
 
-After implementation, the requested checks, and commit, run the user-authorized
-`@50-luna-review-fix` loop with an **Opus** Kandev reviewer, not Luna. Each
-round starts one related child task with `parent_id: "self"` and an explicitly
-verified Opus profile, against the immutable implementation SHA. The child
-reviews read-only, sends findings (or an explicit clean verdict) with the
-reviewed SHA to the parent, then archives only itself. End the parent turn after
-dispatch; the next reviewer message drives remediation and verification.
-Reset the clean streak on findings. Stop after three consecutive clean verdicts
-or 50 rounds, whichever comes first. Missing or stale reports do not count as
-clean. No review child starts during the design checkpoint.
+The user requested the `@50-luna-review-fix` loop for **this design**, using
+**Opus** rather than Luna. Review published immutable design revisions against
+the upstream base. Each round starts one related child with `parent_id: "self"`
+and a verified Opus profile, in a separate workspace. It reviews read-only,
+messages the parent with the reviewed SHA and findings (or explicit clean
+verdict), then archives only itself. End the parent turn after dispatch. Address
+valid findings against the cited source and publish a new revision before
+dispatching again. Reset the clean streak on findings. Stop at three consecutive
+clean rounds or 50 rounds total. Missing, stale, or wrong-model reports do not
+count as clean.
+
+Round 1 reviewed `87603fc7c9`: seven findings. The next revision adds a
+closed-world reference catalog, physical writer and passive-runtime fencing,
+explicit managed-clone rejection coverage, source ownership and branch-policy
+checks, an outcome/barrier matrix, and corrected heading placement.
 
 ## Verification results
 

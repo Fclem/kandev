@@ -23,7 +23,7 @@ system_design:
 
 ## Acceptance
 
-1. The desktop dialog and existing phone drawer distinguish `repository_mapping_required`, `repository_runtime_busy`, and `repository_context_unsupported` with localized next actions. Preserve focus and alert rendering. Check-result/resubmit behavior uses the existing operation state machine; a busy original operation stays retryable, and a confirmed terminal rejection requires a new key. Public docs describe the same eligibility and actions.
+1. The desktop dialog and existing phone drawer distinguish `repository_mapping_required`, `repository_runtime_busy`, and `repository_context_unsupported` with localized next actions. Preserve focus and alert rendering. Mapping and runtime conflicts stay retryable on an exact result check; neither is evidence of terminal failure. A confirmed terminal rejection requires a new key. Public docs describe the same eligibility and actions.
 2. The real move flow on both layouts gives actionable rejection with unchanged source placement after reload. Desktop also moves an eligible repository-backed task with a stopped session, then sends a new prompt to that same session and observes an agent reply in the destination with the original transcript and worktree contents intact. Keep existing repo-free, running-session success coverage.
 
 ## ASCII UI preview
@@ -43,7 +43,7 @@ Same alert in the scroll body of the inset phone drawer and desktop dialog. Keep
 
 - `apps/web/lib/kanban/task-workspace-move-operation.ts` and `task-workspace-move-operation.test.ts`: classify new domain 409s without settling a same-key check unless the backend confirms commit or terminal rejection. `apps/web/components/task/task-workspace-move-form-sections.tsx` maps each reason to `task.json` in shipped locales; regenerate `pseudo`. No layout or menu changes.
 - `apps/web/e2e/tests/kanban/task-workspace-move.spec.ts`, `mobile-task-workspace-move.spec.ts`, and `apps/web/e2e/helpers/workspace-move.ts` if shared setup is necessary. Register the same real local Git backing in two workspaces with distinct repository IDs for the success case. Use existing session controls to stop/quiesce before transfer, record session, transcript, and worktree sentinels, then send through the destination UI and observe the reply. Do not stub the transfer response. Use `WorkspaceMovePage` and `.tap()` on mobile. Use an actually absent/mismatched repository to exercise the failure copy.
-- `docs/public/tasks-and-workflows.md` and `docs/public/automation-and-mcp.md`: document verified rebind, staying in place on failure, and how to resolve missing/ambiguous matches or a busy runtime. Retain the same-owner, permission and replay guarantees. Conventional fix commit supplies the changelog entry.
+- `docs/public/tasks-and-workflows.md` and `docs/public/automation-and-mcp.md`: document verified rebind for unmaterialized attachments or a reusable local checkout. State that workspace-scoped managed clones are separate checkouts even for the same provider remote, so a task with a materialized checkout there cannot use this move. Existing mismatches are not repaired. Explain that missing/ambiguous mappings, unlike different backing, can be resolved before another attempt. Retain the same-owner, permission and replay guarantees.
 
 ## Verification
 

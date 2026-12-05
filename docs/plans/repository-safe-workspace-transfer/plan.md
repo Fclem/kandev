@@ -154,6 +154,9 @@ Round 14 reviewed `fa3c08f727`: two findings. Lifecycle Manager
 refusals now carry no-send evidence. After task deletion, task-keyed
 claims vanish and fork-CI settles only workspace-owned suppression.
 
+Round 15 reviewed `98d47e58f6`: one finding. The no-send contract now
+distinguishes Legacy and V1 Manager dispatch without adding new V1 guards.
+
 ## Verification results
 
 The SQLite diagnostic probe used `seedTaskTransferFixture` and the real

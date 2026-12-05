@@ -174,14 +174,21 @@ immediately before a path hands this prompt to the executor or a launch
 that carries it; promptless startup and admission checks do not mark it.
 `lifecycle.ErrPromptNotDispatched` proves that a specific call did not
 reach transport; it cannot erase evidence from an earlier possible send.
-In `manager_interaction.go`, mark refusals in lifecycle `PromptAgentWith*`
-and `SteerAgentWithDispatchCallback` before `SessionManager.Send*`. This
-includes missing or retired executions, restore-required, incompatible
-selection, activity admission and context-reset admission. Preserve
-underlying error identities. In `executor_interaction.go`, mark its own
-pre-dispatch refusals and preserve the no-send marker when translating
-`lifecycle.ErrExecutionNotFound` to `executor.ErrExecutionNotFound` so
-fallback still matches via `errors.Is`.
+In `manager_interaction.go`, mark refusals before `SessionManager.Send*`
+in both `PromptAgentWithDispatchCallback*` and
+`PromptAgentWithAdmissionCallback*`, and in `SteerAgentWithDispatchCallback`.
+The dispatch-callback family used by Legacy direct auto-fix has the
+retired-idle guard. The admission-callback family reached from V1
+`dispatchPreparedPrompt` checks missing execution, selection compatibility,
+activity admission and context-reset admission; do not add Legacy's
+retired-idle or restore-required checks to V1 as part of this change.
+A retired V1 runtime that reaches `triggerPrompt` without typed no-send
+proof is unknown delivery, not a local refusal.
+
+Preserve underlying error identities. In `executor_interaction.go`, mark
+its own pre-dispatch refusals and preserve the no-send marker when
+translating `lifecycle.ErrExecutionNotFound` to `executor.ErrExecutionNotFound`
+so fallback still matches via `errors.Is`.
 
 Mark local passthrough refusals in both the executor and
 `manager_passthrough.go` before `interactiveRunner.WriteStdin`. Propagate

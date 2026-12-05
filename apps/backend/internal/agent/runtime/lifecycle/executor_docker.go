@@ -840,8 +840,8 @@ func (r *DockerExecutor) StopInstance(ctx context.Context, instance *ExecutorIns
 	// dir because a resume may re-attach to the same container and its bind
 	// mounts.
 	teardownContainer := shouldTeardownDockerContainer(instance.StopReason)
-	if shouldRunExecutorCleanup(instance.StopReason) && r.kandevHomeDir != "" && instance.InstanceID != "" {
-		CleanupAgentSessionDir(InstanceSessionRoot(r.kandevHomeDir, instance.InstanceID), r.logger)
+	if !instance.verifyContainerTeardown {
+		r.cleanupDockerSessionDir(instance)
 	}
 
 	if instance.ContainerID == "" {
@@ -873,6 +873,7 @@ func (r *DockerExecutor) StopInstance(ctx context.Context, instance *ExecutorIns
 		}
 		if outcome == RecoveryOutcomeRecordedResourceAbsent {
 			instance.verifiedContainerAbsent = true
+			r.cleanupDockerSessionDir(instance)
 			return nil
 		}
 		if outcome == RecoveryOutcomeRecordedResourceStopped && !force && !shouldRunExecutorCleanup(instance.StopReason) {
@@ -882,7 +883,19 @@ func (r *DockerExecutor) StopInstance(ctx context.Context, instance *ExecutorIns
 	if err := stopDockerContainer(ctx, dockerClient, containerMgr, instance, force, r.logger); err != nil {
 		return err
 	}
-	return revalidateDockerTeardownClaim(ctx, instance)
+	if err := revalidateDockerTeardownClaim(ctx, instance); err != nil {
+		return err
+	}
+	if instance.verifiedContainerAbsent {
+		r.cleanupDockerSessionDir(instance)
+	}
+	return nil
+}
+
+func (r *DockerExecutor) cleanupDockerSessionDir(instance *ExecutorInstance) {
+	if shouldRunExecutorCleanup(instance.StopReason) && r.kandevHomeDir != "" && instance.InstanceID != "" {
+		CleanupAgentSessionDir(InstanceSessionRoot(r.kandevHomeDir, instance.InstanceID), r.logger)
+	}
 }
 
 // shouldTeardownDockerContainer extends terminal cleanup with stale execution
@@ -961,7 +974,14 @@ func (r *DockerExecutor) recoverDockerTeardown(ctx context.Context, record *mode
 }
 
 func recoveredLocalDockerExit(record *models.ExecutorRunning, containerID string, attempt *executionTeardownAttempt) *ExecutorInstance {
-	if !authorizedDockerStopOnly(attempt) || !dockerTeardownClaimMatchesRow(record, attempt) {
+	if !dockerTeardownClaimMatchesRow(record, attempt) {
+		return nil
+	}
+	if attempt.Confirmed && !attempt.retainsDockerContainer() &&
+		(attempt.Force || shouldRunExecutorCleanup(attempt.Reason)) {
+		return dockerTeardownOfflineCandidate(record, containerID)
+	}
+	if !authorizedDockerStopOnly(attempt) {
 		return nil
 	}
 	instance := dockerTeardownOfflineCandidate(record, containerID)

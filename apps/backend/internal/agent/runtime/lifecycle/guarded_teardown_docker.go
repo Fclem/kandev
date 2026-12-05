@@ -142,29 +142,48 @@ func (m *Manager) dockerStopTargetValidator(execution *AgentExecution, instance 
 	if attempt != nil && attempt.PendingDockerOwner != nil {
 		return func(ctx context.Context) error { return m.checkPendingDockerDispatch(ctx, attempt) }
 	}
-	if execution.RuntimeName != agentruntime.RuntimeRemoteDocker ||
-		(!shouldRunExecutorCleanup(instance.StopReason) && (attempt == nil || attempt.ControlIncarnationID == "")) {
+	localGuard := execution.RuntimeName == agentruntime.RuntimeDocker && attempt != nil && attempt.ControlIncarnationID != ""
+	remoteGuard := execution.RuntimeName == agentruntime.RuntimeRemoteDocker &&
+		(shouldRunExecutorCleanup(instance.StopReason) || (attempt != nil && attempt.ControlIncarnationID != ""))
+	if !localGuard && !remoteGuard {
 		return nil
 	}
 	return func(ctx context.Context) error {
-		if current, ok := m.executionStore.Get(execution.ID); !ok || current != execution {
-			return models.ErrExecutionRotated
-		}
-		identity, scoped := remoteDockerStopIdentity(ctx, instance, attempt)
-		if !scoped {
-			return nil
-		}
-		row, err := m.deletionStopInventory(ctx, identity, execution.ID)
-		if err != nil {
-			return err
-		}
-		expected := &models.ExecutorRunning{Runtime: execution.RuntimeName, AgentExecutionID: instance.InstanceID,
-			TaskID: instance.TaskID, SessionID: instance.SessionID, ContainerID: instance.ContainerID, Metadata: instance.Metadata}
-		if !sameRemoteRecoveryRecordOwner(expected, row) || !sameDockerRecoveryTarget(expected, row) {
-			return models.ErrExecutionRotated
-		}
+		return m.validateTrackedDockerStopTarget(ctx, execution, instance, attempt, localGuard)
+	}
+}
+
+func (m *Manager) validateTrackedDockerStopTarget(ctx context.Context, execution *AgentExecution,
+	instance *ExecutorInstance, attempt *executionTeardownAttempt, localGuard bool,
+) error {
+	if current, ok := m.executionStore.Get(execution.ID); !ok || current != execution {
+		return models.ErrExecutionRotated
+	}
+	identity, scoped := remoteDockerStopIdentity(ctx, instance, attempt)
+	if !scoped {
 		return nil
 	}
+	row, err := m.deletionStopInventory(ctx, identity, execution.ID)
+	if err != nil {
+		return err
+	}
+	expected := &models.ExecutorRunning{Runtime: execution.RuntimeName, AgentExecutionID: instance.InstanceID,
+		TaskID: instance.TaskID, SessionID: instance.SessionID, ContainerID: instance.ContainerID, Metadata: instance.Metadata}
+	if !sameRemoteRecoveryRecordOwner(expected, row) || !sameDockerRecoveryTarget(expected, row) {
+		return models.ErrExecutionRotated
+	}
+	if localGuard && !matchesTrackedLocalDockerStop(row, attempt) {
+		return models.ErrExecutionRotated
+	}
+	return nil
+}
+
+func matchesTrackedLocalDockerStop(row *models.ExecutorRunning, attempt *executionTeardownAttempt) bool {
+	current, err := loadExecutionTeardown(row)
+	return err == nil && current != nil && !current.Disposed &&
+		dockerTeardownClaimMatchesRow(row, current) && sameDockerTeardownAttempt(current, attempt) &&
+		current.Confirmed == attempt.Confirmed && current.AgentStopFailed == attempt.AgentStopFailed &&
+		current.Reason == attempt.Reason && current.Force == attempt.Force
 }
 
 func remoteDockerStopIdentity(ctx context.Context, instance *ExecutorInstance, attempt *executionTeardownAttempt) (sessionDeletionIdentity, bool) {

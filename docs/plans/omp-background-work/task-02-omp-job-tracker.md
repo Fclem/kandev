@@ -2785,3 +2785,15 @@ the hook set, package selection, comparison base and rules are unchanged.
   the fix. Both passed under `-race` with
   `TestRestartedIdleSuspensionUsesPersistedDisposal` and
   `TestRound12DrainOnlyStopCompletesDurableDisposition`.
+
+### Round 13: local Docker exit after authorized removal
+
+- RED: `TestLocalDockerRestartsAuthorizedRemovalOfExitedContainer` got
+  `ErrExecutionNotFound`; startup had not restored a continuation for the
+  confirmed terminal attempt and exited Engine target.
+- GREEN under `-race`: the same test and
+  `TestRound12LocalStopOnlyCrashRestoresDisposition` and
+  `TestLocalDockerRecoversExactTeardownWithoutStartingContainer`.
+  The terminal case removes the exact target and fences the producer only
+  upon Engine absence. Guarded session-file cleanup also waits for absence;
+  exit alone still completes only stop-only disposition.

@@ -8,8 +8,41 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/kandev/kandev/internal/agent/executor"
+	"github.com/kandev/kandev/internal/agentctl/types"
 	"github.com/kandev/kandev/internal/task/models"
 )
+
+func TestLocalDockerRestartsAuthorizedRemovalOfExitedContainer(t *testing.T) {
+	ctx := t.Context()
+	repo, _ := runOwnerTestRepository(t)
+	peer := remoteDockerProducerProof()
+	fixture := newRemoteDockerRecoveryFixture(t, "exited", peer)
+	fixture.engine.allowRemoval = true
+	attempt := round10ExpiredRetainedStop(peer.producer)
+	attempt.Request.Intent = types.TeardownTerminal
+	attempt.Reason, attempt.Force, attempt.Confirmed = StopReasonSessionDeleted, true, true
+	row := round10RetainedRow(fixture, attempt)
+	row.Runtime = executor.NameDocker
+	attempt.PendingDockerOwner = capturePendingDockerTeardownOwner(row, "incarnation")
+	seedLaunchProducerSession(t, repo, row)
+	require.NoError(t, repo.UpsertExecutorRunning(ctx, row))
+	runtime := &DockerExecutor{
+		docker: fixture.remoteSession.dockerClient, endpoints: fixture.remoteSession.endpoints,
+		initialized: true, logger: newTestLogger(),
+	}
+	manager, _ := newRuntimeSelectionManager(t, runtime)
+	t.Cleanup(func() { require.NoError(t, manager.Stop()) })
+	manager.SetExecutorRunningWriter(repo)
+	manager.SetBackgroundWorkProducerDisposed(func(ctx context.Context, sessionID, producerID string) error {
+		return repo.InstallBackgroundWorkOwnerFenceForIncarnation(ctx, sessionID, producerID, "incarnation")
+	})
+	require.NoError(t, manager.Start(ctx))
+	require.NoError(t, manager.StopAgentWithReason(ctx, row.AgentExecutionID, attempt.Reason, attempt.Force))
+	require.True(t, fixture.containerRemoved(), "Engine exit is not terminal disposition")
+	producer, err := repo.GetBackgroundWorkProducer(ctx, row.SessionID, attempt.Request.ProducerID)
+	require.NoError(t, err)
+	require.NotNil(t, producer, "exact Engine absence must fence the producer")
+}
 
 func TestRound12LocalStopOnlyCrashRestoresDisposition(t *testing.T) {
 	for _, scenario := range []string{"matching", "rotated incarnation", "rotated target during readback"} {

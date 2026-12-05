@@ -83,6 +83,22 @@ association, and applies the result and claim transition on that same
 `*sqlx.Tx`. A stale claim or failed write rolls back both. Commit before
 publishing any live automation update.
 
+Give `task_repository_action_claims.task_id` a task foreign key with
+`ON DELETE CASCADE`, and register the claim relation for workspace deletion
+through task ownership. After deletion, retained results for those claims
+fail stale without invoking task-owned result helpers.
+
+Fork-CI suppression is workspace-owned and survives deletion of the
+attributed task. If the task or its exact PR association no longer exists,
+settle only the claim using the workspace run-attempt key, exact attempt,
+owner and phase (or the legacy fingerprint). Read task/association state
+first under the existing task/writer fence when the task exists; then lock
+and re-read the exact claim. A missing task is not a failure of claim-only
+settlement. Preserve suppression for approved, failed and possibly sent
+attempts; release only an exact never-sent reservation. Do not write task
+options, provider results or events on this path. No settlement may
+recreate provider rows pruned by deletion.
+
 Extract transaction-taking result helpers in the owning GitHub and GitLab
 store packages; preserve GitHub's CI options-version bump in the same
 transaction as its result. The task repository owns generic claim SQL and
@@ -158,12 +174,20 @@ immediately before a path hands this prompt to the executor or a launch
 that carries it; promptless startup and admission checks do not mark it.
 `lifecycle.ErrPromptNotDispatched` proves that a specific call did not
 reach transport; it cannot erase evidence from an earlier possible send.
-In `executor_interaction.go`, mark executor pre-dispatch failures and
-passthrough failures before the first `WritePassthroughStdin` with
-`lifecycle.MarkPromptNotDispatched`. Keep that mark when translating
-`lifecycle.ErrExecutionNotFound` to `executor.ErrExecutionNotFound`,
-preserving `errors.Is` for fallback. Once a PTY write is attempted, an error
-does not prove no send: earlier bytes may already have reached the agent.
+In `manager_interaction.go`, mark refusals in lifecycle `PromptAgentWith*`
+and `SteerAgentWithDispatchCallback` before `SessionManager.Send*`. This
+includes missing or retired executions, restore-required, incompatible
+selection, activity admission and context-reset admission. Preserve
+underlying error identities. In `executor_interaction.go`, mark its own
+pre-dispatch refusals and preserve the no-send marker when translating
+`lifecycle.ErrExecutionNotFound` to `executor.ErrExecutionNotFound` so
+fallback still matches via `errors.Is`.
+
+Mark local passthrough refusals in both the executor and
+`manager_passthrough.go` before `interactiveRunner.WriteStdin`. Propagate
+the Manager's no-send marker only if the first chunk was refused without a
+write. A failed write that may have delivered bytes, or any refusal after
+a chunk succeeded, leaves the whole prompt possibly sent.
 At return, no-send means a failed call with no observed ACK, no
 `acceptedPromptDispatchError`, and all attempted delivery paths proven
 unsent (or no delivery path entered). Do not maintain a list of early

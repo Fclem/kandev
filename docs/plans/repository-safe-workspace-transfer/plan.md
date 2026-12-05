@@ -150,6 +150,10 @@ Round 13 reviewed `4a2a779d88`: two findings. Executor and passthrough
 refusals preserve no-send evidence. Provider settlement hooks run before
 options gating, with timer coverage for archived and deleted tasks.
 
+Round 14 reviewed `fa3c08f727`: two findings. Lifecycle Manager
+refusals now carry no-send evidence. After task deletion, task-keyed
+claims vanish and fork-CI settles only workspace-owned suppression.
+
 ## Verification results
 
 The SQLite diagnostic probe used `seedTaskTransferFixture` and the real

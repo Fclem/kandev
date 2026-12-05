@@ -86,6 +86,12 @@ a proven-stopped host row as a conversation-only handle rather than live
 compute. It keeps provider mutation authority and source runtime config out
 of the destination.
 
+Round 3 reviewed `7442d01c6f`: four findings. The next revision preserves
+predecessor-based resume behavior without reattaching source compute,
+defines stopped standalone eligibility and passive workspace release, and
+preserves fork-CI deduplication in both workspaces. It specifies durable,
+restart-safe admission for provider dispatch paths that lack it.
+
 ## Verification results
 
 The SQLite diagnostic probe used `seedTaskTransferFixture` and the real

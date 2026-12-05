@@ -15,6 +15,7 @@ acceptance_criteria:
   - AC-TASKS-CROSS-WORKSPACE-TRANSFER-005.2
 system_design:
   - ../../specs/tasks/system-design/cross-workspace-task-transfer.md
+  - ../../specs/tasks/system-design/cross-workspace-task-transfer-provider-dispatch.md
 ---
 
 # Task 03: Explain and verify repository-backed transfers

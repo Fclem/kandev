@@ -8,6 +8,7 @@ requirements:
 system_design:
   - ../../specs/tasks/system-design/cross-workspace-task-transfer.md
   - ../../specs/tasks/system-design/cross-workspace-task-transfer-repository-bindings.md
+  - ../../specs/tasks/system-design/cross-workspace-task-transfer-provider-dispatch.md
   - ../../specs/tasks/system-design/cross-workspace-task-transfer-web-recovery.md
 legacy_specs: []
 ---
@@ -122,6 +123,12 @@ settlement share durable local admission evidence, including after queue
 drain. New fork-CI claims have an explicit pre-send phase. The CLI reports
 the committed outcome without retaining released claims, and refuses
 missing SQLite paths without creating them.
+
+Round 9 reviewed `74a0d197f5`: two findings. Auto-fix queue admission
+commits with the provider's existing attempt/result rather than a second
+receipt. GitHub direct-turn reconciliation and its fresh retryable re-arm
+remain intact. Fork-CI arms after the final local HTTP fence so a deferred
+pre-send check does not suppress approval.
 
 ## Verification results
 

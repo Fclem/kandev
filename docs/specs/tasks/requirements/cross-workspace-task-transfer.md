@@ -247,7 +247,8 @@ and explains failures without creating a new permission or exposing private data
 - **AC-TASKS-CROSS-WORKSPACE-TRANSFER-005.2:** When the caller has the required
   access, distinguish stale source, unavailable destination, incompatible step,
   destination capacity, unmapped workspace relations or profiles, pending steps,
-  unverified local roots, active cleanup/root handoff, missing or ambiguous
+  unverified local roots, active cleanup/root handoff, workspace preparation
+  that needs an authorized session start or resume, missing or ambiguous
   repository matches, active repository runtime, and unsupported repository
   context. Give the relevant next action without exposing table names, paths,
   prompts or credentials. Missing reach and MCP errors remain non-disclosing.
@@ -268,8 +269,9 @@ and explains failures without creating a new permission or exposing private data
   rejection and permit a new reviewed submission. Once terminal rejection is
   established, no concurrent or later attempt of that same operation shall
   commit. Destination availability, destination capacity, active cleanup,
-  active repository runtime, and missing or ambiguous destination repository
-  matches shall leave the same operation retryable: a later exact check may
+  unfinished workspace preparation, active repository runtime, and missing or
+  ambiguous destination repository matches shall leave the same operation
+  retryable: a later exact check may
   commit it once the cause clears. Until then its lost response stays unresolved.
 - **AC-TASKS-CROSS-WORKSPACE-TRANSFER-005.4:** Source-removal notifications shall
   remove only source-workspace listing membership, not delete the task's local

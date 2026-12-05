@@ -191,6 +191,12 @@ permits. Only resume never-started setup steps, keep first-preparation
 artifact recovery offline, and propagate the lost-original state through
 runtime reconstruction and generation commit.
 
+Round 23 reviewed `f2ebc95a7b`: three findings. Keep a live Unix
+session anchor through cleanup and bind Linux PID evidence to the exact
+namespace incarnation. Give outstanding preparation its own retryable
+Web reason so the user knows that an explicit start or resume, not a
+wait, finishes setup.
+
 ## Verification results
 
 The SQLite diagnostic probe used `seedTaskTransferFixture` and the real

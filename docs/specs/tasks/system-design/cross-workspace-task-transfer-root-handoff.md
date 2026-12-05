@@ -66,43 +66,66 @@ inspection commands are not writers and never acquire a child permit.
 Keep the existing adoption commit-time proof, but allow only explicit
 read-only Git subcommands with optional locks, hooks, lazy fetch and
 external helpers disabled. A probe that needs mutations or network I/O
-cannot run in the adoption transaction. On Unix a helper starts in its
-own OS session and blocks on a private permit pipe. Capture its PID,
-session, birth and OS boot evidence via `common/processidentity`; commit them on the exact
-attempt before sending the permit. EOF without a permit exits without
-running the command. Do not pass the pipe to the command. On Windows use
-the existing suspended-child/kill-on-close Job Object pattern; assign a
-named job and persist its identity before resuming the child. In both
-cases a failed or uncertain registration does not authorize the command.
+cannot run in the adoption transaction.
 
-On normal exit, timeout or cancellation, terminate the owned OS session
-or job, not just the command leader or its original process group. Do
-not wait for EOF on inherited output pipes before stopping descendants.
-On Unix use the owned child handle to stop a live leader on cancellation,
-then verify and stop remaining members of the recorded session with
-checked identity. On Windows terminate and wait on the held Job Object.
-Use a bounded, cancellation-independent cleanup context. Clear the child
-record only after the whole tree is proven closed. If cleanup cannot
-finish in that interval, retain the exact attempt and child record,
-return a retryable preparation error, and hand off cleanup to background
-reconciliation; do not make a new writer or start the agent. The
-live owner first relinquishes write authority by CAS to `stopping`;
-only the cleanup reconciler can settle that exact attempt in this boot.
-After a crash, require the normal backend-owner proof instead.
+On Unix the gated helper starts as a dedicated OS session leader and
+stays alive as its anchor; it does not `exec` the workload. It waits on
+a private backend control pipe and spawns the workload only after a
+permit. Capture the helper's PID, SID, birth and OS boot evidence via
+`common/processidentity` and commit it on the exact attempt first.
+The helper is the pipe's only reader; the backend is its only writer.
+Neither end is passed to the workload. EOF before a permit causes no
+workload to run; EOF after a permit tells the helper to cancel and
+clean up its session. On Windows use the existing suspended-child
+pattern, assigning a named kill-on-close Job Object and persisting its
+identity before resuming the child. Failed or uncertain registration
+does not authorize a command.
 
-On recovery check termination of each recorded OS session or job.
-If the backend died and the child still runs, stop only the proven owned
-tree or retry cleanup in the background. The absence of the leader or
-a new backend boot ID does not end a child record. An OS reboot proves
-termination on the same verified host. On Linux, actual reuse of the
-recorded session leader PID by a different birth token within the same
-OS boot and PID namespace also proves the old session ended: the kernel
-reserves a PID while it is still used as a session ID. Do not equate
-`Inspect`'s `StateReused` with that proof without checking the birth
-token and namespace. Do not extend the PID reuse shortcut to other
-platforms without an equivalent verified guarantee. Where containment
-or owner identity is unprovable, require offline attestation. Do not
-infer death from a different host/PID namespace. No SQL lock spans a
+On Linux also persist the observer's PID namespace device/inode from
+`/proc/self/ns/pid` and that namespace init's birth token from
+`/proc/1/stat` with the OS boot ID. Validate that the observer and
+helper are in that namespace and that `/proc` actually exposes it
+(the observer's procfs PID agrees with `getpid`, and `/proc/1/ns/pid`
+matches the observer's PID namespace). Namespace inode alone is
+insufficient: it can be reused. Missing or inconsistent evidence
+cannot authorize numeric PID/SID inspection or signaling on recovery.
+
+On workload exit, timeout or cancellation, stop its whole owned OS
+session or job, not just its leader or initial process group. Do not
+wait for output-pipe EOF first. The live Unix helper observes workload
+completion independently of output, cancels its directly owned child
+as needed, and stops remaining session members through checked
+containment while its own recorded session leader still pins that
+incarnation. The backend never kills or reaps the anchor as its ordinary
+cancellation mechanism. The helper exits only after proving the other
+members stopped; the backend then reaps it. A leader crash or unconfirmed
+result enters recovery, not normal completion. On Windows terminate and
+wait on the held Job Object.
+
+Use a bounded, cancellation-independent cleanup context. Clear the
+child record only after the whole tree is proven closed; on timeout
+retain it and the exact attempt, return retryable preparation error and
+let background reconciliation observe the same anchor/job. Do not make
+a new writer or start the agent. The live owner relinquishes write
+authority by CAS to `stopping`; only the cleanup reconciler can settle
+that exact attempt in this boot. After a crash require the normal
+backend-owner proof instead.
+
+On recovery check termination of each recorded OS session or job. A
+matching live Unix anchor continues cleanup after control-pipe EOF; wait
+for it instead of sending a signal to an unpinned numeric SID. A proven
+OS reboot on the same host ends the old local writers. A new backend
+boot ID does not. On Linux require matching PID namespace and init
+incarnation before inspection, session enumeration or signaling. Actual
+reuse of the recorded session leader PID by a different birth token
+within that namespace and OS boot proves the old session ended, because
+the kernel reserves the PID while it is a session ID. Do not infer this
+from `Inspect`'s `StateReused` alone. Once the anchor is reaped, use
+numeric SID membership only to block or wait, never to signal orphaned
+members. Darwin has no Linux PID reuse shortcut. If the namespace
+differs, or dead-anchor containment/termination cannot be proved, wait
+for positive evidence or require offline attestation. Do not infer
+death from a different host or PID namespace. No SQL lock spans a
 gated command or its cleanup.
 
 Setup, cleanup and prepare commands are foreground work. Background
@@ -149,10 +172,13 @@ setup, and task-level prepare step, persist `not_started`, `started`
 or a completed outcome at its existing scope. Record `started` before
 the first copy effect or before releasing the corresponding child permit.
 Recovery retains `not_started` steps on the verified preparing slot.
-The next authorized preparation resumes only those steps under a
-successor attempt, using the ordinary path and current placement.
-Startup does not run setup on the user's behalf. Transfer sees pending
-preparation as `cleanup_active` until it settles.
+The next authorized session start or resume in the task's current
+workspace resumes only those steps under a successor attempt, using
+the ordinary preparation path. Startup, passive Files/Changes and
+transfer checks do not run setup on the user's behalf. While an
+attempt still owns cleanup, return `cleanup_active`. Once it has
+settled and only unstarted steps remain, return the retryable
+`workspace_preparation_required` with session start/resume guidance.
 Never repeat a completed step. Mark a `started` step interrupted, retain its outputs,
 and report it through the existing nonfatal preparation warning; do not
 automatically rerun it. Preserve this ledger until the same slot is

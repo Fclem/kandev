@@ -115,13 +115,14 @@ A preflight refusal is not a settled Web response. Preserve receipt precedence a
 | --- | --- | --- |
 | No unique active identity match in the destination (missing, deleted, wrong identity, duplicate, or changed candidate set), or missing destination configuration for the required provider host | `repository_mapping_required`; re-resolve all candidates on an exact retry | No |
 | Admitted repository launch or reconstruction, live runtime or unproven host quiescence, in-flight provider action, queued/in-flight work, pending repository mutation, active review or unfinished capture | `repository_runtime_busy` | No |
-| Cleanup, recovery, relocation, active root mutation, a verified preparing slot with outstanding steps, or pending/replacing root handoff | `cleanup_active`, including repository-free tasks | No |
+| Cleanup, recovery, relocation, active root mutation or pending/replacing root handoff | `cleanup_active`, including repository-free tasks | No |
+| Settled root attempt with a verified preparing slot that has never-started steps | `workspace_preparation_required`; start or resume a session in the task's current workspace to finish preparation | No |
 | Invalid source ownership/identity, bound branch policy or unsupported binding (including source-only provider operation state), shared/foreign environment, verified different checkout backing, provider row origin inconsistent with the mapped repository identity, retained remote compute, or slot collision | `repository_context_unsupported` | Yes |
 | Task placement or caller generation changed | Existing `source_changed` path | Yes |
 | Reservation contention | Existing `relations_busy` path | No |
 | Operational Git/filesystem/provider/DB error, cancellation, or proof invalidated without a classified domain refusal | Existing infrastructure/cancellation path; uncertainty, not a 409 claiming a verified mismatch | No |
 
-The request binds a destination, not a previewed registration ID, so a corrected destination mapping can complete the same request. `repository_mapping_required` and `repository_runtime_busy` are explicit additions to the non-terminal switch. A direct, definitive Web rejection may ask for a new reviewed submission; **Check result** retains the old exact key and treats neither retryable reason as proof of terminal failure.
+The request binds a destination, not a previewed registration ID, so a corrected destination mapping can complete the same request. `repository_mapping_required`, `repository_runtime_busy`, and `workspace_preparation_required` are explicit additions to the non-terminal switch. A direct, definitive Web rejection may ask for a new reviewed submission; **Check result** retains the old exact key and treats none of these retryable reasons as proof of terminal failure.
 
 In the transfer transaction, write a typed, predecessor-scoped handoff
 marker on the stopped host row, bound to the transfer operation ID,

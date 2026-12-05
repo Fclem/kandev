@@ -250,6 +250,7 @@ Allowlist these proposed codes and translate their recovery copy in the client:
 | `profile_mapping_required` | Use compatible globally available profiles; workspace-specific profile transfer is unsupported. |
 | `pending_step_unmapped` | Resolve the existing queued/deferred move or provide equivalent destination steps. |
 | `cleanup_active` | Wait for workspace cleanup, root update, or recovery to finish, then retry. |
+| `workspace_preparation_required` | Start or resume a session in the task's current workspace to finish setup. Stop it and close workspace tools, then retry. If uncertain, reopen the move and use **Check result**. |
 | `idempotency_conflict` | Review the operation identity; this alone cannot settle a previously uncertain move or enable a fresh key. |
 | `operation_rejected` | The caller-bound key is durably barred and has no committed receipt; review current placement before a fresh submission. |
 | `transfer_unsupported` | This attempt cannot safely transfer the task; a result check does not establish that the original attempt failed. |

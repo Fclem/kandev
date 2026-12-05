@@ -58,31 +58,59 @@ writer and PostgreSQL `NOWAIT` transfer reservations. An active mutation
 is retryably busy; a stale epoch retries proof without a terminal barrier.
 At startup recover dead owners before reconciling handoffs or starting
 ownership cleanup. The dispatch ownership proof covers the backend, not
-its subprocesses. While holding a root mutation, start host-side Git
-(including `git init`), repository setup/cleanup, and task-level prepare
-commands through a gated child launcher. This also covers scripts invoked
-without a message handler. On Unix a helper starts in its own OS session
-and blocks on a private permit pipe. Capture its PID, session, birth and
-OS boot evidence via `common/processidentity`; commit them on the exact
+its subprocesses. While holding a root mutation, start host-side writers
+through a gated child launcher: mutating Git operations (including
+`git init` and any hooks they run), repository setup/cleanup, and
+task-level prepare commands, including the no-message paths. Bounded
+inspection commands are not writers and never acquire a child permit.
+Keep the existing adoption commit-time proof, but allow only explicit
+read-only Git subcommands with optional locks, hooks, lazy fetch and
+external helpers disabled. A probe that needs mutations or network I/O
+cannot run in the adoption transaction. On Unix a helper starts in its
+own OS session and blocks on a private permit pipe. Capture its PID,
+session, birth and OS boot evidence via `common/processidentity`; commit them on the exact
 attempt before sending the permit. EOF without a permit exits without
 running the command. Do not pass the pipe to the command. On Windows use
 the existing suspended-child/kill-on-close Job Object pattern; assign a
 named job and persist its identity before resuming the child. In both
 cases a failed or uncertain registration does not authorize the command.
 
-On recovery require both backend-owner proof and termination of each
-recorded OS session or job, including descendants. The absence of the
-leader PID, or a new backend boot ID, is not sufficient. On the same
-verified host, a proven OS reboot also ends the old local writers. A
-live old tree can be stopped only through checked identity/containment;
-otherwise wait for it to exit and retry by the background reconciler or
-next admission, without starting another writer. Clear a child record
-only after proven termination. This covers Kandev's foreground command
-tree, not user processes intentionally detached into another OS session
-or job. An explicitly detached service must be stopped before treating
-it as quiescent; where containment or old-owner identity cannot be
-verified, require offline attestation. Do not infer death from a
-different host/PID namespace. No SQL lock spans child execution or wait.
+On normal exit, timeout or cancellation, terminate the owned OS session
+or job, not just the command leader or its original process group. Do
+not wait for EOF on inherited output pipes before stopping descendants.
+On Unix use the owned child handle to stop a live leader on cancellation,
+then verify and stop remaining members of the recorded session with
+checked identity. On Windows terminate and wait on the held Job Object.
+Use a bounded, cancellation-independent cleanup context. Clear the child
+record only after the whole tree is proven closed. If cleanup cannot
+finish in that interval, retain the exact attempt and child record,
+return a retryable preparation error, and hand off cleanup to background
+reconciliation; do not make a new writer or start the agent. The
+live owner first relinquishes write authority by CAS to `stopping`;
+only the cleanup reconciler can settle that exact attempt in this boot.
+After a crash, require the normal backend-owner proof instead.
+
+On recovery check termination of each recorded OS session or job.
+If the backend died and the child still runs, stop only the proven owned
+tree or retry cleanup in the background. The absence of the leader or
+a new backend boot ID does not end a child record. An OS reboot proves
+termination on the same verified host. On Linux, actual reuse of the
+recorded session leader PID by a different birth token within the same
+OS boot and PID namespace also proves the old session ended: the kernel
+reserves a PID while it is still used as a session ID. Do not equate
+`Inspect`'s `StateReused` with that proof without checking the birth
+token and namespace. Do not extend the PID reuse shortcut to other
+platforms without an equivalent verified guarantee. Where containment
+or owner identity is unprovable, require offline attestation. Do not
+infer death from a different host/PID namespace. No SQL lock spans a
+gated command or its cleanup.
+
+Setup, cleanup and prepare commands are foreground work. Background
+descendants in the same session or job are stopped with the command.
+A service intended to outlive setup must use a separate service or dev
+script lifecycle, outside the owned session/job. Stop independently
+detached workspace writers before attempting a move; command
+containment does not supervise them.
 
 ## Recover ordinary root mutations
 
@@ -116,10 +144,21 @@ Record each child's preparation independently under the same attempt
 for multiple repositories. Do not expose a preparing slot as ready to
 Files, Changes or launch. Publish the verified checkout to that slot
 before configured copies or scripts can change it, but keep the attempt
-active until preparation finishes. Record the setup start boundary
-before releasing the child permit. A ready checkout is reusable after
-the attempt closes; runtime startup is not required to record it.
-Preparation state is not authority to assume a script finished or replay it.
+active until preparation finishes. For each configured copy, repository
+setup, and task-level prepare step, persist `not_started`, `started`
+or a completed outcome at its existing scope. Record `started` before
+the first copy effect or before releasing the corresponding child permit.
+Recovery retains `not_started` steps on the verified preparing slot.
+The next authorized preparation resumes only those steps under a
+successor attempt, using the ordinary path and current placement.
+Startup does not run setup on the user's behalf. Transfer sees pending
+preparation as `cleanup_active` until it settles.
+Never repeat a completed step. Mark a `started` step interrupted, retain its outputs,
+and report it through the existing nonfatal preparation warning; do not
+automatically rerun it. Preserve this ledger until the same slot is
+ready. A verified checkout does not imply setup finished; do not mark
+the slot ready or take a fast reuse path until the steps are settled.
+Runtime startup is not required to record the ready slot.
 After dead-owner proof, settle by kind:
 
 | Mutation | Recovery of its exact attempt |
@@ -140,13 +179,16 @@ offline owner attestation.
 Report a typed ownership error on a conflicting slot or its owning
 root. Do not create a replacement checkout for that slot or use the
 occupant implicitly. An unmapped artifact is an inventory conflict for
-transfer, not an active mutation. To settle it, the existing explicit
-inventory recovery/adoption may bind the exact checkout to the verified
-owned slot and clear its artifact record in the same transaction. The
-reserved environment/slot makes this possible even on first preparation.
-Otherwise the operator preserves or removes the occupant and resolves
-its Git registration outside Kandev, then requests exact verification
-through maintenance. Under root admission the backend must prove the
+transfer, not an active mutation. For a slot that already qualifies
+for explicit inventory recovery/adoption, that operation may bind the
+exact checkout under root admission and clear the matching artifact in
+the same publication transaction. Do not relax adoption's existing
+ready-environment and waiting-session requirements. An unprovable
+artifact from first preparation cannot use that path; maintenance
+verification is its only disposition.
+For maintenance disposition the operator preserves or removes the
+occupant and resolves its Git registration outside Kandev, then requests
+exact verification through maintenance. Under root admission the backend must prove the
 recorded path is absent on the expected anchor and no matching Git
 registration or live slot still points there before it clears the
 record; a foreign replacement, unavailable store/volume or ambiguous
@@ -231,14 +273,25 @@ resume derives a new scratch path in the destination; worktree resume uses
 only the existing missing-checkout path. A replacement at the candidate
 path still fails normal collision and identity checks. Evaluation of the
 new agent-visible CWD uses the same precedence in resume construction
-and lifecycle restore. Workspace-only successor registration cannot
-replace or clear the record. A generation first recorded for the same
-native conversation preserves its known original (or the unknown flag),
-not the successor's path. A genuinely new native conversation clears the
-old origin in the same generation-commit transaction; retaining or
-restarting the same conversation does not. A directory-bound adapter
-follows typed RestoreRequired/explicit recovery at a changed or unknown
-CWD; a move-capable adapter may load natively when its state is present.
+and lifecycle restore. Carry a typed original through `LaunchAgentRequest`,
+the lifecycle launch request, `AgentExecution`, `RestoreIdentity`, and
+the running row's `original_workspace_kind` and `original_workspace_path`
+metadata: `known` (path), `lost` (no path), or `legacy_unknown` (old rows
+without evidence). Only `legacy_unknown` may take legacy defaults.
+Every runtime fallback, including `manager_lifecycle.go` reconstruction,
+preserves `lost` rather than substituting the current path. A
+directory-bound adapter follows typed RestoreRequired/explicit recovery
+for `lost` or a changed CWD; a move-capable adapter may load natively when
+its native state is present. Workspace-only successor registration cannot
+replace or clear the session record.
+
+After checking generation ownership, the generation-commit transaction
+uses the preserved origin instead of any caller-supplied original for
+the same native conversation: carry the known path or store an empty
+`OriginalWorkspace` alongside the still-present `lost_original` record.
+Only a committed new native conversation retires that record and seeds
+its own original; a process or runtime replacement does not. Do not copy
+lost-origin execution metadata into a different native conversation.
 Retain the lost-path guard until an admitted creation/restore registers
 a verified successor; never route a stale session projection directly to it.
 An inaccessible volume, lookup error or unverifiable identity is not `root_lost`.

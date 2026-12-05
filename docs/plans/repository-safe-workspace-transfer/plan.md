@@ -184,6 +184,13 @@ holding locks; publish exact checkouts before setup so verified dirty
 results are reusable. Define explicit artifact settlement and keep
 lost-root restore provenance on the session through passive reconstruction.
 
+Round 22 reviewed `60e4966382`: six findings. Settle the whole command
+tree on return or crash, distinguish provable Linux PID reuse from
+ambiguity, and exempt side-effect-free adoption inspection from write
+permits. Only resume never-started setup steps, keep first-preparation
+artifact recovery offline, and propagate the lost-original state through
+runtime reconstruction and generation commit.
+
 ## Verification results
 
 The SQLite diagnostic probe used `seedTaskTransferFixture` and the real

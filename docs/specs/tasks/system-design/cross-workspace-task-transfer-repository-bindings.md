@@ -115,7 +115,7 @@ A preflight refusal is not a settled Web response. Preserve receipt precedence a
 | --- | --- | --- |
 | No unique active identity match in the destination (missing, deleted, wrong identity, duplicate, or changed candidate set), or missing destination configuration for the required provider host | `repository_mapping_required`; re-resolve all candidates on an exact retry | No |
 | Admitted repository launch or reconstruction, live runtime or unproven host quiescence, in-flight provider action, queued/in-flight work, pending repository mutation, active review or unfinished capture | `repository_runtime_busy` | No |
-| Cleanup, recovery, relocation, active root mutation or pending/replacing root handoff | `cleanup_active`, including repository-free tasks | No |
+| Cleanup, recovery, relocation, active root mutation, a verified preparing slot with outstanding steps, or pending/replacing root handoff | `cleanup_active`, including repository-free tasks | No |
 | Invalid source ownership/identity, bound branch policy or unsupported binding (including source-only provider operation state), shared/foreign environment, verified different checkout backing, provider row origin inconsistent with the mapped repository identity, retained remote compute, or slot collision | `repository_context_unsupported` | Yes |
 | Task placement or caller generation changed | Existing `source_changed` path | Yes |
 | Reservation contention | Existing `relations_busy` path | No |

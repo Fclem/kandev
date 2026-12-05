@@ -73,22 +73,27 @@ stays alive as its anchor; it does not `exec` the workload. It waits on
 a private backend control pipe and spawns the workload only after a
 permit. Capture the helper's PID, SID, birth and OS boot evidence via
 `common/processidentity` and commit it on the exact attempt first.
-The helper is the pipe's only reader; the backend is its only writer.
-Neither end is passed to the workload. EOF before a permit causes no
-workload to run; EOF after a permit tells the helper to cancel and
-clean up its session. On Windows use the existing suspended-child
-pattern, assigning a named kill-on-close Job Object and persisting its
-identity before resuming the child. Failed or uncertain registration
-does not authorize a command.
+The helper is the control pipe's only reader and the backend its only
+writer. A second private pipe carries the helper's final status to the
+backend. Neither pipe is inherited by the workload. EOF on the control
+pipe before a permit causes no workload to run; EOF after a permit tells
+the helper to cancel, clean up its session and exit if the backend is
+gone. On Windows use the existing suspended-child pattern, assigning a
+named kill-on-close Job Object and persisting its identity before resuming
+the child. Failed or uncertain registration does not authorize a command.
 
 On Linux also persist the observer's PID namespace device/inode from
-`/proc/self/ns/pid` and that namespace init's birth token from
-`/proc/1/stat` with the OS boot ID. Validate that the observer and
-helper are in that namespace and that `/proc` actually exposes it
-(the observer's procfs PID agrees with `getpid`, and `/proc/1/ns/pid`
-matches the observer's PID namespace). Namespace inode alone is
-insufficient: it can be reused. Missing or inconsistent evidence
-cannot authorize numeric PID/SID inspection or signaling on recovery.
+`/proc/self/ns/pid` and that namespace init's start token from
+`/proc/1/stat` with the OS boot ID. Validate the procfs mount by reading
+`/proc/self/status`: `NSpid` must have one value equal to `getpid()`;
+`NSsid` must have one value equal to `getsid(0)` (not necessarily PID).
+The fields start at the namespace of the procfs mount. Verify the helper
+against `/proc/<helper-pid>/ns/pid` while it still waits for the permit.
+Never read `/proc/1/ns/pid`; an unprivileged user need not have ptrace
+access to init. Namespace inode alone is insufficient because it can be
+reused. If procfs is mismounted, hides `/proc/1/stat`, or otherwise
+cannot supply matching evidence, do not inspect or signal numeric PID/SID
+values during recovery.
 
 On workload exit, timeout or cancellation, stop its whole owned OS
 session or job, not just its leader or initial process group. Do not
@@ -96,11 +101,22 @@ wait for output-pipe EOF first. The live Unix helper observes workload
 completion independently of output, cancels its directly owned child
 as needed, and stops remaining session members through checked
 containment while its own recorded session leader still pins that
-incarnation. The backend never kills or reaps the anchor as its ordinary
-cancellation mechanism. The helper exits only after proving the other
-members stopped; the backend then reaps it. A leader crash or unconfirmed
-result enters recovery, not normal completion. On Windows terminate and
-wait on the held Job Object.
+incarnation. The backend requests cancellation on the control pipe; it
+does not kill or reap the anchor to cancel a command.
+
+After cleanup, the helper sends one bounded terminal status record on
+the status pipe: exact attempt and child identity, workload exit or
+signal status, and confirmation that no other live session members
+remain. It stays alive awaiting acknowledgement and cannot spawn more
+work. Before acknowledging, the backend validates the record, confirms
+the exact anchor is still live, and independently checks the recorded
+session has no other live members. This live handshake pins the session
+without requiring a delayed reap after exit. Only after acknowledgement
+and clean helper exit/reap may the backend use the reported workload
+status and clear the record. A missing, malformed or negative status,
+an unexpected helper exit (even exit zero), or an incomplete handshake
+enters recovery. Never interpret the helper exit code as workload exit
+or cleanup proof. On Windows terminate and wait on the held Job Object.
 
 Use a bounded, cancellation-independent cleanup context. Clear the
 child record only after the whole tree is proven closed; on timeout
@@ -169,22 +185,41 @@ Files, Changes or launch. Publish the verified checkout to that slot
 before configured copies or scripts can change it, but keep the attempt
 active until preparation finishes. For each configured copy, repository
 setup, and task-level prepare step, persist `not_started`, `started`
-or a completed outcome at its existing scope. Record `started` before
-the first copy effect or before releasing the corresponding child permit.
-Recovery retains `not_started` steps on the verified preparing slot.
-The next authorized session start or resume in the task's current
-workspace resumes only those steps under a successor attempt, using
-the ordinary preparation path. Startup, passive Files/Changes and
-transfer checks do not run setup on the user's behalf. While an
-attempt still owns cleanup, return `cleanup_active`. Once it has
-settled and only unstarted steps remain, return the retryable
-`workspace_preparation_required` with session start/resume guidance.
-Never repeat a completed step. Mark a `started` step interrupted, retain its outputs,
-and report it through the existing nonfatal preparation warning; do not
-automatically rerun it. Preserve this ledger until the same slot is
-ready. A verified checkout does not imply setup finished; do not mark
-the slot ready or take a fast reuse path until the steps are settled.
-Runtime startup is not required to record the ready slot.
+or a completed outcome at its existing scope. Use the environment scope
+for local and scratch preparation, which have no worktree slot. Record
+`started` before the first copy effect or before releasing the corresponding child permit.
+After closing the child tree, the exact settlement transaction marks
+each `started` step interrupted, preserving output and a nonfatal warning
+for the next launch. Interrupted and completed steps are terminal and
+are never replayed. Retain `not_started` steps on the verified preparing
+slot. If no required step remains and the exact inventory is complete
+and verified, publish it as ready in the same transaction that settles
+the attempt, including when every unfinished step was interrupted.
+Do not mark unverified inventory as ready. No agent start is needed
+to publish that result.
+
+If steps remain, only an authorized session start or resume in the
+task's current workspace may execute them under a successor root
+attempt. Orchestrator start and resume carry this exact preparation
+authority before considering existing-runtime fast paths; neither may
+skip to attach/start or replace the verified preparing environment.
+`shouldPrepareEnvironment` must admit this case even with an ACP resume
+token and no worktree/repository path. `LocalPreparer` and
+`WorktreePreparer` must run the outstanding-step path after validating
+the retained workspace instead of returning early for
+`WorkspaceReuseRequired`; retain that reuse requirement so preparation
+cannot rematerialize, switch branches or rerun completed work. Worktree
+slot reuse still runs the outstanding per-repo copies/setup through the
+ledger before it is considered ready. Setup and publication precede agent
+start or native load. Apply the same rule to local repositories,
+repository-free scratch, and worktree environments.
+
+Startup, passive Files/Changes and transfer checks do not run setup on
+the user's behalf. While an attempt still owns cleanup, return
+`cleanup_active`. Once it has settled and unstarted steps remain, return
+the retryable `workspace_preparation_required` with session start/resume
+guidance. A verified slot with only terminal steps becomes ready at
+settlement and does not receive this refusal.
 After dead-owner proof, settle by kind:
 
 | Mutation | Recovery of its exact attempt |

@@ -197,6 +197,13 @@ namespace incarnation. Give outstanding preparation its own retryable
 Web reason so the user knows that an explicit start or resume, not a
 wait, finishes setup.
 
+Round 24 reviewed `11ee6766b1`: four findings. Validate Linux procfs
+without opening init's namespace link. Confirm Unix cleanup through a
+private status handshake while the session anchor stays live. Wire
+explicit resume around the preparation skips without rematerializing
+the workspace, and publish verified slots with only terminal steps as
+ready during recovery.
+
 ## Verification results
 
 The SQLite diagnostic probe used `seedTaskTransferFixture` and the real

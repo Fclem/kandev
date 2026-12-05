@@ -57,33 +57,75 @@ Include this relation and `task_transfer_root_bindings` in the SQLite
 writer and PostgreSQL `NOWAIT` transfer reservations. An active mutation
 is retryably busy; a stale epoch retries proof without a terminal barrier.
 At startup recover dead owners before reconciling handoffs or starting
-ownership cleanup. Prove the backend and its filesystem writers have
-stopped: the dispatch ownership proof covers the backend, not a surviving
-Git child. Use the existing Git process identity/lifetime controls or
-offline operator attestation when termination cannot be verified.
+ownership cleanup. The dispatch ownership proof covers the backend, not
+its subprocesses. While holding a root mutation, start host-side Git
+(including `git init`), repository setup/cleanup, and task-level prepare
+commands through a gated child launcher. This also covers scripts invoked
+without a message handler. On Unix a helper starts in its own OS session
+and blocks on a private permit pipe. Capture its PID, session, birth and
+OS boot evidence via `common/processidentity`; commit them on the exact
+attempt before sending the permit. EOF without a permit exits without
+running the command. Do not pass the pipe to the command. On Windows use
+the existing suspended-child/kill-on-close Job Object pattern; assign a
+named job and persist its identity before resuming the child. In both
+cases a failed or uncertain registration does not authorize the command.
+
+On recovery require both backend-owner proof and termination of each
+recorded OS session or job, including descendants. The absence of the
+leader PID, or a new backend boot ID, is not sufficient. On the same
+verified host, a proven OS reboot also ends the old local writers. A
+live old tree can be stopped only through checked identity/containment;
+otherwise wait for it to exit and retry by the background reconciler or
+next admission, without starting another writer. Clear a child record
+only after proven termination. This covers Kandev's foreground command
+tree, not user processes intentionally detached into another OS session
+or job. An explicitly detached service must be stopped before treating
+it as quiescent; where containment or old-owner identity cannot be
+verified, require offline attestation. Do not infer death from a
+different host/PID namespace. No SQL lock spans child execution or wait.
 
 ## Recover ordinary root mutations
 
-Live operations for one task serialize behind a context-bounded in-process
-gate. Wait for a live same-incarnation writer without holding SQL locks.
-Nested helpers inherit the outer attempt instead of reacquiring the gate.
-Keep durable CAS as the cross-incarnation fence. Transfer does not wait:
-it returns `cleanup_active` for an active mutation. Do not hold the gate
-across agent execution, prompt delivery or setup scripts.
+The active durable attempt serializes root work for one task, from
+first root effect through materialization and its configured setup.
+Same-incarnation waiters observe an in-process completion signal keyed
+by the exact attempt. They wait without a SQL lock, task mutex or
+repository lock, then reload placement, environment, epoch and attempt
+before admitting or reusing the result. Acquire task admission before
+`repoLocks`; nested preparation uses the admitted token. Register
+completion/wakeup with admission so a waiter cannot miss it, and signal
+only after durable settlement. Stop waiting at caller cancellation or
+the workspace-preparation deadline, whichever comes first. The shared
+execution path carries that deadline explicitly when it detaches caller
+cancellation; expiry returns retryable busy and cannot cancel the owner.
+Include a carried root attempt ID in `coalescedExecutionKey`, separate
+from the recovery-claim ID. Transfer does not wait: it returns
+`cleanup_active` for an active mutation. End the attempt before agent
+start or prompt delivery; longer-lived runtime admission is separate.
 
 Record a bounded intent before filesystem effects: operation kind, task and
 placement, planned root/child and their prior identity or absence. Before
-worktree creation also record repository, expected slot (or initial
-preparation identity), clone and resolved branch/HEAD, and any branch
-rollback identity. Record whether the operation is allowed to create
-the path or use a pre-existing one; capture the resulting pinned
-identity before publishing it. A target path is not proof of ownership.
+worktree creation also record repository, expected environment and slot,
+clone and resolved branch/HEAD, and any branch rollback identity. Reserve
+the task-owned environment and its assigned slot in the existing inventory
+as preparing before creating its first checkout; do not make a second
+environment when runtime publication later persists the launch result.
+Pin the existing checkout for reuse, or create an exclusive empty
+destination and persist its identity before giving that path to Git.
+Record each child's preparation independently under the same attempt
+for multiple repositories. Do not expose a preparing slot as ready to
+Files, Changes or launch. Publish the verified checkout to that slot
+before configured copies or scripts can change it, but keep the attempt
+active until preparation finishes. Record the setup start boundary
+before releasing the child permit. A ready checkout is reusable after
+the attempt closes; runtime startup is not required to record it.
+Preparation state is not authority to assume a script finished or replay it.
 After dead-owner proof, settle by kind:
 
 | Mutation | Recovery of its exact attempt |
 | --- | --- |
 | Scratch ensure / marker initialization | Reuse the canonical scratch root if the task and no-follow ownership checks still match. If it is absent, clear the attempt and let ordinary destination launch create it. For an incomplete ensure on the exact owned root, finish the idempotent marker/initialization using the same checks as a normal ensure. Do not create a repository over foreign contents. |
-| Worktree create, including initial preparation before an environment is persisted | When the durable inventory row exists, adopt it only if the pinned root, marker, Git registration and slot match. Otherwise, a clean, unpublished checkout proved to belong to the exact attempt can use the existing safe compensation checks (including branch CAS and no forced removal); persist that recovery outcome before release. Leave a changed or unprovable checkout untouched and record its path in existing recovery/retention inventory for operator review. Do not publish it as an active worktree. |
+| Worktree create, including the first materialization and each multi-repository slot | After the recorded writers stop, reuse a checkout if the pinned root/child, marker, Git registration/common directory, expected slot and intended branch/HEAD lineage match. Adopt it into the exact preparing slot if Git finished but publication did not. Local changes, including setup output, are not a mismatch. Preserve them; report interrupted setup through the existing nonfatal setup warning, without automatically rerunning a possibly started command. An exact unchanged partial creation that cannot be reused can use the existing safe compensation checks (including branch CAS and no forced removal). Preserve unknown, mismatched and changed-but-unproved results. |
 | Recreate, restore, adoption and destructive cleanup | Delegate to their existing durable operation or intent when present. A committed result is reusable only with matching inventory and physical proof. For non-journaled paths, apply the same bounded inspection and preserve any changed or unprovable artifacts for recovery instead of adopting, replaying, or cleaning them implicitly. |
 
 Clear the active attempt by CAS once absence, a committed result, or
@@ -95,10 +137,22 @@ while unattended, not as a live workspace association. Task deletion must
 carry that protection to its retained-resource inventory before cascading
 the task's rows. Startup and the next admission use these same rules after
 offline owner attestation.
-Report a typed ownership error for an affected slot until verified
-recovery; that record is not an active writer. Transfer with an unmapped
-artifact fails the ordinary inventory guard, not a stale busy claim.
-An unavailable store or volume is not a settled outcome.
+Report a typed ownership error on a conflicting slot or its owning
+root. Do not create a replacement checkout for that slot or use the
+occupant implicitly. An unmapped artifact is an inventory conflict for
+transfer, not an active mutation. To settle it, the existing explicit
+inventory recovery/adoption may bind the exact checkout to the verified
+owned slot and clear its artifact record in the same transaction. The
+reserved environment/slot makes this possible even on first preparation.
+Otherwise the operator preserves or removes the occupant and resolves
+its Git registration outside Kandev, then requests exact verification
+through maintenance. Under root admission the backend must prove the
+recorded path is absent on the expected anchor and no matching Git
+registration or live slot still points there before it clears the
+record; a foreign replacement, unavailable store/volume or ambiguous
+Git state does not settle it. Neither path authorizes deletion, lease
+theft or automatic adoption. After settlement ordinary admission and a
+new reviewed transfer are available.
 
 ## Commit and reconcile the root handoff
 
@@ -155,14 +209,19 @@ With the expected storage volume confirmed available, a definitively
 missing root or a proven different directory settles the record as
 `root_lost` without touching disk, releasing the handoff fence. Before
 clearing matching scratch environment/session launch-path projections,
-retain restore provenance: `OriginalWorkspacePath` and the delivery
-generation's `OriginalWorkspace` describe the original agent-visible CWD.
-When the old session `WorkspacePath` was the only source of that provenance,
-save it as the restore original before invalidating it. Preserve native
-tokens and worktree history. If the original is unavailable, keep an
-explicit lost-original flag. A provider that requires a stable CWD gets
-the typed restore error, not an equality check against a fabricated
-original. `OriginalWorkspacePath` is restore data, never a launch locator.
+persist a typed `root_restore_origin_json` value on each affected
+`task_sessions` row in that same transaction. Only the root-loss and
+harness-generation transactions write it. Bind it to the current
+incarnation and native conversation (use the same legacy incarnation
+fallback as delivery identity). Preserve a matching value on later loss.
+Store either the original CWD or explicit
+`lost_original`. Precedence for that conversation is a nonempty committed
+delivery generation `OriginalWorkspace`, then the preserved origin/flag,
+then existing `OriginalWorkspacePath` and the old session `WorkspacePath`.
+Do not use the target as the original when the flag is set; an adapter
+requiring a stable CWD gets the typed restore error. Preserve native
+tokens and worktree history. None of these original-CWD values is a
+launch locator.
 
 Both explicit launch and workspace-only admission check the current root
 binding before accepting cached environment/session `WorkspacePath`,
@@ -171,13 +230,18 @@ supply a launch path or fall through to a stale candidate. Repo-free
 resume derives a new scratch path in the destination; worktree resume uses
 only the existing missing-checkout path. A replacement at the candidate
 path still fails normal collision and identity checks. Evaluation of the
-new agent-visible CWD uses the preserved original: an adapter requiring
-the original directory follows typed RestoreRequired/explicit recovery
-rather than native load at a changed CWD. A directory-move-capable adapter
-may load natively when its state is present. Retain the lost-path guard
-until an admitted creation/restore registers a verified successor; never
-route a stale session projection directly to it. An inaccessible volume,
-lookup error or unverifiable identity is not `root_lost`.
+new agent-visible CWD uses the same precedence in resume construction
+and lifecycle restore. Workspace-only successor registration cannot
+replace or clear the record. A generation first recorded for the same
+native conversation preserves its known original (or the unknown flag),
+not the successor's path. A genuinely new native conversation clears the
+old origin in the same generation-commit transaction; retaining or
+restarting the same conversation does not. A directory-bound adapter
+follows typed RestoreRequired/explicit recovery at a changed or unknown
+CWD; a move-capable adapter may load natively when its state is present.
+Retain the lost-path guard until an admitted creation/restore registers
+a verified successor; never route a stale session projection directly to it.
+An inaccessible volume, lookup error or unverifiable identity is not `root_lost`.
 
 Post-commit I/O failure leaves the move committed and the root fenced;
 surface workspace initialization failure on use, never a transfer rejection
@@ -185,10 +249,10 @@ or empty-path fallback. Retry after storage is available. Scan pending
 and replacing records at startup before ownership-based cleanup; consumer
 retry covers incomplete startup reconciliation. Do not scan unrelated drift.
 
-For permanent loss or an unprovable old owner, use
+For permanent loss, an unprovable old owner or an unresolved artifact, use
 `kandev maintenance root-handoff`. Follow the provider-dispatch maintenance
-conventions: bounded read-only listing of pending/replacing handoffs and
-unfinished root mutations, opaque exact ref, `--home-dir`
+conventions: bounded read-only listing of pending/replacing handoffs,
+unfinished root mutations and unresolved artifacts, opaque exact ref, `--home-dir`
 and `--json`, raw existing-store access, no schema migration, version and
 schema checks. `--settle <ref> --confirm-dispatchers-stopped` requires the
 operator to stop and prevent restart of all relevant backend/root writers.
@@ -203,4 +267,13 @@ The same maintenance mode can attest an abandoned `task_root_mutations`
 owner stopped. Record that attestation against the exact attempt so normal
 startup can reconcile persisted effects. Do not clear the mutation or
 permit `--declare-root-lost` on a mutation reference.
+
+For an artifact, use
+`--settle <ref> --confirm-dispatchers-stopped --verify-artifact-removed`.
+This only records a verification request against
+that exact record. The CLI does not open the root, change Git, or release
+protection; startup or next admission reports the result of the absence
+and registration checks above. A stale ref or mismatched physical identity
+cannot release another artifact. A failed verification leaves the artifact
+listed with its reason and permits another review.
 

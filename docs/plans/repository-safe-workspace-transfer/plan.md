@@ -178,6 +178,12 @@ launch paths without losing the original CWD needed by restore policy.
 Same-task root writers serialize, and ordinary interrupted creation
 settles through verified reuse, safe compensation, or retained artifacts.
 
+Round 21 reviewed `3514a075b8`: four findings. Register host subprocess
+ownership before permitting writes. Wait on durable task attempts without
+holding locks; publish exact checkouts before setup so verified dirty
+results are reusable. Define explicit artifact settlement and keep
+lost-root restore provenance on the session through passive reconstruction.
+
 ## Verification results
 
 The SQLite diagnostic probe used `seedTaskTransferFixture` and the real

@@ -9,6 +9,7 @@ system_design:
   - ../../specs/tasks/system-design/cross-workspace-task-transfer.md
   - ../../specs/tasks/system-design/cross-workspace-task-transfer-repository-bindings.md
   - ../../specs/tasks/system-design/cross-workspace-task-transfer-provider-dispatch.md
+  - ../../specs/tasks/system-design/cross-workspace-task-transfer-root-handoff.md
   - ../../specs/tasks/system-design/cross-workspace-task-transfer-web-recovery.md
 legacy_specs: []
 ---
@@ -171,6 +172,11 @@ Round 19 reviewed `feda073b25`: six findings. The design defines anchor
 identity, durable mutation recovery, and offline settlement. Lost roots
 invalidate launch locators. Verified workspace-less restore markers and
 repository-free root conflicts use explicit paths.
+
+Round 20 reviewed `58e739a454`: two findings. A lost root invalidates
+launch paths without losing the original CWD needed by restore policy.
+Same-task root writers serialize, and ordinary interrupted creation
+settles through verified reuse, safe compensation, or retained artifacts.
 
 ## Verification results
 

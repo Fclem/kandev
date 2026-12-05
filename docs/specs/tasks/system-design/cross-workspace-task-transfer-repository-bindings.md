@@ -32,7 +32,8 @@ The repository shares one explicit reference catalog between inventory, reservat
 | `github_fork_ci_approval_claims` by mapped PR and workspace run-attempt key; `task_id` only for attribution | Preserve settled suppression in the source and install it under the destination key even if a sibling task claimed it. The selection, active claim check, and collision rules are below. |
 | `task_repository_action_claims` by `task_id` and stable association key | An unsettled send window blocks as busy. Do not copy or rebind the admission. |
 | `plugin_instances`, `workspace_inventory_recovery_receipts`, by task/session or environment | Reject repository-bound rows rather than rewrite plugin grants or inventory recovery receipts. Existing workspace-owned relation guards still apply. |
-| `.kandev-workspace.json` on retained task and scratch roots | Rebind the `OwnershipMarker.WorkspaceID` in place through the committed root handoff below. A foreign or invalid marker is not a source root. Paths, task identity and layout do not change. |
+| `.kandev-workspace.json` on retained task and scratch roots | Rebind `OwnershipMarker.WorkspaceID` in place through the [committed root handoff](cross-workspace-task-transfer-root-handoff.md). A foreign or invalid marker is not a source root. Paths, task identity and layout do not change. |
+| `task_root_mutation_artifacts` by task and attempt | Unresolved artifacts are retained for ownership recovery. Refuse an unmapped artifact as unsafe context, not an active mutation. Do not copy, adopt, or delete it during transfer. |
 
 Extend discovery to flag a row with an unclassified nonempty `repository_id` (including an actual FK to `repositories.id` under another name) reachable by `task_id`, `owner_task_id`, `task_environment_id`, `session_id`, or `change_set_id`. Use fixed join predicates, not arbitrary graph traversal or guessed JSON keys. Declare known operational references embedded in JSON in the catalog; do not scan immutable transcripts or history blobs for ID strings. Register other task ownership paths explicitly when introducing them. Include present candidate relations and the required join tables in the same reservation set before validating or mutating; do not treat an unclassified table as safe because it was not in the old task-keyed census. Check a synthetic task-keyed and an indirect environment-keyed relation with another task's row as a negative control.
 
@@ -73,148 +74,8 @@ Extend the existing idle-reclaim admission if the workspace-only path is not
 classified there; do not make a move stop a process. Tests use an observable
 release or a controlled clock, not a sleep. Inventory ambiguity remains busy.
 
-### Retained root ownership markers
-
-Inventory semantic and preparation roots from the task's worktree and
-environment identities, plus any task-scoped scratch root from the retained
-locator, execution inventory or canonical scratch resolver. Do not infer
-ownership from a directory name. Pin each existing root with
-`OpenDirectoryNoFollow`; verify its restart-stable physical identity, managed
-path, task ID, task-dir name, layout and exact marker against source placement.
-Bind identity to a managed-storage anchor reopened no-follow. Use a
-Kandev-owned anchor nonce validated against its held directory file ID
-and birth time, or a persistent filesystem object handle. Within that
-anchor, require a root file ID with birth time or equivalent incarnation
-evidence. Neither `st_dev` nor `statfs.f_fsid` is a durable volume ID.
-Before commitment, refuse when this proof is unavailable; even a
-repository-free task must have verifiable ownership of a root it retains.
-After commitment, the expected volume is available only when the anchor
-reopens and matches its recorded identity. Rotate copied anchor identity
-records on independent storage restores; a path match alone is not proof.
-
-An unmarked legacy root qualifies only at the exact owned path: UUID
-`tasks/<sourceWorkspaceID>/<taskID>` for scratch, or the semantic root
-identified by the task-owned environment's recorded `task_dir_name`.
-Verify the no-follow anchor, actual root identity and absence of another
-owner; name-pattern recognition alone is not proof. Record the expected
-marker as absent. An absent root that never materialized needs no handoff.
-A valid semantic marker with matching task ID, task-dir name and layout
-but empty `WorkspaceID` is source-compatible only with the same canonical
-ownership proof. Restore/recreate can write this form. Capture the exact
-bytes and replace that marker through the normal CAS, not the absent-marker
-create path. A nonempty foreign workspace ID never matches.
-Reject foreign, ambiguous, symlinked, invalid, or unverifiable roots. For
-repository-free tasks use `workspace_relation_unmapped`, not a
-repository-specific rejection. An operational I/O error is not proof
-of an unsafe root. Capture the task's root mutation epoch before filesystem
-inspection. Re-read it under the transfer reservation and refuse stale proof
-or an unfinished mutation; all root writers advance the epoch on admission,
-including for first creation. Do not do filesystem I/O in the reservation.
-
-Store the epoch in `task_root_mutations`, keyed by `task_id` and present
-independently of transfer. Keep the epoch after release. Active rows hold
-the exact attempt ID, expected placement, operation kind/reference,
-expected root and backend boot ID plus held ownership-target nonce. Advance on admission
-before any root I/O; release by exact CAS only after the writer stops.
-Include this relation and `task_transfer_root_bindings` in the SQLite
-writer and PostgreSQL `NOWAIT` transfer reservations. An active mutation
-is retryably busy; a stale epoch retries proof without a terminal barrier.
-At startup recover dead owners with the dispatch ownership proof before
-reconciling handoffs or starting ownership cleanup. Reconcile linked
-durable worktree/cleanup operations through their existing recovery path;
-do not release protection for unresolved physical effects. For a marker-only
-write, re-read the exact path and marker with no-follow ownership checks
-before clearing the dead attempt. Never steal on elapsed time alone.
-
-Commit a task-owned `task_transfer_root_bindings` row per retained root,
-keyed by task and managed-root-relative path, with placement and the transfer
-receipt. Store root kind, managed storage anchor, pinned identity, exact
-source and destination marker, operation ID and handoff state. States are
-`pending`, `replacing`, `completed` and `root_lost`.
-Reserve it with the task inventory. It is not audit or authorization data.
-Multiple plausible scratch roots reject; never choose one by timestamp. Retain the completed
-scratch locator across stopped sessions and further moves. `scratchWorkspacePath`
-normally derives `<home>/tasks/<workspaceID>/<taskID>`; for a retained root,
-resolve the stored physical locator first. Do not create a second scratch
-directory, copy data, or fall back to launching without a workspace because
-its handoff is pending. Quick-chat and run-owned directories are not task
-scratch roots.
-
-After commit, first try the handoff in post-commit reconciliation. Startup
-and any admitted root consumer retry the same pending record before use.
-In a short task-writer transaction, compare and set `pending` to `replacing`
-for the exact operation, recording an attempt token and backend owner. Both
-states block new transfers, ordinary root admissions and destructive cleanup.
-Only the admitted owner performs the no-follow reopen, pinned proof and
-handle-relative replacement **outside** the transaction. Atomically replace
-the exact source marker's workspace ID, or create the destination marker
-without replacement when the expected source marker was absent. Do not write
-to a symlink, overwrite a newly appeared foreign marker or truncate a marker
-in place. Sync the replacement and then CAS completion in a new transaction
-using the exact replacing attempt and current placement. An exact synced
-destination marker on the same root completes replay after the rename/commit
-gap. On a replacement error return to `pending` only after that attempt
-has stopped. Startup may reclaim a `replacing` attempt only after the
-same durable backend ownership proof used for dispatch recovery, not on
-timeout or a changed boot ID alone. Concurrent consumers cannot steal it.
-
-Marker initialization, replacement and ownership-dependent cleanup acquire
-durable task/root admission before filesystem effects and verify current
-placement under the task fence. Release SQL locks before any filesystem I/O.
-Keep that admission until the mutation ends. It serializes pre-commit proof
-with backend writers; outside modification is detected by the reopened
-no-follow path and identity checks. Replay of a completed transfer never
-rewrites a successor's marker.
-Do not stop a repository-free running session just to change its marker.
-Gate new launch, Add Branch, workspace attachment and
-adoption on completion; offline inventory repair reports a pending handoff
-and requires normal backend reconciliation before inspecting or writing
-that root. Storage inventory and workspace removal use the retained
-root binding, including pending handoffs, instead of treating a source
-scratch directory prefix as ownership. Source cleanup must not remove
-those roots or their parent containers. Actual task deletion captures the
-retained locator in cleanup inventory before the binding row cascades.
-
-With the expected storage volume confirmed available, a definitively
-missing root or a proven different directory settles the record as
-`root_lost` without touching disk, releasing the handoff fence. The same CAS invalidates
-matching scratch environment and resume path projections; preserve
-conversation tokens and worktree history. Both explicit launch and
-workspace-only admission check the current root binding before using any
-cached environment `WorkspacePath`, `OriginalWorkspacePath`, or runtime
-path. A `root_lost` binding cannot supply a launch path or fall through
-to a stale resume candidate. Repo-free resume derives a new scratch path
-in the destination; worktree resume uses only the existing
-missing-checkout path. A replacement at the candidate path still fails
-the normal collision/identity checks. Retain the lost-path guard until
-an admitted creation/restore registers a verified successor; never route
-a stale session projection directly to it. An inaccessible volume,
-lookup error or unverifiable identity is not `root_lost`.
-
-Post-commit I/O failure leaves the move committed and the root fenced;
-surface workspace initialization failure on use, never a transfer rejection
-or empty-path fallback. Retry after storage is available. Scan pending
-and replacing records at startup before ownership-based cleanup; consumer
-retry covers incomplete startup reconciliation. Do not scan unrelated drift.
-
-For permanent loss or an unprovable old owner, use
-`kandev maintenance root-handoff`. Follow the provider-dispatch maintenance
-conventions: bounded read-only listing of pending/replacing handoffs and
-unfinished root mutations, opaque exact ref, `--home-dir`
-and `--json`, raw existing-store access, no schema migration, version and
-schema checks. `--settle <ref> --confirm-dispatchers-stopped` requires the
-operator to stop and prevent restart of all relevant backend/root writers.
-Under ownership locks and the exact operation/attempt CAS, return an
-abandoned `replacing` attempt to `pending`. With explicit
-`--declare-root-lost`, the operator instead attests that the root is no
-longer usable and applies the same lost-locator transaction. Neither
-operation opens or changes the root or uses a foreign directory. The
-workspace-initialization error directs an authorized operator to this
-procedure without disclosing paths or claim IDs in transfer errors.
-The same maintenance mode can attest an abandoned `task_root_mutations`
-owner stopped. Record that attestation against the exact attempt so normal
-startup can reconcile persisted effects. Do not clear the mutation or
-permit `--declare-root-lost` on a mutation reference.
+The [root handoff design](cross-workspace-task-transfer-root-handoff.md)
+owns filesystem marker changes, retained scratch paths, and recovery.
 
 ## Commit and replay
 

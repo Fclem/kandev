@@ -216,37 +216,48 @@ func (m *Manager) stopAgentctlBeforeRuntime(
 	if err := m.checkPendingDockerDispatch(ctx, attempt); err != nil {
 		return false, err
 	}
-	if attempt != nil {
-		if attempt.Confirmed {
-			return attempt.AgentStopFailed, nil
+	if attempt != nil && attempt.Confirmed {
+		if execution.RuntimeName == executor.NameDocker && attempt.ControlOffline &&
+			attempt.retainsDockerContainer() && unreportedDockerFallback(attempt) {
+			return m.retryDisconnectedDockerTeardown(ctx, execution, attempt)
 		}
-		if attempt.controlStopResult != nil {
-			return m.confirmRecoveredDockerStop(ctx, execution, attempt, *attempt.controlStopResult, execution.DeliveryIncarnationID)
-		}
+		return attempt.AgentStopFailed, nil
 	}
 	// The runtime claim prevents a replacement. Only the short capture and
 	// close phases need the agentctl write lock; replay and ACK take readers.
 	execution.agentctlLifecycleMu.Lock()
 	client := execution.currentAgentCtlClient()
 	execution.agentctlLifecycleMu.Unlock()
-	if attempt != nil && m.remoteDockerTeardownDisconnected(execution, client) {
+	if attempt != nil {
+		return m.resumeExecutionTeardown(ctx, execution, client, attempt)
+	}
+	if client == nil {
+		return false, ErrExecutionTeardownClosing
+	}
+	attempt, err := m.beginExecutionTeardown(ctx, execution, producer, reason, force, idle)
+	if err != nil {
+		return false, err
+	}
+	return m.dispatchExecutionTeardown(ctx, execution, client, attempt, true)
+}
+
+func (m *Manager) resumeExecutionTeardown(ctx context.Context, execution *AgentExecution, client *agentctl.Client, attempt *executionTeardownAttempt) (bool, error) {
+	if attempt.controlStopResult != nil {
+		if client == nil && attempt.hasRetainedCleanupError(attempt.controlStopResult) && needsTerminalDrain(execution, attempt) {
+			return m.retryDisconnectedDockerTeardown(ctx, execution, attempt)
+		}
+		return m.confirmRecoveredDockerStop(ctx, execution, client, attempt, *attempt.controlStopResult, execution.DeliveryIncarnationID)
+	}
+	if m.remoteDockerTeardownDisconnected(execution, client) {
 		return m.retryDisconnectedDockerTeardown(ctx, execution, attempt)
 	}
 	if client == nil {
-		if attempt != nil && attempt.ControlOffline {
+		if attempt.ControlOffline {
 			return m.retryDisconnectedDockerTeardown(ctx, execution, attempt)
 		}
 		return false, ErrExecutionTeardownClosing
 	}
-	fresh := attempt == nil
-	if fresh {
-		var err error
-		attempt, err = m.beginExecutionTeardown(ctx, execution, producer, reason, force, idle)
-		if err != nil {
-			return false, err
-		}
-	}
-	return m.dispatchExecutionTeardown(ctx, execution, client, attempt, fresh)
+	return m.dispatchExecutionTeardown(ctx, execution, client, attempt, false)
 }
 
 func (m *Manager) dispatchExecutionTeardown(ctx context.Context, execution *AgentExecution, client *agentctl.Client, attempt *executionTeardownAttempt, fresh bool) (bool, error) {
@@ -528,7 +539,7 @@ func (m *Manager) completeExecutionTeardown(
 		m.armExecutionTeardownWaiter(execution)
 		return false, errors.Join(ErrExecutionTeardownClosing, stopErr)
 	}
-	retainCleanupFailed := confirmed && result.CleanupError != "" && attempt.Request.Intent == types.TeardownRetained
+	retainCleanupFailed := confirmed && attempt.hasRetainedCleanupError(&result)
 	if retainCleanupFailed && needsTerminalDrain(execution, attempt) {
 		return m.drainAfterReap(ctx, execution, client, attempt)
 	}
@@ -547,15 +558,24 @@ func (m *Manager) completeExecutionTeardown(
 	return next.AgentStopFailed, nil
 }
 
+func (a *executionTeardownAttempt) hasRetainedCleanupError(result *types.TeardownResult) bool {
+	return a.Request.Intent == types.TeardownRetained && result.CleanupError != ""
+}
+
 func needsTerminalDrain(execution *AgentExecution, attempt *executionTeardownAttempt) bool {
 	return !exactDockerTeardownTarget(execution) || attempt.Force || shouldRunExecutorCleanup(attempt.Reason)
 }
 
 func (m *Manager) drainAfterReap(ctx context.Context, execution *AgentExecution, client *agentctl.Client, attempt *executionTeardownAttempt) (bool, error) {
+	if client == nil {
+		m.armExecutionTeardownWaiter(execution)
+		return false, ErrExecutionTeardownClosing
+	}
 	drainOnly := *attempt
 	drainOnly.Request.AttemptID = uuid.NewString()
 	drainOnly.RetainedState = ""
 	drainOnly.Request.Intent = types.TeardownDrainOnly
+	drainOnly.controlStopResult = nil
 	if err := m.persistExecutionTeardown(ctx, execution, &drainOnly); err != nil {
 		m.armExecutionTeardownWaiter(execution)
 		return false, err
@@ -572,37 +592,6 @@ func executionTeardownCanForceContainer(execution *AgentExecution, attempt *exec
 		return false
 	}
 	return executionTeardownFallbackEligible(execution, attempt, stopErr)
-}
-
-func executionTeardownFallbackEligible(execution *AgentExecution, attempt *executionTeardownAttempt, stopErr error) bool {
-	// A container ID is an exact destructive target, unlike a reusable
-	// listener address or standalone instance ID.
-	var rejected *agentctl.TeardownHTTPError
-	if errors.As(stopErr, &rejected) && rejected.Status == http.StatusConflict {
-		return false
-	}
-	if !exactDockerTeardownTarget(execution) || time.Now().Before(attempt.HardDeadline) ||
-		attempt.StopReport == retainedStopRejected || teardownIdentityRejected(stopErr) ||
-		errors.Is(stopErr, models.ErrExecutionRotated) {
-		return false
-	}
-	if attempt.PendingDockerOwner != nil && stopErr != nil && !teardownAttemptUnreported(stopErr) {
-		return false
-	}
-	if attempt.Request.Intent == types.TeardownDrainOnly {
-		return dockerDrainFallbackAuthorized(attempt, stopErr)
-	}
-	if dockerRetainBlocksFallback(execution, attempt) {
-		return false
-	}
-	return attempt.Request.Intent != types.TeardownRetained ||
-		(attempt.StopReport == retainedStopUnavailable && teardownAttemptUnreported(stopErr))
-}
-
-func dockerDrainFallbackAuthorized(attempt *executionTeardownAttempt, stopErr error) bool {
-	return (attempt.Force || shouldRunExecutorCleanup(attempt.Reason)) &&
-		attempt.StopReport != retainedStopRejected && attempt.RetainedState == "" &&
-		!remoteDockerRetainRefused(stopErr) && teardownAttemptUnreported(stopErr)
 }
 
 func exactDockerTeardownTarget(execution *AgentExecution) bool {

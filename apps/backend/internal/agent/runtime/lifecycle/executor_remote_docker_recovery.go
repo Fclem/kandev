@@ -357,11 +357,11 @@ func completedDockerStopFromControl(info *agentctl.InstanceInfo, attempt *execut
 		(attempt.Request.ChildGeneration != 0 && info.ChildGeneration != attempt.Request.ChildGeneration) {
 		return nil
 	}
-	for _, result := range info.TeardownAttempts {
+	for i := range info.TeardownAttempts {
+		result := &info.TeardownAttempts[i]
 		if result.TeardownRequest == attempt.Request && (result.InstanceID == "" || result.InstanceID == info.ID) &&
-			result.State == types.TeardownRetainedState && result.Reaped &&
-			(attempt.Request.Intent != types.TeardownRetained || result.CleanupError == "") {
-			return &result
+			retainedDockerReap(result) {
+			return result
 		}
 	}
 	return nil

@@ -2882,3 +2882,78 @@ The repository-wide formatter timed out during web formatting; the separate
 TypeScript invocation with cache-backed build info also timed out. No
 repository-wide test or lint pass is claimed, and known broad-suite failures
 were not rerun.
+
+### Round 15: local Docker restart and deletion
+
+Scope: AC-AGENTS-BACKGROUND-WORK-012.6, visibility-only, starting at
+`2d61ec6c24c2473add88e76b1f8cee6fccf4f0dc`.
+
+RED (`apps/backend`: `go test -trimpath -race -v -count=1 -run '^TestReview15' ./internal/agent/runtime/lifecycle`):
+
+1. `TestReview15LocalSavedFallbackRechecksRestoredForward`: public Stop
+   skipped both the seal and guarded reap for a running Engine, including when
+   the forward returned after backend startup. Already-exited control passed.
+2. `TestReview15LocalAbsenceDeletionRetainsStartupVeto`: the explicit
+   incarnation-scoped forced Stop returned success and attempted to fence
+   while the retained session root still existed. Startup had left it intact.
+3. `TestReview15LocalReapWithAuxiliaryErrorDoesNotNeedForwardForPlainStop`:
+   local public Stop returned `execution teardown is still closing` with the
+   exact reap receipt and no instance forward. Remote stop-only and the local
+   terminal drain control passed on the base.
+
+The local recovery CAS revokes only the outage confirmation when an exact
+running Engine has a restored authenticated forward. The same saved attempt,
+owner, child and deadline gate the read/seal; an Engine `exited` readback
+remains stop-only proof. Detached exact-absence deletion now uses the
+startup continuation: retention admission and exact row/version, target,
+attempt and queue-incarnation revalidation precede session-root cleanup;
+only successful cleanup permits fencing and the disposal receipt.
+
+Authenticated reap and auxiliary cleanup are separate evidence. Local
+recovery keeps the full receipt. A plain Stop can commit `STOPPED` after
+the exact Engine stop-only readback, retaining the container and resume state
+without fencing the producer. Terminal cleanup waits for the guarded
+drain; a reap receipt is not Engine absence. The shared remote exact-stop
+receipt matcher still pins request, instance and child; remote retained
+recovery keeps its separately qualified stop-only and drain-only paths.
+
+GREEN used SQLite and controlled Engine/control/instance HTTP fixtures. The
+round-15 regressions cover restart, a forward returning after startup,
+stop-only exit/readback, explicit deletion with an existing or newly staged
+attempt, and an incarnation rotation at retention admission. File cleanup is
+asserted before fencing. Terminal cleanup is blocked without a drain and
+succeeds after its exact receipt and Engine removal.
+
+Focused checks from `apps/backend`:
+
+```bash
+pattern='^(TestReview15.*|TestLocalDockerRetainedControlEvidenceSurvivesUnavailablePeer|TestLocalDockerFirstQualifiedOutageAfterRestart'
+pattern+='|TestLocalDockerRestartCleansExactAbsentSessionRoot|TestLocalDockerRetriesUnavailableNonceUntilExactControlReceipt'
+pattern+='|TestRound12LocalStopOnlyCrashRestoresDisposition|TestLocalDockerRestartsAuthorizedRemovalOfExitedContainer'
+pattern+='|TestLocalDockerRecoversExactTeardownWithoutStartingContainer|TestRound10RemoteDockerRetainedEvidenceSurvivesUnavailablePeer'
+pattern+='|TestRound12AuxiliaryCleanupStopOnlyDoesNotTerminalDrain|TestRound12DrainOnlyDisposalRequiresEngineAbsence'
+pattern+='|TestRound12DrainOnlyStopCompletesDurableDisposition|TestRound9ControlInventoryReceiptWhenInstanceForwardIsUnavailable'
+pattern+='|TestRemoteDockerRecoversExactTeardownWithoutStatus|TestDetachedDockerDeletionRequiresExactTerminalDisposition'
+pattern+='|TestRound9RestartAfterEngineRemovalCleansTrackedRemoteLegacyBindSource|TestUnreportedRetainedStopFencesUntilExactContainerFallback'
+pattern+='|TestUnverifiedReapIsRetriedUnderTheSameAttempt)$'
+go test -trimpath -race -v -count=1 -run "$pattern" ./internal/agent/runtime/lifecycle
+go test -trimpath -race -v -count=1 \
+  -run '^(TestCheckpointExecutorRunningMetadataRejectsRotatedOwner|TestDockerIdleSuspensionCompletionIsAtomicAndOwnerQualified|TestOwnerFenceAndProducerSettlement|TestVerifiedDeathBeforeFirstReceiptFencesProducer)$' \
+  ./internal/task/repository/sqlite
+go test -trimpath -race -v -count=1 \
+  -run '^(TestReview15.*|TestLocalDockerRetainedControlEvidenceSurvivesUnavailablePeer|TestLocalDockerFirstQualifiedOutageAfterRestart|TestLocalDockerRetriesUnavailableNonceUntilExactControlReceipt|TestRound12LocalStopOnlyCrashRestoresDisposition)$' \
+  ./internal/agent/runtime/lifecycle
+go test -trimpath -race -v -count=1 \
+  -run '^(TestReview15.*|TestUnreportedRetainedStopFencesUntilExactContainerFallback|TestRound12DrainOnlyDisposalRequiresEngineAbsence)$' \
+  ./internal/agent/runtime/lifecycle
+```
+
+Changed Go files were formatted. No production SQL changed, so PostgreSQL
+and SQL guard were not required for this round. No live Docker, SSH,
+provider capture, or browser run was performed. Known broad-suite failures
+were not rerun.
+
+The initial normal hook run flagged `guarded_teardown.go` at 812 effective
+lines. Its Docker-specific fallback predicates moved unchanged into
+`guarded_teardown_docker.go`; the last race command rechecks both fallback
+and the new regressions after that move.

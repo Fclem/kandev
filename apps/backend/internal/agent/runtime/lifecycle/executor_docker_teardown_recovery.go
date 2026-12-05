@@ -43,7 +43,7 @@ func (r *DockerExecutor) recoverDockerTeardown(ctx context.Context, record *mode
 	switch verifyLiveRemoteDockerContainer(ctx, client, containerID) {
 	case "":
 	case RecoveryOutcomeRecordedResourceAbsent:
-		return r.recoverLocalDockerAbsence(record, containerID, attempt)
+		return r.recoverLocalDockerAbsence(record, containerID, attempt.Reason)
 	case RecoveryOutcomeRecordedResourceStopped:
 		return recoveredLocalDockerExit(record, containerID, attempt)
 	default:
@@ -124,16 +124,17 @@ func (r *DockerExecutor) recoverDockerTeardownPeer(
 	if !matchesDockerTeardownInventory(info, attempt) {
 		return nil, errTeardownPeerChanged
 	}
-	if receipt := completedDockerStopFromControl(info, attempt); exact && receipt != nil {
-		return recoveredLocalDockerReap(record, containerID, receipt, info.QueueIncarnationID), nil
+	result := completedDockerStopFromControl(info, attempt)
+	if exact && result != nil && !localDockerReapNeedsDrain(attempt, result) {
+		return recoveredLocalDockerReap(record, containerID, result, info.QueueIncarnationID), nil
 	}
-	result, err := localDockerControlObservation(info, attempt, exact)
+	result, err = localDockerControlObservation(info, attempt, exact)
 	if err != nil {
 		return nil, err
 	}
 	// Checkpoint new active evidence before attempting the optional instance forward.
 	if advancesDockerActiveEvidence(attempt.RetainedState, result) || !validRemoteDockerInstance(info, req, record) {
-		return recoverLocalDockerWithoutForward(record, containerID, result), nil
+		return recoverLocalDockerWithoutForward(record, containerID, attempt, result, nil), nil
 	}
 	return r.attachDockerTeardownPeer(ctx, client, control, req, record, info, token, containerID, containerIP, attempt, result)
 }
@@ -153,9 +154,14 @@ func localDockerControlObservation(info *agentctl.InstanceInfo, attempt *executi
 	return retainedDockerResult(info.TeardownInventory, info.ID, attempt)
 }
 
-func recoverLocalDockerWithoutForward(record *models.ExecutorRunning, containerID string, result *agentctltypes.TeardownResult) *ExecutorInstance {
+func recoverLocalDockerWithoutForward(record *models.ExecutorRunning, containerID string,
+	attempt *executionTeardownAttempt, result *agentctltypes.TeardownResult, probeErr error,
+) *ExecutorInstance {
 	if result == nil {
 		return nil
+	}
+	if retainedDockerReap(result) && !remoteDockerRetainRefused(probeErr) {
+		return recoveredLocalDockerReap(record, containerID, result, dockerTeardownIncarnation(attempt))
 	}
 	return recoveredRemoteDockerRetain(record, containerID, result, nil)
 }
@@ -166,13 +172,17 @@ func recoveredLocalDockerReap(row *models.ExecutorRunning, containerID string, r
 	return instance
 }
 
+func localDockerReapNeedsDrain(attempt *executionTeardownAttempt, result *agentctltypes.TeardownResult) bool {
+	return attempt.hasRetainedCleanupError(result) && !attempt.retainsDockerContainer()
+}
+
 func (r *DockerExecutor) attachDockerTeardownPeer(ctx context.Context, client *docker.Client, control *agentctl.ControlClient,
 	req *ExecutorCreateRequest, record *models.ExecutorRunning, info *agentctl.InstanceInfo, token, containerID, containerIP string,
 	attempt *executionTeardownAttempt, result *agentctltypes.TeardownResult,
 ) (*ExecutorInstance, error) {
 	host, port, err := r.resolveEndpoint(ctx, client, containerID, info.Port, containerIP)
 	if err != nil {
-		return recoverLocalDockerWithoutForward(record, containerID, result), err
+		return recoverLocalDockerWithoutForward(record, containerID, attempt, result, err), err
 	}
 	peer, observed, _, inventory, err := recoverDockerTeardownClient(ctx, r.logger, host, port, control, req, record, info, token, attempt)
 	exact := dockerTeardownClaimMatchesRow(record, attempt)
@@ -183,7 +193,7 @@ func (r *DockerExecutor) attachDockerTeardownPeer(ctx context.Context, client *d
 			peer = nil
 		}
 	}
-	if err == nil && retainedDockerReap(result) && (attempt.Request.Intent != agentctltypes.TeardownRetained || result.CleanupError == "") {
+	if err == nil && retainedDockerReap(result) && !localDockerReapNeedsDrain(attempt, result) {
 		if peer != nil {
 			peer.Close()
 		}
@@ -193,14 +203,18 @@ func (r *DockerExecutor) attachDockerTeardownPeer(ctx context.Context, client *d
 		if !exact {
 			err = nil
 		}
-		return recoverLocalDockerWithoutForward(record, containerID, result), err
+		return recoverLocalDockerWithoutForward(record, containerID, attempt, result, err), err
 	}
-	return &ExecutorInstance{
+	instance := &ExecutorInstance{
 		InstanceID: record.AgentExecutionID, TaskID: record.TaskID, SessionID: record.SessionID,
 		AgentProfileID: record.ExecutionProfileID, RuntimeName: r.Name(), Client: peer, ContainerID: containerID,
 		ContainerIP: containerIP, WorkspacePath: record.WorktreePath, Metadata: req.Metadata,
 		recoveredDockerStop: result,
-	}, nil
+	}
+	if retainedDockerReap(result) {
+		instance.recoveredDockerIncarnation = dockerTeardownIncarnation(attempt)
+	}
+	return instance, nil
 }
 
 func mergeLocalDockerTeardownEvidence(initial, observed *agentctl.InstanceInfo, inventory agentctltypes.TeardownInventory,
@@ -223,10 +237,10 @@ func mergeLocalDockerTeardownEvidence(initial, observed *agentctl.InstanceInfo, 
 	return result, probeErr
 }
 
-func (r *DockerExecutor) recoverLocalDockerAbsence(row *models.ExecutorRunning, containerID string, attempt *executionTeardownAttempt) *ExecutorInstance {
+func (r *DockerExecutor) recoverLocalDockerAbsence(row *models.ExecutorRunning, containerID, reason string) *ExecutorInstance {
 	instance := dockerTeardownAbsence(row, containerID)
 	instance.recoveredDockerVersion, instance.recoveredDockerRowID = row.UpdatedAt, row.ID
-	if shouldRunExecutorCleanup(attempt.Reason) && r.kandevHomeDir != "" {
+	if shouldRunExecutorCleanup(reason) && r.kandevHomeDir != "" {
 		root := InstanceSessionRoot(r.kandevHomeDir, instance.InstanceID)
 		instance.cleanupRecoveredDockerAbsence = func(ctx context.Context, validate func(context.Context) error) error {
 			if err := validate(ctx); err != nil {

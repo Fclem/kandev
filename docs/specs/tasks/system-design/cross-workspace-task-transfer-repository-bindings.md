@@ -105,6 +105,21 @@ dispatch in both providers, and GitHub `ClaimForkCIApproval`. Name the final
 write/dispatch seams, including manual paths sharing those task associations.
 Do not treat merge retry flags or last-attempt time as admission.
 
+The backend process must perform each claimed external mutation itself.
+Use the existing host-bound HTTP clients for GitHub merge/queue and
+fork-CI approval and GitLab merge. Reuse the resolved workspace
+credential, operation capabilities, rate admission and request contracts
+(expected head, merge method, run attempt and result decoding).
+Workspace GH CLI auth already resolves to a host-bound token client;
+convert legacy `GHClient` writes through the same account-specific token
+resolution before arming the claim. A credential lookup may use `gh auth token`;
+no `gh api`, `glab`, delegated agent or detached subprocess may send the
+claimed mutation. If that scoped credential cannot be resolved, use
+the existing authorization/error path rather than switching identities
+or falling back to a subprocess. For auto-fix and lifecycle prompts keep
+the claim through the durable queue entry or direct turn-admission result,
+not the later agent turn. Reconcile from the exact entry or turn identity.
+
 Reuse the fork-CI claim under the placement/association check. For final
 dispatch paths without a durable admission, store the send window in
 `task_repository_action_claims`: primary key
@@ -136,27 +151,36 @@ Read-only polling does not claim.
 Use the one backend incarnation from `system/info.NewBootID`, shared with
 `RuntimeOwner`. Stamp the claim with the ownership target actually held by
 `backendapp/ownershiplock`: the external SQLite database sidecar if present,
-otherwise the home sidecar. Retain the identity of the locked file, not just
-its canonical path. Compare the backing filesystem and file ID plus a
-persistent target nonce to distinguish a replaced or copied lock file.
-If the platform cannot verify a matching held lock object, treat it as a
-different target. A matching path in an independent container is not proof.
+otherwise the home sidecar. While holding the lock, create or validate a
+separate `<lock>.id` record containing a random target nonce and the locked
+file's identity. Publish a new record atomically; do not put the nonce in
+the owner record, which `writeOwner` truncates on every acquire. Compare
+the file ID and birth time obtained from the held handle (Windows:
+volume serial and `FileIdInfo`, with creation time). Do not use `st_dev`
+or a mount-local identifier as evidence. Rotate the nonce if the file
+identity changed. An unavailable identity is unproven, not a match.
+Persist the nonce with the claim when proven; a matching path on an
+independent volume or a copied sidecar is not ownership proof.
+When provisioning an independent home or SQLite volume from a block
+snapshot, omit copied `.id` records so the new target gets a fresh nonce.
+Opening the same PostgreSQL store from two active homes is not supported.
+Copying an entire volume is not a way to transfer lock ownership.
 The lock spans admission, dispatch and worker drain, including shutdown.
 
 On startup and during normal operation, retry known result writes without
 sending again. Within the same incarnation, synchronize with the exact
 attempt owner. After restart, holding the same target under a new boot ID
-proves the old dispatcher can no longer send, including on a recreated
-container using the same volume. Do not require old PID inspection there.
+proves that the old backend cannot start another local send, including on
+a recreated container using the same volume. It does not prove a provider
+stopped processing a request it already received. No old PID check is needed.
 Use `processidentity` only for supplementary same-host diagnostics; an empty
 cache, host label, database reconnect or elapsed timeout proves nothing.
 Do not treat PostgreSQL's home lock as exclusivity over the database.
-Legacy ownerless fork-CI claims may use startup reconciliation only when
-the held SQLite ownership target proves all prior writers stopped; after a
-restore or on PostgreSQL use the offline procedure below.
+An ownerless `claimed` fork-CI row has no recoverable ownership proof.
+Settle it only through the offline procedure, preserving run suppression.
 
-For a proven orphan, `reserved` means no send. Treat a legacy claim as
-`dispatching`. Use exact provider or durable queue evidence while placement
+For a proven orphan, `reserved` means no send. For `dispatching`,
+use exact provider or durable queue evidence while placement
 is fenced: settle as accepted if confirmed, release without a result only
 when no send is proven, otherwise record the existing failed result with an
 unknown-delivery diagnostic. Use the same exact-attempt settlement as on
@@ -168,21 +192,29 @@ the existing integration error with an opaque claim reference and point
 the operator to offline recovery; the move remains retryably busy. Do not
 reveal host paths, connection details, or claim IDs in transfer errors.
 
-Provide an offline backend maintenance mode,
-`kandev __backend --settle-provider-dispatch <ref> --confirm-dispatchers-stopped`,
-not a Web or MCP bypass. It opens the configured store without starting
-listeners, runtime, or automation workers. The deployment operator must stop and prevent
-restart of **all** backends that can dispatch against the configured
-database, including old home targets. The command takes the configured
-ownership locks and requires the explicit operator attestation in addition
-to those locks; a local lock alone cannot verify foreign PostgreSQL homes.
-Use the configured database and the exact still-unsettled attempt (for
-legacy fork-CI, the workspace/run-attempt key and recorded row version).
-Reject a stale reference without changing any row. Use the existing result
-and atomic settlement transaction, recording an audited unknown-delivery
-failure, preserving fork-CI suppression and normal retry policy. This
-command makes no provider call, never changes task placement, and never
-releases a claim just because it is old.
+Use `kandev maintenance provider-dispatch` with the launcher's existing
+`--home-dir` and `--json` conventions, not a Web or MCP bypass. Default to
+a read-only list of unsettled claim references with bounded pagination.
+Only `--settle <ref> --confirm-dispatchers-stopped` may mutate. The deployment
+operator must stop and prevent restart of **all** backends and legacy
+provider subprocesses that can send for the configured database. Execution
+takes the configured ownership locks as well as that explicit attestation;
+a local lock alone cannot verify foreign PostgreSQL homes.
+
+Open the existing SQLite or PostgreSQL store directly, without repository
+initialization, migrations, upgrade snapshots, or service startup. Use a
+read-only connection for preview. Before settlement, require the stored
+`kandev_meta.kandev_version` to match the command's build version and
+verify that the expected claim/result schema exists. Refuse missing or
+incompatible state; don't initialize it. The ref binds the exact pending
+attempt and boot ID; for a legacy fork-CI row bind the workspace run-attempt
+primary key, `state='claimed'`, `task_id`, `head_sha`, `created_at` and
+`updated_at`. Compare the expected state in the settlement transaction;
+reject a stale or missing selection in the configured store without writes.
+Record the audited unknown-delivery failure using the same settlement
+transaction as normal dispatch. Preserve fork-CI suppression and ordinary
+retry policy.
+The command never calls a provider or changes task placement.
 
 ### Runtime handoff and outcome handling
 

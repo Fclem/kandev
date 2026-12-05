@@ -105,6 +105,12 @@ lock, not container hostname or PID. Foreign-home claims surface an
 integration error and can be settled by the deployment operator after
 stopping all dispatchers. Recovery never resends the original mutation.
 
+Round 6 reviewed `1ec91e277c`: four findings. Provider mutations run
+in-process so a subprocess cannot outlive ownership. A separate lock
+identity record survives normal remounts without trusting a copied path.
+The existing maintenance CLI previews and settles exact claims without
+migrating the store; legacy ownerless claims require that offline path.
+
 ## Verification results
 
 The SQLite diagnostic probe used `seedTaskTransferFixture` and the real

@@ -130,6 +130,12 @@ receipt. GitHub direct-turn reconciliation and its fresh retryable re-arm
 remain intact. Fork-CI arms after the final local HTTP fence so a deferred
 pre-send check does not suppress approval.
 
+Round 10 reviewed `0850501c58`: two findings. Capacity fallback preserves
+the actual queue result and tracks any prior direct round charge separately.
+GitLab books a confirmed direct round through the prompt ACK callback;
+an unknown send retains deduplication for the same feedback without
+claiming acceptance. Lifecycle prompts commit their checkpoint with enqueue.
+
 ## Verification results
 
 The SQLite diagnostic probe used `seedTaskTransferFixture` and the real

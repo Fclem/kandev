@@ -64,10 +64,10 @@ and the exact attempt. A pre-migration `claimed` row missing phase or
 owner is possibly sent and offline-only; never delete it as a reservation.
 Reserve both claim relations for transfer; an unsettled claim is busy.
 
-On return from dispatch, record the existing accepted or failed automation
-result and settle the exact claim in one short transaction under the task
-lock. A lost response records failure with an unknown-delivery diagnostic,
-not a claim that nothing was sent. For GitHub/GitLab merge and queue actions
+After an external provider mutation, write the existing accepted or failed
+result with the claim transition in one short transaction under the task
+lock. A lost response records unknown delivery, not proof nothing was sent.
+For GitHub/GitLab merge and provider queue mutations,
 use their existing attempt/error records; for fork-CI transition `claimed`
 to `approved`/`failed` and retain suppression. Keep existing GitHub manual
 retry and GitLab next-pass evaluation; do not make a returned error wait
@@ -101,11 +101,12 @@ or GitLab's `RecordTaskMRFixAttempt` result, and settle the exact dispatch
 claim. Use transaction-taking helpers under the existing task-before-session
 lock order. Replace `OnQueued`'s post-insert transaction and compensating
 snapshot restore for this path. Commit all three changes before queue drain
-or any acceptance event. A coalesced replacement does not charge a new
-round; an admitted insert does, except when the same attempt already
-charged a round during direct admission. If the transaction rolls back,
-there is no queue admission or provider result. Startup/offline recovery
-releases the orphaned queue-only claim without creating an accepted result.
+or any acceptance event. Give the queue transaction the actual insert vs
+replace outcome and a separate typed `roundChargedAtDirectAdmission` flag.
+Remove `ci_automation_dispatch.go`'s capacity fallback wrapper that forces
+`replaced=true`. Charge iff this writes a new entry and the direct attempt
+has not already charged. On rollback there is no queue admission or provider
+result; recovery releases an orphaned queue-only claim without creating one.
 
 For **GitHub direct auto-fix**, at `OnDirectAdmission` atomically arm the
 exact claim and write the existing `running` attempt with its turn ID,
@@ -120,23 +121,42 @@ reconciler and result protocol. Keep retryable re-arm for an
 undispositioned turn. It is a new admission with fresh ownership, not
 replay of the orphaned send.
 
-**GitLab direct auto-fix** has no queued/running attempt protocol. Record
-the existing fix result and charge one round only on confirmed
-direct-turn acceptance. A capacity refusal leaves no direct round
-charge; its queued insert charges one, and a replacement charges none.
-Keep existing next-pass policy for a failed or unknown direct send;
-recovery itself must never send.
+**GitLab direct auto-fix** does not book a round before acceptance. At
+`OnDirectAdmission`, arm the exact claim with session incarnation and
+pre-created turn ID, and write a provisional signature marker on
+`gitlab_task_mr_state` in the same transaction. Store the attempt ID,
+signature, session ID and arm time separately from the last confirmed fix
+and checkpoint. Check the marker for the same feedback signature before
+empty-delta handling or any new admission, and re-read it under the writer
+fence. It uses the existing recent-attempt delay for auto-merge and does
+not bypass current readiness checks.
 
-For **lifecycle prompts** and **GitLab direct auto-fix**, when admission
-and provider result do not commit together, keep acceptance evidence on
-the exact claim. Write it in the transaction that admits the queue
-entry or records authoritative turn acceptance; bind attempt, session
-incarnation, entry/turn ID, acceptance time, and typed result inputs.
-No prompt bodies or credentials. A user-message row alone is not turn
-acceptance, and a reused queue entry ID alone is not admission of this
-attempt. The shared coordinator consumes confirmed evidence once, even
-after queue drain. No receipt proves no admission only for a queue writer
-that atomically records it. An unconfirmed direct send stays unknown.
+The agentctl ACK is process-local. In `promptTask`'s `onAccepted` callback,
+use a bounded, cancellation-independent context and the exact claim CAS
+(attempt, owner, phase, session incarnation, pre-created turn and observed
+turn ID). In one transaction record `RecordTaskMRFixAttempt` with one
+round charge, consume that attempt's provisional marker, and settle the
+claim. A transcript message or pre-created turn is not proof of acceptance.
+A failed write leaves the exact claim available for settlement, not for
+prompt retry. A crash before that commit can leave a prompt that reached
+the agent; close the claim as unknown delivery without charging a round,
+but retain the signature marker so ordinary evaluation cannot resend the
+same feedback. A definitively unsent rejection clears only its own
+marker. For a capacity refusal, clear the matching marker in the fallback
+queue transaction and charge one round on insert, zero on replacement.
+A changed feedback signature remains eligible for normal evaluation under
+the round cap; a new committed admission supersedes the older marker.
+Do not treat elapsed time or missing turn state as proof that no send
+occurred. External GitLab merge retries keep their existing policy.
+
+**PR/MR lifecycle prompts** already use `queueAndDrainLifecyclePrompt`,
+even for idle sessions; there is no separate direct-send admission.
+Move `RecordTaskPRLifecyclePrompt` or `RecordTaskMRLifecyclePrompt`
+into the queue insert/replacement transaction with exact claim settlement,
+before status publication or immediate drain. Use the existing lifecycle
+checkpoint as the acceptance record; a crash before commit leaves neither
+entry nor checkpoint, and a crash after commit must not requeue the event.
+No new direct-turn acceptance table or extra copy of a prompt is needed.
 
 Run provider claim settlement before `reconcileCIAutoFixAttemptsOnStartup`
 and before provider polling or queue drain. Restrict destructive orphan

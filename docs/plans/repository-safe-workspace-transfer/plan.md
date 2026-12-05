@@ -219,6 +219,11 @@ Round 27 reviewed `78e8848a94`: one finding. Register the launch signal
 at issuance, including first admission. Wake waiters on every committed
 end of token ownership and switch legacy waiters when a ledger appears.
 
+Round 28 reviewed `8e513d2ff9`: two findings. Only a session of the
+environment's owning task can elect suspended preparation. Ambiguous
+claim commits keep their signals until exact settlement or proof of
+absence, with same-boot recovery if read-back is unavailable.
+
 ## Verification results
 
 The SQLite diagnostic probe used `seedTaskTransferFixture` and the real

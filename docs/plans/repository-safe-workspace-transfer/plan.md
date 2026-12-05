@@ -146,6 +146,10 @@ delivery was possible across all send paths, preserving retries for early
 refusals. The orchestrator retries retained settlement outcomes on the next
 association pass or a background timer, without resending the prompt.
 
+Round 13 reviewed `4a2a779d88`: two findings. Executor and passthrough
+refusals preserve no-send evidence. Provider settlement hooks run before
+options gating, with timer coverage for archived and deleted tasks.
+
 ## Verification results
 
 The SQLite diagnostic probe used `seedTaskTransferFixture` and the real

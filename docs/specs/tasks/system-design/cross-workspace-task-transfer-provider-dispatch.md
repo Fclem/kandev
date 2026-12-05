@@ -158,6 +158,12 @@ immediately before a path hands this prompt to the executor or a launch
 that carries it; promptless startup and admission checks do not mark it.
 `lifecycle.ErrPromptNotDispatched` proves that a specific call did not
 reach transport; it cannot erase evidence from an earlier possible send.
+In `executor_interaction.go`, mark executor pre-dispatch failures and
+passthrough failures before the first `WritePassthroughStdin` with
+`lifecycle.MarkPromptNotDispatched`. Keep that mark when translating
+`lifecycle.ErrExecutionNotFound` to `executor.ErrExecutionNotFound`,
+preserving `errors.Is` for fallback. Once a PTY write is attempted, an error
+does not prove no send: earlier bytes may already have reached the agent.
 At return, no-send means a failed call with no observed ACK, no
 `acceptedPromptDispatchError`, and all attempted delivery paths proven
 unsent (or no delivery path entered). Do not maintain a list of early
@@ -227,15 +233,17 @@ The lock spans admission, dispatch and worker drain, including shutdown.
 
 The orchestrator owns live settlement retries. Retain the result and
 settlement inputs by exact claim ref, without retaining prompt bodies or
-credentials. `handleTaskPRCIAutomationWithRefresh` and
-`handleTaskMRCIAutomation` try due settlement for their association before
-new admission, even if its options no longer allow dispatch. A single
-timer under `Service.startBackgroundRecovery` drains due entries when
-there are no provider events. Use bounded attempts and backoff with a
-maximum delay, not a maximum attempt count. Cancel and join this worker
-with orchestrator shutdown. Serialize competing retries of the same ref;
-drop its retained result only after commit or a stale CAS. This worker
-calls `settleProviderDispatchTx`, never a dispatch path or provider send.
+credentials. For active tasks, try due settlement in
+`handleTaskPRCIAutomationWithRefresh` and
+`handleTaskMRLifecycleAutomationWithObservation` after verifying the task
+is present and not archived, before loading or gating on options.
+Archived and deleted tasks rely on the timer under
+`Service.startBackgroundRecovery`, which also covers missing provider events.
+Bound each attempt by a timeout and retry with capped exponential backoff
+until commit, stale CAS or shutdown. Cancel and join the worker at shutdown.
+Serialize competing retries of the same ref.
+Drop the retained result only on commit or stale CAS. Retry only
+`settleProviderDispatchTx`, never a dispatch path or provider send.
 
 Startup reconciles durable claims before pollers and queue drain; it
 cannot recover a lost process-local result. Within the same incarnation,

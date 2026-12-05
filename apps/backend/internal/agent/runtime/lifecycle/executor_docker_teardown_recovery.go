@@ -87,11 +87,9 @@ func recoveredLocalDockerExit(record *models.ExecutorRunning, containerID string
 	if !dockerTeardownClaimMatchesRow(record, attempt) {
 		return nil
 	}
-	if attempt.Confirmed && !attempt.retainsDockerContainer() &&
-		(attempt.Force || shouldRunExecutorCleanup(attempt.Reason)) {
-		return dockerTeardownOfflineCandidate(record, containerID)
-	}
-	if !authorizedDockerStopOnly(attempt) {
+	authorizedRemoval := attempt.Confirmed && !attempt.retainsDockerContainer() &&
+		(attempt.Force || shouldRunExecutorCleanup(attempt.Reason))
+	if !authorizedRemoval && !authorizedDockerStopOnly(attempt) {
 		return nil
 	}
 	instance := dockerTeardownOfflineCandidate(record, containerID)
@@ -240,14 +238,27 @@ func mergeLocalDockerTeardownEvidence(initial, observed *agentctl.InstanceInfo, 
 func (r *DockerExecutor) recoverLocalDockerAbsence(row *models.ExecutorRunning, containerID, reason string) *ExecutorInstance {
 	instance := dockerTeardownAbsence(row, containerID)
 	instance.recoveredDockerVersion, instance.recoveredDockerRowID = row.UpdatedAt, row.ID
-	if shouldRunExecutorCleanup(reason) && r.kandevHomeDir != "" {
-		root := InstanceSessionRoot(r.kandevHomeDir, instance.InstanceID)
+	if root := r.dockerSessionCleanupRoot(instance.InstanceID, reason); root != "" {
 		instance.cleanupRecoveredDockerAbsence = func(ctx context.Context, validate func(context.Context) error) error {
 			if err := validate(ctx); err != nil {
 				return err
 			}
-			return os.RemoveAll(root)
+			return removeDockerSessionDir(root)
 		}
 	}
 	return instance
+}
+
+func (r *DockerExecutor) dockerSessionCleanupRoot(instanceID, reason string) string {
+	if !shouldRunExecutorCleanup(reason) {
+		return ""
+	}
+	return InstanceSessionRoot(r.kandevHomeDir, instanceID)
+}
+
+func removeDockerSessionDir(root string) error {
+	if root == "" {
+		return nil
+	}
+	return os.RemoveAll(root)
 }

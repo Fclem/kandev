@@ -2957,3 +2957,72 @@ The initial normal hook run flagged `guarded_teardown.go` at 812 effective
 lines. Its Docker-specific fallback predicates moved unchanged into
 `guarded_teardown_docker.go`; the last race command rechecks both fallback
 and the new regressions after that move.
+
+### Round 16: tracked Docker teardown retries
+
+Base: `fae18be1ce85b22bdb599eee349144339ebc217d`. Acceptance:
+`AC-AGENTS-BACKGROUND-WORK-012.6`. No steering or prompt-admission change.
+
+1. **Outage-only confirmation.** RED: tracked Stop and both idle retry phases
+   skipped an authenticated forward restored after the retention veto. GREEN:
+   retries requalify the saved exact owner before Engine work; the restored
+   forward seals the original attempt and reaps under a successor. Both keep
+   the producer, child, queue incarnation and original hard deadline. The
+   genuine-outage and exact-exit controls still stop or complete stop-only
+   without a producer fence.
+2. **Successor evidence.** RED: the local seal and terminal drain-only
+   successors returned Closing without persisting it; an exact-child refusal
+   also left the drain successor without a rejection record. GREEN: both
+   dispatch paths checkpoint the exact response through the shared Docker
+   evidence precedence and owner CAS. Later 503s and restart cannot turn the
+   saved active or refused response into fallback authority. The matching
+   reap completes the same successor; terminal disposal also requires Engine
+   absence.
+3. **Tracked absence cleanup.** RED: `RemoveAll` returned permission denied
+   for a real session root, but Stop reported success and reached the fence.
+   A row version change at Engine readback did not stop cleanup. GREEN:
+   pre-existing and newly discovered Engine absence use error-returning
+   cleanup under retention admission and the same exact row/version,
+   incarnation, and target validation as recovery. The fence and durable
+   disposition wait for cleanup; no best-effort fence races them. Incarnation
+   or row rotation and retention leave the artifact and claim untouched.
+   Restoring directory write access completes the original claim without
+   another Engine mutation, including a qualified row without a pending owner.
+
+Focused checks from `apps/backend`, using SQLite and controlled HTTP/filesystem:
+
+```bash
+pattern='^(TestRound16.*|TestReview15.*|TestLocalDockerRetainedControlEvidenceSurvivesUnavailablePeer|TestLocalDockerFirstQualifiedOutageAfterRestart'
+pattern+='|TestLocalDockerRestartCleansExactAbsentSessionRoot|TestLocalDockerRetriesUnavailableNonceUntilExactControlReceipt'
+pattern+='|TestRound12LocalStopOnlyCrashRestoresDisposition|TestLocalDockerRestartsAuthorizedRemovalOfExitedContainer'
+pattern+='|TestRound10RemoteDockerRetainedEvidenceSurvivesUnavailablePeer|TestRound11IdleFallbackDoesNotReclaimSuspendedRowOnNextRestart'
+pattern+='|TestRound12DrainOnlyDisposalRequiresEngineAbsence|TestRound12DrainOnlyStopCompletesDurableDisposition'
+pattern+='|TestTerminalContainerFallbackFencesProducerOnlyAfterExactStop|TestUnreportedRetainedStopFencesUntilExactContainerFallback'
+pattern+='|TestUnverifiedReapIsRetriedUnderTheSameAttempt)$'
+go test -trimpath -race -v -count=1 -run "$pattern" ./internal/agent/runtime/lifecycle
+go test -trimpath -race -v -count=1 \
+  -run '^(TestCheckpointExecutorRunningMetadataRejectsRotatedOwner|TestDockerIdleSuspensionCompletionIsAtomicAndOwnerQualified|TestOwnerFenceAndProducerSettlement|TestVerifiedDeathBeforeFirstReceiptFencesProducer)$' \
+  ./internal/task/repository/sqlite
+```
+
+After suppressing the duplicate absence notification and extracting the
+shared completion helpers, this final lifecycle check passed:
+
+```bash
+pattern='^(TestRound16.*|TestTerminalContainerFallbackFencesProducerOnlyAfterExactStop|TestRound9PendingOrdinaryRemoteStopStagesUnreportableExactOwner'
+pattern+='|TestRound12DrainOnlyStopCompletesDurableDisposition|TestLocalDockerRestartsAuthorizedRemovalOfExitedContainer)$'
+go test -trimpath -race -v -count=1 -run "$pattern" ./internal/agent/runtime/lifecycle
+```
+
+The first normal hook run flagged nesting in `stopIdleACPProcess`. After
+separating the idle phase write, the following race check passed:
+
+```bash
+go test -trimpath -race -v -count=1 \
+  -run '^(TestRound16.*|TestRound11IdleFallbackDoesNotReclaimSuspendedRowOnNextRestart|TestRound12DrainOnlyStopCompletesDurableDisposition)$' \
+  ./internal/agent/runtime/lifecycle
+```
+
+The SQLite checks passed. No production SQL changed; SQL guard was not
+required, and the PostgreSQL subtests were skipped without a DSN. No live Docker,
+SSH, provider capture or browser run. Known broad-suite failures were not rerun.

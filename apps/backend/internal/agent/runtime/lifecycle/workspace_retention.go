@@ -44,7 +44,9 @@ func (m *Manager) stopWorkspaceRuntime(ctx context.Context, backend ExecutorBack
 	if err := backend.StopInstance(ctx, instance, force); err != nil {
 		return err
 	}
-	if backend.Name() == executor.NameDocker && instance.ContainerID != "" &&
+	// Guarded absence is fenced by the exact durable teardown completion.
+	guardedAbsence := instance.verifiedContainerAbsent && instance.teardownRequest.AttemptID != ""
+	if backend.Name() == executor.NameDocker && instance.ContainerID != "" && !guardedAbsence &&
 		(force || instance.AgentStopFailed || shouldTeardownDockerContainer(instance.StopReason)) {
 		m.notifyBackgroundWorkProducerInstanceResolved(instance.SessionID, instance.deliveryIncarnationID,
 			instance.InstanceID, instance.Metadata, instance.verifiedContainerAbsent)

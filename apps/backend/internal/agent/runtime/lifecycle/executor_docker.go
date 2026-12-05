@@ -840,8 +840,11 @@ func (r *DockerExecutor) StopInstance(ctx context.Context, instance *ExecutorIns
 	// dir because a resume may re-attach to the same container and its bind
 	// mounts.
 	teardownContainer := shouldTeardownDockerContainer(instance.StopReason)
+	sessionRoot := r.dockerSessionCleanupRoot(instance.InstanceID, instance.StopReason)
 	if !instance.verifyContainerTeardown {
-		r.cleanupDockerSessionDir(instance)
+		CleanupAgentSessionDir(sessionRoot, r.logger)
+	} else if instance.validateTeardownTarget == nil && sessionRoot != "" {
+		return ErrExecutionTeardownClosing
 	}
 
 	if instance.ContainerID == "" {
@@ -873,8 +876,7 @@ func (r *DockerExecutor) StopInstance(ctx context.Context, instance *ExecutorIns
 		}
 		if outcome == RecoveryOutcomeRecordedResourceAbsent {
 			instance.verifiedContainerAbsent = true
-			r.cleanupDockerSessionDir(instance)
-			return nil
+			return removeDockerSessionDir(sessionRoot)
 		}
 		if outcome == RecoveryOutcomeRecordedResourceStopped && !force && !shouldRunExecutorCleanup(instance.StopReason) {
 			return nil
@@ -887,15 +889,9 @@ func (r *DockerExecutor) StopInstance(ctx context.Context, instance *ExecutorIns
 		return err
 	}
 	if instance.verifiedContainerAbsent {
-		r.cleanupDockerSessionDir(instance)
+		return removeDockerSessionDir(sessionRoot)
 	}
 	return nil
-}
-
-func (r *DockerExecutor) cleanupDockerSessionDir(instance *ExecutorInstance) {
-	if shouldRunExecutorCleanup(instance.StopReason) && r.kandevHomeDir != "" && instance.InstanceID != "" {
-		CleanupAgentSessionDir(InstanceSessionRoot(r.kandevHomeDir, instance.InstanceID), r.logger)
-	}
 }
 
 // shouldTeardownDockerContainer extends terminal cleanup with stale execution

@@ -273,7 +273,8 @@ func classifyRemoteDockerEngineRecovery(record *models.ExecutorRunning, containe
 		instance.recoveredDockerExited = true
 		return instance, ""
 	}
-	if outcome == RecoveryOutcomeRecordedResourceStopped && attempt.PendingDockerOwner != nil {
+	if outcome == RecoveryOutcomeRecordedResourceStopped && (attempt.PendingDockerOwner != nil ||
+		(attempt.Confirmed && unreportedDockerFallback(attempt) && dockerTeardownClaimMatchesRow(record, attempt))) {
 		if offline := dockerTeardownControlOffline(record, containerID, attempt, errDockerTeardownControlOffline); offline != nil {
 			return offline, ""
 		}

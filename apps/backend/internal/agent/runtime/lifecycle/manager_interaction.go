@@ -1780,7 +1780,7 @@ func (m *Manager) StopAgentWithReason(ctx context.Context, executionID string, r
 	stopWatch.advance(stopWaitRemove)
 	m.RemoveExecution(executionID)
 	if !retainedTeardown && execution.Owner.Kind != ExecutionOwnerRun && !preservePassthroughConversation &&
-		(attempt == nil || attempt.PendingDockerOwner == nil) {
+		!keepsDockerTeardownReceipt(execution, attempt) {
 		m.deleteExecutorRunning(ctx, executionInventorySessionID(execution), execution.ID)
 	}
 	if pendingRecovery != nil {
@@ -3655,7 +3655,13 @@ func (m *Manager) stopAgentViaBackend(ctx context.Context, executionID string, e
 		runtimeInstance.verifyContainerTeardown = (attempt.Request.Intent != agentctltypes.TeardownRetained || attempt.AgentStopFailed) &&
 			exactDockerTeardownTarget(execution)
 	}
-	runtimeInstance.validateTeardownTarget = m.dockerStopTargetValidator(execution, runtimeInstance, attempt)
+	localTeardownRow, err := m.prepareTrackedLocalDockerStop(ctx, execution, runtimeInstance, attempt)
+	if err != nil {
+		return err
+	}
+	if localTeardownRow == nil {
+		runtimeInstance.validateTeardownTarget = m.dockerStopTargetValidator(execution, runtimeInstance, attempt)
+	}
 	if execution.RuntimeName == executor.NameKubernetes {
 		metadata, resolveErr := m.currentKubernetesConnectionMetadata(ctx, runtimeInstance.Metadata)
 		if resolveErr != nil {
@@ -3677,23 +3683,7 @@ func (m *Manager) stopAgentViaBackend(ctx context.Context, executionID string, e
 		}
 		return err
 	}
-	// A Docker stop is not a producer fence without exact Engine absence.
-	if runtimeInstance.verifiedContainerAbsent && attempt != nil {
-		if attempt.PendingDockerOwner != nil {
-			if err := m.completePendingDockerAbsence(ctx, attempt); err != nil {
-				return err
-			}
-			next := *attempt
-			next.Confirmed, next.Disposed = true, true
-			execution.teardownAttempt.Store(&next)
-			return nil
-		}
-		return m.recordExecutionTeardownEvidence(ctx, execution, runtimeInstance.SessionID, attempt.Request.ProducerID, true)
-	}
-	if attempt != nil && exactDockerTeardownTarget(execution) && (force || shouldRunExecutorCleanup(reason)) {
-		return ErrExecutionTeardownClosing
-	}
-	return nil
+	return m.finishGuardedDockerBackendStop(ctx, execution, runtimeInstance, attempt, localTeardownRow, force)
 }
 
 // stopPassthroughProcess stops the passthrough interactive process if one is running.

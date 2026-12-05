@@ -248,7 +248,7 @@ func (m *Manager) stopAndPersistIdleSuspension(
 	stage *string,
 ) error {
 	attempt := execution.teardownAttempt.Load()
-	if running.IdleSuspensionState != models.ExecutorIdleSuspensionAgentStopped || (attempt != nil && !attempt.Confirmed) {
+	if running.IdleSuspensionState != models.ExecutorIdleSuspensionAgentStopped || needsIdleTeardownRetry(execution, attempt) {
 		if err := m.stopIdleACPProcess(ctx, store, execution, running, identity, stage); err != nil {
 			return err
 		}
@@ -358,29 +358,37 @@ func (m *Manager) stopIdleACPProcess(
 	identity IdleSuspensionIdentity,
 	stage *string,
 ) error {
-	if !execution.idleSuspensionAgentStopped.Load() {
-		if execution.teardownAttempt.Load() == nil {
-			if err := m.validateLiveIdleSuspensionPolicy(ctx, store, identity, running, stage); err != nil {
-				return err
-			}
-		}
-		*stage = "agentctl_stop"
-		agentStopFailed, err := m.stopAgentctlBeforeRuntime(ctx, execution, StopReasonIdleSuspension, false, false, &identity)
-		if err != nil {
-			return fmt.Errorf("stop ACP process for idle suspension: %w", err)
-		}
-		if agentStopFailed && execution.teardownAttempt.Load() == nil {
-			resetErr := store.CompareAndSetExecutorRunningIdleSuspension(
-				ctx, identity.SessionID, identity.ExecutionID, time.Time{},
-				models.ExecutorIdleSuspensionInProgress, models.ExecutorIdleSuspensionNone,
-			)
-			if resetErr == nil {
-				execution.idleSuspensionAgentStopped.Store(false)
-			}
-			return errors.Join(fmt.Errorf("stop ACP process for idle suspension: agentctl rejected stop"), resetErr)
-		}
-		execution.idleSuspensionAgentStopped.Store(true)
+	attempt := execution.teardownAttempt.Load()
+	if execution.idleSuspensionAgentStopped.Load() && !needsIdleTeardownRetry(execution, attempt) {
+		return m.persistIdleAgentStopped(ctx, store, execution, running, identity, stage)
 	}
+	if attempt == nil {
+		if err := m.validateLiveIdleSuspensionPolicy(ctx, store, identity, running, stage); err != nil {
+			return err
+		}
+	}
+	*stage = "agentctl_stop"
+	agentStopFailed, err := m.stopAgentctlBeforeRuntime(ctx, execution, StopReasonIdleSuspension, false, false, &identity)
+	if err != nil {
+		return fmt.Errorf("stop ACP process for idle suspension: %w", err)
+	}
+	if agentStopFailed && execution.teardownAttempt.Load() == nil {
+		resetErr := store.CompareAndSetExecutorRunningIdleSuspension(
+			ctx, identity.SessionID, identity.ExecutionID, time.Time{},
+			models.ExecutorIdleSuspensionInProgress, models.ExecutorIdleSuspensionNone,
+		)
+		if resetErr == nil {
+			execution.idleSuspensionAgentStopped.Store(false)
+		}
+		return errors.Join(fmt.Errorf("stop ACP process for idle suspension: agentctl rejected stop"), resetErr)
+	}
+	execution.idleSuspensionAgentStopped.Store(true)
+	return m.persistIdleAgentStopped(ctx, store, execution, running, identity, stage)
+}
+
+func (m *Manager) persistIdleAgentStopped(ctx context.Context, store idleSuspensionInventory, execution *AgentExecution,
+	running *models.ExecutorRunning, identity IdleSuspensionIdentity, stage *string,
+) error {
 	// The guarded checkpoint already records the reap under the exact owner.
 	// Commit the idle phase only with the verified runtime disposition.
 	if attempt := execution.teardownAttempt.Load(); attempt != nil && attempt.PendingDockerOwner != nil {
@@ -400,6 +408,10 @@ func (m *Manager) stopIdleACPProcess(
 		return fmt.Errorf("persist ACP stop for idle suspension: %w", err)
 	}
 	return nil
+}
+
+func needsIdleTeardownRetry(execution *AgentExecution, attempt *executionTeardownAttempt) bool {
+	return attempt != nil && (!attempt.Confirmed || needsDockerFallbackRecheck(execution, attempt))
 }
 
 func (m *Manager) validateLiveIdleSuspensionPolicy(

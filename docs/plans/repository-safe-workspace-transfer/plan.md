@@ -215,6 +215,10 @@ writers and sibling resumes against protected preparation. Wait for the
 exact launch's ready publication or relinquishment separately from root
 settlement, without polling or holding database locks.
 
+Round 27 reviewed `78e8848a94`: one finding. Register the launch signal
+at issuance, including first admission. Wake waiters on every committed
+end of token ownership and switch legacy waiters when a ledger appears.
+
 ## Verification results
 
 The SQLite diagnostic probe used `seedTaskTransferFixture` and the real

@@ -268,17 +268,28 @@ environment. Only the elected launch may proceed while it owns a
 protected `creating` claim. A same-incarnation sibling encountering
 that claim, including a loser of election, waits on a second local
 signal keyed by the exact materialization launch token (not the root
-attempt or session). Its owner registers it with claim election and
-signals after durable ready publication or relinquishment. Root
-settlement never signals launch completion. Attach using the exact
-observed token and reload after waking; if no matching signal exists,
-reload once for a racing commit and otherwise return the typed
-workspace preparing error. On relinquishment, reuse only if actually
-ready; a still-suspended claim needs normal authorized re-election
-and unsettled cleanup remains busy. An owner in another incarnation,
-an expired deadline, or an unavailable matching signal returns the
-typed preparing error, never legacy ready polling. Use the same wait budget and
-hold no locks across either wait.
+attempt or session). Register the signal before committing token
+issuance, at first root admission or successor election. Close it
+after any committed transition that ends that token's ownership:
+ready publication, self-settlement to suspended, relinquishment,
+failed or artifact settlement, or reconciler settlement. An abort
+can end both claims in one transaction; close both signals after
+commit. Root settlement that leaves a live finalizer does not close
+its launch signal. A failed claim transaction cannot leave a signal
+registered for an uncommitted token.
+
+Attach to the exact observed token, then reload on wake. Reuse a ready
+environment; elect a suspended one only if authorized; route a failed
+one to existing re-election/reset handling; honor artifact protection
+and return busy for relinquished but unsettled cleanup. A legacy
+`waitForTaskEnvironmentReady` iteration, including the binding retry,
+re-reads the ledger with the environment state and switches to this
+path as soon as the claim is protected. If no matching local signal
+exists, reload once for a racing commit and apply the same state
+rules. If it is still protected and owned by another incarnation, the
+deadline elapsed, or its signal is unavailable, return typed preparing
+without polling. Keep the original wait budget and hold no locks
+across either wait.
 The winner reloads its claim and carries outstanding-step authority
 past existing-runtime fast paths; neither start nor resume may skip
 to attach or replace the verified preparing environment.

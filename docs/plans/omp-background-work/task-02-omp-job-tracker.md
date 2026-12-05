@@ -2797,3 +2797,16 @@ the hook set, package selection, comparison base and rules are unchanged.
   The terminal case removes the exact target and fences the producer only
   upon Engine absence. Guarded session-file cleanup also waits for absence;
   exit alone still completes only stop-only disposition.
+
+### Round 13: local Docker control availability
+
+- RED: after Health succeeded and nonce authentication returned 503, the
+  local continuation did not settle when the exact control receipt became
+  available.
+- GREEN under `-race`: `TestLocalDockerRetriesUnavailableNonceUntilExactControlReceipt`
+  covers both startup 503 and startup 403 followed by 503 past the deadline.
+  The second case persists the refusal, neither case mutates the Engine,
+  and the authenticated exact receipt completes the stop without the
+  instance forward. `TestRound12NonceOnlyControlHandshakeAvailability`,
+  `TestLocalDockerRecoversExactTeardownWithoutStartingContainer`, and
+  `TestLocalDockerRestartsAuthorizedRemovalOfExitedContainer` also passed.

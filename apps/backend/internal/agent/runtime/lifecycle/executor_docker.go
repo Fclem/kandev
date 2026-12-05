@@ -955,22 +955,38 @@ func (r *DockerExecutor) recoverDockerTeardown(ctx context.Context, record *mode
 	default:
 		return nil
 	}
+	return r.recoverLiveDockerTeardown(ctx, client, req, record, containerID, attempt)
+}
+
+func (r *DockerExecutor) recoverLiveDockerTeardown(ctx context.Context, client *docker.Client, req *ExecutorCreateRequest,
+	record *models.ExecutorRunning, containerID string, attempt *executionTeardownAttempt,
+) *ExecutorInstance {
 	var containerIP string
+	var err error
 	if r.endpoints == nil {
 		containerIP, err = client.GetContainerIP(ctx, containerID)
 		if err != nil {
 			return nil
 		}
 	}
-	peer, probeErr := r.recoverDockerTeardownPeer(ctx, client, req, record, containerID, containerIP, attempt)
-	if peer == nil {
-		return dockerTeardownControlOffline(record, containerID, attempt, probeErr)
+	recovered, probeErr := r.recoverDockerTeardownPeer(ctx, client, req, record, containerID, containerIP, attempt)
+	if ctx.Err() == nil && dockerTeardownClaimMatchesRow(record, attempt) {
+		return qualifyLocalDockerControlRecovery(record, containerID, recovered, probeErr)
 	}
-	return &ExecutorInstance{
-		InstanceID: record.AgentExecutionID, TaskID: record.TaskID, SessionID: record.SessionID,
-		AgentProfileID: record.ExecutionProfileID, RuntimeName: r.Name(), Client: peer, ContainerID: containerID,
-		ContainerIP: containerIP, WorkspacePath: record.WorktreePath, Metadata: req.Metadata,
+	if recovered != nil {
+		return recovered
 	}
+	return dockerTeardownControlOffline(record, containerID, attempt, probeErr)
+}
+
+func qualifyLocalDockerControlRecovery(row *models.ExecutorRunning, containerID string, instance *ExecutorInstance, err error) *ExecutorInstance {
+	if instance == nil {
+		instance = dockerTeardownOfflineCandidate(row, containerID)
+		instance.recoveredDockerUnavailable = teardownAttemptUnreported(err)
+		instance.recoveredDockerRejected = remoteDockerRetainRefused(err)
+	}
+	instance.recoveredDockerVersion, instance.recoveredDockerRowID = row.UpdatedAt, row.ID
+	return instance
 }
 
 func recoveredLocalDockerExit(record *models.ExecutorRunning, containerID string, attempt *executionTeardownAttempt) *ExecutorInstance {
@@ -993,7 +1009,7 @@ func recoveredLocalDockerExit(record *models.ExecutorRunning, containerID string
 func (r *DockerExecutor) recoverDockerTeardownPeer(
 	ctx context.Context, client *docker.Client, req *ExecutorCreateRequest, record *models.ExecutorRunning,
 	containerID, containerIP string, attempt *executionTeardownAttempt,
-) (*agentctl.Client, error) {
+) (*ExecutorInstance, error) {
 	controlHost, controlPort, err := r.resolveEndpoint(ctx, client, containerID, AgentCtlPort, containerIP)
 	if err != nil {
 		return nil, err
@@ -1004,15 +1020,37 @@ func (r *DockerExecutor) recoverDockerTeardownPeer(
 		return nil, err
 	}
 	info, token, err := recoverRemoteDockerControlInstance(ctx, control, req, record)
-	if err != nil || !validRemoteDockerInstance(info, req, record) {
+	exact := dockerTeardownClaimMatchesRow(record, attempt)
+	if err != nil {
+		if exact {
+			return nil, err
+		}
 		return nil, nil
+	}
+	if !validRemoteDockerInstance(info, req, record) || !matchesDockerTeardownInventory(info, attempt) {
+		return nil, errTeardownPeerChanged
+	}
+	if receipt := completedDockerStopFromControl(info, attempt); exact && receipt != nil {
+		instance := dockerTeardownOfflineCandidate(record, containerID)
+		instance.recoveredDockerStop, instance.recoveredDockerIncarnation = receipt, info.QueueIncarnationID
+		return instance, nil
 	}
 	host, port, err := r.resolveEndpoint(ctx, client, containerID, info.Port, containerIP)
 	if err != nil {
 		return nil, err
 	}
-	peer, _, _, _, _ := recoverDockerTeardownClient(ctx, r.logger, host, port, control, req, record, info, token, attempt)
-	return peer, nil
+	peer, _, _, _, err := recoverDockerTeardownClient(ctx, r.logger, host, port, control, req, record, info, token, attempt)
+	if peer == nil {
+		if exact {
+			return nil, err
+		}
+		return nil, nil
+	}
+	return &ExecutorInstance{
+		InstanceID: record.AgentExecutionID, TaskID: record.TaskID, SessionID: record.SessionID,
+		AgentProfileID: record.ExecutionProfileID, RuntimeName: r.Name(), Client: peer, ContainerID: containerID,
+		ContainerIP: containerIP, WorkspacePath: record.WorktreePath, Metadata: req.Metadata,
+	}, nil
 }
 
 // Close closes the Docker client if it was initialized.

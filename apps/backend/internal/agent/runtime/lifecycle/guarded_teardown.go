@@ -582,7 +582,8 @@ func executionTeardownFallbackEligible(execution *AgentExecution, attempt *execu
 		return false
 	}
 	if !exactDockerTeardownTarget(execution) || time.Now().Before(attempt.HardDeadline) ||
-		teardownIdentityRejected(stopErr) || errors.Is(stopErr, models.ErrExecutionRotated) {
+		attempt.StopReport == retainedStopRejected || teardownIdentityRejected(stopErr) ||
+		errors.Is(stopErr, models.ErrExecutionRotated) {
 		return false
 	}
 	if attempt.PendingDockerOwner != nil && stopErr != nil && !teardownAttemptUnreported(stopErr) {

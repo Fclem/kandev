@@ -113,11 +113,33 @@ func (m *Manager) restoreLocalDockerTeardown(ctx context.Context, instance *Exec
 	if err != nil {
 		return err
 	}
+	attempt := execution.teardownAttempt.Load()
+	if !instance.recoveredDockerVersion.IsZero() {
+		if err := m.validateLocalDockerControlRecovery(ctx, row, instance, attempt); err != nil {
+			return err
+		}
+	}
+	if instance.recoveredDockerRejected && !attempt.Confirmed {
+		if err := m.checkpointLocalDockerControlRefusal(ctx, row, execution, attempt); err != nil {
+			return err
+		}
+	}
 	if err := m.executionStore.Add(execution); err != nil {
 		return err
 	}
 	m.armExecutionTeardownWaiter(execution)
 	return nil
+}
+
+func (m *Manager) validateLocalDockerControlRecovery(ctx context.Context, row *models.ExecutorRunning,
+	instance *ExecutorInstance, attempt *executionTeardownAttempt,
+) error {
+	if row.ID != instance.recoveredDockerRowID || !row.UpdatedAt.Equal(instance.recoveredDockerVersion) ||
+		!dockerTeardownClaimMatchesRow(row, attempt) {
+		return models.ErrExecutionRotated
+	}
+	identity := sessionDeletionIdentity{taskID: row.TaskID, sessionID: row.SessionID, incarnationID: dockerTeardownIncarnation(attempt)}
+	return m.validateObservedDockerRow(ctx, identity, row)
 }
 
 func (m *Manager) completeRecoveredLocalDockerStop(ctx context.Context, row *models.ExecutorRunning, instance *ExecutorInstance) error {
@@ -268,6 +290,9 @@ func (m *Manager) retryDisconnectedDockerTeardown(
 			State: types.TeardownRetainedState, Reaped: true,
 		}, nil)
 	case recovered.recoveredControlOffline:
+		if row.Runtime == agentruntime.RuntimeDocker && dockerTeardownClaimMatchesRow(row, attempt) {
+			return m.retryUnattachedLocalDockerControl(ctx, row, execution, attempt, recovered)
+		}
 		return m.finishResolvedExecutionTeardown(ctx, execution, nil, attempt, types.TeardownResult{},
 			errDockerTeardownControlOffline, attempt.PendingDockerOwner != nil && attempt.CaptureChild)
 	case recovered.Client != nil:
@@ -275,6 +300,40 @@ func (m *Manager) retryDisconnectedDockerTeardown(
 	default:
 		return false, ErrExecutionTeardownClosing
 	}
+}
+
+func (m *Manager) retryUnattachedLocalDockerControl(ctx context.Context, row *models.ExecutorRunning,
+	execution *AgentExecution, attempt *executionTeardownAttempt, recovered *ExecutorInstance,
+) (bool, error) {
+	if recovered.recoveredDockerRejected {
+		if err := m.checkpointLocalDockerControlRefusal(ctx, row, execution, attempt); err != nil {
+			return false, err
+		}
+		return false, ErrExecutionTeardownClosing
+	}
+	if !recovered.recoveredDockerUnavailable || attempt.StopReport == retainedStopRejected {
+		return false, ErrExecutionTeardownClosing
+	}
+	return m.finishResolvedExecutionTeardown(ctx, execution, nil, attempt, types.TeardownResult{}, errDockerTeardownControlOffline, false)
+}
+
+func (m *Manager) checkpointLocalDockerControlRefusal(ctx context.Context, row *models.ExecutorRunning,
+	execution *AgentExecution, attempt *executionTeardownAttempt,
+) error {
+	if attempt.StopReport == retainedStopRejected {
+		return nil
+	}
+	if !dockerTeardownClaimMatchesRow(row, attempt) {
+		return models.ErrExecutionRotated
+	}
+	next := *attempt
+	next.StopReport = retainedStopRejected
+	row.Metadata[executionTeardownMetadataKey] = &next
+	if err := m.checkpointPendingDockerTeardown(ctx, row, dockerTeardownIncarnation(attempt)); err != nil {
+		return err
+	}
+	execution.teardownAttempt.Store(&next)
+	return nil
 }
 
 // An authenticated stop receipt proves a reap, not the Engine disposition.

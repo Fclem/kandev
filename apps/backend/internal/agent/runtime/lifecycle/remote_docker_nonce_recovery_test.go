@@ -5,15 +5,94 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/kandev/kandev/internal/agent/executor"
 	"github.com/kandev/kandev/internal/agentctl/types"
 	"github.com/kandev/kandev/internal/secrets"
 	"github.com/kandev/kandev/internal/task/models"
 	tasksqlite "github.com/kandev/kandev/internal/task/repository/sqlite"
 )
+
+func TestLocalDockerRetriesUnavailableNonceUntilExactControlReceipt(t *testing.T) {
+	t.Run("503 then receipt", func(t *testing.T) { testLocalDockerNonceRetry(t, false) })
+	t.Run("403 then 503 then receipt", func(t *testing.T) { testLocalDockerNonceRetry(t, true) })
+}
+
+func testLocalDockerNonceRetry(t *testing.T, refused bool) {
+	t.Helper()
+	ctx := t.Context()
+	repo, _ := runOwnerTestRepository(t)
+	config := remoteDockerProducerProof()
+	config.requiredToken = "rotated-token"
+	attempt := round10ExpiredRetainedStop(config.producer)
+	if !refused {
+		attempt.HardDeadline = time.Now().Add(time.Minute)
+	}
+	attempt.StopReport = retainedStopUnobserved
+	config.controlInventory = types.TeardownInventory{
+		ChildGeneration: attempt.Request.ChildGeneration,
+		TeardownAttempts: []types.TeardownResult{{
+			TeardownRequest: attempt.Request, State: types.TeardownRetainedState, Reaped: true,
+		}},
+	}
+	fixture := newRemoteDockerRecoveryFixture(t, "running", config)
+	endpoints := fixture.remoteSession.endpoints.(remoteDockerRecoveryEndpoints)
+	delete(endpoints, 41001)
+	var handshakeStatus atomic.Int32
+	handshakeStatus.Store(http.StatusServiceUnavailable)
+	if refused {
+		handshakeStatus.Store(http.StatusForbidden)
+	}
+	control := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if status := handshakeStatus.Load(); r.URL.Path == "/auth/handshake" && status != 0 {
+			http.Error(w, "unavailable", int(status))
+			return
+		}
+		fixture.control.serve(w, r)
+	}))
+	t.Cleanup(control.Close)
+	endpoints[AgentCtlPort] = uint16(control.Listener.Addr().(*net.TCPAddr).Port)
+
+	row := round10RetainedRow(fixture, attempt)
+	row.Runtime = executor.NameDocker
+	attempt.PendingDockerOwner = capturePendingDockerTeardownOwner(row, "incarnation")
+	seedLaunchProducerSession(t, repo, row)
+	runtime := &DockerExecutor{
+		docker: fixture.remoteSession.dockerClient, endpoints: endpoints, initialized: true, logger: newTestLogger(),
+	}
+	manager, _ := newRuntimeSelectionManager(t, runtime)
+	t.Cleanup(func() { require.NoError(t, manager.Stop()) })
+	manager.SetExecutorRunningWriter(repo)
+	store := newInMemorySecretStore()
+	manager.SetSecretStore(store)
+	nonce := &secrets.SecretWithValue{Value: "saved-nonce"}
+	require.NoError(t, store.Create(ctx, nonce))
+	delete(row.Metadata, MetadataKeyAuthTokenSecret)
+	row.Metadata[MetadataKeyBootstrapNonceSecret] = nonce.ID
+	require.NoError(t, repo.UpsertExecutorRunning(ctx, row))
+
+	require.NoError(t, manager.Start(ctx))
+	require.Zero(t, fixture.engine.mutationCalls())
+	if refused {
+		_, saved := readRound9DockerAttempt(t, repo, row.SessionID)
+		require.Equal(t, retainedStopRejected, saved.StopReport)
+		handshakeStatus.Store(http.StatusServiceUnavailable)
+		require.ErrorIs(t, manager.StopAgentWithReason(ctx, row.AgentExecutionID, "", false), ErrExecutionTeardownClosing)
+		require.Zero(t, fixture.engine.mutationCalls())
+	}
+	handshakeStatus.Store(0)
+	require.Eventually(t, func() bool {
+		current, err := repo.GetExecutorRunningBySessionID(ctx, row.SessionID)
+		return err == nil && current != nil && current.Status == models.ExecutorRunningStatusStopped &&
+			!HasPersistedExecutionTeardown(current)
+	}, 5*time.Second, 25*time.Millisecond)
+	require.Zero(t, fixture.engine.mutationCalls())
+}
 
 func TestRound12NonceOnlyControlHandshakeAvailability(t *testing.T) {
 	t.Run("expired 503 permits stop-only", func(t *testing.T) { testRound12NonceOnlyControl(t, false) })

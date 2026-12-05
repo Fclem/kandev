@@ -3072,10 +3072,49 @@ go test -trimpath -race -count=1 -run "$pattern" \
   ./internal/agent/runtime/lifecycle
 ```
 
-An intermediate run exposed the unrelated
+An intermediate run exposed a separate
 `TestDetachedDockerDeletionRequiresExactTerminalDisposition/remote_docker`
 retry failure: `execution not found` after successful removal. Remote Docker
 without a pending owner does not keep its terminal receipt in that path.
-Not changed or rerun; the local Docker subtest passed in the focused matrix.
+Not changed or rerun in the initial pass; the local Docker subtest passed.
 No production SQL changed, so PostgreSQL and SQL guard were not required.
 No broad suite, live Docker/SSH, provider capture, or browser run.
+
+#### Pre-round-18 follow-up: detached Remote Docker deletion retry
+
+Source comparison against `5dd66be9f69496f85c51aa32ccc7a8faa5761d73`
+attributes the observed failure to an existing WO02 contract defect, not
+the Round 17 local change or the fixture. The parent already checkpointed
+`Disposed` without a pending owner, then deleted the inventory row because
+its receipt-retention predicate allowed only local Docker in that case.
+Scoped retry correctly rejected the missing row instead of assuming absence.
+The unchanged head and immutable parent were not rerun.
+
+The qualified forced Remote Docker session-delete path now uses the same
+tracked row/version, attempt, target and queue-incarnation checks as local
+Docker from Engine readback through exact absence completion. Completion
+commits the stopped row and receipt together; no-pending-owner Remote
+Docker retries can consume that receipt without reconnecting. The existing
+retention gate, Engine absence check and legacy session-directory cleanup
+still precede completion. No SQL or public contract change.
+
+The strengthened `TestDetachedDockerDeletionRequiresExactTerminalDisposition`
+RED run, with only test changes, found the row missing after successful
+removal and a producer fence emitted after an attempt rotated during the
+Engine readback. The latter must fail closed without fencing or committing
+the successor's disposition.
+
+GREEN (`apps/backend`, SQLite and controlled HTTP):
+
+```bash
+pattern='^(TestDetachedDockerDeletionRequiresExactTerminalDisposition|TestReview17.*|TestReview15LocalAbsenceDeletionRetainsStartupVeto'
+pattern+='|TestRound9RestartAfterEngineRemovalCleansTrackedRemoteLegacyBindSource|TestRound11StopOnlyReadbackRefusesRotatedTarget|TestRound12DrainOnlyDisposalRequiresEngineAbsence'
+pattern+='|TestCheckpointExecutorRunningMetadataRejectsRotatedOwner|TestDockerIdleSuspensionCompletionIsAtomicAndOwnerQualified|TestVerifiedDeathBeforeFirstReceiptFencesProducer)$'
+go test -trimpath -race -v -count=1 -run "$pattern" \
+  ./internal/agent/runtime/lifecycle ./internal/task/repository/sqlite
+```
+
+The local/remote receipt retries and rotated-attempt case passed, along with
+legacy bind cleanup and retention, stop-only target rotation, absence
+qualification, and the SQLite CAS and producer fence cases. PostgreSQL was
+not run (no SQL change or DSN). No live Engine/SSH or broad-suite claim.

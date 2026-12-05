@@ -26,6 +26,7 @@ import (
 	"github.com/kandev/kandev/internal/agentruntime"
 	"github.com/kandev/kandev/internal/secrets"
 	"github.com/kandev/kandev/internal/task/models"
+	tasksqlite "github.com/kandev/kandev/internal/task/repository/sqlite"
 )
 
 func TestIsAgentctlAuthErrorClassifiesHealthUnauthorizedOnly(t *testing.T) {
@@ -431,12 +432,15 @@ func testLocalDockerTeardownRecoveryAt(t *testing.T, removed, controlDown bool, 
 func TestDetachedDockerDeletionRequiresExactTerminalDisposition(t *testing.T) {
 	for _, name := range []executor.Name{executor.NameDocker, executor.NameRemoteDocker} {
 		t.Run(string(name), func(t *testing.T) {
-			testDetachedDockerDeletion(t, name)
+			testDetachedDockerDeletion(t, name, false)
 		})
 	}
+	t.Run("remote_docker_rotated_attempt", func(t *testing.T) {
+		testDetachedDockerDeletion(t, executor.NameRemoteDocker, true)
+	})
 }
 
-func testDetachedDockerDeletion(t *testing.T, name executor.Name) {
+func testDetachedDockerDeletion(t *testing.T, name executor.Name, rotate bool) {
 	ctx := t.Context()
 	fixture := newRemoteDockerRecoveryFixture(t, "running", remoteDockerRecoveryInstance{producer: "producer", allowTerminalStop: true})
 	fixture.engine.mu.Lock()
@@ -450,6 +454,7 @@ func testDetachedDockerDeletion(t *testing.T, name executor.Name) {
 		}
 	}
 	manager, _ := newRuntimeSelectionManager(t, backend)
+	manager.closeStopCh() // Drive all continuations explicitly.
 	repo, _ := openRetentionLifecycleRepository(t, filepath.Join(t.TempDir(), "delivery.db"))
 	record := fixture.record("saved", "")
 	record.Runtime, record.Status = name, models.ExecutorRunningStatusStopped
@@ -471,7 +476,19 @@ func testDetachedDockerDeletion(t *testing.T, name executor.Name) {
 	session, err := repo.GetTaskSession(ctx, record.SessionID)
 	require.NoError(t, err)
 	deleteCtx := WithSessionDeletionIdentity(ctx, session)
-	require.NoError(t, manager.StopAgentWithReason(deleteCtx, record.AgentExecutionID, StopReasonSessionDeleted, true))
+	if rotate {
+		rotateDetachedDockerAttemptAtReadback(t, fixture, repo, record.SessionID)
+	}
+	stopErr := manager.StopAgentWithReason(deleteCtx, record.AgentExecutionID, StopReasonSessionDeleted, true)
+	if rotate {
+		require.ErrorIs(t, stopErr, models.ErrExecutionRotated)
+		require.Empty(t, dead, "a rotated attempt must not inherit the previous Engine readback")
+		_, successor := readRound9DockerAttempt(t, repo, record.SessionID)
+		require.Equal(t, "successor-attempt", successor.Request.AttemptID)
+		require.False(t, successor.Disposed)
+		return
+	}
+	require.NoError(t, stopErr)
 	require.Equal(t, []string{"producer"}, dead)
 	removed := fixture.engine.mutationCalls()
 	require.Greater(t, removed, 0, "disposition must reach the exact container")
@@ -479,8 +496,46 @@ func testDetachedDockerDeletion(t *testing.T, name executor.Name) {
 		require.NotEqual(t, "/api/v1/status", req.path)
 		require.NotEqual(t, "/api/v1/stop", req.path)
 	}
-	require.NoError(t, manager.StopAgentWithReason(deleteCtx, record.AgentExecutionID, StopReasonSessionDeleted, true))
-	require.Equal(t, removed, fixture.engine.mutationCalls(), "persisted exact disposal is sufficient on a fresh deletion retry")
+	stopped, receipt := readRound9DockerAttempt(t, repo, record.SessionID)
+	require.Equal(t, models.ExecutorRunningStatusStopped, stopped.Status)
+	require.Equal(t, record.ContainerID, stopped.ContainerID)
+	require.Equal(t, session.QueueIncarnationID, receipt.ControlIncarnationID)
+	require.True(t, receipt.Confirmed && receipt.Disposed)
+	restarted, _ := newRuntimeSelectionManager(t)
+	restarted.SetExecutorRunningWriter(repo)
+	requests := fixture.engine.requests()
+	require.NoError(t, restarted.StopAgentWithReason(deleteCtx, record.AgentExecutionID, StopReasonSessionDeleted, true))
+	require.Equal(t, requests, fixture.engine.requests(), "the exact receipt must suffice without contacting Docker")
+}
+
+func rotateDetachedDockerAttemptAtReadback(t *testing.T, fixture *remoteDockerRecoveryFixture, repo *tasksqlite.Repository, sessionID string) {
+	t.Helper()
+	var once sync.Once
+	fixture.engine.mu.Lock()
+	defer fixture.engine.mu.Unlock()
+	fixture.engine.beforeInspect = func() {
+		if !fixture.containerRemoved() {
+			return
+		}
+		once.Do(func() {
+			ctx := t.Context()
+			current, err := repo.GetExecutorRunningBySessionID(ctx, sessionID)
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			attempt, err := loadExecutionTeardown(current)
+			if err != nil || attempt == nil {
+				t.Errorf("no attempt for Engine readback: %v", err)
+				return
+			}
+			attempt.Request.AttemptID = "successor-attempt"
+			current.Metadata[executionTeardownMetadataKey] = attempt
+			if err := repo.UpsertExecutorRunning(ctx, current); err != nil {
+				t.Error(err)
+			}
+		})
+	}
 }
 
 type remoteDockerRecoveryInstance struct {

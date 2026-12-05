@@ -3655,11 +3655,11 @@ func (m *Manager) stopAgentViaBackend(ctx context.Context, executionID string, e
 		runtimeInstance.verifyContainerTeardown = (attempt.Request.Intent != agentctltypes.TeardownRetained || attempt.AgentStopFailed) &&
 			exactDockerTeardownTarget(execution)
 	}
-	localTeardownRow, err := m.prepareTrackedLocalDockerStop(ctx, execution, runtimeInstance, attempt)
+	trackedRow, err := m.prepareTrackedDockerStop(ctx, execution, runtimeInstance, attempt)
 	if err != nil {
 		return err
 	}
-	if localTeardownRow == nil {
+	if trackedRow == nil {
 		runtimeInstance.validateTeardownTarget = m.dockerStopTargetValidator(execution, runtimeInstance, attempt)
 	}
 	if execution.RuntimeName == executor.NameKubernetes {
@@ -3683,7 +3683,7 @@ func (m *Manager) stopAgentViaBackend(ctx context.Context, executionID string, e
 		}
 		return err
 	}
-	return m.finishGuardedDockerBackendStop(ctx, execution, runtimeInstance, attempt, localTeardownRow, force)
+	return m.finishGuardedDockerBackendStop(ctx, execution, runtimeInstance, attempt, trackedRow, force)
 }
 
 // stopPassthroughProcess stops the passthrough interactive process if one is running.

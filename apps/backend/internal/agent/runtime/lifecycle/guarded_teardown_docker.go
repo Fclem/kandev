@@ -103,7 +103,14 @@ func needsDockerFallbackRecheck(execution *AgentExecution, attempt *executionTea
 
 func keepsDockerTeardownReceipt(execution *AgentExecution, attempt *executionTeardownAttempt) bool {
 	return attempt != nil && (attempt.PendingDockerOwner != nil ||
-		(execution.RuntimeName == agentruntime.RuntimeDocker && attempt.Disposed && attempt.ControlIncarnationID != ""))
+		(attempt.Disposed && attempt.ControlIncarnationID != "" && tracksDockerDisposalRow(execution, attempt)))
+}
+
+func tracksDockerDisposalRow(execution *AgentExecution, attempt *executionTeardownAttempt) bool {
+	return execution.RuntimeName == agentruntime.RuntimeDocker ||
+		(execution.RuntimeName == agentruntime.RuntimeRemoteDocker && execution.Owner.Kind != ExecutionOwnerRun &&
+			attempt.PendingDockerOwner == nil && attempt.Request.Intent == types.TeardownTerminal &&
+			attempt.Force && attempt.Reason == StopReasonSessionDeleted)
 }
 
 func executionTeardownCanForceContainer(execution *AgentExecution, attempt *executionTeardownAttempt, stopErr error) bool {
@@ -247,13 +254,13 @@ func (m *Manager) validateTrackedDockerStopTarget(ctx context.Context, execution
 	if !sameRemoteRecoveryRecordOwner(expected, row) || !sameDockerRecoveryTarget(expected, row) {
 		return models.ErrExecutionRotated
 	}
-	if localGuard && !matchesTrackedLocalDockerStop(row, attempt) {
+	if localGuard && !matchesTrackedDockerStop(row, attempt) {
 		return models.ErrExecutionRotated
 	}
 	return nil
 }
 
-func matchesTrackedLocalDockerStop(row *models.ExecutorRunning, attempt *executionTeardownAttempt) bool {
+func matchesTrackedDockerStop(row *models.ExecutorRunning, attempt *executionTeardownAttempt) bool {
 	current, err := loadExecutionTeardown(row)
 	if err != nil || current == nil || current.Disposed != attempt.Disposed {
 		return false
@@ -273,7 +280,7 @@ func (m *Manager) trackedDockerTeardownRow(ctx context.Context, execution *Agent
 	if err != nil {
 		return nil, err
 	}
-	if !matchesTrackedLocalDockerStop(row, attempt) {
+	if !matchesTrackedDockerStop(row, attempt) {
 		return nil, models.ErrExecutionRotated
 	}
 	return row, nil
@@ -288,10 +295,10 @@ func (m *Manager) persistTrackedDockerTeardown(ctx context.Context, execution *A
 	return m.checkpointPendingDockerTeardown(ctx, row, dockerTeardownIncarnation(prior))
 }
 
-func (m *Manager) prepareTrackedLocalDockerStop(ctx context.Context, execution *AgentExecution, instance *ExecutorInstance,
+func (m *Manager) prepareTrackedDockerStop(ctx context.Context, execution *AgentExecution, instance *ExecutorInstance,
 	attempt *executionTeardownAttempt,
 ) (*models.ExecutorRunning, error) {
-	if execution.RuntimeName != agentruntime.RuntimeDocker || !instance.verifyContainerTeardown || dockerTeardownIncarnation(attempt) == "" {
+	if !instance.verifyContainerTeardown || dockerTeardownIncarnation(attempt) == "" || !tracksDockerDisposalRow(execution, attempt) {
 		return nil, nil
 	}
 	row, err := m.trackedDockerTeardownRow(ctx, execution, attempt)
@@ -308,7 +315,7 @@ func (m *Manager) prepareTrackedLocalDockerStop(ctx context.Context, execution *
 	return row, nil
 }
 
-func (m *Manager) completeTrackedLocalDockerAbsence(ctx context.Context, execution *AgentExecution, row *models.ExecutorRunning,
+func (m *Manager) completeTrackedDockerAbsence(ctx context.Context, execution *AgentExecution, row *models.ExecutorRunning,
 	instance *ExecutorInstance, attempt *executionTeardownAttempt,
 ) error {
 	identity := sessionDeletionIdentity{taskID: row.TaskID, sessionID: row.SessionID, incarnationID: dockerTeardownIncarnation(attempt)}
@@ -808,7 +815,7 @@ func (m *Manager) detachedRunningDockerUnclaimed(sessionID string) bool {
 }
 
 func (m *Manager) finishGuardedDockerBackendStop(ctx context.Context, execution *AgentExecution, instance *ExecutorInstance,
-	attempt *executionTeardownAttempt, localRow *models.ExecutorRunning, force bool,
+	attempt *executionTeardownAttempt, trackedRow *models.ExecutorRunning, force bool,
 ) error {
 	if attempt == nil {
 		return nil
@@ -820,8 +827,8 @@ func (m *Manager) finishGuardedDockerBackendStop(ctx context.Context, execution 
 		}
 		return nil
 	}
-	if localRow != nil {
-		return m.completeTrackedLocalDockerAbsence(ctx, execution, localRow, instance, attempt)
+	if trackedRow != nil {
+		return m.completeTrackedDockerAbsence(ctx, execution, trackedRow, instance, attempt)
 	}
 	if attempt.PendingDockerOwner == nil {
 		return m.recordExecutionTeardownEvidence(ctx, execution, instance.SessionID, attempt.Request.ProducerID, true)

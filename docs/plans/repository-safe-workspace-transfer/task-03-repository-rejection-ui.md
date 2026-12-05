@@ -28,6 +28,7 @@ system_design:
 2. The real move flow on both layouts gives actionable rejection with unchanged source placement after reload. Desktop also moves an eligible repository-backed task with a stopped session, then sends a new prompt to that same session and observes an agent reply in the destination with the original transcript and worktree contents intact. Keep existing repo-free, running-session success coverage.
 3. Repository-free root verification failures use `workspace_relation_unmapped`; pending root mutation/handoff uses retryable `cleanup_active`. Both layouts show the corresponding next action without repository-specific advice or filesystem paths.
 4. On desktop and phone, `workspace_preparation_required` says to start or resume a session in the task's current workspace to finish setup, then stop it, close workspace tools and retry. Show this guidance on original rejection and an unresolved result check, not the cleanup wait message. Dismissing and reopening the move preserves the unresolved key throughout preparation.
+5. A start/resume refusal for an inherited workspace with suspended preparation gives localized owner-task guidance, not a timed-wait, reset or restore message. Verify the recoverable launch conflict on Web without showing a task reference the caller cannot reach.
 
 ## ASCII UI preview
 
@@ -55,6 +56,7 @@ Same alert in the scroll body of the inset phone drawer and desktop dialog. Keep
 - Document root verification, handoff retry and offline `kandev maintenance root-handoff` in the transfer and CLI troubleshooting docs. Explain exact selection, stopping backend and detached root writers, what declaring a root lost does not recover, and how to request verification after manually resolving a preserved artifact and its Git registration. The command does not move or remove files.
 - Document that host setup/prepare scripts are foreground work. Kandev stops their owned process trees on exit, timeout or cancellation; persistent services belong to a separate lifecycle. Explain that interrupted preparation resumes only never-started steps and that first-preparation artifacts require maintenance rather than the normal adoption flow.
 - Document that an idle task with never-started preparation steps needs an explicit session start or resume in the current workspace; simply waiting or checking the move does not complete setup. For an unresolved move, reopen it afterward and use **Check result** instead of creating a replacement request.
+- Document the `workspace_preparation_required` launch conflict in `docs/public/tasks-and-workflows.md` and `docs/public/automation-and-mcp.md`: complete preparation on the owning task before retrying an inherited launch. Office waits for verified readiness instead of consuming retries.
 - Explain the maintenance outcomes in the CLI docs: confirm a recorded local admission, release a proven never-sent reservation, or record unknown delivery when a send may have occurred. The structured response reports committed settlement, not a retained audit entry. None of the outcomes resends or requeues work.
 
 ## Verification

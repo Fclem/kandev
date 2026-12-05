@@ -10,6 +10,7 @@ system_design:
   - ../../specs/tasks/system-design/cross-workspace-task-transfer-repository-bindings.md
   - ../../specs/tasks/system-design/cross-workspace-task-transfer-provider-dispatch.md
   - ../../specs/tasks/system-design/cross-workspace-task-transfer-root-handoff.md
+  - ../../specs/tasks/system-design/cross-workspace-task-transfer-root-writers.md
   - ../../specs/tasks/system-design/cross-workspace-task-transfer-web-recovery.md
 legacy_specs: []
 ---
@@ -223,6 +224,12 @@ Round 28 reviewed `8e513d2ff9`: two findings. Only a session of the
 environment's owning task can elect suspended preparation. Ambiguous
 claim commits keep their signals until exact settlement or proof of
 absence, with same-boot recovery if read-back is unavailable.
+
+Round 29 reviewed `48efb45c94`: four findings. Key shared root writers
+by their canonical environment owner, retain only existing shared-group
+materializer authority, and define the borrower launch conflict. Link
+the root-writer design directly and reconcile ambiguous terminal commits
+before waking waiters.
 
 ## Verification results
 

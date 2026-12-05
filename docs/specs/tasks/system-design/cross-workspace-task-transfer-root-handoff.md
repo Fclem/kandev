@@ -63,6 +63,20 @@ to prove that subprocesses stopped before settling an attempt.
 
 The active durable attempt serializes root work for one task, from
 first root effect through materialization and its configured setup.
+For an environment root the key is always the canonical `env.TaskID`,
+never the task of a guest session. Resolve it before first preparation
+(reserve the environment first if necessary), failed re-election,
+successor election, guest first-worktree creation or recovery. Bind the
+launching task, session, environment, both task placements and any
+shared-group membership to the attempt and launch token. Recheck that
+binding under the existing sorted shared-materialization task locks,
+then the environment lock. Owner-side reset, archive cleanup, adoption
+and transfer see the same owner-keyed fence; guest transfer cannot
+ignore the attempt because its launching task is also bound. Attribute
+the root, ledger and any preservation artifact to the canonical owner;
+use the guest only for launch attribution. Repo-free scratch without a
+shared environment is keyed to the task it serves.
+
 Same-incarnation root waiters observe an in-process completion signal
 keyed by the exact root attempt. They wait without a SQL lock, task
 mutex or repository lock, then reload placement, environment, epoch
@@ -165,13 +179,20 @@ writers; no unguarded update by environment ID may promote a sibling
 or discard its claim. Preparation's inventory writes use the exact
 claim, not the generic persistence path.
 
-Only an authorized start or resume of a session whose task owns the
-environment (`env.TaskID == task.ID`) can take a suspended claim.
-Acquire root admission for that owner task. Under it, CAS the exact
-environment/ledger, placement, slot identities and empty materializer
-to the requesting session and its new launch token. Revalidate physical
-proof outside the SQL lock. Sharing an inherited environment authorizes
-reuse when ready, not election or execution of the owner's setup.
+An authorized launch of the owner task may take a suspended claim.
+Allow the existing `shared_group` takeover authority as well: a guest
+must still be an eligible materializer of this exact canonical group
+environment under `bindReadySharedGroupEnvironment`'s routing,
+ownership and executor checks. Explicit start/resume validates that
+authority again at election; passive binding alone never elects.
+An `inherit_parent` borrower cannot take suspended preparation.
+Existing first-worktree or empty-claim guest materialization still
+uses the owner-keyed root admission. Under that admission, CAS the
+exact environment/ledger, placement, slot identities and empty
+materializer to the requesting session and its new launch token.
+Revalidate physical proof outside the SQL lock. Run only the verified
+remaining preparation for that environment with the existing access
+and credential checks; election grants no extra authority.
 Start and resume consult the ledger before `workspaceReuseAllowed`,
 request assembly, retained-runtime reuse or a replacement of the
 environment. Only the elected launch may proceed while it owns a
@@ -200,17 +221,29 @@ signals; never touch a successor. If proof or settlement is unavailable,
 hand the exact attempt and token to this boot's cleanup reconciler with
 the issuing launch's irrevocable no-work/no-finalization handoff. Retry
 the same read and fenced abort until settled or proven absent, without
-restarting the launch or issuing a replacement token. An uncertain
-abort commit uses the same proof before signaling.
+restarting the launch or issuing a replacement token.
+
+Use the same fenced read-back for uncertain token-ending commits:
+ready publication, self-suspension, relinquishment, failure, artifact
+settlement and reconciler settlement. If the exact token no longer
+owns the claim, close its signal; this is not by itself proof that the
+original launch succeeded. Recognize a committed ready publication
+only from the finalized token and published inventory recorded at
+settlement, not a row that happens to be ready under a successor.
+If the token still owns the claim, continue its fenced failure or
+relinquishment. On unavailable read-back, hand the exact token to
+same-boot reconciliation without resending any work.
 
 Attach to the exact observed token, then reload on wake. Reuse a ready
-environment; elect a suspended one only when the requesting session
-belongs to the owning task and is authorized. An inherited waiter that
-sees a suspended claim gets typed `workspace_preparation_required`
-with guidance that the owning task must complete preparation. It
-never elects under either task's admission. Route a failed claim to
-existing failure handling, honor artifact protection and return busy
-for relinquished but unsettled cleanup. A legacy
+environment; elect a suspended one only under the owner or authorized
+shared-group rule above. A borrower without materialization authority
+gets a distinct launch error: `ErrWorkspacePreparationRequired` with
+environment ID and owner task ID for internal routing. It wraps neither
+`ErrWorkspacePreparing` nor `ErrWorkspaceReusePermanent` and must not
+enter the ordinary launch wait/retry path. An eligible materializer
+of the owner environment must finish preparation first. Route a failed
+claim to existing failure handling, honor artifact protection and
+return busy for relinquished but unsettled cleanup. A legacy
 `waitForTaskEnvironmentReady` iteration, including the binding retry,
 re-reads the ledger with the environment state and switches to this
 path as soon as the claim is protected. If no matching local signal
@@ -219,6 +252,22 @@ rules. If it is still protected and owned by another incarnation, the
 deadline elapsed, or its signal is unavailable, return typed preparing
 without polling. Keep the original wait budget and hold no locks
 across either wait.
+
+Expose that launch error as a recoverable `workspace_preparation_required`
+conflict in Web start/resume and MCP `spawn_session`/`create_task`.
+Guide the caller to finish setup on the owning task before retrying,
+not to wait, reset, or restore. Include its task reference only after
+the normal reach check; never expose physical paths or environment
+IDs. For Office direct and routed launch, park the exact run once
+with a preparation-required block bound to the owning environment;
+retain its existing session/checkout settlement rules. No timed
+retries, retry-count charge or CEO escalation. Follow the durable
+session-recovery parking pattern, but recheck the owned environment
+instead of a session recovery receipt. Ready publication or startup
+reconciliation clears only that exact block once the same binding is
+verified ready. Cancellation/retirement uses existing lifecycle rules,
+not a blind retry.
+
 The winner reloads its claim and carries outstanding-step authority
 past existing-runtime fast paths; neither start nor resume may skip
 to attach or replace the verified preparing environment.

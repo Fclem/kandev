@@ -128,11 +128,22 @@ boot ID and held ownership target, `workspace_id`, `repository_id`, normalized p
 host/target identity, exact operation evidence (such as head or queue entry
 identity), phase (`reserved` or `dispatching`), and timestamps. The
 association key binds the stable PR/MR link, not the PR/MR number alone.
-No tokens or bodies. Give new fork-CI claims equivalent attempt ownership
-and verified host provenance while preserving their workspace dedup key.
+No tokens or prompt bodies. Add `dispatch_phase` (nullable for legacy
+rows), exact `attempt_id`, boot/ownership target and verified host to
+`github_fork_ci_approval_claims`; retain its workspace dedup key and
+`claimed`/`approved`/`failed` state. New `claimed` rows start `reserved`.
 Commit admission under the shared task lock after checking exact placement,
 association and current provider policy, before allowing a send or enqueue.
 Durably transition the exact reservation to `dispatching` before sending.
+For fork-CI pass an exact-attempt arming callback from `approveOneForkCIRun`
+to the HTTP send boundary. After the second placement/policy check and
+local request preparation and rate admission, compare-and-set attempt and
+owner from `reserved` to `dispatching` before the first send. A deferred
+pre-send check leaves the claim `reserved`, preserving the existing release
+and later eligible retry. No provider I/O runs while arming holds the lock.
+Deleting a never-sent fork-CI reservation requires `claimed`, `reserved`
+and the exact attempt. A pre-migration `claimed` row missing phase or
+owner is possibly sent and offline-only; never delete it as a reservation.
 Reserve both claim relations for transfer; an unsettled claim is busy.
 
 On return from dispatch, record the existing accepted or failed automation
@@ -162,6 +173,31 @@ entry points where still needed, delegating to the same SQL helpers. The
 coordinator invokes only helpers that use its supplied transaction; no
 nested transaction, pool write, schema initialization, or parallel
 maintenance copy of the SQL.
+
+### Recover local prompt admission from durable evidence
+
+For auto-fix and lifecycle prompts, write a local acceptance receipt on
+the exact claim in the transaction that admits the queue insert/replacement
+or records authoritative direct-turn acceptance. Bind the receipt to the
+attempt, task, session incarnation, queue entry or turn ID, durable
+acceptance time, and the inputs for the existing result writer (including
+the feedback checkpoint and whether this admission consumed a round).
+Use the existing typed result fields; never persist an extra copy of the
+prompt or credentials. Queue coalescing can reuse a row ID and the queue
+can drain before recovery, so neither the row ID by itself nor the absence
+of a current queue row proves delivery. Keep the receipt on the unsettled
+claim until settlement. Do not write it in the current post-insert
+callback's separate transaction. For direct prompts, a transcript user
+message alone does not establish that the turn was accepted.
+
+The shared settlement coordinator reads this evidence in its transaction,
+whether called online, at startup or offline. A confirmed local acceptance
+writes the existing accepted result exactly once, including the dedup
+signature and correct round charge; recovery does not enqueue a prompt.
+Release when the exact attempt is proven not admitted. For a queue-only
+write, the atomic receipt contract makes missing receipt proof that the
+queue transaction did not commit. An unconfirmed direct send is unknown,
+not proof that no prompt reached the agent. Do not replay it.
 
 ### Recover unfinished provider settlements
 
@@ -197,11 +233,12 @@ An ownerless `claimed` fork-CI row has no recoverable ownership proof.
 Settle it only through the offline procedure, preserving run suppression.
 
 For a proven orphan, `reserved` means no send. For `dispatching`,
-use exact provider or durable queue evidence while placement
-is fenced: settle as accepted if confirmed, release without a result only
-when no send is proven, otherwise record the existing failed result with an
-unknown-delivery diagnostic. Use the same exact-attempt settlement as on
-the normal path. Never resend during recovery.
+apply the shared local admission rules to queue and prompt actions.
+Startup can also read provider evidence for external mutations outside
+the settlement transaction and recheck the exact claim inside it. Settle
+as accepted when confirmed, release only when no send or admission is
+proven, otherwise record the existing failed result with unknown delivery.
+Never resend during recovery.
 
 If ownership cannot be proved (for example a PostgreSQL backend restarted
 with a different home), skip subsequent dispatch for that key. Surface
@@ -227,6 +264,12 @@ incompatible state; don't initialize it. The maintenance caller supplies
 the raw connection's transaction to the shared settlement coordinator.
 Use `sqlite.NewWithInitializedDB` for task-repository access when needed;
 the provider result helpers need only their transaction, not `NewStore`.
+For SQLite, open the configured path with `OpenSQLiteReader` and verify
+version and schema **before** acquiring locks that might create a home
+directory or sidecar. Execute with an existing-file writer (`mode=rw`,
+no `ensureSQLiteDir`/`ensureSQLiteFile`), and recheck version and schema
+on the connection used for settlement under ownership. Do not use the
+`mode=rwc` opener. A missing path does not create a directory or database.
 
 The ref binds the exact pending attempt, boot ID and phase; for a legacy
 fork-CI row bind the workspace run-attempt primary key, `state='claimed'`,
@@ -234,9 +277,14 @@ fork-CI row bind the workspace run-attempt primary key, `state='claimed'`,
 selections without writes. Since the operator has stopped all dispatchers,
 a matching `reserved` claim is released as never sent, with no failed
 result, options-version change, or fork-CI suppression. A `dispatching`
-claim or ownerless legacy fork-CI claim is recorded as failed with unknown
-delivery; preserve fork-CI suppression. Audit the selected attempt and
-settlement outcome in that transaction whether released or failed.
+local action uses the same durable admission evidence as startup.
+An external mutation with no locally recorded result, or an ownerless
+legacy fork-CI claim, records unknown delivery and retains its normal
+dedup semantics. Never treat missing provider evidence as proof of no send.
+After commit, print the opaque ref, action kind, phase and outcome in the
+CLI result (`--json` supported); omit paths, credentials and prompt data.
+This is an operator receipt, not a durable audit record. Never retain an
+otherwise released claim just to record the operation.
 The command never calls a provider or changes task placement.
 
 ### Runtime handoff and outcome handling

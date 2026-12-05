@@ -117,6 +117,12 @@ that does not run schema initialization. Offline recovery releases
 never-sent reservations without marking them failed; only attempts that
 may have sent are recorded as unknown delivery.
 
+Round 8 reviewed `474ee25066`: four findings. Startup and offline
+settlement share durable local admission evidence, including after queue
+drain. New fork-CI claims have an explicit pre-send phase. The CLI reports
+the committed outcome without retaining released claims, and refuses
+missing SQLite paths without creating them.
+
 ## Verification results
 
 The SQLite diagnostic probe used `seedTaskTransferFixture` and the real

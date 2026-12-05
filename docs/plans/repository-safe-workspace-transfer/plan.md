@@ -231,6 +231,11 @@ materializer authority, and define the borrower launch conflict. Link
 the root-writer design directly and reconcile ambiguous terminal commits
 before waking waiters.
 
+Round 30 reviewed `bd693c0050`: three findings. Keep MCP task creation
+asynchronous and sanitize the preparation refusal. Release parked
+Office runs when their dependency becomes ready or is invalidated.
+Link both root designs directly from the UI work order.
+
 ## Verification results
 
 The SQLite diagnostic probe used `seedTaskTransferFixture` and the real

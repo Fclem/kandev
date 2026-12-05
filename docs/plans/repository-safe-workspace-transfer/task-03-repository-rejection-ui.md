@@ -16,11 +16,13 @@ acceptance_criteria:
 system_design:
   - ../../specs/tasks/system-design/cross-workspace-task-transfer.md
   - ../../specs/tasks/system-design/cross-workspace-task-transfer-provider-dispatch.md
+  - ../../specs/tasks/system-design/cross-workspace-task-transfer-root-handoff.md
+  - ../../specs/tasks/system-design/cross-workspace-task-transfer-root-writers.md
 ---
 
 # Task 03: Explain and verify repository-backed transfers
 
-**Inputs:** [plan UI-01](plan.md#ascii-ui-preview), requirements 001.7, 001.9 and 005.2, and design Safe conflict diagnostics. **Dependencies:** 01–02. **Parallelism:** sequential.
+**Inputs:** [plan UI-01](plan.md#ascii-ui-preview), requirements 001.7, 001.9 and 005.2, and design Safe conflict diagnostics, [root handoff](../../specs/tasks/system-design/cross-workspace-task-transfer-root-handoff.md) and [root-writer supervision](../../specs/tasks/system-design/cross-workspace-task-transfer-root-writers.md). **Dependencies:** 01–02. **Parallelism:** sequential.
 
 ## Acceptance
 
@@ -29,6 +31,7 @@ system_design:
 3. Repository-free root verification failures use `workspace_relation_unmapped`; pending root mutation/handoff uses retryable `cleanup_active`. Both layouts show the corresponding next action without repository-specific advice or filesystem paths.
 4. On desktop and phone, `workspace_preparation_required` says to start or resume a session in the task's current workspace to finish setup, then stop it, close workspace tools and retry. Show this guidance on original rejection and an unresolved result check, not the cleanup wait message. Dismissing and reopening the move preserves the unresolved key throughout preparation.
 5. A start/resume refusal for an inherited workspace with suspended preparation gives localized owner-task guidance, not a timed-wait, reset or restore message. Verify the recoverable launch conflict on Web without showing a task reference the caller cannot reach.
+6. Asynchronous auto-start failure renders the same localized preparation guidance from its typed reason, without treating successful task creation as a failed request.
 
 ## ASCII UI preview
 

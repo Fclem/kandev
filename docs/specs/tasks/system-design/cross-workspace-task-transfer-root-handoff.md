@@ -238,7 +238,9 @@ Attach to the exact observed token, then reload on wake. Reuse a ready
 environment; elect a suspended one only under the owner or authorized
 shared-group rule above. A borrower without materialization authority
 gets a distinct launch error: `ErrWorkspacePreparationRequired` with
-environment ID and owner task ID for internal routing. It wraps neither
+environment ID and owner task ID in internal typed fields only.
+`Error()` is safe for task records and run events: no IDs or paths.
+It wraps neither
 `ErrWorkspacePreparing` nor `ErrWorkspaceReusePermanent` and must not
 enter the ordinary launch wait/retry path. An eligible materializer
 of the owner environment must finish preparation first. Route a failed
@@ -254,19 +256,28 @@ without polling. Keep the original wait budget and hold no locks
 across either wait.
 
 Expose that launch error as a recoverable `workspace_preparation_required`
-conflict in Web start/resume and MCP `spawn_session`/`create_task`.
-Guide the caller to finish setup on the owning task before retrying,
-not to wait, reset, or restore. Include its task reference only after
-the normal reach check; never expose physical paths or environment
-IDs. For Office direct and routed launch, park the exact run once
-with a preparation-required block bound to the owning environment;
-retain its existing session/checkout settlement rules. No timed
-retries, retry-count charge or CEO escalation. Follow the durable
-session-recovery parking pattern, but recheck the owned environment
-instead of a session recovery receipt. Ready publication or startup
-reconciliation clears only that exact block once the same binding is
-verified ready. Cancellation/retirement uses existing lifecycle rules,
-not a blind retry.
+conflict in Web start/resume and MCP `spawn_session`. MCP `create_task`
+still returns successful creation before async auto-start. Record a
+typed `workspace_preparation_required` result in its existing auto-start
+failure record and event, including for the initial prepare-only launch.
+Do not pass through raw error fields. Render localized Web guidance
+to finish setup on the owning task before retrying, not to wait, reset,
+or restore. Only include a task reference after checking the recipient's
+reach; shared persisted records and broadcast events carry no reference
+without recipient-scoped authorization. Never expose environment IDs.
+
+For Office direct and routed launch, park the exact run once with a
+preparation-required block bound to the owning environment and borrower
+binding. Keep the existing session/checkout settlement rules. No timed
+retries, retry-count charge or CEO escalation while this preparation
+condition persists. Re-evaluate the exact block on ready publication,
+in the scheduler lift pass, and on startup. Verified readiness, or
+confirmed invalidation (environment missing, retired, failed or
+artifact-settled; owner archived; borrower binding changed), clears
+only that block by CAS and restores ordinary dispatch. Apply existing
+launch-time validation and retry/failure policy on the next attempt.
+A read error is not invalidation. An old wake cannot clear a successor
+block or resurrect a canceled run.
 
 The winner reloads its claim and carries outstanding-step authority
 past existing-runtime fast paths; neither start nor resume may skip

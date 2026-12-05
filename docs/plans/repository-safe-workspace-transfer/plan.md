@@ -204,6 +204,12 @@ explicit resume around the preparation skips without rematerializing
 the workspace, and publish verified slots with only terminal steps as
 ready during recovery.
 
+Round 25 reviewed `874be25b04`: two findings. Retain the verified
+preparing environment and elect its successor materializer by exact
+claim rather than the empty-inventory re-election. A live launch still
+finalizes its own environment; only orphan settlement publishes ready
+without a launch.
+
 ## Verification results
 
 The SQLite diagnostic probe used `seedTaskTransferFixture` and the real

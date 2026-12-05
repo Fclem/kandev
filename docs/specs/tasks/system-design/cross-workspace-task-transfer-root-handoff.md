@@ -189,26 +189,70 @@ or a completed outcome at its existing scope. Use the environment scope
 for local and scratch preparation, which have no worktree slot. Record
 `started` before the first copy effect or before releasing the corresponding child permit.
 After closing the child tree, the exact settlement transaction marks
-each `started` step interrupted, preserving output and a nonfatal warning
-for the next launch. Interrupted and completed steps are terminal and
-are never replayed. Retain `not_started` steps on the verified preparing
-slot. If no required step remains and the exact inventory is complete
-and verified, publish it as ready in the same transaction that settles
-the attempt, including when every unfinished step was interrupted.
-Do not mark unverified inventory as ready. No agent start is needed
-to publish that result.
+an indeterminate `started` step interrupted, preserving output and a
+nonfatal warning. Interrupted and completed steps are terminal and
+are never replayed. Keep `task_environment_prepare_ledgers` keyed by
+`task_environments.id` and reserve it with the task inventory. Bind its
+proof to the exact environment and slots. When the writer has not
+handed off its live launch, leave the environment `creating`
+with that launch's `materialization_session_id`. Settle root work and
+the ledger without publishing `ready`. `persistTaskEnvironment` and
+`FinalizeTaskEnvironmentMaterialization` still publish `ready` and
+clear the materializer and active launch token in that transaction,
+including after nonfatal setup failure or a script timeout whose tree
+has been proven closed.
 
-If steps remain, only an authorized session start or resume in the
-task's current workspace may execute them under a successor root
-attempt. Orchestrator start and resume carry this exact preparation
-authority before considering existing-runtime fast paths; neither may
-skip to attach/start or replace the verified preparing environment.
+The ledger tracks the exact materialization launch token (not just
+session ID) and backend owner from root admission through final
+environment publication. Bind the token to the session, placement and
+root attempt. The launch's finalization checks that token and its
+refreshed `creating` claim after election as well as the verified
+inventory. It cannot publish for a replacement launch of the same session.
+The abandonment clock or a session-state change cannot steal this
+claim. Recovery or the cleanup reconciler may settle in place only
+after proving the backend owner stopped or the exact live launch has
+irrevocably relinquished finalization. A late start, failure or
+finalization from that launch can no longer update the claim.
+
+Under that recovery fence, if all required inventory is verified and
+all steps are terminal, publish `ready` and clear
+`materialization_session_id` and the launch token in the same transaction
+that settles the attempt. Otherwise, when verified inventory has
+`not_started` steps, keep the same row `creating`, clear the stale
+materializer and launch token, and mark its ledger suspended with the
+exact outstanding steps. Do not mark
+unverified inventory ready or resumable; use the existing recovery
+and artifact guards. The ledger protection and cleared claim commit
+together so no binding sees an empty, unprotected creating claim.
+
+Ordinary session binding may link to the suspended environment but
+does not elect a materializer or expose a ready checkout.
+`settleWorkspaceMaterializationClaim`, abandoned/failed re-election,
+and launch/resume failure handlers recognize the protected ledger
+before the legacy empty-inventory re-election and failed/reset-required
+paths. A suspended or live-owned verified preparation must not enter
+those paths. On abort after claim election, the exact launch either
+relinquishes finalization for recovery, or settles its verified result
+under the same rule; it must not mark the preserved environment failed
+just because launch stopped.
+
+Only an authorized session start or resume in the current workspace
+can take a suspended claim. Under the successor root admission, CAS
+the exact environment/ledger, placement, slot identities and empty
+materializer to the same environment with the requesting session and
+its new launch token. Revalidate physical proof outside the SQL lock.
+Competing launches that lose election observe the typed workspace
+preparing error rather than poll for `ready` until launch timeout.
+The winner reloads its claim and carries outstanding-step authority
+past existing-runtime fast paths; neither start nor resume may skip
+to attach or replace the verified preparing environment.
 `shouldPrepareEnvironment` must admit this case even with an ACP resume
-token and no worktree/repository path. `LocalPreparer` and
-`WorktreePreparer` must run the outstanding-step path after validating
-the retained workspace instead of returning early for
-`WorkspaceReuseRequired`; retain that reuse requirement so preparation
-cannot rematerialize, switch branches or rerun completed work. Worktree
+token and no worktree/repository path. Force `WorkspaceReuseRequired`
+for the elected recovery launch even when it is the materializer,
+before any fresh checkout logic. Both preparers run the outstanding
+steps after validating the retained workspace instead of returning
+early. Keep checkout reuse validation: preparation cannot rematerialize,
+switch branches or rerun completed work. Worktree
 slot reuse still runs the outstanding per-repo copies/setup through the
 ledger before it is considered ready. Setup and publication precede agent
 start or native load. Apply the same rule to local repositories,
@@ -216,10 +260,12 @@ repository-free scratch, and worktree environments.
 
 Startup, passive Files/Changes and transfer checks do not run setup on
 the user's behalf. While an attempt still owns cleanup, return
-`cleanup_active`. Once it has settled and unstarted steps remain, return
-the retryable `workspace_preparation_required` with session start/resume
-guidance. A verified slot with only terminal steps becomes ready at
-settlement and does not receive this refusal.
+`cleanup_active`. Once that attempt has settled and the ledger is
+suspended with unstarted steps, return the retryable
+`workspace_preparation_required` with session start/resume guidance.
+While its materialization launch still owns finalization, the environment
+is not transferable. Verified inventory with only terminal steps becomes
+ready at orphan settlement and does not receive the preparation refusal.
 After dead-owner proof, settle by kind:
 
 | Mutation | Recovery of its exact attempt |

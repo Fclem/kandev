@@ -135,19 +135,44 @@ The agentctl ACK is process-local. In `promptTask`'s `onAccepted` callback,
 use a bounded, cancellation-independent context and the exact claim CAS
 (attempt, owner, phase, session incarnation, pre-created turn and observed
 turn ID). In one transaction record `RecordTaskMRFixAttempt` with one
-round charge, consume that attempt's provisional marker, and settle the
-claim. A transcript message or pre-created turn is not proof of acceptance.
-A failed write leaves the exact claim available for settlement, not for
-prompt retry. A crash before that commit can leave a prompt that reached
-the agent; close the claim as unknown delivery without charging a round,
-but retain the signature marker so ordinary evaluation cannot resend the
-same feedback. A definitively unsent rejection clears only its own
-marker. For a capacity refusal, clear the matching marker in the fallback
-queue transaction and charge one round on insert, zero on replacement.
-A changed feedback signature remains eligible for normal evaluation under
-the round cap; a new committed admission supersedes the older marker.
-Do not treat elapsed time or missing turn state as proof that no send
-occurred. External GitLab merge retries keep their existing policy.
+round charge, consume that attempt's provisional marker if present, and
+settle the claim. The claim, not the marker, is the acceptance CAS guard.
+A transcript message or pre-created turn is not proof of acceptance.
+The same feedback stays suppressed after unknown delivery without charging
+a round. New feedback remains eligible under the round cap; a new committed
+admission supersedes the older marker. Elapsed time and missing turn state
+do not prove no send. External GitLab merge retries keep their existing policy.
+
+### Settle direct auto-fix on the live return path
+
+For both providers, `dispatchCIAutomationPromptToIdleSession` must settle
+the exact claim when `promptTask` returns, under `settleProviderDispatchTx`
+with a bounded, cancellation-independent context. Never use any non-nil
+`promptErr` as a no-send signal; remove the unconditional `OnRejected`
+call before capacity fallback.
+
+| What the exact attempt proves | Return-path action |
+| --- | --- |
+| `onAccepted` already committed settlement | No-op; do not write another result or charge again. A late callback or return cannot change a successor's claim. |
+| `IsMessageTurnCapacityRefusal`, with no acceptance | Keep the claim and marker through the fallback queue transaction. Success settles there. A confirmed rollback or refusal settles as not sent; use the existing GitHub fallback-failure turn handling and clear only this attempt's GitLab marker. Resolve a lost queue commit response from the exact claim/result; do not enqueue again. |
+| `errors.Is(promptErr, lifecycle.ErrPromptNotDispatched)`, with no acceptance | Settle as not sent, clearing only this GitLab marker; apply GitHub's exact pre-send rejection transition. Other `OnRejected` calls must not release the claim or mark a booked turn retryable on error alone. |
+| No committed acceptance or proof of no send | Settle unknown delivery, including `acceptedPromptDispatchError` without a recorded ACK and a successful return whose identity guard skipped `onAccepted`. Preserve GitHub's booked attempt for its reconciler; retain GitLab's marker and charge no round. |
+
+If the identity-validated ACK was observed but the result write failed,
+retry the same exact settlement with that ACK in the live return path.
+If the database remains unavailable, retain the exact outcome for the
+running reconciliation loop. Reconcile results, never resend prompts.
+A crash can lose an uncommitted ACK, so startup then uses unknown delivery.
+Remove the post-dispatch `RecordTaskMRFixAttempt` from
+`handleTaskMRCIAutoFix`. Only the queue transaction or confirmed ACK
+settlement records a GitLab accepted fix and charges its round.
+
+GitLab's `resetMRAutoFixState` keeps its existing checkpoint and round reset.
+Under the task writer fence, re-enabling clears a settled unknown-delivery
+marker as explicit user re-arm; it preserves a marker bound to an
+unsettled claim. An ACK after that reset can still settle the exact claim
+and charges one round against the reset count. Reset neither cancels nor
+acknowledges the in-flight prompt.
 
 **PR/MR lifecycle prompts** already use `queueAndDrainLifecyclePrompt`,
 even for idle sessions; there is no separate direct-send admission.

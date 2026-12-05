@@ -136,6 +136,11 @@ GitLab books a confirmed direct round through the prompt ACK callback;
 an unknown send retains deduplication for the same feedback without
 claiming acceptance. Lifecycle prompts commit their checkpoint with enqueue.
 
+Round 11 reviewed `cf7f8d1b6d`: two findings. Direct prompt returns
+settle the exact claim without waiting for restart, distinguishing
+capacity fallback, proven no-send and ambiguous delivery. GitLab's
+re-enable reset clears settled suppression but not in-flight ownership.
+
 ## Verification results
 
 The SQLite diagnostic probe used `seedTaskTransferFixture` and the real

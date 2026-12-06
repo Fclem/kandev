@@ -145,6 +145,9 @@ func (m *Manager) establishRemoteRecoveryCandidates(
 ) []*models.ExecutorRunning {
 	eligible := make([]*models.ExecutorRunning, 0, len(records))
 	for _, record := range records {
+		if restartOwnsRemoteRecovery(record) {
+			continue
+		}
 		if remoteRecoveryOwnerUnsupported(record) {
 			m.logger.Debug("run-owned remote inventory remains on the run-owner recovery path",
 				zap.String("session_id", record.SessionID), zap.String("execution_id", record.AgentExecutionID))
@@ -202,6 +205,17 @@ func (m *Manager) retryRemoteRecovery(parent context.Context, entry *remoteRecov
 	ctx, cancel := m.remoteAttemptContext(parent)
 	defer cancel()
 	if ctx.Err() != nil {
+		return
+	}
+	if restartOwnsRemoteRecovery(entry.record) {
+		err := m.retryRetainedRestart(ctx, entry.record)
+		switch {
+		case err == nil:
+			m.removeRemoteRecovery(entry, true)
+		case errors.Is(err, errTeardownPeerChanged), errors.Is(err, models.ErrExecutionRotated):
+			m.removeRemoteRecovery(entry, false)
+			m.logger.Warn("exact retained restart recovery owner changed", zap.String("session_id", entry.record.SessionID), zap.Error(err))
+		}
 		return
 	}
 	current, ready := m.currentRemoteRecoveryOwner(ctx, entry)

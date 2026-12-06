@@ -128,6 +128,11 @@ func (p recoveredReplayClient) AcknowledgeDelivery(ctx context.Context, streamID
 		return err
 	}
 	defer release()
+	if p.beforeAck != nil {
+		if err := p.beforeAck(ctx); err != nil {
+			return err
+		}
+	}
 	return p.client.AcknowledgeDelivery(ctx, streamID, sequence)
 }
 

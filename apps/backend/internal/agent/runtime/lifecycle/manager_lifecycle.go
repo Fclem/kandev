@@ -122,6 +122,12 @@ func (m *Manager) Start(ctx context.Context) error {
 	detachedStandalone, detachedErr := m.startupDetachedStandaloneRecords(ctx)
 	restarts, restartErr := m.guardRetainedRestarts(ctx)
 	standaloneRecords = includeRestartingStandalone(standaloneRecords, restarts)
+	localRestarts := make(map[string]*models.ExecutorRunning)
+	for _, row := range restarts {
+		if row.Runtime == executor.NameStandalone || row.Runtime == executor.NameDocker {
+			localRestarts[row.SessionID] = row
+		}
+	}
 	listErr = errors.Join(listErr, detachedErr, restartErr)
 	pluginRecords, pluginListErr := m.ListLivePluginExecutorsRunning(ctx)
 	remoteRecords, remoteListErr := m.ListLiveRemoteExecutorsRunning(ctx)
@@ -141,6 +147,7 @@ func (m *Manager) Start(ctx context.Context) error {
 	remoteRecordsForRecovery := make([]*models.ExecutorRunning, 0, len(remoteRecords)+len(pluginRecords))
 	if listErr == nil && !deferRemote {
 		remoteRecordsForRecovery = m.initialRemoteRecoveryRecords(ctx, pluginRecords, remoteRecords)
+		remoteRecordsForRecovery = append(remoteRecordsForRecovery, m.startupRemoteRetainedRestarts(ctx, restarts)...)
 		records = append(records, remoteRecordsForRecovery...)
 	}
 
@@ -212,6 +219,11 @@ func (m *Manager) Start(ctx context.Context) error {
 	records = append(append([]*models.ExecutorRunning(nil), standaloneRecords...), remoteRecordsForRecovery...)
 	for _, row := range dockerRecords {
 		records = append(records, m.revealRemoteRecoveryCredentials(ctx, row))
+	}
+	for _, row := range localRestarts {
+		if row.Runtime == executor.NameDocker && !remoteRecoveryOwnerUnsupported(row) {
+			records = append(records, m.revealRemoteRecoveryCredentials(ctx, row))
+		}
 	}
 	progress := newRecoveryProgressLedger(records)
 	if inventoryKnown {
@@ -331,7 +343,9 @@ func (m *Manager) Start(ctx context.Context) error {
 					continue
 				}
 			}
-			if m.finishStartupRetainedRestart(recoveryCtx, ri) {
+			if row := localRestarts[ri.SessionID]; row != nil {
+				delete(localRestarts, ri.SessionID)
+				m.finishStartupRetainedRestart(recoveryCtx, ri, row)
 				progress.advance(ctx, ri.SessionID)
 				continue
 			}
@@ -740,6 +754,9 @@ func (m *Manager) Start(ctx context.Context) error {
 	// retained-unstoppable or stop-in-flight (AC-EXECUTORS-SURVIVAL-002.16,
 	// AC-EXECUTORS-SURVIVAL-003.7), which ReleaseAllExceptRetained leaves held.
 	m.recoveryGuard.ReleaseAllExceptRetained()
+	for _, row := range localRestarts {
+		m.armRetainedRestartRecovery(row)
+	}
 	for _, row := range detachedStandalone {
 		attempt, err := loadExecutionTeardown(row)
 		if err == nil && attempt != nil && attempt.ControlDisposal {

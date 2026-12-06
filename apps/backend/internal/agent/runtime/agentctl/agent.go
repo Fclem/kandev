@@ -205,11 +205,22 @@ func (c *Client) createSessionRequest(ctx context.Context, action, cwd string, m
 		}
 		return NewSessionResponse{}, err
 	}
+	return c.acceptSessionCreateReply(action, resp)
+}
+
+func (c *Client) acceptSessionCreateReply(action string, resp *ws.Message) (NewSessionResponse, error) {
+	if action == agentSessionResetAction && (resp.Action != action ||
+		(resp.Type != ws.MessageTypeResponse && resp.Type != ws.MessageTypeError)) {
+		return NewSessionResponse{}, unclearSessionCreateReply(action, errors.New("unexpected agent.session.reset reply"))
+	}
 
 	if resp.Type == ws.MessageTypeError {
 		var errPayload ws.ErrorPayload
 		if err := resp.ParsePayload(&errPayload); err != nil {
 			return NewSessionResponse{}, unclearSessionCreateReply(action, fmt.Errorf("%s failed: unable to parse error", action))
+		}
+		if action == agentSessionResetAction && (errPayload.Code == "" || errPayload.Message == "") {
+			return NewSessionResponse{}, unclearSessionCreateReply(action, errors.New("agent.session.reset reply lacks a typed rejection"))
 		}
 		if authenticationError := sessionOperationAuthenticationError(action, resp, errPayload); authenticationError != nil {
 			return NewSessionResponse{}, authenticationError
@@ -217,15 +228,33 @@ func (c *Client) createSessionRequest(ctx context.Context, action, cwd string, m
 		return NewSessionResponse{}, fmt.Errorf("%s failed: %s", action, errPayload.Message)
 	}
 
-	var result NewSessionResponse
-	if err := resp.ParsePayload(&result); err != nil {
-		return NewSessionResponse{}, unclearSessionCreateReply(action, fmt.Errorf("failed to parse %s response: %w", action, err))
+	result, err := parseSessionCreateResult(action, resp)
+	if err != nil {
+		return NewSessionResponse{}, unclearSessionCreateReply(action, err)
 	}
 	if !result.Success {
 		return NewSessionResponse{}, fmt.Errorf("%s failed: %s", action, result.Error)
 	}
 	c.setSessionSetupModelState(result.SessionID, result.ModelState)
 	c.setLastAttachmentAttemptID(result.AttachmentAttemptID)
+	return result, nil
+}
+
+func parseSessionCreateResult(action string, resp *ws.Message) (NewSessionResponse, error) {
+	var wire struct {
+		NewSessionResponse
+		Success *bool `json:"success"`
+	}
+	if err := resp.ParsePayload(&wire); err != nil {
+		return NewSessionResponse{}, fmt.Errorf("failed to parse %s response: %w", action, err)
+	}
+	result := wire.NewSessionResponse
+	if wire.Success != nil {
+		result.Success = *wire.Success
+	}
+	if action == agentSessionResetAction && (wire.Success == nil || (result.Success && result.SessionID == "")) {
+		return NewSessionResponse{}, errors.New("agent.session.reset reply lacks an explicit result or native session identity")
+	}
 	return result, nil
 }
 

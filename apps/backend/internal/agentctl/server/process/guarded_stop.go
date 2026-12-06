@@ -328,8 +328,9 @@ func (m *Manager) teardownInventoryAt(now time.Time) types.TeardownInventory {
 	defer m.startMu.Unlock()
 	result := types.TeardownInventory{
 		ProducerID: m.ProcessManagerID(), GuardedDispose: true,
-		ChildGeneration:  m.ProcessGeneration(),
-		TeardownAttempts: make([]types.TeardownResult, 0, len(m.guardedStops.attempts)),
+		RestartSubprocess: true,
+		ChildGeneration:   m.ProcessGeneration(),
+		TeardownAttempts:  make([]types.TeardownResult, 0, len(m.guardedStops.attempts)),
 	}
 	for _, attempt := range m.guardedStops.attempts {
 		snapshot := attempt.snapshotAt(now)

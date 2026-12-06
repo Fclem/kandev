@@ -313,6 +313,7 @@ type AgentExecution struct {
 	contextResetFenced           bool
 	contextResetFenceReason      string
 	contextResetRecoveryInFlight bool
+	contextResetFallback         *contextResetFallback
 	contextResetEvents           []contextResetSnapshot
 	contextResetEventOrder       int
 	contextResetSetupEventCount  int

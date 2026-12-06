@@ -682,6 +682,35 @@ func matchesStandaloneRecoveryClaim(row *models.ExecutorRunning, candidate *agen
 	return matchesPersistedStandaloneTeardown(row, candidate)
 }
 
+// Retry discovery is read-only and never runs startup's orphan disposition.
+func (r *StandaloneExecutor) recoverStandaloneRestart(ctx context.Context, row *models.ExecutorRunning) (*ExecutorInstance, error) {
+	control, controlCtx, release, lease, err := r.acquireControl(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+	inventory, err := control.ListTeardownInventory(controlCtx)
+	if err != nil {
+		return nil, err
+	}
+	var exact *agentctl.InstanceInfo
+	for _, candidate := range inventory.Instances {
+		if candidate == nil || candidate.SessionID != row.SessionID || !matchesStandaloneRecoveryClaim(row, candidate) {
+			continue
+		}
+		if exact != nil {
+			return nil, ErrExecutionTeardownClosing
+		}
+		exact = candidate
+	}
+	if exact == nil {
+		return nil, ErrExecutionTeardownClosing
+	}
+	recovered := r.buildRecoveredInstancesWithLease(controlCtx, map[string]*agentctl.InstanceInfo{row.SessionID: exact},
+		map[string]*models.ExecutorRunning{row.SessionID: row}, lease)
+	return recovered[0], nil
+}
+
 func detachedStandaloneOwnerIDs(records map[string]*models.ExecutorRunning) (map[string]struct{}, map[string]struct{}) {
 	var detachedInstances, detachedProducers map[string]struct{}
 	for _, row := range records {

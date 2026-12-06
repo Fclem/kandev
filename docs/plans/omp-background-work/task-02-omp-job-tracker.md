@@ -4363,3 +4363,69 @@ extended to twenty minutes.
 No SQL or schema change: restart intent uses the existing runtime metadata
 CAS and stopped-row update. No rendered UI, steering, push, or PR. WO04 owns
 browser and live-provider release evidence.
+
+### Round 38: retained restart continuation and reset replies
+
+Reviewed base: `b1aa0010c0eb3c79462e2f28cfcabff680ca5452`.
+
+1. AC-PLATFORM-DELIVERY-WRITE-COST-001.3: cold restart replay releases
+   only its exact projected prefix through the journal durability gate.
+   The ACK acquires the replay client lease and revalidates the child,
+   journal, and persisted runtime/session owner after the barrier.
+2. AC-AGENTS-BACKGROUND-WORK-012.6: authenticated process inventory
+   advertises retained subprocess restart separately from guarded disposal.
+   Guarded-only peers decline before checkpoint or dispatch; authenticated
+   pre-guarded compatibility remains restricted to proven legacy peers.
+3. Startup restores read-or-seal ownership from exact durable rows, even
+   without an initial endpoint. Kubernetes verifies the saved Pod and helper
+   independently of live-child adoption. A retry never sends another stop or
+   grants disposal; owner rotation and shutdown cut off the retry.
+4. A later public lifecycle Reset can resume its exact saved stop under the
+   existing exclusive lease, using the original runtime configuration. It
+   does not send a second provider reset or stop. Stop and other operations
+   remain fenced until the exact continuation succeeds.
+5. A reset reply must match the action and response/error envelope. A
+   successful reply needs an explicit boolean and native session identity.
+   Omitted, null, malformed, or unrelated evidence remains uncertain, so
+   the admitted reset fences the outgoing lifecycle rather than falling back.
+
+RED: `TestNoDirectJournalReleaseCalls` reported the bypass; the cold replay
+case observed no durability barrier invocation. The old guarded decoder saw
+one restart dispatch; Kubernetes startup made no exact discovery request;
+the second public lifecycle Reset still returned closing after the original
+ACK. Real WebSocket responses with null/empty results, an empty error, or
+the wrong action were treated as definitive or successful.
+
+Focused GREEN: `go test -race -trimpath -p=5 -count=1 -timeout=90s`
+from `apps/backend`, selecting:
+
+```text
+./internal/agent/runtime/lifecycle ./internal/agent/runtime/agentctl
+./internal/agentctl/server/api ./internal/agentctl/server/process
+-run '^(TestReview38.*|TestReview37(BackendRestart.*|MismatchedSuccess.*|LegacyDurable.*|RetainedRestartPositiveEmptyFlush|ResetWireAdmission.*)|TestNoDirectJournalReleaseCalls|TestKubernetesRecovery.*|TestResetSession_.*|TestSessionOperationAuthenticationError|TestManager_ResetAgentContext_(DelayedProviderSessionIsFenced|FallbackReusesCapturedRuntimeConfig|ReappliesSessionRuntimeConfig)|TestGuardedRetainedStopReportsStalledAppendWithoutReleasingOwner|TestInspectionTeardownKeepsJournalUntilTerminalACK|TestHandleWSResetSession_.*)$'
+```
+
+The cold SQLite recovery case withheld all HTTP release on injected barrier
+failure, kept the durable claim, then ACKed one exact stream and prefix.
+Kubernetes startup used the production executor and recorded Pod with
+authenticated test endpoints: first 503, exact reaped receipt, row rotation
+during receipt read, and manager shutdown during receipt read. The live
+case issued two public lifecycle resets against the real agentctl and
+scripted native process: the original reader's delayed retirement ACK
+unblocked the same attempt, one stop, and one successor. Real WebSocket
+shapes covered omitted, null, empty, and mismatched replies alongside
+existing typed rejection and mixed-version success controls.
+
+The final helper extraction passed the same focused race selection in
+`./internal/agent/runtime/lifecycle` and `./internal/agent/runtime/agentctl`.
+The server API and process controls passed before that extraction; their
+code did not change.
+The Kubernetes startup race test passed again after rewriting its test-only
+conditionals to satisfy changed-package lint.
+The first normal hook run reached the Go lint deadline. The retry uses the
+same hooks with only the local Go lint deadline extended to twenty minutes.
+
+The earlier `-tags fts5` race invocation expired before test results; the
+focused WO02 race checks above completed. No SQL or schema changes. The
+backend tests exercise the affected Reset and startup boundaries; WO04 still
+owns rendered/browser and live-provider release evidence. No steering.

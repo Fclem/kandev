@@ -250,11 +250,11 @@ func (m *Manager) publishStoppedRemoteSessionState(
 
 func (m *Manager) processRecoveredRemoteInstance(ctx context.Context, entry *remoteRecoveryRetry, ri *ExecutorInstance) error {
 	if hasRetainedRestart(entry.record) {
-		if _, err := m.recoverRetainedRestart(ctx, ri); err != nil {
+		if err := m.recoverRetainedRestart(ctx, entry.record, ri); err != nil {
 			return err
 		}
 		m.discardRemoteRecoveryInstance(ri)
-		m.completeRemoteRecovery(entry)
+		m.removeRemoteRecovery(entry, true)
 		return nil
 	}
 	if ri.RuntimeName == agentruntime.RuntimeRemoteDocker && ri.Metadata[executionTeardownMetadataKey] != nil {

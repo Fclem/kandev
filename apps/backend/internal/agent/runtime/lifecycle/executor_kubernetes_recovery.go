@@ -69,9 +69,6 @@ func (r *KubernetesExecutor) recoverKubernetesRecord(
 	if outcome != "" {
 		return nil, outcome
 	}
-	if !validKubernetesRecoveredInstance(instanceInfo, record, target.recorded) {
-		return nil, RecoveryOutcomeUnknown
-	}
 
 	instanceForward, client, token, outcome := r.verifyKubernetesRecoveredProcess(
 		attemptCtx, target, control, req, record, token, instanceInfo.ScopedMCPRoutes,
@@ -89,6 +86,12 @@ func (r *KubernetesExecutor) recoverKubernetesRecord(
 	instance := buildRecoveredKubernetesInstance(
 		record, req, target.recorded, instanceInfo, target.pod, client, token,
 	)
+	if hasRetainedRestart(record) {
+		instance.ContainerID = record.ContainerID
+		instance.DiscardRecovery = func() { _ = instanceForward.Close() }
+		keepInstanceForward = true
+		return instance, ""
+	}
 	req.AuthToken = token
 	session := &kubernetesSession{
 		runtime: target.runtime, forward: instanceForward, client: client,
@@ -189,6 +192,11 @@ func (r *KubernetesExecutor) verifyKubernetesRecoveredProcess(
 	)
 	if outcome != "" {
 		return nil, nil, "", outcome
+	}
+	if hasRetainedRestart(record) {
+		// The authenticated restart receipt, not a live child, owns recovery.
+		keep = true
+		return forward, client, token, ""
 	}
 	var status *agentctl.StatusResponse
 	client, token, status, outcome = r.readKubernetesRecoveredStatus(
@@ -369,7 +377,8 @@ func validKubernetesRecoveredInstance(
 ) bool {
 	return info != nil && info.ID == recorded.agentctlInstanceID &&
 		info.SessionID == record.SessionID && info.TaskID == record.TaskID &&
-		info.WorkspacePath == kubernetesWorkspacePath && info.Port == recorded.remotePort
+		info.WorkspacePath == kubernetesWorkspacePath && info.Port == recorded.remotePort &&
+		(!hasRetainedRestart(record) || matchesRestartRecoveryInventory(record, info))
 }
 
 func buildRecoveredKubernetesInstance(

@@ -1,8 +1,11 @@
 package lifecycle
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -16,6 +19,7 @@ import (
 	"github.com/kandev/kandev/internal/agentctl/server/process"
 	"github.com/kandev/kandev/internal/agentctl/types"
 	"github.com/kandev/kandev/internal/task/models"
+	tasksqlite "github.com/kandev/kandev/internal/task/repository/sqlite"
 	"github.com/stretchr/testify/require"
 )
 
@@ -106,6 +110,7 @@ func TestReview37BackendRestartResumesAdmittedClosingSubprocessStop(t *testing.T
 	defer cancel()
 	var holdACK atomic.Bool
 	var dispatched, destructive atomic.Int32
+	acks := make(chan review38ReplayACK, 4)
 	peer := newReview36RestartPeer(t, true, false, func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			switch r.URL.Path {
@@ -115,6 +120,9 @@ func TestReview37BackendRestartResumesAdmittedClosingSubprocessStop(t *testing.T
 				if holdACK.Load() && r.Header.Get("X-Instance-ID") == "" {
 					http.Error(w, "outgoing reader ACK unavailable", http.StatusServiceUnavailable)
 					return
+				}
+				if r.Header.Get("X-Instance-ID") != "" {
+					recordReview38ReplayACK(w, r, acks)
 				}
 			}
 			next.ServeHTTP(w, r)
@@ -138,10 +146,21 @@ func TestReview37BackendRestartResumesAdmittedClosingSubprocessStop(t *testing.T
 	runtime := review37RestartRecoveryRuntime(t, peer, &destructive)
 	second, _ := newRuntimeSelectionManager(t, runtime)
 	second.SetExecutorRunningWriter(repo)
-	second.streamManager.setAgentDeliveryRepository(repo)
+	barrier := &review38RestartBarrier{Repository: repo}
+	barrier.block.Store(true)
+	second.streamManager.setAgentDeliveryRepository(barrier)
 	t.Cleanup(func() { second.closeStopCh(); second.wg.Wait() })
 	require.NoError(t, second.PrepareStartupRecovery(ctx))
 	require.NoError(t, second.Start(ctx))
+	require.Positive(t, barrier.calls.Load())
+	require.Empty(t, acks, "failed durability barrier must send no replay ACK")
+	row, err := repo.GetExecutorRunningBySessionID(ctx, execution.SessionID)
+	require.NoError(t, err)
+	require.True(t, hasRetainedRestart(row))
+	require.Error(t, second.RecoveryGuard().CheckLaunchAllowed(execution.SessionID))
+	stream, err := peer.journal.GetStream(ctx, crashStreamID)
+	require.NoError(t, err)
+	barrier.block.Store(false)
 	require.Eventually(t, func() bool {
 		row, err := repo.GetExecutorRunningBySessionID(ctx, execution.SessionID)
 		return err == nil && row.Status == models.ExecutorRunningStatusStopped && !hasRetainedRestart(row)
@@ -150,11 +169,47 @@ func TestReview37BackendRestartResumesAdmittedClosingSubprocessStop(t *testing.T
 	require.Equal(t, before.TeardownRequest, after.TeardownRequest)
 	require.True(t, before.Deadline.Equal(after.Deadline))
 	require.True(t, after.FlushComplete)
+	require.Len(t, acks, 1)
+	require.Equal(t, review38ReplayACK{StreamID: crashStreamID, Sequence: stream.HighWater}, <-acks)
 	require.Greater(t, waitReview36Observation(t, ctx, peer.journal, repo, true), launch)
 	require.Equal(t, process.StatusStopped, peer.process.Status())
 	require.EqualValues(t, 1, dispatched.Load())
 	require.Zero(t, destructive.Load())
 	require.Zero(t, peer.legacyStops.Load())
+}
+
+type review38ReplayACK struct {
+	StreamID string `json:"stream_id"`
+	Sequence uint64 `json:"sequence"`
+}
+
+func recordReview38ReplayACK(w http.ResponseWriter, r *http.Request, seen chan<- review38ReplayACK) {
+	var payload bytes.Buffer
+	if _, err := payload.ReadFrom(r.Body); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	var body review38ReplayACK
+	_ = json.Unmarshal(payload.Bytes(), &body)
+	select {
+	case seen <- body:
+	default:
+	}
+	r.Body = io.NopCloser(&payload)
+}
+
+type review38RestartBarrier struct {
+	*tasksqlite.Repository
+	block atomic.Bool
+	calls atomic.Int32
+}
+
+func (b *review38RestartBarrier) AwaitAgentDeliveryDurability(ctx context.Context) error {
+	b.calls.Add(1)
+	if b.block.Load() {
+		return errors.New("injected restart delivery fsync failure")
+	}
+	return b.Repository.AwaitAgentDeliveryDurability(ctx)
 }
 
 func TestReview37MismatchedSuccessReceiptKeepsRestartFenced(t *testing.T) {

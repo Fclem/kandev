@@ -78,6 +78,13 @@ func (m *Manager) restartQueueIncarnation(ctx context.Context, execution *AgentE
 	return session.QueueIncarnationID, nil
 }
 
+func restartExecutionInventory(execution *AgentExecution) *models.ExecutorRunning {
+	return &models.ExecutorRunning{
+		SessionID: execution.SessionID, AgentExecutionID: execution.ID, TaskID: execution.TaskID,
+		Runtime: execution.RuntimeName, ContainerID: execution.ContainerID,
+	}
+}
+
 func (m *Manager) persistRetainedRestart(ctx context.Context, execution *AgentExecution, next *retainedRestartStop) error {
 	execution.inventoryWriteMu.Lock()
 	defer execution.inventoryWriteMu.Unlock()

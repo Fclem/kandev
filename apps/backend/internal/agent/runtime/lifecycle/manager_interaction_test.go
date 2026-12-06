@@ -75,6 +75,7 @@ type restartMockAgentctlServer struct {
 	modelState                        *streams.SessionModelState
 	newModelState                     *streams.SessionModelState
 	suppressSessionResetResponse      bool
+	writeResetReply                   func(*websocket.Conn, ws.Message) error
 	resetResponseDelay                time.Duration
 	updateStreamClosed                chan struct{}
 	resetLateEvent                    *agentctl.AgentEvent
@@ -399,6 +400,12 @@ func newRestartMockAgentctlServer(t *testing.T, failStop, failSessionNew bool) *
 					m.onReset()
 				}
 				if m.suppressSessionResetResponse {
+					continue
+				}
+				if m.writeResetReply != nil {
+					if m.writeResetReply(conn, msg) != nil {
+						return
+					}
 					continue
 				}
 				if m.resetResponseDelay > 0 {

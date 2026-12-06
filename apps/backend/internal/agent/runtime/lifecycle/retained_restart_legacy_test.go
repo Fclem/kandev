@@ -1,16 +1,22 @@
 package lifecycle
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	agentctl "github.com/kandev/kandev/internal/agent/runtime/agentctl"
 	"github.com/kandev/kandev/internal/agentctl/journal"
+	"github.com/kandev/kandev/internal/agentctl/server/process"
+	"github.com/kandev/kandev/internal/agentctl/types"
 	"github.com/stretchr/testify/require"
 )
 
@@ -88,4 +94,48 @@ func TestReview37LegacyDurableHelperMayStillRestart(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestReview38GuardedOnlyHelperDeclinesBeforeReaping(t *testing.T) {
+	var dispatched atomic.Int32
+	var peer *review36RestartPeer
+	peer = newReview36RestartPeer(t, true, false, func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/api/v1/agent/teardown":
+				inventory := peer.process.TeardownInventory()
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"producer_id": inventory.ProducerID, "child_generation": inventory.ChildGeneration,
+					"guarded_dispose": true,
+				})
+				return
+			case "/api/v1/agent/teardown/stop":
+				dispatched.Add(1)
+				// Former helpers decoded the same route without the restart flag.
+				var old struct {
+					AttemptID       string               `json:"attempt_id"`
+					ProducerID      string               `json:"producer_id"`
+					ChildGeneration uint64               `json:"child_generation"`
+					Intent          types.TeardownIntent `json:"intent"`
+				}
+				if err := json.NewDecoder(r.Body).Decode(&old); err != nil {
+					http.Error(w, err.Error(), http.StatusBadRequest)
+					return
+				}
+				payload, _ := json.Marshal(old)
+				r.Body = io.NopCloser(bytes.NewReader(payload))
+			}
+			next.ServeHTTP(w, r)
+		})
+	})
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	manager, execution, repo := startReview37RestartExecution(t, ctx, peer)
+	require.Error(t, manager.RestartAgentProcess(ctx, execution.ID))
+	require.Zero(t, dispatched.Load(), "a guarded-only decoder must never receive restart intent")
+	require.Zero(t, peer.legacyStops.Load())
+	require.Equal(t, process.StatusRunning, peer.process.Status())
+	row, err := repo.GetExecutorRunningBySessionID(ctx, execution.SessionID)
+	require.NoError(t, err)
+	require.False(t, hasRetainedRestart(row))
 }

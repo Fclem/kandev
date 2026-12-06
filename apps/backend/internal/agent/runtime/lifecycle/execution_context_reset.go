@@ -8,6 +8,7 @@ import (
 	agentctl "github.com/kandev/kandev/internal/agent/runtime/agentctl"
 	"github.com/kandev/kandev/internal/agentctl/types/streams"
 	"github.com/kandev/kandev/internal/mcp/profile"
+	"github.com/kandev/kandev/internal/task/models"
 )
 
 // ErrContextResetFenced means a reset attempt may still have provider-side
@@ -30,6 +31,11 @@ type contextResetSetupBinding struct {
 	sessionID         string
 	attemptID         string
 	startupGeneration uint64
+}
+
+type contextResetFallback struct {
+	stop   *retainedRestartStop
+	config models.SessionRuntimeConfig
 }
 
 type contextResetSnapshot = streams.MCPReplayItem[agentctl.AgentEvent]
@@ -170,14 +176,19 @@ func (e *AgentExecution) acquireContextResetExclusive(ctx context.Context) (func
 	return e.contextResetAdmissionMu.Unlock, nil
 }
 
-func (e *AgentExecution) reserveContextResetIntent() error {
+func (e *AgentExecution) reserveContextResetIntent() (*contextResetFallback, error) {
 	e.contextResetMu.Lock()
 	defer e.contextResetMu.Unlock()
+	if saved := e.contextResetFallback; saved != nil && !e.contextResetIntent && !e.contextResetInFlight &&
+		sameRetainedRestart(saved.stop, e.restartStop.Load()) {
+		e.contextResetIntent = true
+		return saved, nil
+	}
 	if err := e.contextResetAdmissionErrorLocked(); err != nil {
-		return err
+		return nil, err
 	}
 	e.contextResetIntent = true
-	return nil
+	return nil, nil
 }
 
 func (e *AgentExecution) releaseContextResetIntent() bool {
@@ -276,6 +287,14 @@ func (e *AgentExecution) failContextReset(fence bool, reason string) {
 	}
 }
 
+func (e *AgentExecution) rememberContextResetFallback(config models.SessionRuntimeConfig) {
+	if pending := e.restartStop.Load(); pending != nil {
+		e.contextResetMu.Lock()
+		e.contextResetFallback = &contextResetFallback{stop: pending, config: config}
+		e.contextResetMu.Unlock()
+	}
+}
+
 func (e *AgentExecution) beginContextResetRecovery() {
 	e.contextResetMu.Lock()
 	e.contextResetRecoveryInFlight = true
@@ -286,6 +305,9 @@ func (e *AgentExecution) finishContextResetRecovery(success bool, reason string)
 	e.contextResetMu.Lock()
 	defer e.contextResetMu.Unlock()
 	e.contextResetRecoveryInFlight = false
+	if success || e.restartStop.Load() == nil {
+		e.contextResetFallback = nil
+	}
 	if success {
 		e.contextResetFenced = false
 		e.contextResetFenceReason = ""

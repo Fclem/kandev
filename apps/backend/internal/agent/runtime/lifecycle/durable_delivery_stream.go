@@ -201,6 +201,7 @@ func (sm *StreamManager) replayRecoveredDeliveryPage(
 type recoveredReplayClient struct {
 	execution *AgentExecution
 	client    *agentctl.Client
+	beforeAck func(context.Context) error
 }
 
 func (p recoveredReplayClient) acquire() (func(), error) {

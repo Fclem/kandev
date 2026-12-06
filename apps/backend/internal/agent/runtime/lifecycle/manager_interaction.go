@@ -1252,7 +1252,8 @@ func (m *Manager) ResetAgentContext(ctx context.Context, executionID string) err
 	if execution.PassthroughProcessID != "" {
 		return m.RestartAgentProcess(ctx, executionID)
 	}
-	if err := execution.reserveContextResetIntent(); err != nil {
+	fallback, err := execution.reserveContextResetIntent()
+	if err != nil {
 		return err
 	}
 	defer func() {
@@ -1275,6 +1276,9 @@ func (m *Manager) ResetAgentContext(ctx context.Context, executionID string) err
 		return err
 	}
 	defer operationRelease()
+	if fallback != nil {
+		return m.continueContextResetFallback(ctx, execution, fallback)
+	}
 
 	client, releaseClient := execution.AcquireAgentCtlClient()
 	if client == nil {
@@ -1338,15 +1342,11 @@ func (m *Manager) ResetAgentContext(ctx context.Context, executionID string) err
 		m.logger.Info("session reset not supported, falling back to process restart",
 			zap.String("execution_id", executionID), zap.Error(err))
 		if restartErr := m.restartAgentProcess(ctx, executionID, &runtimeConfig); restartErr != nil {
+			execution.rememberContextResetFallback(runtimeConfig)
 			execution.failContextReset(true, restartErr.Error())
 			return restartErr
 		}
 		return nil
-	}
-	if newSessionID == "" {
-		err := errors.New("agent session reset returned an empty session ID")
-		execution.failContextReset(true, err.Error())
-		return err
 	}
 	if captured {
 		execution.withStartupAttempt(mcpStartupGeneration, func(string) {
@@ -1896,6 +1896,18 @@ func (m *Manager) StopBySessionID(ctx context.Context, sessionID string, force b
 	}
 
 	return m.StopAgent(ctx, execution.ID, force)
+}
+
+func (m *Manager) continueContextResetFallback(ctx context.Context, execution *AgentExecution, fallback *contextResetFallback) error {
+	if !sameRetainedRestart(fallback.stop, execution.restartStop.Load()) {
+		return ErrContextResetFenced
+	}
+	if err := m.restartAgentProcess(ctx, execution.ID, &fallback.config); err != nil {
+		execution.finishContextResetRecovery(false, err.Error())
+		return err
+	}
+	execution.finishContextResetRecovery(true, "")
+	return nil
 }
 
 // RestartAgentProcess stops the agent subprocess and starts a fresh one, clearing the agent's

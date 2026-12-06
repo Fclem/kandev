@@ -96,6 +96,55 @@ func TestReview37RetainedRestartPositiveEmptyFlush(t *testing.T) {
 	require.Zero(t, result.FlushTarget)
 }
 
+// @covers AC-AGENTS-BACKGROUND-WORK-012.6
+func TestReview38PublicResetContinuesSavedFallback(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 25*time.Second)
+	defer cancel()
+	var holdACK atomic.Bool
+	var stops, successorStarts atomic.Int32
+	peer := newReview36RestartPeer(t, false, false, func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/api/v1/agent/teardown/stop":
+				stops.Add(1)
+			case "/api/v1/agent/delivery/stream/ack":
+				if holdACK.Load() {
+					http.Error(w, "hold the original reader's ACK", http.StatusServiceUnavailable)
+					return
+				}
+			case "/api/v1/start":
+				successorStarts.Add(1)
+			}
+			next.ServeHTTP(w, r)
+		})
+	})
+	mgr, execution, repo := startReview37RestartExecution(t, ctx, peer)
+	require.NoError(t, peer.process.GetAdapter().Prompt(ctx, "run before reset", nil, 1))
+	launch := waitReview36Observation(t, ctx, peer.journal, repo, false)
+	holdACK.Store(true)
+	require.ErrorIs(t, mgr.ResetAgentContext(ctx, execution.ID), ErrExecutionTeardownClosing)
+	before := review37ExactReceipt(t, peer)
+	require.False(t, before.FlushComplete)
+	require.ErrorIs(t, execution.contextResetAdmissionError(), ErrExecutionTeardownClosing)
+	require.ErrorIs(t, mgr.StopAgent(ctx, execution.ID, true), ErrExecutionTeardownClosing)
+
+	holdACK.Store(false)
+	retired := waitReview36Observation(t, ctx, peer.journal, repo, true)
+	require.Greater(t, retired, launch)
+	require.Eventually(t, func() bool {
+		return review37ExactReceipt(t, peer).FlushComplete
+	}, time.Second, time.Millisecond)
+	require.NoError(t, mgr.ResetAgentContext(ctx, execution.ID))
+	after := review37ExactReceipt(t, peer)
+	require.Equal(t, before.TeardownRequest, after.TeardownRequest)
+	require.True(t, before.Deadline.Equal(after.Deadline))
+	require.Equal(t, "native-successor", execution.ACPSessionID)
+	require.NoError(t, execution.contextResetAdmissionError())
+	require.EqualValues(t, 1, stops.Load())
+	require.EqualValues(t, 2, successorStarts.Load(), "initial child and one successor")
+	require.Zero(t, peer.legacyStops.Load())
+}
+
 func startReview37RestartExecution(t *testing.T, ctx context.Context, peer *review36RestartPeer) (*Manager, *AgentExecution, *tasksqlite.Repository) {
 	t.Helper()
 	client := createTestClient(t, peer.url)

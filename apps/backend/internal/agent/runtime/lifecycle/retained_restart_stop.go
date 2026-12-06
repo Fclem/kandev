@@ -43,7 +43,14 @@ func (m *Manager) finishRetainedRestartStop(ctx context.Context, execution *Agen
 	if fresh {
 		result, err = client.StopGuarded(ctx, attempt.Request)
 	} else {
-		result, err = readOrSealRestartStop(ctx, client, attempt)
+		expected := restartExecutionInventory(execution)
+		checkOwner := func() error {
+			_, _, err := m.readRetainedRestartOwner(ctx, expected, attempt)
+			return err
+		}
+		if err = checkOwner(); err == nil {
+			result, err = readOrSealRestartStop(ctx, client, attempt, checkOwner)
+		}
 	}
 	if (fresh && restartStopRefusedBeforeClaim(err)) || result.State == types.TeardownSealed {
 		return errors.Join(ErrExecutionTeardownClosing, err, m.persistRetainedRestart(ctx, execution, nil))
@@ -88,6 +95,9 @@ func (m *Manager) captureRestartStop(ctx context.Context, execution *AgentExecut
 	if generation != 0 && inventory.ChildGeneration != generation {
 		return nil, agentctl.ErrTeardownTargetMismatch
 	}
+	if !inventory.RestartSubprocess {
+		return nil, errors.New("agentctl does not advertise retained subprocess restart")
+	}
 	incarnation, err := m.restartQueueIncarnation(ctx, execution)
 	if err != nil {
 		return nil, err
@@ -107,7 +117,7 @@ func (m *Manager) captureRestartStop(ctx context.Context, execution *AgentExecut
 	return attempt, nil
 }
 
-func readOrSealRestartStop(ctx context.Context, client *agentctl.Client, pending *retainedRestartStop) (types.TeardownResult, error) {
+func readOrSealRestartStop(ctx context.Context, client *agentctl.Client, pending *retainedRestartStop, checkOwner func() error) (types.TeardownResult, error) {
 	request := pending.Request
 	inventory, err := client.GetTeardownInventory(ctx)
 	if err != nil {
@@ -115,6 +125,9 @@ func readOrSealRestartStop(ctx context.Context, client *agentctl.Client, pending
 	}
 	if inventory.ProducerID != request.ProducerID || inventory.ChildGeneration != request.ChildGeneration {
 		return types.TeardownResult{}, errTeardownPeerChanged
+	}
+	if err := checkOwner(); err != nil {
+		return types.TeardownResult{}, err
 	}
 	for _, result := range inventory.TeardownAttempts {
 		if result.AttemptID != request.AttemptID {
@@ -127,6 +140,9 @@ func readOrSealRestartStop(ctx context.Context, client *agentctl.Client, pending
 	}
 	if pending.Admitted {
 		return types.TeardownResult{}, errors.New("retained restart lost the admitted attempt receipt")
+	}
+	if !inventory.RestartSubprocess {
+		return types.TeardownResult{}, errors.New("agentctl does not advertise retained subprocess restart")
 	}
 	return client.SealGuardedStop(ctx, request)
 }

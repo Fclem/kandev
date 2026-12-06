@@ -263,6 +263,40 @@ func TestResetSession_FailureModes(t *testing.T) {
 	})
 }
 
+func TestReview38ResetRequiresExplicitMatchingReply(t *testing.T) {
+	for _, tc := range []struct {
+		name, payload, action string
+		kind                  ws.MessageType
+	}{
+		{name: "null", payload: `null`},
+		{name: "empty", payload: `{}`},
+		{name: "untyped result", payload: `{"success":"false"}`},
+		{name: "null result", payload: `{"success":null}`},
+		{name: "missing native identity", payload: `{"success":true}`},
+		{name: "wrong action", action: "agent.session.new", payload: `{"success":true,"session_id":"other"}`},
+		{name: "empty error", kind: ws.MessageTypeError, payload: `{}`},
+		{name: "wrong error action", kind: ws.MessageTypeError, action: "agent.session.new", payload: `{"code":"INTERNAL_ERROR","message":"no"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client, _ := captureStreamRequest(t, func(msg ws.Message) *ws.Message {
+				resp := &ws.Message{ID: msg.ID, Action: msg.Action, Type: ws.MessageTypeResponse, Payload: json.RawMessage(tc.payload)}
+				if tc.kind != "" {
+					resp.Type = tc.kind
+				}
+				if tc.action != "" {
+					resp.Action = tc.action
+				}
+				return resp
+			})
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			_, err := client.ResetSession(ctx, "/workspace", nil)
+			require.ErrorAs(t, err, new(*SessionResetUncertainError))
+			require.NotErrorIs(t, err, context.DeadlineExceeded)
+		})
+	}
+}
+
 func TestResetSession_ContextCancellationRemovesPendingRequestBeforeLateResponse(t *testing.T) {
 	received := make(chan ws.Message)
 	releaseResponse := make(chan struct{})

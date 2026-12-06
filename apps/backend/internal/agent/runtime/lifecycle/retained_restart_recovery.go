@@ -8,6 +8,7 @@ import (
 	"github.com/kandev/kandev/internal/agent/executor"
 	agentctl "github.com/kandev/kandev/internal/agent/runtime/agentctl"
 	"github.com/kandev/kandev/internal/agentctl/types"
+	"github.com/kandev/kandev/internal/agentruntime"
 	"github.com/kandev/kandev/internal/task/models"
 	"go.uber.org/zap"
 )
@@ -30,22 +31,14 @@ func includeRestartingStandalone(standalone, pending []*models.ExecutorRunning) 
 	return standalone
 }
 
-func (m *Manager) finishStartupRetainedRestart(ctx context.Context, instance *ExecutorInstance) bool {
-	if instance == nil || instance.Metadata[retainedRestartMetadataKey] == nil {
-		return false
-	}
-	sealed, err := m.recoverRetainedRestart(ctx, instance)
-	if err != nil {
-		m.armRetainedRestartRecovery(instance)
-		return true
-	}
-	if sealed && instance.RuntimeName == executor.NameStandalone {
-		instance.DeliveryStatus, instance.DeliveryRecoveryError = instance.Client.GetDeliveryStatus(ctx, "")
-		return false
-	}
+func (m *Manager) finishStartupRetainedRestart(ctx context.Context, instance *ExecutorInstance, row *models.ExecutorRunning) {
+	err := m.recoverRetainedRestart(ctx, row, instance)
 	m.discardRemoteRecoveryInstance(instance)
-	m.recoveryGuard.Release(instance.SessionID)
-	return true
+	if err != nil {
+		m.armRetainedRestartRecovery(row)
+		return
+	}
+	m.recoveryGuard.Release(row.SessionID)
 }
 
 func (m *Manager) guardRetainedRestarts(ctx context.Context) ([]*models.ExecutorRunning, error) {
@@ -61,80 +54,129 @@ func (m *Manager) guardRetainedRestarts(ctx context.Context) ([]*models.Executor
 	for _, row := range rows {
 		if hasRetainedRestart(row) {
 			m.recoveryGuard.RetainAsRemotePending(row.SessionID)
+			if restartOwnsRemoteRecovery(row) && !remoteRecoveryOwnerUnsupported(row) {
+				m.queueRemoteRecovery(row, nil)
+			}
 			pending = append(pending, row)
 		}
 	}
 	return pending, nil
 }
 
+func restartOwnsRemoteRecovery(row *models.ExecutorRunning) bool {
+	return hasRetainedRestart(row) && (row.Runtime == agentruntime.RuntimeKubernetes || row.Runtime == agentruntime.RuntimeRemoteDocker)
+}
+
+func (m *Manager) startupRemoteRetainedRestarts(ctx context.Context, pending []*models.ExecutorRunning) []*models.ExecutorRunning {
+	var candidates []*models.ExecutorRunning
+	for _, row := range pending {
+		if !restartOwnsRemoteRecovery(row) || remoteRecoveryOwnerUnsupported(row) {
+			continue
+		}
+		saved, err := loadRetainedRestart(row.Metadata)
+		if err != nil || saved == nil {
+			continue
+		}
+		current, _, err := m.readRetainedRestartOwner(ctx, row, saved)
+		if err == nil {
+			candidates = append(candidates, m.revealRemoteRecoveryCredentials(ctx, current))
+		}
+	}
+	return candidates
+}
+
 func matchesRestartRecoveryInventory(row *models.ExecutorRunning, candidate *agentctl.InstanceInfo) bool {
 	attempt, err := loadRetainedRestart(row.Metadata)
-	return err == nil && attempt != nil && candidate != nil && candidate.Port > 0 && candidate.GuardedDispose &&
+	return err == nil && attempt != nil && candidate != nil && candidate.Port > 0 && candidate.Port <= 65535 && candidate.GuardedDispose &&
 		candidate.ProducerID == attempt.Request.ProducerID && candidate.ChildGeneration == attempt.Request.ChildGeneration &&
 		candidate.QueueIncarnationID == attempt.IncarnationID
 }
 
 // A cold continuation may seal or read an exact claim, but must never send a
 // stop. A verified reap completes the saved row without disposing the helper.
-func (m *Manager) recoverRetainedRestart(ctx context.Context, instance *ExecutorInstance) (bool, error) {
-	row, attempt, err := m.readRetainedRestartRecoveryOwner(ctx, instance)
-	if err != nil {
-		return false, err
+func (m *Manager) recoverRetainedRestart(ctx context.Context, expected *models.ExecutorRunning, instance *ExecutorInstance) error {
+	if instance == nil || instance.Client == nil {
+		return ErrExecutionTeardownClosing
 	}
-	result, err := readOrSealRestartStop(ctx, instance.Client, attempt)
+	if !matchesRestartRecoveryInstance(expected, instance) {
+		return models.ErrExecutionRotated
+	}
+	saved, err := loadRetainedRestart(expected.Metadata)
+	if err != nil || saved == nil {
+		return errors.Join(models.ErrExecutionRotated, err)
+	}
+	row, attempt, err := m.readRetainedRestartOwner(ctx, expected, saved)
 	if err != nil {
-		return false, err
+		return err
+	}
+	checkOwner := func() error {
+		_, _, err := m.readRetainedRestartOwner(ctx, expected, saved)
+		return err
+	}
+	result, err := readOrSealRestartStop(ctx, instance.Client, attempt, checkOwner)
+	if err != nil {
+		return err
 	}
 	if result.State == types.TeardownSealed {
-		return true, m.checkpointRetainedRestart(ctx, row, attempt, nil, false)
+		return m.checkpointRetainedRestart(ctx, row, attempt, nil, false)
 	}
 	if !attempt.Admitted {
 		admitted := *attempt
 		admitted.Admitted = true
 		if err := m.checkpointRetainedRestart(ctx, row, attempt, &admitted, false); err != nil {
-			return false, err
+			return err
 		}
-		row, attempt, err = m.readRetainedRestartRecoveryOwner(ctx, instance)
+		row, attempt, err = m.readRetainedRestartOwner(ctx, expected, saved)
 		if err != nil {
-			return false, err
+			return err
 		}
 	}
+	if err := m.reconcileRetainedRestartReap(ctx, instance, attempt, result, checkOwner); err != nil {
+		return err
+	}
+	return m.checkpointRetainedRestart(ctx, row, attempt, nil, true)
+}
+
+func (m *Manager) reconcileRetainedRestartReap(ctx context.Context, instance *ExecutorInstance, attempt *retainedRestartStop, result types.TeardownResult, checkOwner func() error) error {
 	if !result.Reaped || result.JournalIOStalled {
-		return false, ErrExecutionTeardownClosing
+		return ErrExecutionTeardownClosing
 	}
 	execution := restartReplayExecution(instance, attempt)
 	if !result.FlushComplete {
-		if err := m.replayRetainedRestart(ctx, execution, instance); err != nil {
-			return false, err
+		if err := m.replayRetainedRestart(ctx, execution, instance, attempt, checkOwner); err != nil {
+			return err
 		}
 		// Appending the exact source's remaining slots and recording its ACK
 		// is still the agentctl attempt's responsibility.
-		return false, ErrExecutionTeardownClosing
+		return ErrExecutionTeardownClosing
 	}
-	if err := verifyRestartReap(ctx, execution, instance.Client, result); err != nil {
-		return false, err
-	}
-	return false, m.checkpointRetainedRestart(ctx, row, attempt, nil, true)
+	return verifyRestartReap(ctx, execution, instance.Client, result)
 }
 
-func (m *Manager) readRetainedRestartRecoveryOwner(ctx context.Context, instance *ExecutorInstance) (*models.ExecutorRunning, *retainedRestartStop, error) {
-	if instance == nil || instance.Client == nil {
-		return nil, nil, ErrExecutionTeardownClosing
+func matchesRestartRecoveryInstance(row *models.ExecutorRunning, instance *ExecutorInstance) bool {
+	return row != nil && instance.InstanceID == row.AgentExecutionID && instance.TaskID == row.TaskID &&
+		instance.SessionID == row.SessionID && instance.RuntimeName == row.Runtime && instance.ContainerID == row.ContainerID
+}
+
+func matchesRetainedRestartRow(expected, current *models.ExecutorRunning) bool {
+	return sameRemoteRecoveryRecordOwner(expected, current) && expected.ContainerID == current.ContainerID &&
+		(expected.ID == "" || expected.ID == current.ID) &&
+		(expected.ExecutorID == "" || expected.ExecutorID == current.ExecutorID)
+}
+
+func (m *Manager) readRetainedRestartOwner(ctx context.Context, expected *models.ExecutorRunning, saved *retainedRestartStop) (*models.ExecutorRunning, *retainedRestartStop, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
 	}
-	original, err := loadRetainedRestart(instance.Metadata)
-	if err != nil || original == nil {
-		return nil, nil, errors.Join(ErrExecutionTeardownClosing, err)
-	}
-	row, _, err := m.readRetainedInventory(ctx, instance.SessionID)
+	row, _, err := m.readRetainedInventory(ctx, expected.SessionID)
 	if err != nil {
 		return nil, nil, err
 	}
-	if row == nil || row.AgentExecutionID != instance.InstanceID || row.TaskID != instance.TaskID ||
-		row.Runtime != instance.RuntimeName || row.ContainerID != instance.ContainerID {
+	if !matchesRetainedRestartRow(expected, row) {
 		return nil, nil, models.ErrExecutionRotated
 	}
 	stored, err := loadRetainedRestart(row.Metadata)
-	if err != nil || !sameRetainedRestart(original, stored) || HasPersistedExecutionTeardown(row) {
+	if err != nil || !sameRetainedRestart(saved, stored) || (saved.Admitted && !stored.Admitted) || HasPersistedExecutionTeardown(row) {
 		return nil, nil, errors.Join(models.ErrExecutionRotated, err)
 	}
 	if err := m.checkRestartQueueOwner(ctx, row, stored); err != nil {
@@ -173,7 +215,7 @@ func restartReplayExecution(instance *ExecutorInstance, attempt *retainedRestart
 	return execution
 }
 
-func (m *Manager) replayRetainedRestart(ctx context.Context, execution *AgentExecution, instance *ExecutorInstance) error {
+func (m *Manager) replayRetainedRestart(ctx context.Context, execution *AgentExecution, instance *ExecutorInstance, attempt *retainedRestartStop, checkOwner func() error) error {
 	if execution.DeliveryMode != DurableDeliveryV1 {
 		return nil
 	}
@@ -181,9 +223,8 @@ func (m *Manager) replayRetainedRestart(ctx context.Context, execution *AgentExe
 	if err != nil {
 		return err
 	}
-	attempt, err := loadRetainedRestart(instance.Metadata)
-	if err != nil || attempt == nil || status.ProcessManagerID != attempt.Request.ProducerID {
-		return errors.Join(errTeardownPeerChanged, err)
+	if status.ProcessManagerID != attempt.Request.ProducerID {
+		return errTeardownPeerChanged
 	}
 	if err := validateRecoveredStream(status); err != nil {
 		return err
@@ -197,24 +238,50 @@ func (m *Manager) replayRetainedRestart(ctx context.Context, execution *AgentExe
 		return err
 	}
 	execution.DeliveryReplayCursor, execution.DeliveryDescriptor = cursor, status
-	checkOwner := func() error {
-		_, _, err := m.readRetainedRestartRecoveryOwner(ctx, instance)
-		return err
-	}
 	if err := m.streamManager.replayRecoveredDelivery(ctx, execution, true, checkOwner); err != nil {
 		return err
 	}
-	if err := checkOwner(); err != nil {
-		return err
+	peer := recoveredReplayClient{
+		execution: execution, client: instance.Client,
+		beforeAck: func(ctx context.Context) error {
+			if err := verifyRestartReplayPeer(ctx, instance.Client, execution, attempt); err != nil {
+				return err
+			}
+			return checkOwner()
+		},
 	}
-	return instance.Client.AcknowledgeDelivery(ctx, execution.DeliveryStreamID, execution.DeliveryReplayCursor)
+	return m.deliveryJournalReleaser().acknowledge(ctx, peer, execution.DeliveryStreamID, execution.DeliveryReplayCursor)
 }
 
-func (m *Manager) armRetainedRestartRecovery(instance *ExecutorInstance) {
+func verifyRestartReplayPeer(ctx context.Context, client *agentctl.Client, execution *AgentExecution, attempt *retainedRestartStop) error {
+	inventory, err := client.GetTeardownInventory(ctx)
+	if err != nil {
+		return err
+	}
+	if inventory.ProducerID != attempt.Request.ProducerID || inventory.ChildGeneration != attempt.Request.ChildGeneration {
+		return errTeardownPeerChanged
+	}
+	status, err := client.ProbeDeliveryStatus(ctx, execution.DeliveryStreamID)
+	if err != nil {
+		return err
+	}
+	if validateAuthenticatedDeliveryDescriptor(execution, status) != nil ||
+		status.ProcessManagerID != attempt.Request.ProducerID {
+		return errTeardownPeerChanged
+	}
+	if err := validateRecoveredStream(status); err != nil {
+		return err
+	}
+	if status.Stream == nil || status.Stream.HighWater < execution.DeliveryReplayCursor {
+		return errors.New("retained restart journal no longer covers the replay prefix")
+	}
+	return nil
+}
+
+func (m *Manager) armRetainedRestartRecovery(row *models.ExecutorRunning) {
 	m.wg.Add(1)
 	go func() {
 		defer m.wg.Done()
-		defer m.discardRemoteRecoveryInstance(instance)
 		ticker := time.NewTicker(time.Second)
 		defer ticker.Stop()
 		for {
@@ -224,16 +291,45 @@ func (m *Manager) armRetainedRestartRecovery(instance *ExecutorInstance) {
 			case <-ticker.C:
 			}
 			ctx, cancel := context.WithTimeout(m.stopContext, types.TeardownDrainBudget)
-			_, err := m.recoverRetainedRestart(ctx, instance)
+			err := m.retryRetainedRestart(ctx, row)
 			cancel()
 			if err == nil {
-				m.recoveryGuard.Release(instance.SessionID)
+				m.recoveryGuard.Release(row.SessionID)
 				return
 			}
 			if errors.Is(err, errTeardownPeerChanged) || errors.Is(err, models.ErrExecutionRotated) {
-				m.logger.Warn("exact retained restart recovery owner changed", zap.String("session_id", instance.SessionID), zap.Error(err))
+				m.logger.Warn("exact retained restart recovery owner changed", zap.String("session_id", row.SessionID), zap.Error(err))
 				return
 			}
 		}
 	}()
+}
+
+func (m *Manager) retryRetainedRestart(ctx context.Context, expected *models.ExecutorRunning) error {
+	saved, err := loadRetainedRestart(expected.Metadata)
+	if err != nil || saved == nil {
+		return errors.Join(models.ErrExecutionRotated, err)
+	}
+	row, _, err := m.readRetainedRestartOwner(ctx, expected, saved)
+	if err != nil {
+		return err
+	}
+	backend, err := m.executorRegistry.GetBackend(row.Runtime)
+	if err != nil {
+		return err
+	}
+	if standalone, ok := backend.(*StandaloneExecutor); ok {
+		instance, err := standalone.recoverStandaloneRestart(ctx, row)
+		if err != nil {
+			return err
+		}
+		defer m.discardRemoteRecoveryInstance(instance)
+		return m.recoverRetainedRestart(ctx, expected, instance)
+	}
+	instances, err := backend.RecoverInstances(ctx, []*models.ExecutorRunning{m.revealRemoteRecoveryCredentials(ctx, row)})
+	defer m.discardRemoteRecoveryInstances(instances)
+	if err != nil {
+		return err
+	}
+	return m.recoverRetainedRestart(ctx, expected, exactRecoveredRemoteInstance(instances, row))
 }

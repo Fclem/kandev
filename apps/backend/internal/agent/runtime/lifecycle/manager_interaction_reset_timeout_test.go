@@ -7,10 +7,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gorilla/websocket"
 	agentctl "github.com/kandev/kandev/internal/agent/runtime/agentctl"
 	"github.com/kandev/kandev/internal/agentctl/types/streams"
 	"github.com/kandev/kandev/internal/events"
 	v1 "github.com/kandev/kandev/pkg/api/v1"
+	ws "github.com/kandev/kandev/pkg/websocket"
 	"github.com/stretchr/testify/require"
 )
 
@@ -212,6 +214,43 @@ func TestManager_ResetAgentContext_DelayedProviderSessionIsFenced(t *testing.T) 
 	require.Equal(t, "old-session", exec.ACPSessionID)
 	_, err := mgr.PromptAgent(context.Background(), exec.ID, "late prompt", nil, true)
 	require.ErrorIs(t, err, ErrContextResetFenced)
+}
+
+func TestReview38AmbiguousResetReplyDoesNotRestart(t *testing.T) {
+	for _, shape := range []string{"omitted", "null", "empty"} {
+		t.Run(shape, func(t *testing.T) {
+			mgr := newTestManager(t)
+			mgr.workspaceInfoProvider = runtimeConfigResetWorkspaceInfo()
+			peer := newRestartMockAgentctlServer(t, false, false)
+			peer.writeResetReply = func(conn *websocket.Conn, msg ws.Message) error {
+				reply := map[string]any{"id": msg.ID, "type": ws.MessageTypeResponse, "action": msg.Action}
+				switch shape {
+				case "null":
+					reply["payload"] = nil
+				case "empty":
+					reply["payload"] = map[string]any{}
+				}
+				return conn.WriteJSON(reply)
+			}
+			client := createTestClient(t, peer.server.URL)
+			t.Cleanup(client.Close)
+			ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+			defer cancel()
+			require.NoError(t, client.StreamUpdates(ctx, func(agentctl.AgentEvent) {}, nil, nil))
+			execution := runtimeConfigResetExecution(client, true)
+			execution.ACPSessionID = "predecessor"
+			require.NoError(t, mgr.executionStore.Add(execution))
+			generation := execution.startupAttemptSnapshot()
+
+			err := mgr.ResetAgentContext(ctx, execution.ID)
+			require.ErrorAs(t, err, new(*agentctl.SessionResetUncertainError))
+			require.ErrorIs(t, execution.contextResetAdmissionError(), ErrContextResetFenced)
+			require.Equal(t, "predecessor", execution.ACPSessionID)
+			require.Equal(t, generation, execution.startupAttemptSnapshot())
+			require.Empty(t, peer.getHTTPActions(), "ambiguous admitted reply cannot enter restart or stop")
+			assertResetDidNotPublishSuccessEvents(t, mgr)
+		})
+	}
 }
 
 func assertResetDidNotPublishSuccessEvents(t *testing.T, mgr *Manager) {

@@ -61,9 +61,10 @@ type TeardownResult struct {
 // TeardownInventory carries producer-qualified evidence that can be read
 // without touching the instance's journal.
 type TeardownInventory struct {
-	ProducerID       string           `json:"producer_id,omitempty"`
-	GuardedDispose   bool             `json:"guarded_dispose,omitempty"`
-	ChildGeneration  uint64           `json:"child_generation,omitempty"`
-	JournalIOStalled bool             `json:"journal_io_stalled,omitempty"`
-	TeardownAttempts []TeardownResult `json:"teardown_attempts,omitempty"`
+	ProducerID        string           `json:"producer_id,omitempty"`
+	GuardedDispose    bool             `json:"guarded_dispose,omitempty"`
+	RestartSubprocess bool             `json:"restart_subprocess,omitempty"`
+	ChildGeneration   uint64           `json:"child_generation,omitempty"`
+	JournalIOStalled  bool             `json:"journal_io_stalled,omitempty"`
+	TeardownAttempts  []TeardownResult `json:"teardown_attempts,omitempty"`
 }

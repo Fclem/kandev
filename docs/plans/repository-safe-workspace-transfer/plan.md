@@ -251,6 +251,9 @@ specs so each Playwright project discovers its own test file.
 Round 35 reviewed `cfca0d2a38`: one finding. The Web recovery rule
 explicitly keeps unfinished preparation retryable under the same key.
 
+Round 37 reviewed `7115d0a61b`: one finding. Work order 02 now selects
+all owning packages and spells out dual-dialect and native platform checks.
+
 ## Verification results
 
 The SQLite diagnostic probe used `seedTaskTransferFixture` and the real

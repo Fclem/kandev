@@ -96,14 +96,43 @@ system_design:
 
 ## Verification
 
-Run the preservation, source-scope and ordering tests red before changing admission. Use a disposable PostgreSQL DSN; do not count skipped PostgreSQL tests as passing coverage.
+Run the preservation, source-scope and ordering tests red before changing
+admission. On Linux, run all tests in the listed packages; do not rely on
+names to select SQLite or PostgreSQL acceptance tests. The PostgreSQL DSN
+must point to a disposable server. Use the existing
+`testutil.PostgresDSNFromEnv` pattern to add provider-store fixtures in
+`internal/github` and `internal/gitlab` for transaction settlement. Record
+the cases selected and their results; skipped required cases do not count.
 
 ```sh
 cd apps/backend
-go test -race -tags fts5 ./internal/task/repository/sqlite ./internal/task/service ./internal/task/handlers ./internal/worktree -run 'Transfer|WorkspaceSourceBatch|AttachWorkspaceSources|AddBranchToTask|ReplaceTaskRepositories|ManagedCloneRelocation' -count=1
-go test -race -tags fts5 ./internal/task/repository/sqlite -run 'Postgres.*(Transfer|WorkspaceSource|RepositoryReplacement)' -count=1
-go test -race -tags fts5 ./internal/backendapp/... ./internal/launcher ./internal/maintenance ./internal/gitcredentials ./internal/orchestrator ./internal/orchestrator/executor ./internal/agent/runtime/lifecycle ./internal/delivery ./internal/github ./internal/gitlab -run 'Transfer|GitCredential|CredentialScope|Workspace.*Admission|Sweep|ReconcileWatches|Handoff|ProviderDispatch|ForkCIApproval|OwnershipTarget' -count=1
+go test -race -tags fts5 -count=1 \
+  ./internal/task/repository/sqlite ./internal/task/service ./internal/task/handlers \
+  ./internal/task/inventoryrepair ./internal/task/retention ./internal/worktree \
+  ./internal/common/subproc ./internal/common/processidentity ./internal/system/storage/workspaces
+go test -race -tags fts5 -count=1 \
+  ./internal/backendapp/... ./internal/launcher ./internal/maintenance ./internal/gitcredentials \
+  ./internal/orchestrator ./internal/orchestrator/executor ./internal/orchestrator/messagequeue \
+  ./internal/agent/runtime/lifecycle ./internal/delivery ./internal/github ./internal/gitlab \
+  ./internal/mcp/handlers ./internal/office/...
+: "${KANDEV_TEST_POSTGRES_DSN:?set a disposable PostgreSQL DSN}"
+KANDEV_TEST_POSTGRES_DSN="$KANDEV_TEST_POSTGRES_DSN" go test -race -tags fts5 -count=1 -v \
+  ./internal/task/repository/sqlite ./internal/office/repository/sqlite \
+  ./internal/orchestrator/messagequeue ./internal/github ./internal/gitlab
 ```
+
+The Linux runner covers procfs namespace/boot proof, Unix helper cleanup
+and induced backend death; include a non-root case. Run
+`go test -race -tags fts5 -count=1 ./internal/common/subproc ./internal/common/processidentity`
+from `apps/backend` on a native macOS runner for Darwin anchor cleanup,
+including workload exit with a surviving descendant. Add that command
+to `.github/workflows/backend-tests.yml` and include it in the backend
+gate. Extend the root `make test-windows` target and the workflow's
+`test-windows` job to run the Windows gated-launcher and Job Object cleanup
+cases in those two packages. Prefix the new Windows cases
+`TestRootWriter` and select them with `-run '^TestRootWriter'` alongside
+the existing Windows checks. Record native runner results, not just
+cross-compilation. Do not treat the broad plan-level checks as substitutes.
 
 **Output contract:** record exact commands/outcomes, files, writer orderings, teardown, schema replay and startup reconciliation results, and task/plan status. No global lock-namespace changes.
 

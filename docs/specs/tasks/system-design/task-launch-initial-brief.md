@@ -77,9 +77,11 @@ entry, brief message, session/queue incarnation and unique launch
 attempt token to the reservation in the admission transaction, along
 with backend boot ID and ownership target for dead-owner proof. Record
 the scheduling token if the launch owns one; tokenless starts still
-have a distinct brief owner. Keep `MetadataLifecycleReserved` so
-`IsReservedInFlight` protects Send Now, merge, reorder, transfer and
-pending counts.
+have a distinct brief owner. Keep `MetadataLifecycleReserved` for
+Send Now, merge, reorder, transfer and counts. Exclude brief-owned
+entries from both `GetStatus` and `Snapshot` pending entries even
+before attempt, consistent with `CountPendingByTaskIDs`. Reconcile
+the in-flight state through the saved message, not a removable queue chip.
 
 Check brief ownership before expiry and stale-incarnation logic in
 `reserveHeadTx`, `reserveHeadLocked` and stale-head discard. A brief-owned
@@ -90,21 +92,50 @@ exact brief owner and current incarnation; acceptance also validates
 the exact owner, not a time lease. An incarnation change denies new
 dispatch but cannot erase the entry or idempotency receipt.
 
-On proved pre-effect workspace refusal, atomically block the message
-and remove its queue entry with the tagged followers. On acceptance,
-settle via ordinary queue acceptance under the exact owner. Only the
-explicit proved-no-send capacity handoff may return it to ordinary
-queue ownership. No notification, sweep or Send Now may steal it.
+### Owner exits
+
+The guarded-start owner classifies every return and settles under the
+exact brief owner, attempt and bound incarnation before releasing the
+marker. Use the existing owner fence even if the current incarnation
+has changed; compare against the **recorded** incarnation when retiring
+an old entry, never dispatch or change the successor. Apply in order:
+
+| Evidence at exit | Exact settlement |
+| --- | --- |
+| Matching acceptance | Acknowledge and remove the reserved queue entry; preserve the idempotency receipt. Release tagged followers to the normal FIFO in order. |
+| Old incarnation superseded and no matching acceptance | Terminal uncertain; do not make a new brief from the superseded selection. |
+| Capacity ticket lost with proved no send | Release the exact entry to its ordinary queue owner as above. |
+| Other proved-no-send exit, including a workspace gate refusal, generic pre-send launch failure, or `ErrPromptNotDispatched` | Mark the winner and tagged followers blocked and dequeue them atomically. Use the safe workspace reason when present, otherwise `launch_not_dispatched`. An armed attempt requires exact owner-CAS revocation with proof of no transport before this settlement. Only this disposition permits a new brief selection. |
+| Send may have started, no matching acceptance and no definitive no-send proof | Terminal uncertain. |
+
+Terminal uncertain atomically retires the queue entry without resending
+it. Preserve its replay identity/idempotency receipt and record
+`delivery_outcome_unknown` on the saved message, distinct from
+proved-not-dispatched. Dequeue the exact unclaimed tagged followers and
+mark them blocked because their predecessor's delivery is unknown; they
+were not sent. Do not replay them. Clear the marker only after commit.
+The uncertain selection cannot transfer its brief to another message,
+but a later explicit message to a still-CREATED session may use the
+normal guarded start with its own content and no automatic brief. It
+must not be queued behind a retired selection.
+
+Generic clear, release, discard, requeue and ack cannot mutate a
+brief-owned row. Guard `ClearDeliveryAttemptForSession`,
+`ReleaseDeliveryReservationForSession`, `DiscardLifecycleReservation`,
+`requeueUndispatchedDelivery`, `finishQueuedTurnStartRestart` and
+`finishQueuedMessageExecution`; route their brief exits through the
+owner settlement above. If settlement write or read-back fails, retain
+the exact outcome for live launch reconciliation with bounded retry
+until commit or stale CAS, without resending. Release the marker only
+on committed settlement or proof a successor owns it.
 
 `reconcileDurablePlanCommentDeliveriesOnStartup` routes brief-owned
 rows from `ListDurableDeliveryEntries` to exact launch recovery before
-generic plan-comment handling. Do not notify or register a capacity
-wait for them. A matching accepted turn settles the receipt; after
-proving the old owner cannot send, an unattempted row can settle as
-undelivered with its followers, allowing a new brief selection.
-An attempted row without acceptance remains protected as uncertain,
-not marked as a proven-undelivered message eligible for takeover.
-Neither expiry, restart nor missing evidence authorizes a resend.
+generic handling. After proving the old owner cannot send, apply the
+same table: match durable acceptance, distinguish an unattempted row
+from attempted/unknown, and use terminal uncertain for a superseded
+incarnation without acceptance. Do not notify or register a capacity
+wait until a proved-no-send capacity handoff commits.
 
 Tag each follower parked solely behind a first-brief dispatch with the
 exact selected message ID and its own saved message ID. Serialize the

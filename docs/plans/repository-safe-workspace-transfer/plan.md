@@ -358,6 +358,10 @@ Round 63 reviewed `545a94fdf0`: one finding. Separate brief ownership
 from the expiring plan-comment lease and reconcile its exact delivery
 evidence before release.
 
+Round 64 reviewed `d2d27b2530`: two findings. Settle every brief-owner
+exit without wedging the FIFO, and exclude reserved briefs from pending
+queue projections.
+
 ## Verification results
 
 The SQLite diagnostic probe used `seedTaskTransferFixture` and the real

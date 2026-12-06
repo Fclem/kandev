@@ -41,6 +41,7 @@ system_design:
 8. The existing reset dialog on desktop and phone presents localized 409 guidance: wait for active cleanup, or contact the operator if process closure cannot be verified. No paths, PIDs, or internal references; do not advise another reset while blocked.
 9. Launch recovery on desktop and phone shows localized wait, operator or finish-setup guidance for the three typed refusals. Preserve the source error and suppress the generic repeat-reset prompt. Show an owner reference only when authorized.
 10. Show localized guidance on a blocked first-message delivery on desktop and phone, without adding an agent error message or implying delivery. For an undelivered first brief on a CREATED session, tell the user to send a new message once the blocker clears; the blocked message is not resent.
+11. A terminal uncertain brief is shown as delivery unconfirmed, not as proved undelivered or retryable as the same message. Followers show that they were not sent. Verify no queue chip for the reserved winner and no automatic resend on desktop and phone.
 
 ## ASCII UI preview
 
@@ -81,6 +82,7 @@ reset prompt. Keep the message visible without hover on both viewports.
 - Update `apps/web/hooks/domains/session/use-task-environment.ts` and the existing reset dialog, shipped locales and pseudo-locale. Test both 409 reason mappings at the hook and verify the guidance in the actual desktop and phone reset surfaces using their matching Playwright projects.
 - Update `apps/web/components/task/simple/components/task-launch-error-entry.tsx` to consume the WebSocket details reason. Test all three recovery reasons and the fallback for unrelated failures. In both conflict specs below cover direct reset and refusals on task-scoped and session-owned recovery relaunch; verify transfer's generic cleanup guidance includes operator escalation if still blocked.
 - Extend the existing blocked message presentation in `apps/web/components/task/chat/messages/chat-message.tsx` and its test to use the safe reason. Add first-message start/resume cases to both conflict specs below.
+- Extend the same message component and conflict specs for uncertain settlement and its blocked followers.
 
 - `apps/web/lib/kanban/task-workspace-move-operation.ts` and `task-workspace-move-operation.test.ts`: classify new domain 409s without settling a same-key check unless the backend confirms commit or terminal rejection. `apps/web/components/task/task-workspace-move-form-sections.tsx` maps each reason to `task.json` in shipped locales; regenerate `pseudo`. No layout or menu changes.
 - Update `workspaceMoveErrorRelationUnmapped` and the existing cleanup message in shipped `task.json` locales and regenerate `pseudo`. Exercise same-key recovery after root handoff and unchanged placement after an unverified root refusal.

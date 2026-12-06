@@ -396,6 +396,10 @@ passive first brief via an atomic follower, WIP and ceiling followers
 cannot bypass their predecessor, and first-turn acceptance clears the
 matching retry diagnostic.
 
+Round 73 reviewed `c3dd321e88`: two findings. Clear Queue must settle
+the exact predecessor or leave the queue untouched; retry diagnostic
+writes and clears share the first-turn acceptance fence.
+
 ## Verification results
 
 The SQLite diagnostic probe used `seedTaskTransferFixture` and the real

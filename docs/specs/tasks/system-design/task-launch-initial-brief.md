@@ -283,6 +283,23 @@ predecessor and settle followers below. If proof is unavailable, the
 request is retryable and changes nothing. Ordinary follower edits and
 removals remain available if they do not move work ahead of the owner.
 
+`message.queue.cancel` uses the same predecessor fence on the identity
+and legacy paths. Resolve the legacy caller to the current session
+incarnation under admission; absence of a caller-supplied identity does
+not bypass the store check. Route `CancelAllForSession`, `CancelAll`,
+`CancelAllWithEntries` and `cancelAllLegacy` through the same bulk
+decision in `DeleteAllBySession[ForIdentity]` and the memory equivalent.
+With a passive or WIP predecessor, prove exact ownership and no claim,
+attempt or acceptance before deleting anything. Then apply the single
+removal's no-send settlement in the same writer transaction as the bulk
+delete: block the bound followers, retain reselection evidence and clear
+only the matching passive diagnostic. If proof is unavailable, return
+the retryable queue conflict and change nothing. Preserve the existing
+reserved-row behavior for unrelated work. Return the committed removed
+and retained rows for attachment cleanup and status publication, never
+infer them from a pre-read; do neither on a conflict. Authoritative
+purge after session deletion remains distinct from user cancellation.
+
 An exact `start_created` ceiling owner has no queue head that Send Now
 can claim. Reject Send Now on its bound followers while it is unresolved.
 Do not pass them to `sendNowCreatedLaunchInput`: merging them into the
@@ -309,17 +326,27 @@ recomposing or changing their saved messages.
 yield to another first-turn owner. Record a safe retryable conflict when
 provisional-claim waiting expires or a passive brief is queued. Use a
 bounded diagnostic-write context independent of the expired request
-deadline, owned by the service lifecycle. Patch only the auto-start
-metadata field by CAS on the attempted session incarnation, still
-unstarted state and expected prior error, not a task snapshot rewrite.
-Do not overwrite a newer successful launch or another attempt's diagnostic.
-Clear a timeout/passive diagnostic on first-turn acceptance for that
-incarnation (or when its exact passive entry is retired without delivery).
-Compare the stored diagnostic identity and remove only that field.
-Acceptance and a racing diagnostic write use the same session/metadata
-fence, so a newer attempt's record cannot be cleared and an older one
-cannot reappear after the first turn was accepted.
-Keep ordinary typed failure handling for other callers and refusal reasons.
+deadline, owned by the service lifecycle. These retry records retain
+the safe reason and time and add `session_id`, `session_incarnation_id`,
+`attempt_token` and a closed `code` (`first_turn_admission_timeout` or
+`passive_brief_queued`). A passive record also identifies the queue
+entry for exact retirement. Legacy and ordinary failure records
+without this identity are not automatically cleared.
+
+The diagnostic write and first-turn acceptance/clear use the same
+`task_sessions` row lock in their writer transactions
+(`SELECT ... FOR UPDATE` on PostgreSQL, writer lock before the read on
+SQLite, as in `lockTaskSessionRow`). Where task metadata and session
+rows are both locked, take the task row first, matching queue mutation
+order. After acquiring the session fence, the writer re-reads current
+incarnation and first-turn acceptance evidence; an optimistic session
+state read does not authorize a write. Patch only `auto_start_error`
+against the expected prior diagnostic, not a task snapshot rewrite.
+First-turn acceptance clears the matching retry record in its acceptance
+transaction. Proved no-send passive retirement clears the matching
+entry's record through the same fence. Clear by the full stored
+identity; never clear a successor or allow an older write after
+acceptance. Keep the existing behavior for other failure reasons.
 
 Bind startup callbacks and brief workers to the service generation
 that scheduled them. Under the same generation guard used by `Stop`,

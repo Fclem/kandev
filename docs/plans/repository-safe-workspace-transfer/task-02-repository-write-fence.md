@@ -97,8 +97,9 @@ system_design:
 ## Verification
 
 Run the preservation, source-scope and ordering tests red before changing
-admission. On Linux, run all tests in the listed packages; do not rely on
-names to select SQLite or PostgreSQL acceptance tests. The PostgreSQL DSN
+admission. On Linux, select each Go package owning a file changed under
+Files/Steps, including test-only packages. Run whole packages except the
+task repository, which uses the existing CI cohorts. The PostgreSQL DSN
 must point to a disposable server. Use the existing
 `testutil.PostgresDSNFromEnv` pattern to add provider-store fixtures in
 `internal/github` and `internal/gitlab` for transaction settlement. Record
@@ -106,24 +107,38 @@ the cases selected and their results; skipped required cases do not count.
 
 ```sh
 cd apps/backend
-go test -race -tags fts5 -count=1 \
-  ./internal/task/repository/sqlite ./internal/task/service ./internal/task/handlers \
+set -e
+case "$(findmnt -no SOURCE --target "$HOME/.cache/tmp")" in /dev/sdd*) ;; *) exit 1 ;; esac
+export TMPDIR="$HOME/.cache/tmp"
+env -u KANDEV_TEST_POSTGRES_DSN go test -race -tags fts5 -count=1 -timeout=15m \
+  ./internal/task/models ./internal/task/service ./internal/task/handlers \
   ./internal/task/inventoryrepair ./internal/task/retention ./internal/worktree \
   ./internal/common/subproc ./internal/common/processidentity ./internal/system/storage/workspaces
-go test -race -tags fts5 -count=1 \
+env -u KANDEV_TEST_POSTGRES_DSN go test -race -tags fts5 -count=1 -timeout=15m \
   ./internal/backendapp/... ./internal/launcher ./internal/maintenance ./internal/gitcredentials \
+  ./internal/db ./internal/persistence ./internal/system/info \
   ./internal/orchestrator ./internal/orchestrator/executor ./internal/orchestrator/messagequeue \
   ./internal/agent/runtime/lifecycle ./internal/delivery ./internal/github ./internal/gitlab \
   ./internal/mcp/handlers ./internal/office/...
 : "${KANDEV_TEST_POSTGRES_DSN:?set a disposable PostgreSQL DSN}"
-KANDEV_TEST_POSTGRES_DSN="$KANDEV_TEST_POSTGRES_DSN" go test -race -tags fts5 -count=1 -v \
-  ./internal/task/repository/sqlite ./internal/office/repository/sqlite \
+KANDEV_TEST_POSTGRES_DSN="$KANDEV_TEST_POSTGRES_DSN" go test -race -tags fts5 -count=1 -timeout=90m -v \
+  ./internal/office/repository/sqlite ./internal/db ./internal/persistence \
   ./internal/orchestrator/messagequeue ./internal/github ./internal/gitlab
+reports="$(mktemp -d "$TMPDIR/transfer-repository.XXXXXX")"
+for shard in 1 2 3; do
+  env -u KANDEV_TEST_POSTGRES_DSN python3 ../../.github/scripts/repository-test-shard.py \
+    --mode normal --shard "$shard" --output "$reports/normal-$shard"
+  KANDEV_TEST_POSTGRES_DSN="$KANDEV_TEST_POSTGRES_DSN" python3 ../../.github/scripts/repository-test-shard.py \
+    --mode postgres --shard "$shard" --output "$reports/postgres-$shard"
+done
 ```
+
+Record each cohort's `selection.json` and validated results. The script
+applies CI repository timeouts and the PostgreSQL SQLite-scale exclusion.
 
 The Linux runner covers procfs namespace/boot proof, Unix helper cleanup
 and induced backend death; include a non-root case. Run
-`go test -race -tags fts5 -count=1 ./internal/common/subproc ./internal/common/processidentity`
+`go test -race -tags fts5 -count=1 -timeout=15m ./internal/common/subproc ./internal/common/processidentity`
 from `apps/backend` on a native macOS runner for Darwin anchor cleanup,
 including workload exit with a surviving descendant. Add that command
 to `.github/workflows/backend-tests.yml` and include it in the backend

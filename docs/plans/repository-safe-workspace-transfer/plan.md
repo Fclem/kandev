@@ -254,6 +254,9 @@ explicitly keeps unfinished preparation retryable under the same key.
 Round 37 reviewed `7115d0a61b`: one finding. Work order 02 now selects
 all owning packages and spells out dual-dialect and native platform checks.
 
+Round 38 reviewed `6715a64312`: two findings. Include the missing Go
+packages and use CI's repository cohorts and test timeouts.
+
 ## Verification results
 
 The SQLite diagnostic probe used `seedTaskTransferFixture` and the real

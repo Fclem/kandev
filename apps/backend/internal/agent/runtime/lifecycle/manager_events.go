@@ -1554,6 +1554,9 @@ func (m *Manager) handleAgentEventAtContextResetBoundaryInternal(
 			zap.String("session_id", event.SessionID))
 		return
 	}
+	if m.handleOMPBindingSetupEvent(execution, &event, attemptID) {
+		return
+	}
 	if m.handleMCPAttachmentEvent(execution, &event, attemptID) {
 		return
 	}
@@ -1681,6 +1684,26 @@ func codexMCPStartupWarningText(event agentctl.AgentEvent) string {
 		return message
 	}
 	return streams.SanitizeProviderMessage(event.ToolTitle)
+}
+
+// A binding snapshot has no foreground turn. Project it only through the
+// metadata reducer, without recording activity or assigning prompt ownership.
+func (m *Manager) handleOMPBindingSetupEvent(execution *AgentExecution, event *agentctl.AgentEvent, attemptID string) bool {
+	if event.OMPSetupAttemptID == "" {
+		return false
+	}
+	if !execution.admitOMPBindingSetupEvent(*event) {
+		return true
+	}
+	switch event.Type {
+	case streams.EventTypeMCPAttachment:
+		m.handleMCPAttachmentEvent(execution, event, attemptID)
+	case streams.EventTypeAvailableCommands:
+		m.handleAvailableCommandsEvent(execution, *event)
+	case streams.EventTypePlan:
+		m.eventPublisher.publishAgentStreamEventWithAttempt(execution, *event, attemptID)
+	}
+	return true
 }
 
 func (m *Manager) handleMCPAttachmentEvent(

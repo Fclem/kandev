@@ -3971,3 +3971,63 @@ Changed-file `gofmt -l` was empty. No SQL, schema or migration changes;
 no PostgreSQL or SQL guard rerun. No rendered surface, live-provider,
 or steering changes or checks; WO04 still owns browser and real OMP
 release evidence.
+
+### Round 32: accepted OMP setup through lifecycle reset
+
+- **AC-012.6 / Plan and commands:** The ACP notification worker qualifies
+  setup with the accepted native handle and attachment attempt, separately
+  from live prompt identity. The lifecycle reset matches both fields to its
+  exact response and keeps the final drain ordered with live ingress. Plan
+  snapshots project todos, including an explicit empty clear, without
+  starting a turn, refreshing prompt activity, or cancelling a clarification
+  watchdog. Live prompt Plans still use the foreground path. New, load and
+  resume share the setup provenance; legacy ACP replay behavior is unchanged.
+- **AC-012.6 / MCP attachment:** The adapter qualifies the accepted attempt
+  preamble and tagged connection evidence with the same native binding.
+  Lifecycle publishes the preamble once and only then its matching evidence,
+  even across the final drain. Retired scoped HTTP callbacks cannot acquire
+  the successor's identity; wrong, refused and predecessor attempts cannot
+  replace the accepted reset attachment.
+
+Race RED: `TestRound32ResetBindingMetadataAtLifecycle` lost early/final B
+Plans, projected late stale A and wrong-owner Plans, and changed Ready to
+Running. `TestRound32ResetBindingMCPAtLifecycle` lost B's preamble and
+initialization evidence in both reset schedules. The public ACP/agentctl
+WebSocket tests found missing setup Plan ownership and absent MCP native
+identity on the accepted preamble and observations.
+The direct same-handle resume case also showed the refused RPC's Plan
+published under the current handle. It now stages metadata in the restore
+installer and preserves the accepted reset owner across a successful resume.
+
+Focused race GREEN for the adapter, public API, process reporter, runtime
+client, lifecycle ingress, and MCP server:
+
+```bash
+cd apps/backend
+pattern='^(TestRound3[012].*|TestContextReset.*|TestFinishContextReset.*|TestManager_ResetAgentContext_(ReappliesSessionRuntimeConfig|DelayedProviderSessionIsFenced)|TestLoadSuppression.*|TestHandleWS(New|Reset|Resume|Load)Session.*|TestReviewRound(24|25|27).*|TestMCPProtocolCompatibility_(LegacyDeleteKeepsConnectionOwnedEvidence|ModernEvidenceUsesRequestAttemptSnapshotAcrossRollover)|TestMCPSessionResultCarriesExactRequestMetadataAndIdentity|TestPublishMCPAttachment.*)$'
+go test -trimpath -race -p=5 -count=1 -timeout=90s -run "$pattern" \
+  ./internal/agentctl/server/{adapter/transport/acp,api,process} \
+  ./internal/agent/runtime/{agentctl,lifecycle} ./internal/mcp/server
+```
+
+The lifecycle cases drive the public runtime reset request and real WebSocket
+ingress. They cover setup before the reply, during the final drain, and after
+Ready. The final-drain test delivers live evidence while publication of its
+preamble is paused. The API tests drive real ACP pipes and tagged MCP
+requests, including refusal and a delayed report from the prior attachment.
+
+The SQLite-backed orchestrator todo/watchdog cases also passed:
+
+```bash
+go test -trimpath -race -p=5 -count=1 -timeout=90s \
+  -run '^(TestRound32BindingTodosDoNotCancelClarificationWatchdog|TestResumeTodos.*|TestRejectedMCPStartupWarningDoesNotCancelClarificationWatchdog)$' \
+  ./internal/orchestrator
+```
+
+Changed Go files are gofmt-clean. No SQL, schema or migration changes;
+no PostgreSQL or SQL guard rerun. No rendered surface or steering change;
+WO04 retains browser and live-provider release verification.
+
+The normal Go lint hook hit its 5-minute package-loading deadline. The
+commit retry extends only the local timeout to 20 minutes; the repository
+script, selected packages and hook rules are unchanged.

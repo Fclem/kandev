@@ -235,8 +235,9 @@ func (p PrepareCompletedEventPayload) GetSessionID() string {
 
 // AgentStreamEventData contains the nested event data within AgentStreamEventPayload.
 type AgentStreamEventData struct {
-	Type         string `json:"type"`
-	ACPSessionID string `json:"acp_session_id,omitempty"`
+	Type              string `json:"type"`
+	ACPSessionID      string `json:"acp_session_id,omitempty"`
+	OMPSetupAttemptID string `json:"omp_setup_attempt_id,omitempty"`
 	// OperationID carries a provider operation identity when the protocol
 	// emits one. Native Codex turn IDs use it at turn boundaries.
 	OperationID                 string                              `json:"operation_id,omitempty"`

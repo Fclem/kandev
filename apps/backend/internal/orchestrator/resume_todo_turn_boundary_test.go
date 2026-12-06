@@ -253,7 +253,7 @@ func TestResumeTodosKeepResolvedTurnWhenItCompletesDuringPersistence(t *testing.
 	done := make(chan struct{})
 	go func() {
 		fixture.svc.persistTodoMessage(ctx, fixture.taskID, fixture.workerID,
-			[]streams.PlanEntry{{Description: "Owned by the first turn", Status: "in_progress"}})
+			[]streams.PlanEntry{{Description: "Owned by the first turn", Status: "in_progress"}}, false)
 		close(done)
 	}()
 

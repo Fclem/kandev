@@ -77,7 +77,10 @@ func TestFinishContextResetReturnsEventsBufferedDuringFinalization(t *testing.T)
 	require.True(t, execution.bufferOrDropContextResetEvent(buffered))
 	require.True(t, execution.bufferOrDropContextResetEvent(stale))
 
-	final := execution.finishContextReset("new-session")
+	var final []agentctl.AgentEvent
+	execution.finishContextReset("new-session", func(event agentctl.AgentEvent) {
+		final = append(final, event)
+	})
 	require.Equal(t, []agentctl.AgentEvent{buffered}, final)
 	require.False(t, execution.bufferOrDropContextResetEvent(agentctl.AgentEvent{
 		Type:      streams.EventTypeSessionStatus,
@@ -114,13 +117,17 @@ func TestContextResetAcceptsRetiredWatchProjectionForCommittedSession(t *testing
 	accepted := execution.drainContextResetEvents("new-session")
 	require.Equal(t, []agentctl.AgentEvent{child, retired}, accepted,
 		"the reset commit accepts the retirement update and excludes stale old-session events")
-	execution.finishContextReset("new-session")
+	execution.finishContextReset("new-session", func(agentctl.AgentEvent) { t.Error("unexpected final reset event") })
 }
 
 func TestContextResetDrainsOnlyAllowlistedOMPRetirementsAcrossHandles(t *testing.T) {
 	execution := &AgentExecution{}
 	require.NoError(t, execution.beginContextReset())
-	for _, drain := range []func(string) []agentctl.AgentEvent{execution.drainContextResetEvents, execution.finishContextReset} {
+	for _, drain := range []func(string) []agentctl.AgentEvent{execution.drainContextResetEvents, func(sessionID string) []agentctl.AgentEvent {
+		var final []agentctl.AgentEvent
+		execution.finishContextReset(sessionID, func(event agentctl.AgentEvent) { final = append(final, event) })
+		return final
+	}} {
 		retired := agentctl.AgentEvent{
 			Type: streams.EventTypeBackgroundWorkUpdated, SessionID: "intermediate-native",
 			BackgroundWork: &streams.WorkloadRunObservation{
@@ -183,5 +190,5 @@ func TestContextResetRetainsWatchRetirementsBeyondSetupBufferLimit(t *testing.T)
 	require.Equal(t, maxContextResetSetupEvents, setupCount)
 	require.Len(t, retiredWorkIDs, watchCount)
 
-	execution.finishContextReset("new-session")
+	execution.finishContextReset("new-session", func(agentctl.AgentEvent) { t.Error("unexpected final reset event") })
 }

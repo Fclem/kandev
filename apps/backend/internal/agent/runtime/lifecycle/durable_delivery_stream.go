@@ -689,7 +689,7 @@ func durableAgentEvent(execution *AgentExecution, event agentctl.AgentEvent) *mo
 		harnessGeneration = 1
 	}
 	payloadEvent := event
-	if payloadEvent.TurnID == "" && execution != nil && !payloadEvent.StaleOMPPrompt {
+	if payloadEvent.TurnID == "" && execution != nil && !payloadEvent.StaleOMPPrompt && payloadEvent.OMPSetupAttemptID == "" {
 		if streams.CopilotInterruptionNoticeType(event.Data) != "" {
 			payloadEvent.TurnID = execution.promptTurnIDForGeneration(event.PromptGeneration)
 		} else {

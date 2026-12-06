@@ -244,8 +244,12 @@ func (a *Adapter) handleQueuedACPUpdate(item notifWork) {
 	if a.ompReduceQueued(item) {
 		return
 	}
-	if item.ompEvidence != nil && ompMetadataUpdate(&item.notif.Update) && !a.omp.consumeMetadata(&item) {
-		return
+	if item.ompEvidence != nil && ompMetadataUpdate(&item.notif.Update) {
+		live, setup := a.omp.consumeMetadata(&item)
+		if !live {
+			a.emitOMPBindingMetadata(string(item.notif.SessionId), setup)
+			return
+		}
 	}
 	if item.ompMode == ompIngressLoadReplay {
 		return

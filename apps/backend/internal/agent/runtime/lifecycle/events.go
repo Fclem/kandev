@@ -492,6 +492,7 @@ func buildAgentStreamEventData(event agentctl.AgentEvent) *AgentStreamEventData 
 	return &AgentStreamEventData{
 		Type:                             event.Type,
 		ACPSessionID:                     event.SessionID,
+		OMPSetupAttemptID:                event.OMPSetupAttemptID,
 		OperationID:                      event.OperationID,
 		ProtocolMessageID:                event.ProtocolMessageID,
 		Text:                             event.Text,

@@ -312,6 +312,8 @@ type AgentExecution struct {
 	contextResetRecoveryInFlight bool
 	contextResetEvents           []agentctl.AgentEvent
 	contextResetSetupEventCount  int
+	contextResetBinding          contextResetSetupBinding
+	contextResetBindingEvents    int
 	// agentctlReady records the successful health check independently of the
 	// agent process and workspace stream lifecycles. Prepared sessions have a
 	// healthy agentctl before either of those is started or attached.

@@ -254,6 +254,9 @@ type AgentEvent struct {
 	// OMPPromptOwnerCaptured prevents agentctl from consulting a newer
 	// generation mapping, including for a frame known to have no prompt.
 	OMPPromptOwnerCaptured bool `json:"-"`
+	// OMPSetupAttemptID identifies metadata from an accepted native binding,
+	// not a foreground prompt. SessionID supplies the native handle.
+	OMPSetupAttemptID string `json:"omp_setup_attempt_id,omitempty"`
 	// OMPPromptUncertain marks frames arriving after an unobserved prompt
 	// response. They are retained but cannot contribute foreground evidence.
 	OMPPromptUncertain bool `json:"omp_prompt_uncertain,omitempty"`

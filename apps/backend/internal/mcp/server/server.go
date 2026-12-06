@@ -698,17 +698,18 @@ func (s *Server) reportMCPConnectionWithTools(
 		tools, _ = streams.NormalizeMCPToolCatalog(tools, toolCount)
 	}
 	s.publishAttachmentEvidence(reporter, streams.MCPAttachmentEvidence{
-		BuiltinPackage:     builtinEvidencePackage(attempt.BuiltinPackages, mcpEvidenceServerName(serverNames...)),
-		AttemptID:          attempt.AttemptID,
-		ServerName:         mcpEvidenceServerName(serverNames...),
-		Kind:               kind,
-		OccurredAt:         time.Now().UTC(),
-		Source:             streams.MCPServerSourceKandev,
-		ConnectionID:       opaqueMCPConnectionID(connectionID),
-		ToolCount:          toolCount,
-		Tools:              tools,
-		ToolTokenEstimator: toolTokenEstimator(tools),
-		Summary:            streams.SanitizeMCPErrorSummary(summary),
+		NativeBindingScoped: attempt.NativeBindingScoped,
+		BuiltinPackage:      builtinEvidencePackage(attempt.BuiltinPackages, mcpEvidenceServerName(serverNames...)),
+		AttemptID:           attempt.AttemptID,
+		ServerName:          mcpEvidenceServerName(serverNames...),
+		Kind:                kind,
+		OccurredAt:          time.Now().UTC(),
+		Source:              streams.MCPServerSourceKandev,
+		ConnectionID:        opaqueMCPConnectionID(connectionID),
+		ToolCount:           toolCount,
+		Tools:               tools,
+		ToolTokenEstimator:  toolTokenEstimator(tools),
+		Summary:             streams.SanitizeMCPErrorSummary(summary),
 	})
 }
 
@@ -725,6 +726,10 @@ func (s *Server) publishAttachmentEvidence(
 		if len(pending) < streams.MaxMCPAttachmentEvidenceEvents {
 			s.pendingAttachmentEvidence[evidence.AttemptID] = append(pending, evidence)
 		}
+		s.attachmentMu.Unlock()
+		return
+	}
+	if evidence.NativeBindingScoped && s.attachmentAttempt.AttemptID != evidence.AttemptID {
 		s.attachmentMu.Unlock()
 		return
 	}

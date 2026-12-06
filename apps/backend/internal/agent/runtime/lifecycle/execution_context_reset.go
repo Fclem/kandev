@@ -18,6 +18,30 @@ var errContextResetInProgress = errors.New("agent context reset is in progress")
 
 const maxContextResetSetupEvents = 64
 
+// Keep binding setup separate from legacy setup traffic. The HTTP observer
+// can drain a full evidence window on top of the adapter's setup preamble.
+const maxContextResetBindingEvents = 4 * streams.MaxMCPAttachmentEvidenceEvents
+
+type contextResetSetupBinding struct {
+	sessionID         string
+	attemptID         string
+	startupGeneration uint64
+	mcpStarted        bool
+}
+
+func (b contextResetSetupBinding) owns(event agentctl.AgentEvent) bool {
+	return b.attemptID == event.OMPSetupAttemptID && b.sessionID == event.SessionID &&
+		b.startupGeneration == event.SessionSettingsSourceGeneration
+}
+
+func (e *AgentExecution) setContextResetBinding(result agentctl.NewSessionResponse, generation uint64) {
+	e.contextResetMu.Lock()
+	e.contextResetBinding = contextResetSetupBinding{
+		sessionID: result.SessionID, attemptID: result.AttachmentAttemptID, startupGeneration: generation,
+	}
+	e.contextResetMu.Unlock()
+}
+
 const contextResetLeasePoll = 10 * time.Millisecond
 
 func waitForContextResetLease(ctx context.Context, try func() bool) error {
@@ -85,51 +109,55 @@ func (e *AgentExecution) beginContextReset() error {
 	e.contextResetInFlight = true
 	e.contextResetEvents = nil
 	e.contextResetSetupEventCount = 0
+	e.contextResetBindingEvents = 0
 	return nil
 }
 
-// drainContextResetEvents returns buffered events accepted for the session that
-// the caller just committed. Events from the old session can arrive while
-// session/new is waiting and must not replay into the replacement conversation.
-func (e *AgentExecution) drainContextResetEvents(newSessionID string) []agentctl.AgentEvent {
+// takeContextResetEvents filters the buffered prefix against the exact
+// accepted result. When finishing, a final nonempty batch keeps the boundary
+// closed until publication so live evidence cannot overtake its preamble.
+func (e *AgentExecution) takeContextResetEvents(newSessionID string, finish bool) ([]agentctl.AgentEvent, bool) {
 	e.contextResetMu.Lock()
-	defer e.contextResetMu.Unlock()
-	buffered := e.contextResetEvents
+	if finish && len(e.contextResetEvents) == 0 {
+		e.contextResetInFlight = false
+		e.contextResetMu.Unlock()
+		return nil, true
+	}
+	buffered, binding := e.contextResetEvents, e.contextResetBinding
 	e.contextResetEvents = nil
 	e.contextResetSetupEventCount = 0
-	if len(buffered) == 0 {
-		return nil
-	}
-	accepted := make([]agentctl.AgentEvent, 0, len(buffered))
-	for _, event := range buffered {
-		if contextResetEventForSession(event, newSessionID) {
-			accepted = append(accepted, event)
-		}
-	}
-	return accepted
-}
-
-// finishContextReset closes the reset boundary and returns accepted events that
-// arrived after the last explicit drain. The transition and snapshot are one
-// critical section: an event handler that observed the in-flight boundary is
-// either included in the returned batch or, after the transition, proceeds
-// through ordinary lifecycle handling. No buffered event is discarded at the
-// boundary.
-func (e *AgentExecution) finishContextReset(newSessionID string) []agentctl.AgentEvent {
-	e.contextResetMu.Lock()
-	buffered := e.contextResetEvents
-	e.contextResetEvents = nil
-	e.contextResetSetupEventCount = 0
-	e.contextResetInFlight = false
+	e.contextResetBindingEvents = 0
 	e.contextResetMu.Unlock()
 
-	accepted := make([]agentctl.AgentEvent, 0, len(buffered))
+	accepted := buffered[:0]
 	for _, event := range buffered {
-		if contextResetEventForSession(event, newSessionID) {
+		if event.OMPSetupAttemptID != "" {
+			if binding.owns(event) {
+				accepted = append(accepted, event)
+			}
+		} else if contextResetEventForSession(event, newSessionID) {
 			accepted = append(accepted, event)
 		}
 	}
-	return accepted
+	clear(buffered[len(accepted):])
+	return accepted, false
+}
+
+func (e *AgentExecution) drainContextResetEvents(newSessionID string) []agentctl.AgentEvent {
+	events, _ := e.takeContextResetEvents(newSessionID, false)
+	return events
+}
+
+func (e *AgentExecution) finishContextReset(newSessionID string, replay func(agentctl.AgentEvent)) {
+	for {
+		events, finished := e.takeContextResetEvents(newSessionID, true)
+		if finished {
+			return
+		}
+		for _, event := range events {
+			replay(event)
+		}
+	}
 }
 
 func contextResetEventForSession(event agentctl.AgentEvent, sessionID string) bool {
@@ -146,6 +174,7 @@ func (e *AgentExecution) failContextReset(fence bool, reason string) {
 	e.contextResetRecoveryInFlight = false
 	e.contextResetEvents = nil
 	e.contextResetSetupEventCount = 0
+	e.contextResetBindingEvents = 0
 	if fence {
 		e.contextResetFenced = true
 		e.contextResetFenceReason = reason
@@ -196,7 +225,7 @@ func (e *AgentExecution) bufferOrDropContextResetEvent(event agentctl.AgentEvent
 	e.contextResetMu.Lock()
 	defer e.contextResetMu.Unlock()
 	if e.contextResetFenced {
-		if e.contextResetRecoveryInFlight && isContextResetSetupEvent(event) {
+		if e.contextResetRecoveryInFlight && (isContextResetSetupEvent(event) || e.validOMPBindingSetupEvent(event)) {
 			return false
 		}
 		return true
@@ -204,12 +233,64 @@ func (e *AgentExecution) bufferOrDropContextResetEvent(event agentctl.AgentEvent
 	if !e.contextResetInFlight {
 		return false
 	}
-	if isContextResetRetiredWorkProjection(event) {
+	switch {
+	case isContextResetRetiredWorkProjection(event):
 		e.contextResetEvents = append(e.contextResetEvents, event)
-	} else if isContextResetSetupEvent(event) && e.contextResetSetupEventCount < maxContextResetSetupEvents {
+	case event.OMPSetupAttemptID != "":
+		if e.validOMPBindingSetupEvent(event) && e.contextResetBindingEvents < maxContextResetBindingEvents {
+			e.contextResetEvents = append(e.contextResetEvents, event)
+			e.contextResetBindingEvents++
+		}
+	case isContextResetSetupEvent(event) && e.contextResetSetupEventCount < maxContextResetSetupEvents:
 		e.contextResetEvents = append(e.contextResetEvents, event)
 		e.contextResetSetupEventCount++
 	}
+	return true
+}
+
+func (e *AgentExecution) validOMPBindingSetupEvent(event agentctl.AgentEvent) bool {
+	if e.AgentID != ompAgentID || event.SessionID == "" || event.OMPSetupAttemptID == "" {
+		return false
+	}
+	switch event.Type {
+	case streams.EventTypePlan, streams.EventTypeAvailableCommands:
+		return true
+	case streams.EventTypeMCPAttachment:
+		if start := event.MCPAttachmentAttempt; start != nil {
+			return event.MCPAttachment == nil && start.AttemptID == event.OMPSetupAttemptID &&
+				start.ACPSessionID == event.SessionID && (start.ExecutionID == "" || start.ExecutionID == e.ID)
+		}
+		return event.MCPAttachment != nil && event.MCPAttachment.AttemptID == event.OMPSetupAttemptID
+	default:
+		return false
+	}
+}
+
+// The reset reply owns scoped setup in the same startup generation. Later
+// process startups have their own stream authority and do not inherit it.
+func (e *AgentExecution) admitOMPBindingSetupEvent(event agentctl.AgentEvent) bool {
+	if !e.validOMPBindingSetupEvent(event) {
+		return false
+	}
+	e.contextResetMu.Lock()
+	defer e.contextResetMu.Unlock()
+	binding := &e.contextResetBinding
+	if binding.sessionID == "" || binding.startupGeneration != event.SessionSettingsSourceGeneration {
+		return true
+	}
+	if !binding.owns(event) {
+		return false
+	}
+	if event.Type != streams.EventTypeMCPAttachment {
+		return true
+	}
+	if event.MCPAttachmentAttempt == nil {
+		return binding.mcpStarted
+	}
+	if binding.mcpStarted {
+		return false
+	}
+	binding.mcpStarted = true
 	return true
 }
 

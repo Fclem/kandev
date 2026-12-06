@@ -1388,6 +1388,7 @@ func (m *Manager) ResetAgentContext(ctx context.Context, executionID string) err
 		execution.failContextReset(true, err.Error())
 		return fmt.Errorf("commit reset session state: %w", err)
 	}
+	execution.setContextResetBinding(resetResult, mcpStartupGeneration)
 	for _, event := range execution.drainContextResetEvents(newSessionID) {
 		m.handleAgentEventAfterContextReset(execution, event)
 	}
@@ -1433,9 +1434,9 @@ func (m *Manager) ResetAgentContext(ctx context.Context, executionID string) err
 	// which would fire on_turn_complete against the current step — the original
 	// boot-vs-turn ambiguity bug).
 	m.eventPublisher.PublishAgentEvent(reconcileCtx, events.AgentBootReady, execution)
-	for _, event := range execution.finishContextReset(newSessionID) {
+	execution.finishContextReset(newSessionID, func(event agentctlclient.AgentEvent) {
 		m.handleAgentEventAfterContextReset(execution, event)
-	}
+	})
 	m.RequestSessionMCPReconfiguration(context.WithoutCancel(reconcileCtx), execution.SessionID)
 	return nil
 }

@@ -17,6 +17,7 @@ type stagedAttachmentContextKey struct{}
 // bound session's connections or untagged requests.
 func (s *Server) StageAttachmentAttempt(attempt streams.MCPAttachmentAttempt) {
 	attempt.BuiltinPackages = s.Profile().BuiltinPackages
+	attempt.NativeBindingScoped = true
 	s.attachmentMu.Lock()
 	defer s.attachmentMu.Unlock()
 	s.stagedAttachmentAttempt = attempt

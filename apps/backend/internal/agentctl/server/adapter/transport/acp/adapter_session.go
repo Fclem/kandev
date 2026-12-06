@@ -33,6 +33,9 @@ func (a *Adapter) TryPublishMCPAttachmentEvent(
 ) (bool, error) {
 	a.updateEmitMu.Lock()
 	defer a.updateEmitMu.Unlock()
+	if !a.qualifyOMPAttachmentEvent(&event) {
+		return true, nil // Retired native evidence was consumed, not dropped under pressure.
+	}
 	if persist != nil {
 		persisted, err := persist(event)
 		if err != nil {
@@ -56,7 +59,9 @@ func (a *Adapter) sendMCPAttachmentUpdate(event AgentEvent) {
 	persist := a.mcpAttachmentEventPersister
 	a.mu.RUnlock()
 	if persist == nil {
-		a.sendUpdate(event)
+		if a.qualifyOMPAttachmentEvent(&event) {
+			a.sendUpdate(event)
+		}
 		return
 	}
 
@@ -1081,6 +1086,10 @@ func (a *Adapter) ResumeSession(ctx context.Context, sessionID string, mcpServer
 	a.pendingCopilotNative = nil
 	a.pendingCopilotNativeDropped = false
 	a.mu.Unlock()
+	if a.omp != nil {
+		a.omp.beginLoadInstall(ctx, sessionID, false)
+		defer a.omp.endLoadInstall()
+	}
 	_, err := conn.ResumeSession(ctx, acp.ResumeSessionRequest{
 		SessionId: acp.SessionId(sessionID), Cwd: a.cfg.WorkDir,
 		McpServers: toACPMcpServers(filteredServers),
@@ -1124,7 +1133,7 @@ func (a *Adapter) ResumeSession(ctx context.Context, sessionID string, mcpServer
 	a.rebindClaudeMonitorReaderGenerationLocked(sessionID, a.nativeGeneration)
 	a.configGeneration++
 	a.mu.Unlock()
-	if !a.installNativeBindingBarrier(sessionID, false, a.copilotNativeSessionEvents) {
+	if !a.installNativeBindingBarrier(sessionID, a.omp != nil, a.copilotNativeSessionEvents) {
 		return fmt.Errorf("failed to bind resumed session: %w", a.sessionBindingShutdown())
 	}
 	for _, event := range retiredWatches {

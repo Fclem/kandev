@@ -101,7 +101,7 @@ func (s *Service) handleAgentStreamEvent(ctx context.Context, payload *lifecycle
 		eventExecutionID,
 		payload.Data.PromptGeneration,
 	) {
-		if eventType != streams.EventTypeMCPStartupWarning && !isWorkloadOnlyStreamEvent(eventType) {
+		if payload.Data.OMPSetupAttemptID == "" && eventType != streams.EventTypeMCPStartupWarning && !isWorkloadOnlyStreamEvent(eventType) {
 			s.cancelClarificationWatchdogsForSession(payload.SessionID, eventType, payload)
 		}
 		s.logger.Debug("ignoring stream event for execution outside cancellation identity",
@@ -152,6 +152,15 @@ func (s *Service) handleAgentStreamEvent(ctx context.Context, payload *lifecycle
 	}
 	if eventType == streams.EventTypeMCPStartupWarning {
 		s.handleCodexMCPStartupWarning(ctx, payload, eventExecutionID)
+		return
+	}
+	if payload.Data.OMPSetupAttemptID != "" {
+		switch eventType {
+		case streams.EventTypePlan:
+			s.handleSessionTodosEvent(ctx, payload)
+		case streams.EventTypeMCPAttachment:
+			s.handleSessionMCPAttachmentEvent(ctx, payload)
+		}
 		return
 	}
 	switch eventType {
@@ -5620,23 +5629,24 @@ func (s *Service) handleSessionTodosEvent(ctx context.Context, payload *lifecycl
 	_ = s.eventBus.Publish(ctx, subject, bus.NewEvent(events.SessionTodosUpdated, "orchestrator", eventPayload))
 
 	// Persist as a chat message so todos appear in the timeline and survive refresh
-	s.persistTodoMessage(ctx, payload.TaskID, sessionID, entries)
+	s.persistTodoMessage(ctx, payload.TaskID, sessionID, entries, payload.Data.OMPSetupAttemptID != "")
 }
 
 // persistTodoMessage creates a "todo" message with the todo entries as metadata.
 // Empty entries are persisted too — they represent the agent clearing all todos.
 //
-// Todo reports never start a conversational turn. Inside an active or reserved
-// prompt turn the message attaches to that turn; outside one it is stored in an
-// already-completed lifecycle-only turn, so the latest list remains durable
-// without leaving a turn for a later prompt to adopt.
-func (s *Service) persistTodoMessage(ctx context.Context, taskID, sessionID string, entries []streams.PlanEntry) {
+// Todo reports never start a conversational turn. Binding snapshots are
+// lifecycle-only even if a prompt has since started; a live Plan can attach
+// to an active or reserved prompt turn.
+func (s *Service) persistTodoMessage(ctx context.Context, taskID, sessionID string, entries []streams.PlanEntry, lifecycleOnly bool) {
 	if s.messageCreator == nil {
 		return
 	}
-	turnID := s.reservedPromptTurnID(sessionID)
-	lifecycleOnly := false
-	if turnID == "" {
+	var turnID string
+	if !lifecycleOnly {
+		turnID = s.reservedPromptTurnID(sessionID)
+	}
+	if !lifecycleOnly && turnID == "" {
 		if s.turnService == nil {
 			return
 		}

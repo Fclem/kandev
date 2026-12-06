@@ -173,41 +173,45 @@ type MCPServerAttachment struct {
 // raw network/stdio target or error summary, but Apply persists only the
 // sanitized projection.
 type MCPAttachmentEvidence struct {
-	BuiltinPackage     p.PackageID               `json:"builtin_package,omitempty"`
-	DefinitionID       string                    `json:"definition_id,omitempty"`
-	DefinitionRevision int64                     `json:"definition_revision,omitempty"`
-	Origins            []MCPSelectionOrigin      `json:"origins,omitempty"`
-	AttemptID          string                    `json:"attachment_attempt_id"`
-	ServerName         string                    `json:"server_name,omitempty"`
-	Kind               MCPAttachmentEvidenceKind `json:"kind"`
-	OccurredAt         time.Time                 `json:"occurred_at"`
-	Source             MCPServerSource           `json:"source,omitempty"`
-	Transport          string                    `json:"transport,omitempty"`
-	Target             string                    `json:"target,omitempty"`
-	ConnectionID       string                    `json:"connection_id,omitempty"`
-	ToolCount          int                       `json:"tool_count,omitempty"`
-	Tools              []MCPToolSummary          `json:"tools,omitempty"`
-	ToolTokenEstimator string                    `json:"tool_token_estimator,omitempty"`
-	ReasonCode         string                    `json:"reason_code,omitempty"`
-	Summary            string                    `json:"summary,omitempty"`
+	NativeBindingScoped bool                      `json:"-"`
+	BuiltinPackage      p.PackageID               `json:"builtin_package,omitempty"`
+	DefinitionID        string                    `json:"definition_id,omitempty"`
+	DefinitionRevision  int64                     `json:"definition_revision,omitempty"`
+	Origins             []MCPSelectionOrigin      `json:"origins,omitempty"`
+	AttemptID           string                    `json:"attachment_attempt_id"`
+	ServerName          string                    `json:"server_name,omitempty"`
+	Kind                MCPAttachmentEvidenceKind `json:"kind"`
+	OccurredAt          time.Time                 `json:"occurred_at"`
+	Source              MCPServerSource           `json:"source,omitempty"`
+	Transport           string                    `json:"transport,omitempty"`
+	Target              string                    `json:"target,omitempty"`
+	ConnectionID        string                    `json:"connection_id,omitempty"`
+	ToolCount           int                       `json:"tool_count,omitempty"`
+	Tools               []MCPToolSummary          `json:"tools,omitempty"`
+	ToolTokenEstimator  string                    `json:"tool_token_estimator,omitempty"`
+	ReasonCode          string                    `json:"reason_code,omitempty"`
+	Summary             string                    `json:"summary,omitempty"`
 }
 
 // MCPAttachmentAttempt is one ACP new/load/reset or passthrough process start.
 type MCPAttachmentAttempt struct {
-	BuiltinPackages *p.BuiltinManifest      `json:"builtin_packages,omitempty"`
-	AttemptID       string                  `json:"attachment_attempt_id"`
-	TaskID          string                  `json:"task_id,omitempty"`
-	SessionID       string                  `json:"session_id,omitempty"`
-	ExecutionID     string                  `json:"execution_id,omitempty"`
-	AgentID         string                  `json:"agent_id,omitempty"`
-	AgentProfileID  string                  `json:"agent_profile_id,omitempty"`
-	ACPSessionID    string                  `json:"acp_session_id,omitempty"`
-	StartedAt       time.Time               `json:"started_at"`
-	UpdatedAt       time.Time               `json:"updated_at,omitempty"`
-	SupersededAt    *time.Time              `json:"superseded_at,omitempty"`
-	Servers         []MCPServerAttachment   `json:"servers,omitempty"`
-	Evidence        []MCPAttachmentEvidence `json:"evidence,omitempty"`
-	SessionError    string                  `json:"session_error,omitempty"`
+	// NativeBindingScoped is local to the MCP observer. Agentctl publishes
+	// the qualified native handle separately on committed stream events.
+	NativeBindingScoped bool                    `json:"-"`
+	BuiltinPackages     *p.BuiltinManifest      `json:"builtin_packages,omitempty"`
+	AttemptID           string                  `json:"attachment_attempt_id"`
+	TaskID              string                  `json:"task_id,omitempty"`
+	SessionID           string                  `json:"session_id,omitempty"`
+	ExecutionID         string                  `json:"execution_id,omitempty"`
+	AgentID             string                  `json:"agent_id,omitempty"`
+	AgentProfileID      string                  `json:"agent_profile_id,omitempty"`
+	ACPSessionID        string                  `json:"acp_session_id,omitempty"`
+	StartedAt           time.Time               `json:"started_at"`
+	UpdatedAt           time.Time               `json:"updated_at,omitempty"`
+	SupersededAt        *time.Time              `json:"superseded_at,omitempty"`
+	Servers             []MCPServerAttachment   `json:"servers,omitempty"`
+	Evidence            []MCPAttachmentEvidence `json:"evidence,omitempty"`
+	SessionError        string                  `json:"session_error,omitempty"`
 }
 
 // MCPAttachmentHistory is the bounded persisted state for one Kandev session.

@@ -4094,3 +4094,72 @@ extends only Go lint to 20 minutes, without changing packages or rules.
 Changed Go files are gofmt-clean. No SQL, migration, rendered surface or
 steering changes. No broad suites, PostgreSQL, SQL guard, or Playwright runs;
 WO04 retains browser and live-provider release evidence.
+
+### Round 34: join reset admission and isolate restore setup
+
+- **AC-012.6 / Idle selection:** Take reset-operation admission before startup
+  and prompt admission. Reset buffering starts only after previously admitted
+  operations drain. A selection saved during reset finalization stays pending;
+  the reset handoff re-reads the latest selection for the current execution.
+- **AC-012.6 / Restore fallback:** Give each outbound OMP restore RPC its own
+  MCP attempt and wire tag. Discard the refused resume before sending fallback
+  load. Only the exact native bind promotes its MCP stage; total refusal
+  preserves the previous attachment, and load replay retains its independent
+  Plan and command-catalog ownership.
+- **AC-012.6 / Setup volume:** Retain the latest qualified Plan and command
+  snapshots per bounded candidate, including explicit clears. Keep exclusion
+  diagnostics, delivery results, and one connection-evidence window per
+  preambled candidate on independent bounds. Replay retains FIFO order across
+  early and final drains, with the preamble preceding its evidence. The reset
+  reply still selects the exact handle, attempt, and startup generation.
+
+Race RED against `fa89d628d9e3bfc59403060244c8074de2cfae8d`:
+
+- `TestReview34IdleApplyInsideResetFinalDrain`: an idle resume entered the
+  provider while final B preamble publication was held. The saved successor
+  attempt was not the stream's current attachment, and its tools evidence
+  did not project.
+- `TestReview34RefusedResumeEvidenceDoesNotEnterAcceptedFallback`: advertised
+  resume and fallback load used the same tag. A load with no HTTP initialize
+  acquired refused-resume evidence, and a late initialize on the refused tag
+  reached the accepted attachment's evidence stream.
+- `TestReview34AcceptedSetupSaturation`: 1,024 resolution exclusions dropped
+  the accepted Plan, commands, and initialize observation before reply and
+  during finalization. An explicit empty command snapshot did not project.
+
+The lifecycle cases use the runtime WebSocket ingress and hold final publication
+at the B preamble. The idle case verifies the newest configured server on the
+outbound reconnect and compares the saved and observed attempts through a
+second rollover. The API case uses the public agent WebSocket, real ACP pipes,
+and tagged MCP HTTP, with a winning-load initialize positive control and
+refused-tag requests while the load is speculative and after it is accepted.
+
+Focused race GREEN (lifecycle, ACP, and public agentctl API):
+
+```bash
+cd apps/backend
+pattern='^(TestReview34.*|TestRound(30|31|32|33).*|TestContextReset.*|TestFinishContextReset.*'
+pattern+='|TestMCPIdleUpdateCompletesWithCallbackAndQueuedStartupWriter|TestApplyPendingSessionMCP.*'
+pattern+='|TestHandleAvailableCommandsEvent.*|TestLoadSession(PrefersAdvertisedResume|FallsBackToReplayOnlyWhenResumeUnsupported)|TestLoadSuppression.*)$'
+go test -trimpath -race -p=5 -count=1 -timeout=90s -run "$pattern" \
+  ./internal/agent/runtime/lifecycle ./internal/agentctl/server/{adapter/transport/acp,api}
+```
+
+The preceding affected-boundary race run also passed in runtime agentctl,
+agentctl process, and the MCP HTTP server. Changed Go files are gofmt-clean.
+
+After extracting the reset owner predicate to satisfy cyclomatic lint, the
+round-34 regressions and neighboring reset cases passed again under `-race`:
+
+```bash
+go test -trimpath -race -p=5 -count=1 -timeout=90s \
+  -run '^(TestReview34.*|TestRound(32|33).*|TestContextReset.*|TestFinishContextReset.*)$' \
+  ./internal/agent/runtime/lifecycle ./internal/agentctl/server/api
+```
+
+`scripts/lint-go-changed` reported zero issues in the changed lifecycle, ACP,
+and agentctl API packages. The local wrapper extended only the Go lint deadline
+from five to twenty minutes; no packages, rules, or hook gates were changed.
+
+No SQL, schema, steering, or rendered UI changes. WO04 retains browser and
+live-provider release evidence.

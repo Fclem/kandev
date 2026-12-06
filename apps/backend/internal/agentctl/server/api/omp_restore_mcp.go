@@ -20,26 +20,49 @@ func (s *Server) resetLoadMCPBackend() {
 
 func (s *Server) prepareRestoreMCP(
 	ctx context.Context, agent adapter.AgentAdapter, servers []types.McpServer, resolution []streams.MCPResolutionEntry, staged bool,
-) context.Context {
+) (context.Context, func(error) string) {
 	if !staged {
-		return s.startMCPAttachmentAttempt(ctx, servers, resolution)
-	}
-	ctx = s.prepareMCPAttachmentAttempt(ctx, servers, resolution)
-	attachment, _ := streams.MCPAttachmentContextFromContext(ctx)
-	attempt := attachment.Attempt
-	if s.mcpServer != nil {
-		s.mcpServer.StageAttachmentAttempt(attempt)
-		tagStagedMCPServers(servers, attempt.AttemptID)
-	}
-	acptransport.SetNativeRestoreAttachmentCommit(ctx, func(publish func()) {
-		s.resetLoadMCPBackend()
-		if s.mcpServer != nil {
-			s.mcpServer.PromoteAttachmentAttempt(attempt.AttemptID)
+		ctx = s.startMCPAttachmentAttempt(ctx, servers, resolution)
+		attachment, _ := streams.MCPAttachmentContextFromContext(ctx)
+		id := attachment.Attempt.AttemptID
+		return ctx, func(err error) string {
+			s.finishMCPAttachmentAttempt(ctx, agent, id, servers, err)
+			return id
 		}
-		publish()
-		s.finishMCPAttachmentAttempt(ctx, agent, attempt.AttemptID, servers, nil)
+	}
+
+	var pending, accepted string
+	discard := func() {
+		if pending != "" && s.mcpServer != nil {
+			s.mcpServer.CompleteAttachmentAttempt(pending, false)
+		}
+	}
+	ctx = acptransport.WithNativeRestoreAttachment(ctx, func(ctx context.Context, delivered []types.McpServer) (context.Context, func(func())) {
+		// The ACP adapter only stages again after observing refusal. Clear
+		// the old tag and evidence before delivery of the fallback request.
+		discard()
+		ctx = s.prepareMCPAttachmentAttempt(ctx, servers, resolution)
+		attachment, _ := streams.MCPAttachmentContextFromContext(ctx)
+		attempt := attachment.Attempt
+		pending = attempt.AttemptID
+		if s.mcpServer != nil {
+			s.mcpServer.StageAttachmentAttempt(attempt)
+			tagStagedMCPServers(delivered, attempt.AttemptID)
+		}
+		return ctx, func(publish func()) {
+			s.resetLoadMCPBackend()
+			if s.mcpServer != nil {
+				s.mcpServer.PromoteAttachmentAttempt(attempt.AttemptID)
+			}
+			publish()
+			s.finishMCPAttachmentAttempt(ctx, agent, attempt.AttemptID, servers, nil)
+			accepted, pending = attempt.AttemptID, ""
+		}
 	})
-	return ctx
+	return ctx, func(error) string {
+		discard()
+		return accepted
+	}
 }
 
 func usesOMPCreateInstaller(agent adapter.AgentAdapter) bool {
@@ -99,15 +122,5 @@ func (s *Server) resetNewSessionMCPBackend() {
 	if s.mcpBackendClient != nil {
 		s.mcpBackendClient.Reset()
 		s.logger.Debug("reset MCP backend client for new session")
-	}
-}
-
-func (s *Server) finishRestoreMCP(ctx context.Context, agent adapter.AgentAdapter, id string, servers []types.McpServer, err error, staged bool) {
-	if !staged {
-		s.finishMCPAttachmentAttempt(ctx, agent, id, servers, err)
-		return
-	}
-	if err != nil && s.mcpServer != nil {
-		s.mcpServer.CompleteAttachmentAttempt(id, false)
 	}
 }

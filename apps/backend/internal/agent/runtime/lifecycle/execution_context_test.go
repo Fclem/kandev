@@ -114,7 +114,7 @@ func TestContextResetAcceptsRetiredWatchProjectionForCommittedSession(t *testing
 	require.True(t, execution.bufferOrDropContextResetEvent(retired))
 	require.True(t, execution.bufferOrDropContextResetEvent(stale))
 
-	accepted := execution.drainContextResetEvents("new-session")
+	accepted := collectContextResetDrain(execution, "new-session")
 	require.Equal(t, []agentctl.AgentEvent{child, retired}, accepted,
 		"the reset commit accepts the retirement update and excludes stale old-session events")
 	execution.finishContextReset("new-session", func(agentctl.AgentEvent) { t.Error("unexpected final reset event") })
@@ -123,7 +123,9 @@ func TestContextResetAcceptsRetiredWatchProjectionForCommittedSession(t *testing
 func TestContextResetDrainsOnlyAllowlistedOMPRetirementsAcrossHandles(t *testing.T) {
 	execution := &AgentExecution{}
 	require.NoError(t, execution.beginContextReset())
-	for _, drain := range []func(string) []agentctl.AgentEvent{execution.drainContextResetEvents, func(sessionID string) []agentctl.AgentEvent {
+	for _, drain := range []func(string) []agentctl.AgentEvent{func(sessionID string) []agentctl.AgentEvent {
+		return collectContextResetDrain(execution, sessionID)
+	}, func(sessionID string) []agentctl.AgentEvent {
 		var final []agentctl.AgentEvent
 		execution.finishContextReset(sessionID, func(event agentctl.AgentEvent) { final = append(final, event) })
 		return final
@@ -173,7 +175,7 @@ func TestContextResetRetainsWatchRetirementsBeyondSetupBufferLimit(t *testing.T)
 		}))
 	}
 
-	accepted := execution.drainContextResetEvents("new-session")
+	accepted := collectContextResetDrain(execution, "new-session")
 	require.Equal(t, maxContextResetSetupEvents+watchCount, len(accepted))
 	setupCount := 0
 	retiredWorkIDs := make(map[string]struct{}, watchCount)
@@ -191,4 +193,12 @@ func TestContextResetRetainsWatchRetirementsBeyondSetupBufferLimit(t *testing.T)
 	require.Len(t, retiredWorkIDs, watchCount)
 
 	execution.finishContextReset("new-session", func(agentctl.AgentEvent) { t.Error("unexpected final reset event") })
+}
+
+func collectContextResetDrain(execution *AgentExecution, sessionID string) []agentctl.AgentEvent {
+	var events []agentctl.AgentEvent
+	execution.drainContextResetEvents(sessionID, func(event agentctl.AgentEvent) {
+		events = append(events, event)
+	})
+	return events
 }

@@ -829,7 +829,7 @@ func (m *Manager) handleContextWindowEvent(execution *AgentExecution, event agen
 
 // handleAvailableCommandsEvent processes the "available_commands" agent event.
 func (m *Manager) handleAvailableCommandsEvent(execution *AgentExecution, event agentctl.AgentEvent) {
-	if len(event.AvailableCommands) == 0 {
+	if len(event.AvailableCommands) == 0 && event.OMPSetupAttemptID == "" {
 		return
 	}
 	execution.SetAvailableCommands(event.AvailableCommands)

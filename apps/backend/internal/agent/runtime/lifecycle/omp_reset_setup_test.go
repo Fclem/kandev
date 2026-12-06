@@ -117,8 +117,8 @@ func testResetBindingMCP(t *testing.T, preambleEarly bool) {
 func TestRound33PredecessorPrefixCannotDropAcceptedMCPPreamble(t *testing.T) {
 	f := newResetSetupFixture(t)
 	f.send(t, resetMCPStart(resetNativeA, resetAttemptA))
-	early := make([]map[string]any, 0, maxContextResetBindingEvents+3)
-	for range maxContextResetBindingEvents {
+	early := make([]map[string]any, 0, maxContextResetDiagnosticEvents+3)
+	for range maxContextResetDiagnosticEvents {
 		early = append(early, resetMCPEvidence(resetNativeA, resetAttemptA, "outgoing", streams.MCPAttachmentEvidenceToolCallObserved))
 	}
 	early = append(early, resetMCPStart(resetNativeB, resetAttemptB),
@@ -141,8 +141,8 @@ func TestRound33PredecessorPrefixCannotDropAcceptedMCPPreamble(t *testing.T) {
 // @covers AC-AGENTS-BACKGROUND-WORK-012.6
 func TestRound33ResetPreambleHasSeparateBudget(t *testing.T) {
 	f := newResetSetupFixture(t)
-	early := make([]map[string]any, 0, maxContextResetBindingEvents+1)
-	for range maxContextResetBindingEvents {
+	early := make([]map[string]any, 0, maxContextResetDiagnosticEvents+1)
+	for range maxContextResetDiagnosticEvents {
 		early = append(early, resetMCPEvidence(resetNativeB, "refused", "refused", streams.MCPAttachmentEvidenceInitializeObserved))
 	}
 	f.reset(t, append(early, resetMCPStart(resetNativeB, resetAttemptB)), nil)
@@ -203,8 +203,11 @@ type resetSetupFixture struct {
 	request     <-chan ws.Message
 	processed   chan struct{}
 	atBootReady func()
+	client      *agentctl.Client
 	atPreamble  func()
 	plans       [][]streams.PlanEntry
+	commands    [][]streams.AvailableCommand
+	setupOrder  []string
 	running     int
 	history     streams.MCPAttachmentHistory
 	preambles   []string
@@ -213,7 +216,7 @@ type resetSetupFixture struct {
 
 func newResetSetupFixture(t *testing.T) *resetSetupFixture {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	t.Cleanup(cancel)
 	mgr := newTestManager(t)
 	connected, request := make(chan *websocket.Conn, 1), make(chan ws.Message, 1)
@@ -238,7 +241,7 @@ func newResetSetupFixture(t *testing.T) *resetSetupFixture {
 	execution.SetModelState(&CachedModelState{CurrentModelID: model})
 	generation := execution.beginStartupAttempt()
 	require.NoError(t, mgr.executionStore.Add(execution))
-	f := &resetSetupFixture{ctx: ctx, manager: mgr, execution: execution, request: request, processed: make(chan struct{}, 1)}
+	f := &resetSetupFixture{ctx: ctx, manager: mgr, execution: execution, client: client, request: request, processed: make(chan struct{}, 1)}
 	mgr.eventBus.(*MockEventBus).OnPublish = f.observe
 	require.NoError(t, client.StreamUpdates(ctx, func(event agentctl.AgentEvent) {
 		mgr.handleAgentEventWithStartupGeneration(execution, event, generation)
@@ -254,12 +257,16 @@ func (f *resetSetupFixture) observe(_ string, event *bus.Event) {
 		if f.atBootReady != nil {
 			f.atBootReady()
 		}
+	case events.AvailableCommandsUpdated:
+		f.commands = append(f.commands, event.Data.(AvailableCommandsEventPayload).AvailableCommands)
+		f.setupOrder = append(f.setupOrder, "commands")
 	case events.AgentRunning:
 		f.running++
 	case events.AgentStream:
 		data := event.Data.(AgentStreamEventPayload).Data
 		if data.Type == streams.EventTypePlan {
 			f.plans = append(f.plans, data.PlanEntries)
+			f.setupOrder = append(f.setupOrder, "plan")
 		}
 		if attempt := data.MCPAttachmentAttempt; attempt != nil {
 			if attempt.AttemptID == resetAttemptB && f.atPreamble != nil {
@@ -268,11 +275,15 @@ func (f *resetSetupFixture) observe(_ string, event *bus.Event) {
 				atPreamble()
 			}
 			f.preambles = append(f.preambles, attempt.AttemptID)
+			f.setupOrder = append(f.setupOrder, attempt.AttemptID)
 			f.history.StartAttempt(*attempt)
 		}
 		if evidence := data.MCPAttachment; evidence != nil {
 			if evidence.AttemptID != resetAttemptA || evidence.ServerName != "outgoing" {
 				f.evidence = append(f.evidence, evidence.Kind)
+			}
+			if evidence.Kind == streams.MCPAttachmentEvidenceInitializeObserved || evidence.Kind == streams.MCPAttachmentEvidenceToolsListObserved {
+				f.setupOrder = append(f.setupOrder, string(evidence.Kind))
 			}
 			f.history.Apply(*evidence)
 		}

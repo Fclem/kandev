@@ -18,18 +18,65 @@ var errContextResetInProgress = errors.New("agent context reset is in progress")
 
 const maxContextResetSetupEvents = 64
 
-// Keep binding setup separate from legacy setup traffic. The HTTP observer
-// can drain a full evidence window on top of the adapter's setup preamble.
-const maxContextResetBindingEvents = 4 * streams.MaxMCPAttachmentEvidenceEvents
+const maxContextResetDiagnosticEvents = 4 * streams.MaxMCPAttachmentEvidenceEvents
+const maxContextResetBindingCandidates = maxContextResetSetupEvents
 
-// Only the reset reply can select a speculative preamble. Bound the number
-// of distinct candidates separately so rolling observations cannot evict it.
-const maxContextResetMCPPreambles = maxContextResetSetupEvents
+// Each admitted candidate can retain a full MCP observer batch independently
+// of resolution diagnostics or other candidates.
+const maxContextResetConnectionEvents = streams.MaxMCPAttachmentEvidenceEvents
 
 type contextResetSetupBinding struct {
 	sessionID         string
 	attemptID         string
 	startupGeneration uint64
+}
+
+type contextResetSnapshot struct {
+	before int
+	event  agentctl.AgentEvent
+}
+
+// At most one Plan and one catalog snapshot, in their original FIFO order.
+// The event type, not payload length, distinguishes an explicit empty update.
+type contextResetMetadata [2]contextResetSnapshot
+
+func (m *contextResetMetadata) keep(event agentctl.AgentEvent, before int) {
+	if m[1].event.Type != event.Type {
+		m[0] = m[1]
+	}
+	m[1] = contextResetSnapshot{before: before, event: event}
+}
+
+type contextResetBatch struct {
+	events   []agentctl.AgentEvent
+	binding  contextResetSetupBinding
+	metadata *contextResetMetadata
+}
+
+func (b *contextResetBatch) replay(sessionID string, emit func(agentctl.AgentEvent)) {
+	var pending []contextResetSnapshot
+	if b.metadata != nil {
+		pending = b.metadata[:]
+		if pending[0].event.Type == "" {
+			pending = pending[1:]
+		}
+	}
+	for index, event := range b.events {
+		for len(pending) > 0 && pending[0].before == index {
+			emit(pending[0].event)
+			pending = pending[1:]
+		}
+		if event.OMPSetupAttemptID != "" {
+			if b.binding == contextResetSetupOwner(event) {
+				emit(event)
+			}
+		} else if contextResetEventForSession(event, sessionID) {
+			emit(event)
+		}
+	}
+	for _, snapshot := range pending {
+		emit(snapshot.event)
+	}
 }
 
 func contextResetSetupOwner(event agentctl.AgentEvent) contextResetSetupBinding {
@@ -43,6 +90,7 @@ func (e *AgentExecution) setContextResetBinding(result agentctl.NewSessionRespon
 		sessionID: result.SessionID, attemptID: result.AttachmentAttemptID, startupGeneration: generation,
 	}
 	e.contextResetBindingAccepted = true
+	e.contextResetConnectionCount = e.contextResetMCPPreambles[e.contextResetBinding]
 	e.contextResetMCPBinding = contextResetSetupBinding{}
 	e.contextResetMu.Unlock()
 }
@@ -120,52 +168,43 @@ func (e *AgentExecution) beginContextReset() error {
 func (e *AgentExecution) clearContextResetEventBuffer() {
 	e.contextResetEvents = nil
 	e.contextResetSetupEventCount = 0
-	e.contextResetBindingEvents = 0
+	e.contextResetDiagnosticCount = 0
+	e.contextResetExclusionCount = 0
+	e.contextResetConnectionCount = 0
 	e.contextResetMCPPreambles = nil
+	e.contextResetMetadata = nil
 }
 
 // takeContextResetEvents filters the buffered prefix against the exact
 // accepted result. When finishing, a final nonempty batch keeps the boundary
 // closed until publication so live evidence cannot overtake its preamble.
-func (e *AgentExecution) takeContextResetEvents(newSessionID string, finish bool) ([]agentctl.AgentEvent, bool) {
+func (e *AgentExecution) takeContextResetEvents(finish bool) (contextResetBatch, bool) {
 	e.contextResetMu.Lock()
-	if finish && len(e.contextResetEvents) == 0 {
-		e.contextResetInFlight = false
-		e.contextResetMu.Unlock()
-		return nil, true
+	defer e.contextResetMu.Unlock()
+	batch := contextResetBatch{
+		events: e.contextResetEvents, binding: e.contextResetBinding,
+		metadata: e.contextResetMetadata[e.contextResetBinding],
 	}
-	buffered, binding := e.contextResetEvents, e.contextResetBinding
 	e.clearContextResetEventBuffer()
-	e.contextResetMu.Unlock()
-
-	accepted := buffered[:0]
-	for _, event := range buffered {
-		if event.OMPSetupAttemptID != "" {
-			if binding == contextResetSetupOwner(event) {
-				accepted = append(accepted, event)
-			}
-		} else if contextResetEventForSession(event, newSessionID) {
-			accepted = append(accepted, event)
-		}
+	if finish && len(batch.events) == 0 && batch.metadata == nil {
+		e.contextResetInFlight = false
+		return contextResetBatch{}, true
 	}
-	clear(buffered[len(accepted):])
-	return accepted, false
+	return batch, false
 }
 
-func (e *AgentExecution) drainContextResetEvents(newSessionID string) []agentctl.AgentEvent {
-	events, _ := e.takeContextResetEvents(newSessionID, false)
-	return events
+func (e *AgentExecution) drainContextResetEvents(newSessionID string, emit func(agentctl.AgentEvent)) {
+	batch, _ := e.takeContextResetEvents(false)
+	batch.replay(newSessionID, emit)
 }
 
 func (e *AgentExecution) finishContextReset(newSessionID string, replay func(agentctl.AgentEvent)) {
 	for {
-		events, finished := e.takeContextResetEvents(newSessionID, true)
+		batch, finished := e.takeContextResetEvents(true)
 		if finished {
 			return
 		}
-		for _, event := range events {
-			replay(event)
-		}
+		batch.replay(newSessionID, replay)
 	}
 }
 
@@ -253,32 +292,92 @@ func (e *AgentExecution) bufferOrDropContextResetEvent(event agentctl.AgentEvent
 }
 
 func (e *AgentExecution) bufferOMPResetSetupEvent(event agentctl.AgentEvent) {
-	if !e.validOMPBindingSetupEvent(event) || event.OMPPreviousMCPAttachmentAttemptID != "" {
-		return
-	}
 	owner := contextResetSetupOwner(event)
-	if e.contextResetBindingAccepted {
-		if owner != e.contextResetBinding {
-			return
-		}
-	} else if owner == e.contextResetBinding || owner == e.contextResetMCPBinding {
+	if !e.canBufferOMPResetSetupEvent(event, owner) {
 		return
 	}
-	if event.MCPAttachmentAttempt != nil {
-		if _, duplicate := e.contextResetMCPPreambles[owner]; duplicate || len(e.contextResetMCPPreambles) >= maxContextResetMCPPreambles {
+	switch {
+	case event.MCPAttachmentAttempt != nil:
+		if _, duplicate := e.contextResetMCPPreambles[owner]; duplicate || len(e.contextResetMCPPreambles) >= maxContextResetBindingCandidates {
 			return
 		}
 		if e.contextResetMCPPreambles == nil {
-			e.contextResetMCPPreambles = make(map[contextResetSetupBinding]struct{})
+			e.contextResetMCPPreambles = make(map[contextResetSetupBinding]int)
 		}
-		e.contextResetMCPPreambles[owner] = struct{}{}
-	} else {
-		if e.contextResetBindingEvents >= maxContextResetBindingEvents {
+		e.contextResetMCPPreambles[owner] = 0
+	case event.Type != streams.EventTypeMCPAttachment:
+		e.keepContextResetMetadata(owner, event)
+		return
+	case isContextResetConnectionEvidence(event.MCPAttachment):
+		if !e.keepContextResetConnectionEvidence(owner) {
 			return
 		}
-		e.contextResetBindingEvents++
+	case event.MCPAttachment.Kind == streams.MCPAttachmentEvidenceFiltered || event.MCPAttachment.Kind == streams.MCPAttachmentEvidenceUnavailable:
+		if e.contextResetExclusionCount >= maxContextResetDiagnosticEvents {
+			return
+		}
+		e.contextResetExclusionCount++
+	default:
+		if e.contextResetDiagnosticCount >= maxContextResetDiagnosticEvents {
+			return
+		}
+		e.contextResetDiagnosticCount++
 	}
 	e.contextResetEvents = append(e.contextResetEvents, event)
+}
+
+func (e *AgentExecution) canBufferOMPResetSetupEvent(event agentctl.AgentEvent, owner contextResetSetupBinding) bool {
+	if !e.validOMPBindingSetupEvent(event) || event.OMPPreviousMCPAttachmentAttemptID != "" {
+		return false
+	}
+	if e.contextResetBindingAccepted {
+		return owner == e.contextResetBinding
+	}
+	return owner != e.contextResetBinding && owner != e.contextResetMCPBinding
+}
+
+func (e *AgentExecution) keepContextResetMetadata(owner contextResetSetupBinding, event agentctl.AgentEvent) {
+	metadata := e.contextResetMetadata[owner]
+	if metadata == nil {
+		if !e.contextResetBindingAccepted && len(e.contextResetMetadata) >= maxContextResetBindingCandidates {
+			return
+		}
+		if e.contextResetMetadata == nil {
+			e.contextResetMetadata = make(map[contextResetSetupBinding]*contextResetMetadata)
+		}
+		metadata = new(contextResetMetadata)
+		e.contextResetMetadata[owner] = metadata
+	}
+	metadata.keep(event, len(e.contextResetEvents))
+}
+
+func (e *AgentExecution) keepContextResetConnectionEvidence(owner contextResetSetupBinding) bool {
+	if e.contextResetBindingAccepted {
+		if e.contextResetConnectionCount >= maxContextResetConnectionEvents {
+			return false
+		}
+		e.contextResetConnectionCount++
+		return true
+	}
+	count, preamble := e.contextResetMCPPreambles[owner]
+	if !preamble || count >= maxContextResetConnectionEvents {
+		return false
+	}
+	e.contextResetMCPPreambles[owner] = count + 1
+	return true
+}
+
+func isContextResetConnectionEvidence(evidence *streams.MCPAttachmentEvidence) bool {
+	switch evidence.Kind {
+	case streams.MCPAttachmentEvidenceProtocolAccepted, streams.MCPAttachmentEvidenceInitializeObserved,
+		streams.MCPAttachmentEvidenceToolsListObserved, streams.MCPAttachmentEvidenceToolCallObserved,
+		streams.MCPAttachmentEvidenceConnectionClosed:
+		return true
+	case streams.MCPAttachmentEvidenceExplicitError:
+		return evidence.Source == streams.MCPServerSourceKandev && evidence.ReasonCode == ""
+	default:
+		return false
+	}
 }
 
 func (e *AgentExecution) validOMPBindingSetupEvent(event agentctl.AgentEvent) bool {

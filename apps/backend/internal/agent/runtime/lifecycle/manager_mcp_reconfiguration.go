@@ -53,27 +53,55 @@ func (m *Manager) applyPendingSessionMCP(ctx context.Context, sessionID string) 
 	if state.DesiredRevision <= state.AppliedRevision {
 		return nil
 	}
-	execution, ok := m.executionStore.GetBySessionID(sessionID)
-	if !ok || execution == nil {
-		return m.saveDeferredSessionMCP(ctx, sessionID)
+	for ctx.Err() == nil {
+		execution, ok := m.executionStore.GetBySessionID(sessionID)
+		if !ok || execution == nil {
+			return m.saveDeferredSessionMCP(ctx, sessionID)
+		}
+		replaced, err := m.applyPendingSessionMCPOnExecution(ctx, execution)
+		if !replaced {
+			return err
+		}
 	}
-
-	generation := execution.startupAttemptSnapshot()
-	var applyErr error
-	accepted := execution.withStartupAttempt(generation, func(string) { applyErr = m.applyPendingSessionMCPLeased(ctx, execution) })
-	if !accepted {
-		return m.savePendingSessionMCP(ctx, sessionID)
-	}
-	return applyErr
+	return ctx.Err()
 }
 
-// Startup callbacks take their lease before the prompt lock. Keep that order
-// across the bounded reconnect and acceptance, without acquiring it again.
+func (m *Manager) applyPendingSessionMCPOnExecution(ctx context.Context, execution *AgentExecution) (replaced bool, err error) {
+	// A reset hands off pending selection after its final stream drain. Do
+	// not block a reset publisher or change the durable state on this path.
+	err = execution.contextResetAdmissionError()
+	if !errors.Is(err, errContextResetInProgress) {
+		var release func()
+		release, err = execution.acquireContextResetOperation(ctx)
+		if err == nil {
+			defer release()
+			// This is new work, not a callback owned by a captured startup.
+			// Pin the current startup before entering the prompt lifecycle.
+			execution.startupCallbackMu.RLock()
+			defer execution.startupCallbackMu.RUnlock()
+			execution.promptLifecycleMu.Lock()
+			defer execution.promptLifecycleMu.Unlock()
+		}
+	}
+	if current, _ := m.executionStore.GetBySessionID(execution.SessionID); current != execution {
+		return true, nil
+	}
+	switch {
+	case err == nil:
+		return false, m.applyPendingSessionMCPLeased(ctx, execution)
+	case errors.Is(err, errContextResetInProgress), errors.Is(err, ErrContextResetFenced),
+		errors.Is(err, ErrExecutionTeardownClosing), errors.Is(err, ErrIdleSuspensionInProgress):
+		return false, nil
+	default:
+		return false, err
+	}
+}
+
+// The reset, startup and prompt leases pin the execution through provider
+// reconfiguration and durable acceptance.
 func (m *Manager) applyPendingSessionMCPLeased(ctx context.Context, execution *AgentExecution) error {
 	sessionID := execution.SessionID
 
-	execution.promptLifecycleMu.Lock()
-	defer execution.promptLifecycleMu.Unlock()
 	// The selection can change while the execution lock is being acquired.
 	// Re-read it here so this operation cannot apply an older revision and
 	// overwrite the newer request's state when it completes.

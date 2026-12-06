@@ -1263,15 +1263,16 @@ func (m *Manager) ResetAgentContext(ctx context.Context, executionID string) err
 	if err := m.checkSessionDeletionAdmission(ctx, execution.SessionID, executionID, false); err != nil {
 		return err
 	}
-	if err := execution.beginContextReset(); err != nil {
-		return err
-	}
 	operationRelease, err := execution.acquireContextResetExclusive(ctx)
 	if err != nil {
-		execution.failContextReset(false, err.Error())
 		return err
 	}
 	defer operationRelease()
+	// Close the stream boundary only once previously admitted operations have
+	// finished; their preambles and evidence still belong to the outgoing owner.
+	if err := execution.beginContextReset(); err != nil {
+		return err
+	}
 
 	client, releaseClient := execution.AcquireAgentCtlClient()
 	if client == nil {
@@ -1389,9 +1390,8 @@ func (m *Manager) ResetAgentContext(ctx context.Context, executionID string) err
 		return fmt.Errorf("commit reset session state: %w", err)
 	}
 	execution.setContextResetBinding(resetResult, mcpStartupGeneration)
-	for _, event := range execution.drainContextResetEvents(newSessionID) {
-		m.handleAgentEventAfterContextReset(execution, event)
-	}
+	replay := func(event agentctlclient.AgentEvent) { m.handleAgentEventAfterContextReset(execution, event) }
+	execution.drainContextResetEvents(newSessionID, replay)
 	reconcileCtx, cancelReconcile := context.WithTimeout(
 		context.WithoutCancel(ctx), resetAgentContextRequestTimeout,
 	)
@@ -1411,9 +1411,7 @@ func (m *Manager) ResetAgentContext(ctx context.Context, executionID string) err
 		m.persistExecutorRunning(context.WithoutCancel(reconcileCtx), execution)
 		return restoreErr
 	}
-	for _, event := range execution.drainContextResetEvents(newSessionID) {
-		m.handleAgentEventAfterContextReset(execution, event)
-	}
+	execution.drainContextResetEvents(newSessionID, replay)
 	if err := m.updateStatusAndPersist(reconcileCtx, executionID, v1.AgentStatusReady); err != nil {
 		resetErr := fmt.Errorf("failed to mark reset agent ready: %w", err)
 		execution.failContextReset(true, resetErr.Error())
@@ -1434,9 +1432,7 @@ func (m *Manager) ResetAgentContext(ctx context.Context, executionID string) err
 	// which would fire on_turn_complete against the current step — the original
 	// boot-vs-turn ambiguity bug).
 	m.eventPublisher.PublishAgentEvent(reconcileCtx, events.AgentBootReady, execution)
-	execution.finishContextReset(newSessionID, func(event agentctlclient.AgentEvent) {
-		m.handleAgentEventAfterContextReset(execution, event)
-	})
+	execution.finishContextReset(newSessionID, replay)
 	m.RequestSessionMCPReconfiguration(context.WithoutCancel(reconcileCtx), execution.SessionID)
 	return nil
 }

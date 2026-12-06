@@ -1296,11 +1296,10 @@ func (s *Server) handleWSLoadSession(ctx context.Context, msg *ws.Message) *ws.M
 		return resp
 	}
 
-	ctx = s.prepareRestoreMCP(ctx, adapter, mcpServers, req.MCPResolution, staged)
-	attachmentContext, _ := streams.MCPAttachmentContextFromContext(ctx)
+	ctx, finishMCP := s.prepareRestoreMCP(ctx, adapter, mcpServers, req.MCPResolution, staged)
 	ctx = streams.WithSessionSettingsPolicy(ctx, req.SessionSettingsPolicy)
 	err = adapter.LoadSession(ctx, req.SessionID, mcpServers)
-	s.finishRestoreMCP(ctx, adapter, attachmentContext.Attempt.AttemptID, mcpServers, err, staged)
+	attachmentAttemptID := finishMCP(err)
 	if err != nil {
 		return s.loadSessionError(msg, adapter, req.SessionID, err)
 	}
@@ -1309,7 +1308,7 @@ func (s *Server) handleWSLoadSession(ctx context.Context, msg *ws.Message) *ws.M
 		Success:             true,
 		SessionID:           req.SessionID,
 		ModelState:          sessionModelState(adapter),
-		AttachmentAttemptID: attachmentContext.Attempt.AttemptID,
+		AttachmentAttemptID: attachmentAttemptID,
 	})
 	return resp
 }
@@ -1385,10 +1384,9 @@ func (s *Server) handleWSResumeSession(ctx context.Context, msg *ws.Message) *ws
 		resp, _ := ws.NewError(msg.ID, msg.Action, ws.ErrorCodeForbidden, err.Error(), nil)
 		return resp
 	}
-	ctx = s.prepareRestoreMCP(ctx, adapter, mcpServers, req.MCPResolution, staged)
-	attachmentContext, _ := streams.MCPAttachmentContextFromContext(ctx)
+	ctx, finishMCP := s.prepareRestoreMCP(ctx, adapter, mcpServers, req.MCPResolution, staged)
 	err = resumer.ResumeSession(ctx, req.SessionID, mcpServers)
-	s.finishRestoreMCP(ctx, adapter, attachmentContext.Attempt.AttemptID, mcpServers, err, staged)
+	attachmentAttemptID := finishMCP(err)
 	if err != nil {
 		logSessionOperationFailure(s.logger, "resume session failed", "resume", adapter, err)
 		details := sessionOperationErrorDetails(adapter, err, nil)
@@ -1403,7 +1401,7 @@ func (s *Server) handleWSResumeSession(ctx context.Context, msg *ws.Message) *ws
 	}
 	resp, _ := ws.NewResponse(msg.ID, msg.Action, ResumeSessionResponse{
 		Success: true, SessionID: req.SessionID, ModelState: sessionModelState(adapter),
-		AttachmentAttemptID: attachmentContext.Attempt.AttemptID,
+		AttachmentAttemptID: attachmentAttemptID,
 	})
 	return resp
 }

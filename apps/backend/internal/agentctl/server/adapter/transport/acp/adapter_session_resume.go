@@ -6,6 +6,7 @@ import (
 
 	"github.com/coder/acp-go-sdk"
 	"github.com/kandev/kandev/internal/agentctl/server/adapter/transport/shared"
+	"github.com/kandev/kandev/internal/agentctl/types"
 	"go.opentelemetry.io/otel/attribute"
 	"go.uber.org/zap"
 )
@@ -17,15 +18,19 @@ func (a *Adapter) restoreSessionState(
 	conn *acp.ClientSideConnection,
 	capabilities acp.AgentCapabilities,
 	req acp.LoadSessionRequest,
-) (acp.LoadSessionResponse, error) {
+	servers []types.McpServer,
+) (context.Context, acp.LoadSessionResponse, error) {
+	staged, _ := stageNativeRestoreAttachment(ctx, servers)
+	req.McpServers = toACPMcpServers(servers)
 	if capabilities.SessionCapabilities.Resume == nil {
-		return a.loadSessionWithReplay(ctx, conn, req)
+		resp, err := a.loadSessionWithReplay(staged, conn, req)
+		return staged, resp, err
 	}
 	a.logger.Info("resuming session without history replay", zap.String("session_id", string(req.SessionId)))
-	resumeCtx, span := shared.TraceProtocolRequest(ctx, shared.ProtocolACP, a.agentID, "session.resume")
+	resumeCtx, span := shared.TraceProtocolRequest(staged, shared.ProtocolACP, a.agentID, "session.resume")
 	span.SetAttributes(attribute.String("session_id", string(req.SessionId)))
 	if a.omp != nil {
-		a.omp.beginLoadInstall(ctx, string(req.SessionId), false)
+		a.omp.beginLoadInstall(staged, string(req.SessionId), false)
 	}
 	resp, err := conn.ResumeSession(resumeCtx, acp.ResumeSessionRequest{
 		SessionId:  req.SessionId,
@@ -41,9 +46,14 @@ func (a *Adapter) restoreSessionState(
 	if ctx.Err() == nil && capabilities.LoadSession && errors.As(err, &requestErr) && requestErr.Code == -32601 {
 		a.logger.Warn("advertised session/resume unsupported, loading session history",
 			zap.String("session_id", string(req.SessionId)))
-		return a.loadSessionWithReplay(ctx, conn, req)
+		if fallback, stagedFallback := stageNativeRestoreAttachment(ctx, servers); stagedFallback {
+			staged = fallback
+			req.McpServers = toACPMcpServers(servers)
+		}
+		loaded, loadErr := a.loadSessionWithReplay(staged, conn, req)
+		return staged, loaded, loadErr
 	}
-	return acp.LoadSessionResponse(resp), err
+	return staged, acp.LoadSessionResponse(resp), err
 }
 
 // loadSessionWithReplay traces the history transfer separately from a preceding resume attempt.

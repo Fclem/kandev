@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"sync/atomic"
+
+	"github.com/kandev/kandev/internal/agentctl/types"
 )
 
 var errRestoreAfterUnobservedPrompt = errors.New(
@@ -16,11 +18,10 @@ var errOMPForeignRestorePromptActive = errors.New("cannot bind a different nativ
 type ompRestoreClaimKey struct{}
 
 type ompRestoreClaim struct {
-	adapter          *Adapter
-	sessionID        string
-	foreign          bool
-	held             atomic.Bool
-	commitAttachment func(func())
+	adapter   *Adapter
+	sessionID string
+	foreign   bool
+	held      atomic.Bool
 }
 
 func activeOMPRestoreClaim(ctx context.Context) *ompRestoreClaim {
@@ -37,16 +38,29 @@ func HasOMPNativeRestoreClaim(ctx context.Context) bool {
 	return activeOMPRestoreClaim(ctx) != nil
 }
 
-// SetNativeRestoreAttachmentCommit joins agentctl's MCP rollover to the native bind.
-func SetNativeRestoreAttachmentCommit(ctx context.Context, commit func(publish func())) {
-	if claim := activeOMPRestoreClaim(ctx); claim != nil {
-		claim.commitAttachment = commit
+type nativeRestoreAttachmentStageKey struct{}
+type nativeRestoreAttachmentCommitKey struct{}
+
+type nativeRestoreAttachmentStage func(context.Context, []types.McpServer) (context.Context, func(func()))
+
+// WithNativeRestoreAttachment stages MCP delivery for each outbound restore
+// RPC. The returned commit belongs to that RPC, not to the restore claim.
+func WithNativeRestoreAttachment(ctx context.Context, stage nativeRestoreAttachmentStage) context.Context {
+	return context.WithValue(ctx, nativeRestoreAttachmentStageKey{}, stage)
+}
+
+func stageNativeRestoreAttachment(ctx context.Context, servers []types.McpServer) (context.Context, bool) {
+	stage, _ := ctx.Value(nativeRestoreAttachmentStageKey{}).(nativeRestoreAttachmentStage)
+	if stage == nil {
+		return ctx, false
 	}
+	staged, commit := stage(ctx, servers)
+	return context.WithValue(staged, nativeRestoreAttachmentCommitKey{}, commit), true
 }
 
 func publishNativeRestoreAttachment(ctx context.Context, publish func()) {
-	if claim := activeOMPRestoreClaim(ctx); claim != nil && claim.commitAttachment != nil {
-		claim.commitAttachment(publish)
+	if commit, ok := ctx.Value(nativeRestoreAttachmentCommitKey{}).(func(func())); ok {
+		commit(publish)
 		return
 	}
 	publish()

@@ -816,12 +816,11 @@ func (a *Adapter) performSessionRestore(
 	if a.omp != nil {
 		defer a.omp.endLoadInstall()
 	}
-	resp, err := a.restoreSessionState(ctx, conn, capabilities, acp.LoadSessionRequest{
-		SessionId:  acp.SessionId(sessionID),
-		Cwd:        a.cfg.WorkDir,
-		McpServers: toACPMcpServers(filteredServers),
-		Meta:       a.promptSuggestionSessionMeta(),
-	})
+	ctx, resp, err := a.restoreSessionState(ctx, conn, capabilities, acp.LoadSessionRequest{
+		SessionId: acp.SessionId(sessionID),
+		Cwd:       a.cfg.WorkDir,
+		Meta:      a.promptSuggestionSessionMeta(),
+	}, filteredServers)
 
 	if err != nil {
 		a.emitLegacyRestoreMCPFailure(ctx, filteredServers, decisions, "session_load_failed", err)
@@ -1093,6 +1092,7 @@ func (a *Adapter) resumeSession(ctx context.Context, conn *acp.ClientSideConnect
 	if err != nil {
 		return err
 	}
+	ctx, _ = stageNativeRestoreAttachment(ctx, filteredServers)
 	ctx, span := shared.TraceProtocolRequest(ctx, shared.ProtocolACP, a.agentID, "session.resume")
 	defer span.End()
 	a.mu.Lock()

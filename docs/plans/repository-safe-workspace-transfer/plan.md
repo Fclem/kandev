@@ -391,6 +391,11 @@ dispatch passive briefs, keep the shared sweep nonblocking, settle
 unsent predecessor followers without replay, and preserve scheduling
 across a proved first-turn handoff.
 
+Round 72 reviewed `17e2fce835`: three findings. Startup cannot wake a
+passive first brief via an atomic follower, WIP and ceiling followers
+cannot bypass their predecessor, and first-turn acceptance clears the
+matching retry diagnostic.
+
 ## Verification results
 
 The SQLite diagnostic probe used `seedTaskTransferFixture` and the real

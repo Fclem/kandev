@@ -239,15 +239,12 @@ conflict; do not change the row. The exact current FIFO head can instead
 authorize a prompt-less queue startup or a Send Now claim. Validate
 the bound incarnation and entry at admission and dispatch; a generic
 `claimEntryID`, a later entry or an unrelated prompt-less start cannot
-bypass the owner. Send Now may send that head by itself; reject a merge
-or multi-entry selection that would skip or combine it with followers.
+bypass the owner.
 
 The Web probe treats that passive head as a deferred first-turn owner:
 append fresh messages as non-first turns, then call
 `NotifyQueuedUserPrompt` to register the exact queue head and wake the
 normal capacity sweep. Startup alone never registers or sends it.
-Keep the head ahead of its followers until exact acceptance or
-settlement; generic reordering or removal cannot orphan the first turn.
 
 On workflow or ceiling deferral, publish the existing deferred owner
 before compare-deleting the live marker: the exact `queueInitialCreatePrompt`
@@ -271,6 +268,26 @@ For WIP, append behind the passthrough entry and let workflow promotion
 dispatch it. For ceiling deferral, the CREATED queue-start and capacity
 sweep yield to the exact unresolved `start_created` owner, including
 after restart. Its replay starts the description before follower drain.
+
+The passive brief and WIP passthrough are both protected FIFO
+predecessors. Until exact settlement, only the matching head and
+incarnation may start a queued first turn. Apply this check at the
+queue-store boundary, including manual and automatic merge, reordering,
+and Send Now claim. A Send Now entry claim can send the exact head
+alone after its normal admission (including WIP promotion); refuse
+later entries and multi-entry selections with the existing retryable
+queue conflict. Generic editing of the predecessor returns the same
+conflict. Explicit removal is allowed only by exact-owner settlement
+with proved no-send (no claim or delivery attempt): retire the
+predecessor and settle followers below. If proof is unavailable, the
+request is retryable and changes nothing. Ordinary follower edits and
+removals remain available if they do not move work ahead of the owner.
+
+An exact `start_created` ceiling owner has no queue head that Send Now
+can claim. Reject Send Now on its bound followers while it is unresolved.
+Do not pass them to `sendNowCreatedLaunchInput`: merging them into the
+startup prompt would skip their queued turn-start hooks. After ceiling
+replay accepts the predecessor, Send Now follows ordinary queue rules.
 
 If the live direct start exits proved no-send, leaves the session CREATED
 and has no deferred owner, compare-delete its marker: the refused
@@ -296,6 +313,12 @@ deadline, owned by the service lifecycle. Patch only the auto-start
 metadata field by CAS on the attempted session incarnation, still
 unstarted state and expected prior error, not a task snapshot rewrite.
 Do not overwrite a newer successful launch or another attempt's diagnostic.
+Clear a timeout/passive diagnostic on first-turn acceptance for that
+incarnation (or when its exact passive entry is retired without delivery).
+Compare the stored diagnostic identity and remove only that field.
+Acceptance and a racing diagnostic write use the same session/metadata
+fence, so a newer attempt's record cannot be cleared and an older one
+cannot reappear after the first turn was accepted.
 Keep ordinary typed failure handling for other callers and refusal reasons.
 
 Bind startup callbacks and brief workers to the service generation
@@ -319,6 +342,20 @@ Retry read/write errors in the same boot; never retry the send.
 After settlement notify eligible unrelated or legacy untagged rows,
 not the retired brief or blocked followers. On shutdown unresolved
 durable reservations transfer to startup recovery, not to the FIFO.
+
+Classify startup notifications by session and current incarnation,
+not by the listed delivery row. Before notifying, read the persisted
+owner and actual FIFO head under session admission. Do not generic-ack
+an attempted first-turn owner; settle it from exact delivery evidence.
+If the head is a passive brief, suppress startup notification and capacity-wait
+registration for the entire session, including for atomic followers.
+Apply this to the initial listing, retry worker, delayed lease wakes
+and post-settlement startup kicks. Preserve generic startup notify for
+unrelated and legacy sessions. If the owner/head read fails, do not
+notify; retry the classification under the same service generation.
+Re-read at notification, not only when the listing is captured.
+User-triggered Web admission, Send Now or explicit capacity registration
+still dispatch through the exact head without a startup trigger.
 
 Tag each follower parked solely behind a first-brief dispatch with the
 exact selected message ID and its own saved message ID. Serialize the

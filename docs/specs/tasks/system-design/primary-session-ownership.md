@@ -120,13 +120,14 @@ Give this pre-admission refusal a typed disposition that preserves
 same incarnation from a gone or replaced incarnation. In
 `finishQueuedMessageExecution`, settle the exact known-unsent queue
 claim rather than taking the generic drop or uncertain-delivery path.
-For a same-incarnation CANCELLED or FAILED row, apply the terminal
-supersession disposition and retire the exact claim without sending.
-For other state mismatches on the same incarnation, requeue at its
-head, preserve `user_message_recorded`, and resolve any inherited stop
-recheck through the normal worker-exit rule. If the observed state is
-promptable for this entry, request one ordinary guarded drain after
-the requeue commits and the reservation and source guard are released.
+For every state mismatch on the same incarnation, including CANCELLED,
+FAILED and COMPLETED, requeue at its head, preserve
+`user_message_recorded`, and resolve any inherited stop recheck through
+the normal worker-exit rule. If the observed state is promptable for
+this entry, request one ordinary guarded drain after the requeue commits
+and the reservation and source guard are released. CANCELLED and FAILED
+entries wait for the resume's ready signal, as they do when the earlier
+promptability check detects the state change.
 Deduplicate with any pending ready signal; the drain revalidates the
 state, incarnation and admission policy. Never restore work into a
 replacement incarnation. For a proved gone or replaced owner retire

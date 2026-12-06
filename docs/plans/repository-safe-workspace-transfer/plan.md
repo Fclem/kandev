@@ -508,6 +508,11 @@ queued-claim refusal and settle their exact reservations. Current code
 already returns the guarded previous state to the rollback caller;
 carry the locked terminal event and exact authority with it.
 
+Round 100 reviewed `5cd9087328`: one finding. Keep known-unsent entries
+on the same incarnation even when it becomes CANCELLED or FAILED.
+The review cap was reached without three consecutive clean rounds.
+The final amendment was not independently reviewed.
+
 ## Verification results
 
 The SQLite diagnostic probe used `seedTaskTransferFixture` and the real

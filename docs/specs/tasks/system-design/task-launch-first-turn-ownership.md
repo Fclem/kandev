@@ -162,8 +162,9 @@ primary's exact identity while a Park source settles. Removal
 fallback may temporarily leave no primary. Both decisions are durable
 under the task lock and retirement rechecks the primary before promoting.
 
-Complete must report an outcome. Commit the terminal session-state
-CAS before any stop, recording the exact execution as stop-pending
+Complete must report an outcome. Under the source's
+`withSessionPromptAdmission`, commit the terminal session-state CAS
+before any stop, recording the exact execution as stop-pending
 in the obligation transaction. If the CAS/read/admission fails,
 leave the obligation pending and do not call `StopAgent`. A source
 already terminal without this operation's stop-pending record needs
@@ -188,11 +189,25 @@ uses the recorded post-step fence; unrelated state drift cannot
 authorize a stop of another execution or erase a still-live exact stop.
 
 After the Park or Complete state transaction commits, or exact
-read-back confirms an ambiguous commit, run the accepted-transition
-effects of `transitionTaskSessionState`: publish session state and
-task activity and release ceiling capacity with its sweep signal.
-Run them before releasing the guard for the stop; a retry of the
-stop is not another accepted transition and does not replay them.
+read-back confirms an ambiguous commit, run the common accepted-transition
+effects before releasing the guard for the stop. Extract one helper
+shared with `transitionTaskSessionState` and `updateTaskSessionStateWithHook`:
+
+- Publish state with the authoritative `updated_at` and republish task activity.
+- Run `onSessionStateChangedForParkedProjection` on entry to and exit
+  from WAITING_FOR_INPUT; release ceiling capacity with its sweep signal.
+- For a terminal transition, expire clarification waiters, settle open
+  background work and call `maybePromotePrimary`. Protected Complete
+  revalidates the source as non-primary, so promotion is a no-op there.
+
+After the exact execution stops or is proved gone, settle background
+work for that execution before retiring the Complete obligation.
+A stop retry is not another accepted transition and does not replay
+its effects.
+If recovery finds a committed transition before its durable settle
+effects finished, reconcile those effects idempotently before stopping
+the execution. Refresh projections from the committed state rather
+than replaying a workflow transition.
 
 The WIP entry cannot dispatch until its promotion resolves the target
 session, even if the task's WIP flag is already admitted. Use the same

@@ -447,6 +447,10 @@ removal fallbacks under the primary task lock, share transactional
 candidate ranking, and preserve accepted-transition effects after
 atomic Park and Complete.
 
+Round 84 reviewed `263dc2785d`: three findings. Preserve all accepted
+state effects, cancel stop fallback on an in-place resume, and re-rank
+current candidates after Park settlement.
+
 ## Verification results
 
 The SQLite diagnostic probe used `seedTaskTransferFixture` and the real

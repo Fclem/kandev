@@ -80,20 +80,28 @@ awaiting recovery. Under `lockPrimaryTaskTx`, verify the stopped
 session ID and incarnation still hold primary and are terminal. Prefer
 an ordinary eligible active candidate. When blocked only by an
 otherwise eligible Park source before policy commit or while its exact
-stop is pending, record stop fallback on the top-ranked Park obligation
-with the stopped primary identity. Complete sources never qualify.
-Keep the stopped primary while waiting. On Park settlement, promote
-the source only if it is still active, parked and not awaiting recovery
-and the exact terminal primary still holds the role. Otherwise retire
-the stop-fallback record; pre-policy takeover or terminal retirement
-also drops it.
+stop is pending, record stop fallback on the top-ranked Park obligation.
+Bind it to the stopped primary's ID, incarnation, terminal state,
+authoritative `completed_at` and start-attempt identity; unrelated
+metadata writes do not redefine a terminal event. Complete sources
+never qualify for stop fallback.
+
+An admitted start or resume of that primary retires its stop-fallback
+record in the admission transaction before launch effects. On Park
+settlement, retirement or ineligibility, recheck the complete stopped
+primary identity under the task lock. Drop fallback if it changed or
+is no longer terminal. Otherwise re-rank current stop candidates:
+promote the best eligible ordinary active session (including the
+settled, eligible Park source), else rebind to the next eligible
+pending Park obligation, else drop the record. Healthy active
+sessions outrank parked ones. Never demote a resumed or newer primary.
 
 Resolve task authorization and the step's effective profile before
 entering the removal transaction. Acquire lifecycle admissions for
 pending candidates in session-ID order before cancel/SQL fences. In the
-`session.go` deletion writer, under the existing task lock, re-read
-the deleted row's `is_primary` with its exact incarnation rather than
-trusting the service's snapshot. If it is primary, load remaining
+orchestrator-only removal-with-fallback entry in `session.go`, under the
+existing task lock, re-read `is_primary` with the deleted row's exact
+incarnation rather than trusting the service's snapshot. If it is primary, load remaining
 sessions, obligations and current recovery eligibility in the same
 transaction. Factor the ranking out of `rankPrimarySessionCandidate`
 into `task/models` so both the service and repository use the same
@@ -111,6 +119,9 @@ same lock, conditioned on still having no primary. If the next choice
 is stop-pending, rebind the fallback record there atomically. Do not
 re-run the deletion service after commit. Publish the actual committed
 primary change independently of postcommit queue cleanup.
+Generic deletion without ranking/admission inputs remains available
+for non-primary rows; it fails closed if the locked row is primary.
+It cannot silently take the removal-with-fallback path.
 
 A FAILED rollback does not promote while the existing registry contains a live,
 unaccepted startup attempt. The lookup reads acceptance under the registry

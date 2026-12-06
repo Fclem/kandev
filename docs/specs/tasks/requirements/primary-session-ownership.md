@@ -73,10 +73,10 @@ return to an earlier conversation.
   before policy commit. If only stop-pending candidates remain, the task
   may temporarily have no primary; the deletion shall persist fallback
   until the recorded stop settles. On a primary stop, retain the stopped
-  primary while an otherwise eligible Park source finishes, then promote
-  only if that exact stopped session is still primary and the Park source
-  is eligible. A deferred promotion shall survive restart and never
-  replace a newer primary. A pending Complete source is not a stop fallback.
+  primary while an otherwise eligible Park source finishes, then re-rank
+  only if that exact stopped session is still primary and still stopped.
+  A deferred promotion shall survive restart and never replace a resumed
+  or newer primary. A pending Complete source is not a stop fallback.
 
 ## Out of scope
 

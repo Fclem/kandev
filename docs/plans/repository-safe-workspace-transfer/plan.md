@@ -382,6 +382,10 @@ Round 69 reviewed `ecb89dbc77`: two findings. Probe first-turn ownership
 before message side effects and keep ordinary FIFO available behind a
 durable workflow or ceiling deferral.
 
+Round 70 reviewed `a098482ad2`: two findings. A provisional message
+claim cannot consume a direct start, and deferred followers must not
+take on first-turn composition or title ownership.
+
 ## Verification results
 
 The SQLite diagnostic probe used `seedTaskTransferFixture` and the real

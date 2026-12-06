@@ -200,8 +200,7 @@ A refusal writes no message, prompt index, queue row or receipt.
 When fresh Web admission could claim a CREATED session's first turn,
 register its exact request-scoped claim in the same hold before running
 the pre-insert hooks. An overlapping claim must yield without replacing
-it. A direct CREATED start yields to that claim just as it yields to an
-admitted brief; receipt replay does not install a claim. Do not hold the prompt
+it. Receipt replay does not install a claim. Do not hold the prompt
 lock through workflow hooks. If the hooks replace the session, rebind
 the claim under the session replacement fences before publishing the
 replacement for launch. Verify the exact claim at insertion, publish
@@ -209,15 +208,42 @@ any selected brief marker before releasing it, and compare-delete it
 on all other exits. An unrelated direct start cannot take ownership
 between the probe and insertion.
 
+A provisional claim is not delivery ownership. At
+`LaunchSession(IntentStartCreated)` entry and equivalent direct entry
+points, subscribe to that exact claim's completion under prompt
+admission, then release the fence and wait within the caller's context.
+Do not wait while holding lifecycle, cancellation or profile-switch
+locks, or from the claim owner's nested launch. Signal every exit
+after publishing the result or retiring the claim, including a rebind
+that changes the waiter's target. On wake re-read the session identity
+and ownership before admitting the direct start. If no first-turn
+owner was published, continue with ordinary start admission. Only a
+live selected brief or an exact deferred first-turn owner with a
+restart-capable replay path permits yielding without an error.
+
+A first brief saved to an ordinary capacity queue can be passive
+after restart. Record its exact brief-bearing queue identity in the
+message/queue transaction, including plain capacity bundling. It does
+not permit silent yield: return a retryable session-state conflict
+without launching a second description prompt or changing that row.
+The existing queue owner or an explicit user action can dispatch it.
+Do not add startup replay for passive capacity waits.
+
 On workflow or ceiling deferral, publish the existing deferred owner
 before compare-deleting the live marker: the exact `queueInitialCreatePrompt`
 passthrough entry or `start_created` ceiling record for that session
 incarnation. Resolve ambiguous handoff by exact read-back. The durable
 owner reserves the first turn, **not** exclusive message admission.
 On the deferred path, accept Web messages and feedback as ordinary
-untagged FIFO work with no bundled brief or immediate startup. Defer
-their turn-start hooks to the ordinary queued dispatch; admission must
-not clear the predecessor's passthrough state or mark those hooks done.
+untagged FIFO work with no bundled brief or immediate startup. Treat
+them as non-first turns even if the session is `CREATED`: no title
+claim, first-turn builtin-profile preparation, MCP/canvas wrapper,
+brief candidate or capacity bundling. Preserve the ordinary saved
+content, references and attachments through dispatch. Omit
+`MetaKeyTurnStartAlreadyProcessed` in every follower queue writer
+(including atomic feedback and capacity paths). Run normal queued
+turn-start hooks at dispatch, not at admission; admission must not
+clear the predecessor's passthrough state.
 For WIP, append behind the passthrough entry and let workflow promotion
 dispatch it. For ceiling deferral, the CREATED queue-start and capacity
 sweep yield to the exact unresolved `start_created` owner, including
@@ -231,9 +257,13 @@ followers and later ends without send, release those rows to ordinary
 queue ownership without changing their saved content. Uncertain send
 does not authorize an automatic replacement brief.
 
-`launchAutoStartTask` treats a direct-start conflict with the pending
-Web admission claim or selected brief as yielding, without writing
-`auto_start_error`. Keep safe diagnostics for other typed refusals.
+`launchAutoStartTask` suppresses `auto_start_error` only for a proved
+yield to another first-turn owner. Record a safe retryable conflict when
+provisional-claim waiting expires or a passive brief is queued. Use a
+bounded diagnostic-write context independent of the expired request
+deadline, owned by the service lifecycle; do not overwrite a newer
+successful launch or another attempt's diagnostic. Keep ordinary
+typed failure handling for other callers and refusal reasons.
 
 Bind startup callbacks and brief workers to the service generation
 that scheduled them. Under the same generation guard used by `Stop`,

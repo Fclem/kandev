@@ -236,7 +236,8 @@ func (a *Adapter) handleQueuedACPUpdate(item notifWork) {
 	if a.ompReduceQueued(item) {
 		return
 	}
-	if item.ompMode == ompIngressLoadReplay && !a.ompReplayUIUpdate(&item.notif.Update, item.ompEvidence.replayLoad) {
+	if item.ompMode == ompIngressLoadReplay {
+		a.captureOMPReplayUI(&item.notif.Update, item.ompEvidence.replayLoad)
 		return
 	}
 	// Ambiguous tools may inform inspection, but must not create active
@@ -1074,6 +1075,10 @@ func (a *Adapter) convertAvailableCommands(sessionID string, update *acp.Session
 		commands = append(commands, ac)
 	}
 	a.mu.Lock()
+	// A live catalog after the load response supersedes staged replay.
+	if a.loadingSessionID == sessionID {
+		a.ompReplayCommands = nil
+	}
 	if !a.closed {
 		if a.availableCommandsBySession == nil {
 			a.availableCommandsBySession = make(map[string][]streams.AvailableCommand)

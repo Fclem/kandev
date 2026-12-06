@@ -27,6 +27,33 @@ type ompCancelPeer struct {
 	prompts     chan chan sdk.StopReason
 	cancelled   chan struct{}
 	fixtureDone <-chan struct{}
+	loads       chan ompDeliveryLoad
+}
+
+type ompDeliveryLoad struct {
+	sessionID sdk.SessionId
+	reply     chan struct{}
+}
+
+func (p *ompCancelPeer) Initialize(ctx context.Context, req sdk.InitializeRequest) (sdk.InitializeResponse, error) {
+	resp, err := p.projectDeliveryACP.Initialize(ctx, req)
+	resp.AgentCapabilities.SessionCapabilities.Resume = nil
+	return resp, err
+}
+
+func (p *ompCancelPeer) LoadSession(ctx context.Context, req sdk.LoadSessionRequest) (sdk.LoadSessionResponse, error) {
+	load := ompDeliveryLoad{sessionID: req.SessionId, reply: make(chan struct{})}
+	select {
+	case p.loads <- load:
+	case <-ctx.Done():
+		return sdk.LoadSessionResponse{}, ctx.Err()
+	}
+	select {
+	case <-load.reply:
+		return sdk.LoadSessionResponse{}, nil
+	case <-ctx.Done():
+		return sdk.LoadSessionResponse{}, ctx.Err()
+	}
 }
 
 func (p *ompCancelPeer) Prompt(_ context.Context, _ sdk.PromptRequest) (sdk.PromptResponse, error) {
@@ -71,7 +98,10 @@ func newOMPCancelDelivery(t *testing.T, ctx context.Context) (*Manager, *ompCanc
 	require.NoError(t, err)
 	toAgent, clientOut := io.Pipe()
 	toClient, agentOut := io.Pipe()
-	peer := &ompCancelPeer{prompts: make(chan chan sdk.StopReason, 2), cancelled: make(chan struct{}, 1), fixtureDone: ctx.Done()}
+	peer := &ompCancelPeer{
+		prompts: make(chan chan sdk.StopReason, 2), cancelled: make(chan struct{}, 1),
+		fixtureDone: ctx.Done(), loads: make(chan ompDeliveryLoad),
+	}
 	peer.conn = sdk.NewAgentSideConnection(peer, agentOut, toAgent)
 	t.Cleanup(func() { _ = clientOut.Close(); _ = agentOut.Close(); _ = a.Close() })
 	require.NoError(t, a.Connect(clientOut, toClient))

@@ -11,6 +11,8 @@ var errRestoreAfterUnobservedPrompt = errors.New(
 
 var errOMPForeignResume = errors.New("cannot resume a different native session")
 
+var errOMPForeignRestorePromptActive = errors.New("cannot bind a different native session while a prompt owns the current session")
+
 type ompRestoreClaimKey struct{}
 
 type ompRestoreClaim struct {

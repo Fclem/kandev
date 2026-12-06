@@ -695,7 +695,10 @@ func (a *Adapter) LoadSession(ctx context.Context, sessionID string, mcpServers 
 			Cause:  fmt.Errorf("agent does not support session loading (LoadSession capability is false)"),
 		}
 	}
-	priorPromptTurn := a.currentPromptTurn()
+	var priorPromptTurn *promptTurnState
+	if a.omp == nil {
+		priorPromptTurn = a.currentPromptTurn()
+	}
 
 	// Loading a different session invalidates any pending wakeup or async turn
 	// finalizer keyed to the prior session — same reset block as NewSession to
@@ -728,16 +731,14 @@ func (a *Adapter) LoadSession(ctx context.Context, sessionID string, mcpServers 
 		return err
 	}
 
-	// Suppress history replay notifications during load.
-	// ACP session/load replays the entire conversation history asynchronously.
-	// We set a flag to suppress these notifications to avoid duplicating messages in the database.
-	// The flag will be cleared when we send the next prompt (see Prompt method).
+	// Suppress replay until the installer commits or clears its exact epoch.
 	a.mu.Lock()
 	a.loadEpoch++
 	loadEpoch := a.loadEpoch
 	a.isLoadingSession = true
 	a.loadingSessionID = sessionID
 	a.loadReplayPlan = nil
+	a.ompReplayCommands = nil
 	a.copilotInterruption = copilotInterruptionState{
 		sessionID:        sessionID,
 		coreMCPDelivered: copilotCoreMCPDelivered(mcpServers, a.projectDeliveryEvidence()),
@@ -764,22 +765,20 @@ func (a *Adapter) LoadSession(ctx context.Context, sessionID string, mcpServers 
 		// on the adapter worker. Clear replay suppression only at a FIFO barrier,
 		// otherwise those frames can escape as live messages, tools, or plans
 		// after LoadSession returns its error.
-		clearFailedLoad := func() {
-			a.mu.Lock()
-			defer a.mu.Unlock()
-			if a.loadEpoch != loadEpoch {
-				return
-			}
-			a.isLoadingSession = false
-			a.loadingSessionID = ""
-			a.loadReplayPlan = nil
-			a.pendingCopilotNative = nil
-			a.pendingCopilotNativeDropped = false
-			a.clearCopilotInterruptionLocked()
-		}
-		a.awaitFailedLoadBarrier(ctx, clearFailedLoad)
+		a.awaitFailedLoadBarrier(ctx, func() { a.clearFailedSessionLoad(loadEpoch) })
 		span.RecordError(err)
 		return &SessionRestoreError{Reason: sessionRestoreReason(err), Cause: err}
+	}
+	if a.omp != nil && priorSessionID != sessionID {
+		// The transition owns the binding, but prompts may run on the old
+		// handle during the RPC. Commit only with exclusive prompt admission.
+		select {
+		case a.promptGate <- struct{}{}:
+			defer func() { <-a.promptGate }()
+		default:
+			a.clearFailedSessionLoad(loadEpoch)
+			return &SessionRestoreError{Reason: SessionRestoreReasonUnknown, Cause: errOMPForeignRestorePromptActive}
+		}
 	}
 	a.emitMCPAttachmentStart(ctx)
 	projectAccepted := a.emitMCPDecisionEvidence(ctx, decisions)
@@ -882,6 +881,21 @@ func (a *Adapter) LoadSession(ctx context.Context, sessionID string, mcpServers 
 	})
 
 	return nil
+}
+
+func (a *Adapter) clearFailedSessionLoad(epoch uint64) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.loadEpoch != epoch {
+		return
+	}
+	a.isLoadingSession = false
+	a.loadingSessionID = ""
+	a.loadReplayPlan = nil
+	a.ompReplayCommands = nil
+	a.pendingCopilotNative = nil
+	a.pendingCopilotNativeDropped = false
+	a.clearCopilotInterruptionLocked()
 }
 
 func (a *Adapter) loadSessionBindingFailure() error {

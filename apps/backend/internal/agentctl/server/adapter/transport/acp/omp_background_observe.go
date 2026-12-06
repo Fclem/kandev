@@ -208,6 +208,11 @@ func (t *ompJobTracker) observeBoundLocked(b *ompBinding, inv *ompInvocation, as
 }
 
 func (t *ompJobTracker) observeUnboundLocked(scope *ompScope, inv *ompInvocation, async ompAsync, f ompFrame) (ompRouting, bool) {
+	if scope.previous != nil && scope.possiblyOwned[f.callID] {
+		// A retired invocation may have sent just its tool_call, with no
+		// running evidence to identify this job. Never credit the new prompt.
+		return ompRouteJobOnly, false
+	}
 	owned := scope.owns(inv, f.callID)
 	routing := ompRouteOrdinary
 	switch {

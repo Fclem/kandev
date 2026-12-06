@@ -438,17 +438,21 @@ func (s *ompAdapterState) observeLoadReplyLocked(frame ompWireHeader, id uint64,
 
 // Only the exact installer stamped at ingress may consume replay UI. The
 // outstanding replay fence itself is independent and survives local timeout.
-func (a *Adapter) ompReplayUIUpdate(update *acp.SessionUpdate, load *ompLoadInstall) bool {
+func (a *Adapter) captureOMPReplayUI(update *acp.SessionUpdate, load *ompLoadInstall) {
 	if load == nil || load.ctx.Err() != nil {
-		return false
+		return
 	}
 	a.mu.Lock()
-	installing := a.isLoadingSession && a.loadEpoch == load.epoch && a.loadingSessionID == load.sessionID
-	if installing && update.Plan != nil {
+	defer a.mu.Unlock()
+	if !a.isLoadingSession || a.loadEpoch != load.epoch || a.loadingSessionID != load.sessionID {
+		return
+	}
+	if update.Plan != nil {
 		a.loadReplayPlan = update.Plan
 	}
-	a.mu.Unlock()
-	return installing && update.AvailableCommandsUpdate != nil
+	if update.AvailableCommandsUpdate != nil {
+		a.ompReplayCommands = update.AvailableCommandsUpdate
+	}
 }
 
 // SetInspectionHost installs the process manager's attach-epoch source.

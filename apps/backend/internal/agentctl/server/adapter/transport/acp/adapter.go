@@ -251,8 +251,9 @@ type Adapter struct {
 	loadingSessionID string
 	// loadEpoch identifies the newest LoadSession, so a failed load's queued
 	// cleanup never clears a later load's suppression.
-	loadEpoch      uint64
-	loadReplayPlan *acp.SessionUpdatePlan
+	loadEpoch         uint64
+	loadReplayPlan    *acp.SessionUpdatePlan
+	ompReplayCommands *acp.SessionAvailableCommandsUpdate
 
 	// nativeGeneration identifies the current native conversation within this
 	// process. A reset, new, load, or resume advances it so stale plugin claims

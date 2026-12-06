@@ -3807,3 +3807,61 @@ the unchanged replay paths. The lifecycle selection includes the existing
 journal/SQLite projection controls. No SQL, schema, or migration change;
 PostgreSQL and SQL guard not triggered. No broad suite, browser, live
 provider, or steering validation in this round.
+
+### Round 29: foreign restore arbitration and replay ownership
+
+- **AC-012.6, AC-012.7 / prompt ownership:** The native transition keeps the
+  target stable during the foreign load RPC. After the RPC, binding must
+  acquire the prompt gate without waiting for an active turn. A refused
+  binding leaves the outgoing prompt and its terminal path intact. It
+  publishes no replay catalog and can be retried after the prompt finishes.
+- **AC-012.3, AC-012.6 / retired raw call:** A rebound scope quarantines
+  unbound async updates for retained raw IDs, even if the retired invocation
+  never reported a job ID. No workload, card, or successor foreground
+  activity is created. Unique current launches, ordinary updates, and
+  task aliases retain their existing routing.
+- **AC-012.6 / replay UI:** OMP prompts leave the exact load epoch intact.
+  Stamped replay Plan and commands belong to that installer; the command
+  snapshot is published in the binding FIFO only on commit. The installer
+  cannot consume late, ambiguous, or abandoned replay.
+
+RED on `f48ee9afadaa1f3b12433200cf3bf5c91971e344`, from `apps/backend`:
+
+```bash
+go test -trimpath -race -p=5 -count=1 -timeout=90s -run '^TestReview29' \
+  ./internal/agentctl/server/adapter/transport/acp ./internal/agentctl/server/process
+```
+
+In both real-pipe orderings, the restore returned success, displaced A, and
+A's successful dispatch had no terminal record on journal replay. The
+launch-only regression leaked one tool update into the successor. The
+ordered-success replay regression emitted A's live Plan and commands but
+neither of B's exact replay reports.
+
+The GREEN race selection used
+`^(TestReview(28|29).*|TestReviewRound(21|22|23|24|25|27).*|TestOMP.*|TestRefusedRestoreClaimLeavesMCPRequestIntact)$`
+with `go test -trimpath -race -p=5 -count=1 -timeout=90s -run "$pattern"`.
+ACP, agentctl process, and runtime lifecycle passed, including acknowledged
+cancel, late and overlapping replay, current task rekey, and journal/SQLite
+projection controls. Both race orderings kept A's exact terminal and
+admitted a B prompt after retry, with its own durable terminal. The
+ordered-success replay test confirmed both RPCs succeeded: A emitted its
+live UI and B emitted its exact Plan and commands only after binding.
+
+The initial API selection exposed a round-28 fixture that required a load
+to evict an admitted prompt. Both round-28 controls now abandon the local
+turn explicitly while the peer RPC remains open, preserving the original
+late-reply and retired-handle checks without relying on prompt eviction.
+
+The focused API rerun passed:
+
+```bash
+pattern='^(TestReview28PublicRestoreRetiredHandleNeedsItsOwnBoundary|TestReviewRound(25|27).*|TestRefusedRestoreClaimLeavesMCPRequestIntact)$'
+go test -trimpath -race -p=5 -count=1 -timeout=90s -run "$pattern" \
+  ./internal/agentctl/server/api
+```
+
+Changed-file `gofmt -l` was empty. No SQL, schema, or migration changes;
+PostgreSQL and SQL guard not triggered. No browser, live OMP, or steering
+changes or checks. The concurrency regressions are driven at the ACP wire
+and journal boundaries; the browser fixture remains owned by WO04.

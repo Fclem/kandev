@@ -34,6 +34,8 @@ func testRound28PublicRestore(t *testing.T, method string) {
 	prompt := make(chan error, 2)
 	go func() { prompt <- a.Prompt(ctx, "open on A", nil, 1) }()
 	oldID := peer.request(t, sdk.AgentMethodSessionPrompt)
+	require.Error(t, a.Cancel(ctx)) // The peer keeps the RPC open after local abandonment.
+	require.Error(t, <-prompt)
 	mcpDone := make(chan error, 1)
 	go func() { mcpDone <- backend.RequestPayload(ctx, "mcp.tools.call", nil, nil) }()
 	<-backend.GetRequestChannel()
@@ -43,10 +45,9 @@ func testRound28PublicRestore(t *testing.T, method string) {
 	require.ErrorContains(t, <-mcpDone, "MCP request cancelled: session reset")
 	require.Positive(t, round27AttachmentAttempts(a.Updates()))
 
-	// B's joined reply must not qualify A. Neither may A's late reply after
-	// invalidation, even if it is valid on the wire.
+	// B's joined reply must not qualify A. Neither may A's valid late reply
+	// after local abandonment.
 	peer.reply(t, oldID, sdk.PromptResponse{StopReason: sdk.StopReasonEndTurn})
-	<-prompt
 	go func() { prompt <- a.Prompt(ctx, "qualified on B", nil, 2) }()
 	peer.reply(t, peer.request(t, sdk.AgentMethodSessionPrompt), sdk.PromptResponse{StopReason: sdk.StopReasonEndTurn})
 	require.NoError(t, <-prompt)

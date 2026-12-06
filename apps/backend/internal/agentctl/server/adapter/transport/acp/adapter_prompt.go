@@ -191,12 +191,14 @@ func (a *Adapter) sendPrompt(
 	)
 	a.setPromptTraceCtx(turn, traceCtx)
 
-	// Clear the loading flag before sending the prompt.
-	// If we're resuming a session, history replay is complete by the time we send a new prompt.
+	// Legacy suppression may linger after resume. OMP replay belongs to
+	// the exact installer, which can run alongside a prompt on another handle.
 	a.mu.Lock()
-	wasLoading := a.isLoadingSession
-	a.isLoadingSession = false
-	a.loadingSessionID = ""
+	wasLoading := turn.ompDispatch == nil && a.isLoadingSession
+	if turn.ompDispatch == nil {
+		a.isLoadingSession = false
+		a.loadingSessionID = ""
+	}
 	trackCopilotInterruption := a.activateCopilotInterruptionPromptIfLoadedLocked(sessionID, promptGeneration)
 	a.mu.Unlock()
 

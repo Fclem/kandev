@@ -20,29 +20,18 @@ func TestReview28ReturningToHandleWithOpenPromptCannotBindRetiredLaunch(t *testi
 		a.capabilities.LoadSession = true
 		first := startOMPPrompt(a, 1)
 		firstID := wire.read(t, sdk.AgentMethodSessionPrompt)
+		cancelled := startOMPWireCancel(a)
+		wire.read(t, sdk.AgentMethodSessionCancel)
+		require.ErrorIs(t, awaitOMPWireResult(t, cancelled), ErrTurnCancelNotAcknowledged)
+		require.ErrorIs(t, awaitOMPWireResult(t, first), errPromptAbandonedAfterCancel)
 		round28Bind(t, a, wire, "native-2")
 
 		back := startRound24Restore(t.Context(), a, "native-1")
+		require.ErrorIs(t, awaitOMPWireResult(t, back), errRestoreAfterUnobservedPrompt)
+		wire.launch(t, "late-new-looking-A")
 		synctest.Wait()
-		select {
-		case req := <-wire.in:
-			require.Equal(t, sdk.AgentMethodSessionLoad, req.Method)
-			wire.replyResult(t, req.ID, sdk.LoadSessionResponse{})
-			assert.ErrorIs(t, awaitOMPWireResult(t, back), errRestoreAfterUnobservedPrompt)
-			wire.launch(t, "late-new-looking-A")
-			synctest.Wait()
-			assert.Empty(t, a.InspectionOffers(), "retired A launched work into rebound A")
-			wire.reply(t, firstID)
-			_ = awaitOMPWireResult(t, first)
-			return
-		default:
-			require.ErrorIs(t, awaitOMPWireResult(t, back), errRestoreAfterUnobservedPrompt)
-			wire.launch(t, "late-new-looking-A")
-			synctest.Wait()
-			require.Empty(t, a.InspectionOffers())
-		}
+		require.Empty(t, a.InspectionOffers(), "retired A must not launch work while B is bound")
 		wire.reply(t, firstID)
-		_ = awaitOMPWireResult(t, first)
 		require.ErrorIs(t, awaitOMPWireResult(t, startRound24Restore(t.Context(), a, "native-1")), errRestoreAfterUnobservedPrompt)
 	})
 }

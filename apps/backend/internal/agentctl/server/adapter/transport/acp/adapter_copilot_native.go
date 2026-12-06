@@ -267,6 +267,7 @@ func (a *Adapter) installNativeBindingBarrier(
 	emitAvailableReporting bool,
 ) bool {
 	var startupWarnings []AgentEvent
+	var replayCommands *acp.SessionAvailableCommandsUpdate
 	bound := false
 	bind := func() {
 		a.mu.Lock()
@@ -298,8 +299,14 @@ func (a *Adapter) installNativeBindingBarrier(
 		if clearLoading {
 			a.isLoadingSession = false
 			a.loadingSessionID = ""
+			replayCommands, a.ompReplayCommands = a.ompReplayCommands, nil
 		}
 		a.mu.Unlock()
+		if replayCommands != nil {
+			event := a.convertAvailableCommands(sessionID, replayCommands)
+			event.OMPPromptOwnerCaptured = true
+			a.sendUpdate(*event)
+		}
 		for _, event := range startupWarnings {
 			a.sendUpdate(event)
 		}

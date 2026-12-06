@@ -130,6 +130,21 @@ persisted ownership, not caller metadata. Guard callers such as
 `DiscardLifecycleReservation`, `requeueUndispatchedDelivery`,
 `finishQueuedTurnStartRestart` and `finishQueuedMessageExecution`.
 
+Whole-session replacement is also an ownership writer.
+`RestoreSession[ForIdentity]` and `ReplaceSession[ForIdentity]`,
+including memory, MCP dispatch rollback and `restoreCoalescedAdmission`,
+must not restore an outdated first-turn view. Capture the incarnation,
+first-turn state (including proven absence) and queue entries in one
+consistent snapshot. Under the replace transaction's locks, compare
+the live exclusive reservation, passive
+or WIP predecessor, claim/attempt state, and durable acceptance or
+no-send evidence. A mismatch or unreadable proof returns the retryable
+queue conflict before replacing entries, claims, leases or pending moves.
+Even on a match, never delete/reinsert an unresolved protected row,
+restore a retired or attempted predecessor, or resurrect its followers.
+Refuse a whole-session replacement that would touch any such row;
+do not salvage part of a stale snapshot.
+
 The brief invocation of `executeQueuedMessageWithReservation` returns
 typed exit evidence instead of only performing side effects. A proved
 persisted incarnation mismatch settles as superseded. A
@@ -333,20 +348,29 @@ the safe reason and time and add `session_id`, `session_incarnation_id`,
 entry for exact retirement. Legacy and ordinary failure records
 without this identity are not automatically cleared.
 
-The diagnostic write and first-turn acceptance/clear use the same
-`task_sessions` row lock in their writer transactions
-(`SELECT ... FOR UPDATE` on PostgreSQL, writer lock before the read on
-SQLite, as in `lockTaskSessionRow`). Where task metadata and session
-rows are both locked, take the task row first, matching queue mutation
-order. After acquiring the session fence, the writer re-reads current
-incarnation and first-turn acceptance evidence; an optimistic session
-state read does not authorize a write. Patch only `auto_start_error`
-against the expected prior diagnostic, not a task snapshot rewrite.
-First-turn acceptance clears the matching retry record in its acceptance
-transaction. Proved no-send passive retirement clears the matching
-entry's record through the same fence. Clear by the full stored
-identity; never clear a successor or allow an older write after
-acceptance. Keep the existing behavior for other failure reasons.
+The lock order for first-turn writers that need these fences is:
+task row, `queue_session_locks`, session-turn advisory fence,
+agent-delivery advisory fence, then `task_sessions` row. Acquire only
+the locks needed, in that order. SQLite takes its writer lock before
+read-back. Take the task row before entering `beginSessionMutationTx`
+or other helpers that acquire an inner fence; never acquire it inside
+an already queue/session-locked callback. Bring attachment claim
+(`attachment.go`) into the same order: task row before the queue lock.
+
+Queue dispatch acceptance (`MarkPendingQueueDispatchAccepted`), Send Now
+acceptance (`MarkPendingSendNowClaimAccepted`), exact brief-owner
+acceptance/ack and direct-start agent-delivery acceptance must all
+participate. Record the first accepted turn or submission identity in
+the current incarnation's durable session state in the same transaction
+as acceptance. This marker outlives queue claim acknowledgement and
+cleanup; a bare claim, attempt or session state is not acceptance.
+The diagnostic writer re-reads this marker and current incarnation under
+the shared session lock, then patches only `auto_start_error` against
+the expected prior record. A passive write also rechecks that its exact
+queue entry remains the owner. First-turn acceptance or proved no-send
+retirement clears only the applicable retry record through this fence,
+matching its full identity. Do not clear a successor or allow an older
+write after acceptance or retirement. Other failure reasons are unchanged.
 
 Bind startup callbacks and brief workers to the service generation
 that scheduled them. Under the same generation guard used by `Stop`,

@@ -471,6 +471,10 @@ Round 89 reviewed `45b0f48781`: one finding. Publish the quiet recheck
 with the actual requeued or coalesced entry, before any competing
 queue mutation can observe it.
 
+Round 90 reviewed `6d79672bd9`: one finding. Only turn-start requeue
+creates a restore recheck, and quiet and non-quiet restores both
+settle it.
+
 ## Verification results
 
 The SQLite diagnostic probe used `seedTaskTransferFixture` and the real

@@ -104,24 +104,33 @@ best eligible Park obligation, or leave primary unchanged. Do not copy
 back the old fallback. A stale rollback or successor primary cannot
 promote. Revalidate profile inputs before either write.
 
-In the `RequeuePreservingFIFOForSession` writer transaction, insert the
-quiet redispatch recheck as `awaiting_restore` with the original
-dispatch/turn claim and prior terminal identity. Key it by session
-incarnation and the **committed** entry ID returned by that transaction,
-including the coalesce-replacement target. Do not expose a requeued
-entry without this record. The queue mutation paths can record removal
-or a successor handoff while restore is pending; a successor cannot
-admit that entry until the original claim's quiet rollback settles.
+Only `requeueQueuedTurnStartEntry` supplies the exact dispatch token,
+turn ID and previous terminal state/identity for a stop recheck.
+Carry them through `RequeueAtHeadForSession` into
+`RequeuePreservingFIFOForSession`. In that writer transaction insert
+the turn-start requeue recheck as `awaiting_restore`, keyed by source
+incarnation and the committed insert or coalesce-target entry ID.
+Generic requeue callers do not create rechecks. Publish the row and
+recheck together. Queue writers can record removal or successor
+handoff while restore is pending; no successor may admit that entry
+before the original restore settles, even if it moved sessions.
 
-`restoreLifecycleClaimForRedispatch` advances this exact recheck to
-`pending` with the restored terminal identity in its quiet state CAS,
-under task-then-session locks. The CAS must still own the original
-dispatch/turn claim, not merely see RUNNING. Preserve queue dispositions
-recorded before the restore. If the restore lost to a verified successor,
-void the original record without touching that successor. On failure
-or restart reconcile the exact claim and retry a still-owned, proved
-unsent restore; unreadable proof does not authorize either ranking
-or retirement.
+Whichever restore path wins the original dispatch/turn claim CAS
+settles the record in the same writer transaction under task-then-session
+locks. A quiet `restoreLifecycleClaimForRedispatch` advances it to
+`pending` with the restored terminal identity. The non-quiet
+`restoreLifecycleClaimForIdentity` and `restoreLifecycleClaim` consume it
+with their terminal restore and in-transaction ranking. Neither loses
+queue dispositions recorded before restore or creates a second rank.
+This covers failed or unapplied transitions, `processed=false` requeue
+and cross-session switches, not only same-session redrain.
+
+Recovery recognizes either committed restore as settled, so a
+non-quiet restore never leaves the entry blocked. A verified successor
+may void the superseded restore without changing the successor.
+Otherwise retry a still-owned, proved unsent restore; unreadable proof
+does not authorize ranking or retirement.
+
 Whichever dispatcher claims that entry owns the recheck with its
 exact dispatch token. Publish that ownership under the queue writer
 fence, before starting the worker. `queueDrainDispatched` only reports

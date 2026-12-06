@@ -13,6 +13,7 @@ system_design:
   - ../../specs/tasks/system-design/cross-workspace-task-transfer-root-handoff.md
   - ../../specs/tasks/system-design/cross-workspace-task-transfer-root-writers.md
   - ../../specs/tasks/system-design/task-launch-initial-brief.md
+  - ../../specs/tasks/system-design/task-launch-first-turn-ownership.md
   - ../../specs/tasks/system-design/cross-workspace-task-transfer-web-recovery.md
 legacy_specs: []
 ---
@@ -412,6 +413,10 @@ Round 76 reviewed `98df278628`: three findings. Let a workflow promotion
 rebind its own first turn before parking the source, preflight MCP
 rollback before writes, and let legacy no-send removal settle without
 reopening brief selection.
+
+Round 77 reviewed `21e1b936fe`: three findings. Apply the WIP cutover
+to every workflow switch branch, commit queue/route/primary together,
+and reserve all affected sessions before MCP rollback writes.
 
 ## Verification results
 

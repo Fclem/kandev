@@ -130,68 +130,8 @@ persisted ownership, not caller metadata. Guard callers such as
 `DiscardLifecycleReservation`, `requeueUndispatchedDelivery`,
 `finishQueuedTurnStartRestart` and `finishQueuedMessageExecution`.
 
-Whole-session replacement is also an ownership writer.
-`RestoreSession[ForIdentity]` and `ReplaceSession[ForIdentity]`,
-including memory, MCP dispatch rollback and `restoreCoalescedAdmission`,
-must not restore an outdated first-turn view. Capture the incarnation,
-first-turn state (including proven absence) and queue entries in one
-consistent snapshot. Under the replace transaction's locks, compare
-the live exclusive reservation, passive
-or WIP predecessor, claim/attempt state, and durable acceptance or
-no-send evidence. A mismatch or unreadable proof returns the retryable
-queue conflict before replacing entries, claims, leases or pending moves.
-Even on a match, never delete/reinsert an unresolved protected row,
-restore a retired or attempted predecessor, or resurrect its followers.
-Refuse a whole-session replacement that would touch any such row;
-do not salvage part of a stale snapshot.
-
-Guard queue transfer too: `TransferSession`, `TransferSessionIdentities`,
-`TransferSessionWithPreparation` and the durable preparation variants,
-including `TransferSessionWithDurableAttachmentPreparation` and their
-memory equivalents. Under the ordered source/destination fences,
-reject incidental moves of an unresolved first-turn predecessor or
-its bound followers, and refuse a protected destination. A workflow
-promotion or step entry may rebind its own **WIP passthrough** only:
-prove its durable promotion/entry identity, task and step, source
-incarnation and exact passthrough entry, and an eligible destination
-with no preceding work or accepted turn. A generic transfer or rollback
-cannot supply this authority. Under the ordered source/destination
-fences and before the first attempt, move the passthrough and its bound
-followers together; rewrite the owner incarnation, follower bindings
-and any matching retry diagnostic in the same transaction. Do not copy
-historical acceptance to the destination.
-If an otherwise reusable candidate already has queue work or first-turn
-history, do not displace it; prepare a fresh eligible destination for
-the requested profile under the same promotion.
-
-Preflight in `switchSessionForStepWithPoliciesAndCandidateAndRoute`
-before the scheduling write, replacement preparation/promotion or
-parking. Reserve the exact switch under session admission so an
-independent first-turn claimant cannot appear between preflight and
-cutover. Recheck in the move transaction. For the protected WIP
-rebind, keep the source CREATED, primary and unparked until the
-rebind and destination publication commit; run the source end policy
-after commit, never before. Treat an ambiguous commit by exact
-read-back. If precommit recheck fails, leave the source undisturbed
-and compensate any staged attachment move. A postcommit teardown
-failure cannot restore the first turn to the source.
-
-The WIP entry cannot dispatch until its promotion resolves the target
-session, even if the task's WIP flag is already admitted. Use the same
-durable workflow entry/promotion operation for continuation: retain or
-restore its exact lifecycle token on a precommit refusal and resume
-its pending switch through lifecycle reconciliation. Do not repeat
-completed step hooks or resend the description. On successful rebind,
-resolve the entry against the destination only.
-
-MCP review rollback validates queue transfer and snapshot ownership
-before restoring any session or task snapshot or primary flag. Keep the
-same admission fence through its rollback writes, with transactional
-validation again before the move. If protected ownership prevents
-rollback, report the retryable conflict and keep the selected session
-and its primary ownership intact. The original owner remains responsible
-for dispatch or settlement; do not demote or delete it or force a queue
-transfer via a later rollback. Never overwrite an unrelated successor.
+See [first-turn queue ownership](task-launch-first-turn-ownership.md)
+for whole-session replacement, workflow cutover and MCP rollback.
 
 The brief invocation of `executeQueuedMessageWithReservation` returns
 typed exit evidence instead of only performing side effects. A proved

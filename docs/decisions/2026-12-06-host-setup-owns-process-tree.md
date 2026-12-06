@@ -14,7 +14,7 @@ Treat host commands run by backend task-root admission as foreground work, inclu
 
 ## Consequences
 
-Scripts and hooks that relied on an in-session background service must move it to that separate lifecycle. Existing budgets and ordinary script failure behavior remain unchanged after verified closure. Containment has its own 30-second ceiling after exit, timeout or cancellation, before any runtime launch phase begins. Unconfirmed termination is retryable and delays agent start or worktree removal until reconciliation verifies closure. Remote scripts and the terminal workspace reaper are unchanged.
+Scripts and hooks that relied on an in-session background service must move it to that separate lifecycle. Containment has its own 30-second ceiling after exit, timeout or cancellation. It does not consume the script or runtime-phase timer, but remains inside existing end-to-end caller deadlines. Ordinary script failure behavior remains unchanged after verified closure. Unconfirmed termination is retryable and delays agent start or worktree removal until reconciliation verifies closure. Remote scripts and the terminal workspace reaper are unchanged.
 
 ## Alternatives Considered
 

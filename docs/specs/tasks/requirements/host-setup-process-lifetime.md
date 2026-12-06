@@ -25,11 +25,11 @@ without treating persistent services as setup work.
 
 - **AC-TASKS-HOST-SETUP-PROCESS-LIFETIME-001.1:** For any task, including one
   that never moves, when a backend-owned host command for creating,
-  preparing, restoring, adopting, or cleaning up a workspace exits, times
-  out, or is canceled, including Git commands in those operations and
-  their hooks and filters,
-  Kandev shall stop the remaining processes in that command's owned session
-  or job before treating the operation as settled.
+  preparing, restoring, relocating, adopting, or cleaning up a workspace
+  exits, times out, or is canceled, Kandev shall stop the remaining
+  processes in that command's owned session or job before treating the
+  operation as settled. This includes Git commands in those operations
+  and their hooks and filters.
 - **AC-TASKS-HOST-SETUP-PROCESS-LIFETIME-001.2:** Kandev shall not stop
   unrelated processes or services running under a separate dev-script or
   service lifecycle as part of host command settlement. A service that must
@@ -39,7 +39,10 @@ without treating persistent services as setup work.
   timeout or cancellation, it shall return a retryable preparation error.
   Agent start and worktree removal shall remain blocked until
   reconciliation, including after restart, verifies the tree has stopped.
-  Containment runs separately from the script and runtime launch budgets.
+  Until then, another launch using the same affected workspace shall
+  receive the same retryable error without waiting for ordinary preparation.
+  Containment runs separately from script and runtime-phase timers;
+  end-to-end caller deadlines still include it.
 
 ## Out of scope
 

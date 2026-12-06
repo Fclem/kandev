@@ -77,20 +77,20 @@ the root, ledger and any preservation artifact to the canonical owner;
 use the guest only for launch attribution. Repo-free scratch without a
 shared environment is keyed to the task it serves.
 
-Same-incarnation root waiters observe an in-process completion signal
-keyed by the exact root attempt. They wait without a SQL lock, task
-mutex or repository lock, then reload placement, environment, epoch
-and attempt before admitting work. A root-settled result is not yet a
-reusable environment. For start/resume that needs a ready environment,
-follow the exact materialization launch signal described below instead
-of reusing after root completion. Acquire task admission before
-`repoLocks`; nested preparation uses the admitted token. Register
-signals before exposing their claims and close them only after the
-corresponding durable transition. Stop waiting at caller cancellation
-or the workspace-preparation deadline, whichever comes first. The
-shared execution path carries that deadline explicitly when it detaches
-caller cancellation; expiry returns typed preparing and does not
-cancel the owner.
+Register a local signal before committing each root attempt. Wait
+without SQL, task or repository locks; reload placement, environment,
+epoch and attempt on wake. Root completion does not make an environment
+ready; start/resume also uses the launch-token signal below. Take root
+admission before `repoLocks`; nested preparation uses the admitted token.
+
+On admission and every reload, including at a waiter deadline, return
+`ProcessContainmentPendingError` immediately for the exact canonical
+owner attempt in `stopping` with unconfirmed containment. Committing
+that transition closes both signals: the launch has relinquished
+finalization but the fence, child and ledger remain protected.
+Otherwise stop waiting at cancellation or the preparation deadline,
+whichever comes first, without canceling the owner. Detached execution
+carries that deadline and returns typed preparing on expiry.
 Include a carried root attempt ID in `coalescedExecutionKey`, separate
 from the recovery-claim ID. Transfer does not wait: it returns
 `cleanup_active` for an active mutation. End the attempt before agent
@@ -202,11 +202,11 @@ signal keyed by the exact materialization launch token (not the root
 attempt or session). Register the signal before committing token
 issuance, at first root admission or successor election. Close it
 after any committed transition that ends that token's ownership:
-ready publication, self-settlement to suspended, relinquishment,
-failed or artifact settlement, or reconciler settlement. An abort
-can end both claims in one transaction; close both signals after
-commit. Root settlement that leaves a live finalizer does not close
-its launch signal. Remove both pre-registered signals on a known
+ready publication, self-settlement to suspended, relinquishment
+(including containment pending), failed or artifact settlement, or
+reconciler settlement. An abort can end both claims in one transaction;
+close both signals after commit. Root settlement that leaves a live
+finalizer does not close its launch signal. Remove both pre-registered signals on a known
 rollback; a commit error alone does not establish rollback.
 
 On an ambiguous first admission or successor election, stop the launch
@@ -226,18 +226,22 @@ restarting the launch or issuing a replacement token.
 Use the same fenced read-back for uncertain token-ending commits:
 ready publication, self-suspension, relinquishment, failure, artifact
 settlement and reconciler settlement. If the exact token no longer
-owns the claim, close its signal; this is not by itself proof that the
-original launch succeeded. Recognize a committed ready publication
-only from the finalized token and published inventory recorded at
-settlement, not a row that happens to be ready under a successor.
+has live finalization authority (including a committed `stopping`
+handoff for unconfirmed containment), close the affected signals.
+This is not by itself proof that the original launch succeeded.
+Recognize a committed ready publication only from the finalized token
+and published inventory recorded at settlement, not a row that happens
+to be ready under a successor.
 If the token still owns the claim, continue its fenced failure or
 relinquishment. On unavailable read-back, hand the exact token to
 same-boot reconciliation without resending any work.
 
-Attach to the exact observed token, then reload on wake. Reuse a ready
-environment; elect a suspended one only under the owner or authorized
-shared-group rule above. A borrower without materialization authority
-gets a distinct launch error: `ErrWorkspacePreparationRequired` with
+Subscribe to the exact launch signal before re-reading its bound
+attempt to avoid a lost wake. Check containment before waiting, on
+wake, and before returning typed preparing for a missing signal or timeout.
+Reuse a ready environment; elect a suspended one only under the owner
+or authorized shared-group rule above. A borrower without materialization
+authority gets a distinct launch error: `ErrWorkspacePreparationRequired` with
 environment ID and owner task ID in internal typed fields only.
 `Error()` is safe for task records and run events: no IDs or paths.
 It wraps neither
@@ -322,7 +326,7 @@ After dead-owner proof, settle by kind:
 | --- | --- |
 | Scratch ensure / marker initialization | Reuse the canonical scratch root if the task and no-follow ownership checks still match. If it is absent, clear the attempt and let ordinary destination launch create it. For an incomplete ensure on the exact owned root, finish the idempotent marker/initialization using the same checks as a normal ensure. Do not create a repository over foreign contents. |
 | Worktree create, including the first materialization and each multi-repository slot | After the recorded writers stop, reuse a checkout if the pinned root/child, marker, Git registration/common directory, expected slot and intended branch/HEAD lineage match. Adopt it into the exact preparing slot if Git finished but publication did not. Local changes, including setup output, are not a mismatch. Preserve them; report interrupted setup through the existing nonfatal setup warning, without automatically rerunning a possibly started command. An exact unchanged partial creation that cannot be reused can use the existing safe compensation checks (including branch CAS and no forced removal). Preserve unknown, mismatched and changed-but-unproved results. |
-| Recreate, restore, adoption and destructive cleanup | Delegate to their existing durable operation or intent when present. A committed result is reusable only with matching inventory and physical proof. For non-journaled paths, apply the same bounded inspection and preserve any changed or unprovable artifacts for recovery instead of adopting, replaying, or cleaning them implicitly. |
+| Recreate, restore, relocation, adoption and destructive cleanup | Delegate to their existing durable operation or intent when present. A committed result is reusable only with matching inventory and physical proof. For non-journaled paths, apply the same bounded inspection and preserve any changed or unprovable artifacts for recovery instead of adopting, replaying, or cleaning them implicitly. For cleanup scripts keep the durable per-worktree checkpoint defined by root-writer supervision. |
 
 Clear the active attempt by CAS once absence, a committed result, or
 compensation is proven. For preserved artifacts, write a terminal

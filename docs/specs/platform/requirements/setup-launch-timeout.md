@@ -55,13 +55,16 @@ hidden session-launch deadline expires first.
   Sprite uploads does not reduce the preparation-script budget.
 - Manager shutdown still cancels a shared launch, and one caller leaving does
   not cancel work that another caller still needs.
-- A setup-script failure keeps the runtime-specific behavior documented in
-  [Executors](../../../public/executors.md) once its process tree is confirmed
-  stopped. The [host command lifetime rule](../../tasks/requirements/host-setup-process-lifetime.md)
+- Remote script failures keep the runtime-specific behavior documented in
+  [Executors](../../../public/executors.md). Host script failures keep it
+  once the owned tree is confirmed stopped. The
+  [host command lifetime rule](../../tasks/requirements/host-setup-process-lifetime.md)
   treats unconfirmed termination as a retryable preparation error instead.
-  Its containment window starts at command exit, timeout or cancellation,
-  lasts at most 30 seconds, and precedes any runtime launch phase without
-  consuming the script or launch-phase budget.
+  Its containment window starts at command exit, timeout or cancellation
+  and lasts at most 30 seconds. It precedes the runtime launch phase and
+  does not consume that phase's own timer or the script timer. Existing
+  end-to-end caller deadlines still include containment and can expire
+  before the runtime phase begins or finishes.
 
 Decision: [ADR-2026-08-12-setup-timeout-owns-launch-budget](../../../decisions/2026-08-12-setup-timeout-owns-launch-budget.md).
 

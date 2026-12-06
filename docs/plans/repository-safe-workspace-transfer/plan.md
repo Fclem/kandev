@@ -278,6 +278,11 @@ Round 44 reviewed `f3fdcc8b9d`: four findings. Separate backend root
 writers from live runtime Git, keep containment outside launch deadlines,
 specify caller and cleanup outcomes, and require a release-note title.
 
+Round 45 reviewed `c42f3deb88`: four findings. Wake waiters and reject
+new admissions on exact pending containment, cover Git writers by
+effect, persist cleanup-script progress through restart, and distinguish
+runtime-phase timers from end-to-end caller deadlines.
+
 ## Verification results
 
 The SQLite diagnostic probe used `seedTaskTransferFixture` and the real

@@ -19,16 +19,22 @@ applies this supervision to host commands for all tasks, not just transfers
 
 At startup recover dead owners before reconciling handoffs or starting
 ownership cleanup. The dispatch ownership proof covers the backend, not
-its subprocesses. While holding a root mutation, start host-side writers
-through a gated child launcher: scratch `git init` and its initial commit,
-worktree add/remove, checkout, restore, recreate and adoption writers
-and their hooks and filters, repository setup/cleanup, and task-level
-prepare commands, including the no-message paths. Bounded
-inspection commands are not writers and never acquire a child permit.
-Keep the existing adoption commit-time proof, but allow only explicit
-read-only Git subcommands with optional locks, hooks, lazy fetch and
-external helpers disabled. A probe that needs mutations or network I/O
-cannot run in the adoption transaction.
+its subprocesses. While holding a root mutation, use the gated child
+launcher for every subprocess that can change the task root or backing
+Git state for the admitted operation. This includes scratch `git init`
+and its initial commit, worktree add/remove, checkout, restore,
+recreate, adoption, managed-clone relocation, recursive submodule
+updates, git-crypt config/checkout/reset, repository setup/cleanup and
+task-level prepare, including the no-message paths. This also covers
+hooks, filters and other helpers those commands invoke. Classify by
+effects, not by helper name: move relocation's `worktree move`, `fetch`
+and `update-ref` out of `runBoundedGitInspect` to the gated writer path.
+
+Bounded read-only inspection never acquires a child permit. Keep the
+existing adoption commit-time proof, but allow only explicit read-only
+Git subcommands with optional locks, hooks, lazy fetch and external
+helpers disabled. A probe that needs mutations or network I/O cannot
+run in the adoption transaction.
 
 On Unix the gated helper starts as a dedicated OS session leader and
 stays alive as its anchor; it does not `exec` the workload. It waits on
@@ -82,8 +88,13 @@ or cleanup proof. On Windows terminate and wait on the held Job Object.
 
 Use a cancellation-independent cleanup context of at most 30 seconds
 starting when the command exits, reaches its own budget or is canceled.
-It is not part of the command budget or any runtime launch phase; the next
-phase starts only after verified closure and gets its full budget.
+It does not consume the command budget or the runtime phase's own timer.
+The next phase starts only after verified closure and remains subject to
+its caller's remaining deadline. End-to-end callers such as MCP
+auto-start and Office handoff still count containment against their
+existing wall-clock ceilings; there is no additive allowance for
+sequential commands. Waiter expiry or reservation backstop expiry
+does not prove the writer stopped or clear the root fence.
 Clear the child record only after the whole tree is proven closed.
 On timeout, retain the exact child and attempt, return a
 retryable preparation error and let reconciliation observe the same
@@ -91,10 +102,12 @@ anchor/job, including after restart. Do not start the agent, admit a new
 writer, or remove that workspace while closure is unconfirmed. Propagate
 this distinct retryable error through setup, launch and cleanup; do not
 convert it into a nonfatal script warning or a successful removal.
-The live owner relinquishes write authority by CAS to `stopping`;
-only the cleanup reconciler can settle
-that exact attempt in this boot. After a crash require the normal
-backend-owner proof instead.
+The live owner relinquishes write and finalization authority by CAS
+to `stopping`, retaining the exact child and recording containment
+pending on the attempt. Apply the root-handoff admission and wake rules
+to later callers and in-flight waiters. Only the cleanup reconciler
+can settle that exact attempt in this boot; after a crash require the
+normal backend-owner proof instead.
 
 Use a distinct `ProcessContainmentPendingError` with reason
 `process_containment_pending` and an internal exact attempt reference.
@@ -113,11 +126,36 @@ Only verified settlement of that attempt (checked in the lift pass and
 at startup as well as on settlement) returns the run to normal dispatch.
 The run header shows localized containment guidance without the block
 reference. Do not retry on a timer, charge a retry or escalate to the
-CEO while the attempt owns the fence. Cleanup scripts must propagate
-this error through best-effort cleanup. Move the durable cleanup job to
-retry-wait on the exact dependency; time spent awaiting proof must
-not exhaust the ordinary cleanup retry limit or replay the script.
-After closure is proven, continue removal from the settled checkpoint.
+CEO while the attempt owns the fence.
+
+For repository cleanup, record the script checkpoint per cleanup
+operation and audited worktree identity (worktree ID and pinned
+incarnation), not per job retry or pathname. Use the durable cleanup
+job snapshot; for a removal without a job, use its durable cleanup
+intent and retain it until removal or terminal disposition. Commit
+`started`, bound to the exact root attempt and child, with the
+permit registration before permitting execution. On an uncertain
+commit, do not release the permit. Once tree closure is proved,
+record `settled` in the same transaction that clears the child;
+the checkpoint survives attempt release and restart.
+
+The live writer uses the claimed job attempt to register `started`.
+Reconciliation can settle that same checkpoint by CAS even while the
+job is retry-wait or still has an orphaned running claim: match the
+job/intent, worktree incarnation, root attempt and child, not a new job
+retry. Do not overwrite another operation's checkpoint.
+
+A `started` checkpoint without settlement must wait for closure proof, not rerun
+the script. A `settled` checkpoint skips the script and re-audits the
+same worktree before resuming removal. An ordinary script failure
+remains best-effort, including when closure is proved late; an
+unavailable workload result is recorded as interrupted, not replayed.
+
+Propagate `ProcessContainmentPendingError` through best-effort cleanup.
+Move the durable cleanup job to retry-wait on the exact dependency;
+time spent awaiting proof must not exhaust the ordinary cleanup retry
+limit. Don't clear the checkpoint until the job or intent reaches
+terminal disposition.
 
 On recovery check termination of each recorded OS session or job. A
 matching live Unix anchor continues cleanup after control-pipe EOF; wait

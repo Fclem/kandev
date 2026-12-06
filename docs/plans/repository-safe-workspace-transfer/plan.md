@@ -257,6 +257,9 @@ all owning packages and spells out dual-dialect and native platform checks.
 Round 38 reviewed `6715a64312`: two findings. Include the missing Go
 packages and use CI's repository cohorts and test timeouts.
 
+Round 39 reviewed `3c752af58b`: one finding. Run DSN-gated tests in
+changed packages and previous-stable schema upgrades on both dialects.
+
 ## Verification results
 
 The SQLite diagnostic probe used `seedTaskTransferFixture` and the real

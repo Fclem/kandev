@@ -104,6 +104,12 @@ must point to a disposable server. Use the existing
 `testutil.PostgresDSNFromEnv` pattern to add provider-store fixtures in
 `internal/github` and `internal/gitlab` for transaction settlement. Record
 the cases selected and their results; skipped required cases do not count.
+Repeat each selected package containing `PostgresDSNFromEnv` or
+`KANDEV_TEST_POSTGRES_DSN` tests with the DSN set; extend the list when
+adding another such fixture. Schema changes also require
+`TestPreviousStableUpgrade` in `internal/persistence/storeconformance` on
+both dialects. Record the `PASS` lines for the PostgreSQL cases required
+by acceptance 2, 5, 6 and 8, including subtests, not just package success.
 
 ```sh
 cd apps/backend
@@ -116,14 +122,15 @@ env -u KANDEV_TEST_POSTGRES_DSN go test -race -tags fts5 -count=1 -timeout=15m \
   ./internal/common/subproc ./internal/common/processidentity ./internal/system/storage/workspaces
 env -u KANDEV_TEST_POSTGRES_DSN go test -race -tags fts5 -count=1 -timeout=15m \
   ./internal/backendapp/... ./internal/launcher ./internal/maintenance ./internal/gitcredentials \
-  ./internal/db ./internal/persistence ./internal/system/info \
+  ./internal/db ./internal/persistence ./internal/persistence/storeconformance ./internal/system/info \
   ./internal/orchestrator ./internal/orchestrator/executor ./internal/orchestrator/messagequeue \
   ./internal/agent/runtime/lifecycle ./internal/delivery ./internal/github ./internal/gitlab \
   ./internal/mcp/handlers ./internal/office/...
 : "${KANDEV_TEST_POSTGRES_DSN:?set a disposable PostgreSQL DSN}"
 KANDEV_TEST_POSTGRES_DSN="$KANDEV_TEST_POSTGRES_DSN" go test -race -tags fts5 -count=1 -timeout=90m -v \
-  ./internal/office/repository/sqlite ./internal/db ./internal/persistence \
-  ./internal/orchestrator/messagequeue ./internal/github ./internal/gitlab
+  ./internal/office/... ./internal/db ./internal/persistence ./internal/persistence/storeconformance \
+  ./internal/orchestrator ./internal/orchestrator/messagequeue ./internal/github ./internal/gitlab \
+  ./internal/worktree ./internal/delivery ./internal/backendapp/... ./internal/task/service
 reports="$(mktemp -d "$TMPDIR/transfer-repository.XXXXXX")"
 for shard in 1 2 3; do
   env -u KANDEV_TEST_POSTGRES_DSN python3 ../../.github/scripts/repository-test-shard.py \

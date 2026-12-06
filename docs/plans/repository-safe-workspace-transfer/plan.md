@@ -451,6 +451,10 @@ Round 84 reviewed `263dc2785d`: three findings. Preserve all accepted
 state effects, cancel stop fallback on an in-place resume, and re-rank
 current candidates after Park settlement.
 
+Round 85 reviewed `77b2236bf9`: two findings. Fence lifecycle prompt
+revival against stop promotion and refresh workflow inputs before
+re-ranking.
+
 ## Verification results
 
 The SQLite diagnostic probe used `seedTaskTransferFixture` and the real

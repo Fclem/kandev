@@ -76,8 +76,9 @@ so a task with only unmatched sessions still gets a primary (`001.3`).
 ## Control flow
 
 `maybePromotePrimary` retains active-only selection and excludes sessions
-awaiting recovery. Under `lockPrimaryTaskTx`, verify the stopped
-session ID and incarnation still hold primary and are terminal. Prefer
+awaiting recovery. Under `lockPrimaryTaskTx`, lock the stopped session
+row (`FOR UPDATE` on PostgreSQL) and verify from that locked read that
+the identity still holds primary and is terminal. Prefer
 an ordinary eligible active candidate. When blocked only by an
 otherwise eligible Park source before policy commit or while its exact
 stop is pending, record stop fallback on the top-ranked Park obligation.
@@ -86,11 +87,20 @@ authoritative `completed_at` and start-attempt identity; unrelated
 metadata writes do not redefine a terminal event. Complete sources
 never qualify for stop fallback.
 
-An admitted start or resume of that primary retires its stop-fallback
-record in the admission transaction before launch effects. On Park
-settlement, retirement or ineligibility, recheck the complete stopped
-primary identity under the task lock. Drop fallback if it changed or
-is no longer terminal. Otherwise re-rank current stop candidates:
+An admitted start, resume or lifecycle prompt claim on that primary
+retires its stop fallback in the admission transaction before launch
+or delivery. Both `ClaimPromptableTaskSessionIfActive` variants take
+`managedDeletionBarrierTx` on the owning task before locking or writing
+the session row; retire fallback only with the successful claim that
+revives it.
+
+Resolve the effective step profile before the initial stop ranking or
+the settlement/retirement re-rank. Under the task lock recheck the
+workflow entry and profile inputs; release and retry when they changed.
+Read current recovery eligibility using `automaticPrimaryRecoveryActionPredicate`.
+For settlement, retirement or ineligibility, take the same task-then-session
+row locks used by stop promotion and recheck the complete stopped identity.
+Drop fallback if it changed or is no longer terminal. Otherwise re-rank:
 promote the best eligible ordinary active session (including the
 settled, eligible Park source), else rebind to the next eligible
 pending Park obligation, else drop the record. Healthy active

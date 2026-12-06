@@ -24,6 +24,9 @@ func (a *Adapter) restoreSessionState(
 	a.logger.Info("resuming session without history replay", zap.String("session_id", string(req.SessionId)))
 	resumeCtx, span := shared.TraceProtocolRequest(ctx, shared.ProtocolACP, a.agentID, "session.resume")
 	span.SetAttributes(attribute.String("session_id", string(req.SessionId)))
+	if a.omp != nil {
+		a.omp.beginLoadInstall(ctx, string(req.SessionId), false)
+	}
 	resp, err := conn.ResumeSession(resumeCtx, acp.ResumeSessionRequest{
 		SessionId:  req.SessionId,
 		Cwd:        req.Cwd,
@@ -52,8 +55,8 @@ func (a *Adapter) loadSessionWithReplay(
 	ctx, span := shared.TraceProtocolRequest(ctx, shared.ProtocolACP, a.agentID, "session.load")
 	defer span.End()
 	span.SetAttributes(attribute.String("session_id", string(req.SessionId)))
-	if a.beginOMPReplayInstall(ctx, string(req.SessionId)) {
-		defer a.omp.endReplayInstall()
+	if a.omp != nil {
+		a.omp.beginLoadInstall(ctx, string(req.SessionId), true)
 	}
 	resp, err := conn.LoadSession(ctx, req)
 	if err != nil {

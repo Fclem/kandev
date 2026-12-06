@@ -41,6 +41,8 @@ type ompAdapterState struct {
 	loadRequests    map[uint64]string
 	replays         map[string]int
 	installingLoad  *ompLoadInstall
+	metadataBinding ompMetadataBinding
+	metadataEpoch   uint64
 	unreduced       []*ompEvidence
 
 	// A late wire reply can reopen foreground attribution without proving
@@ -62,7 +64,7 @@ type ompEvidence struct {
 	item            notifWork
 	toolScope       *ompScope
 	launch          ompLaunchRef
-	replayLoad      *ompLoadInstall
+	metadataOwner   uint64
 	reduced         bool
 	outsidePrompt   bool
 	jobOnly         bool
@@ -131,8 +133,8 @@ func (s *ompAdapterState) admit(n acp.SessionNotification) *ompEvidence {
 	if inPrompt && s.promptWireID != 0 {
 		s.notePromptTextLocked(n.Update.AgentMessageChunk, owner.uncertain)
 	}
-	if item.ompMode == ompIngressLoadReplay && (n.Update.Plan != nil || n.Update.AvailableCommandsUpdate != nil) {
-		evidence.replayLoad = s.uniqueReplayInstallLocked(sessionID)
+	if ompMetadataUpdate(&n.Update) {
+		evidence.metadataOwner = s.metadataOwnerLocked(sessionID, item.ompMode)
 	}
 	if n.Update.ToolCall != nil || n.Update.ToolCallUpdate != nil {
 		if s.scope != nil && s.scope.nativeSessionID == sessionID {
@@ -307,61 +309,55 @@ func (s *ompAdapterState) readPromptReply(wireID uint64) bool {
 
 // ompBindScope reduces the old ingress prefix before the accepted binding
 // becomes active. The worker holds Adapter.mu until both identities agree.
-func (a *Adapter) ompBindScope(previousSessionID, sessionID string) {
+func (a *Adapter) ompBindScope(previousSessionID, sessionID string, restoring bool) ompMetadataSnapshot {
 	if a.omp == nil {
-		return
+		return ompMetadataSnapshot{}
 	}
 	a.omp.claim.Lock()
 	defer a.omp.claim.Unlock()
 	a.ompReducePendingLocked()
+	metadata := a.omp.bindMetadataLocked(sessionID, restoring)
 	if previousSessionID != "" && previousSessionID != sessionID {
 		if a.omp.promptOwnsSessionLocked(previousSessionID) {
 			a.ompPromptClosedLocked(false, false)
 		}
 		a.omp.scope = a.omp.tracker.retireScope(previousSessionID, sessionID)
-		return
+		return metadata
 	}
 	a.omp.scope = a.omp.tracker.setCurrentScope(sessionID)
+	return metadata
 }
 
 type ompLoadInstall struct {
-	ctx       context.Context
-	sessionID string
-	epoch     uint64
-	wireID    uint64 // guarded by claim
+	ctx      context.Context
+	binding  ompMetadataBinding
+	wireID   uint64
+	replay   bool
+	ready    bool
+	rejected bool
+	metadata ompMetadataSnapshot
 }
 
-// LoadSession serializes installing restores, and the SDK writes the request
-// synchronously. A local timeout ends the installer, not its wire request.
-func (a *Adapter) beginOMPReplayInstall(ctx context.Context, sessionID string) bool {
-	if a.omp == nil {
-		return false
-	}
-	a.mu.RLock()
-	epoch, installing := a.loadEpoch, a.isLoadingSession && a.loadingSessionID == sessionID
-	a.mu.RUnlock()
-	if !installing {
-		return false
-	}
-	a.omp.claim.Lock()
-	a.omp.installingLoad = &ompLoadInstall{ctx: ctx, sessionID: sessionID, epoch: epoch}
-	a.omp.claim.Unlock()
-	return true
-}
-
-func (s *ompAdapterState) endReplayInstall() {
+// The transition serializes installers. A fallback starts a new installer;
+// ending either installer does not retire any outstanding replay request.
+func (s *ompAdapterState) beginLoadInstall(ctx context.Context, sessionID string, replay bool) {
 	s.claim.Lock()
-	s.installingLoad = nil
-	s.claim.Unlock()
+	defer s.claim.Unlock()
+	s.installingLoad = &ompLoadInstall{ctx: ctx, binding: s.nextMetadataBindingLocked(sessionID), replay: replay}
 }
 
-func (s *ompAdapterState) uniqueReplayInstallLocked(sessionID string) *ompLoadInstall {
-	load := s.installingLoad
-	if load != nil && load.sessionID == sessionID && load.wireID != 0 &&
-		s.replays[sessionID] == 1 && s.loadRequests[load.wireID] == sessionID && load.ctx.Err() == nil {
-		return load
+func (s *ompAdapterState) endLoadInstall() {
+	s.claim.Lock()
+	defer s.claim.Unlock()
+	s.installingLoad = nil
+}
+
+func (s *ompAdapterState) noteResumeWrite(sessionID string, id uint64) {
+	s.claim.Lock()
+	defer s.claim.Unlock()
+	if load := s.installingLoad; load != nil && !load.replay && load.binding.sessionID == sessionID {
+		load.wireID = id
 	}
-	return nil
 }
 
 func (s *ompAdapterState) noteLoadWrite(sessionID string, id uint64) {
@@ -371,7 +367,7 @@ func (s *ompAdapterState) noteLoadWrite(sessionID string, id uint64) {
 		s.loadRequests = make(map[uint64]string)
 	}
 	s.loadRequests[id] = sessionID
-	if load := s.installingLoad; load != nil && load.sessionID == sessionID {
+	if load := s.installingLoad; load != nil && load.replay && load.binding.sessionID == sessionID {
 		load.wireID = id
 	}
 	if s.replays == nil {
@@ -395,6 +391,10 @@ func (s *ompAdapterState) observeWireResponse(frame ompWireHeader) {
 	defer s.claim.Unlock()
 	if handle, ok := s.loadRequests[id]; ok {
 		s.observeLoadReplyLocked(frame, id, handle)
+		return
+	}
+	if load := s.installingLoad; load != nil && !load.replay && load.wireID == id && !load.ready && !load.rejected {
+		s.qualifyLoadMetadataLocked(frame, id, frame.decodeResponse(&acp.ResumeSessionResponse{}))
 		return
 	}
 	// The SDK consumes the first parseable response envelope for this ID,
@@ -423,10 +423,9 @@ func (s *ompAdapterState) observeWireResponse(frame ompWireHeader) {
 
 func (s *ompAdapterState) observeLoadReplyLocked(frame ompWireHeader, id uint64, handle string) {
 	delete(s.loadRequests, id)
-	if !frame.decodeResponse(&acp.LoadSessionResponse{}) {
-		if load := s.installingLoad; load != nil && load.wireID == id {
-			s.installingLoad = nil
-		}
+	valid := frame.decodeResponse(&acp.LoadSessionResponse{})
+	s.qualifyLoadMetadataLocked(frame, id, valid)
+	if !valid {
 		return
 	}
 	if s.replays[handle] <= 1 {
@@ -436,22 +435,13 @@ func (s *ompAdapterState) observeLoadReplyLocked(frame ompWireHeader, id uint64,
 	}
 }
 
-// Only the exact installer stamped at ingress may consume replay UI. The
-// outstanding replay fence itself is independent and survives local timeout.
-func (a *Adapter) captureOMPReplayUI(update *acp.SessionUpdate, load *ompLoadInstall) {
-	if load == nil || load.ctx.Err() != nil {
-		return
-	}
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	if !a.isLoadingSession || a.loadEpoch != load.epoch || a.loadingSessionID != load.sessionID {
-		return
-	}
-	if update.Plan != nil {
-		a.loadReplayPlan = update.Plan
-	}
-	if update.AvailableCommandsUpdate != nil {
-		a.ompReplayCommands = update.AvailableCommandsUpdate
+func (s *ompAdapterState) qualifyLoadMetadataLocked(frame ompWireHeader, id uint64, valid bool) {
+	if load := s.installingLoad; load != nil && load.wireID == id {
+		if !valid || frame.Error != nil {
+			load.rejected = true
+		} else {
+			load.ready = true
+		}
 	}
 }
 

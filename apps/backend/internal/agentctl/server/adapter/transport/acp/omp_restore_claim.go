@@ -16,10 +16,27 @@ var errOMPForeignRestorePromptActive = errors.New("cannot bind a different nativ
 type ompRestoreClaimKey struct{}
 
 type ompRestoreClaim struct {
-	adapter   *Adapter
-	sessionID string
-	foreign   bool
-	held      atomic.Bool
+	adapter          *Adapter
+	sessionID        string
+	foreign          bool
+	held             atomic.Bool
+	commitAttachment func(func())
+}
+
+// IsForeignNativeRestore reports a transition claim that has not yet acquired
+// the outgoing prompt gate.
+func IsForeignNativeRestore(ctx context.Context) bool {
+	claim, _ := ctx.Value(ompRestoreClaimKey{}).(*ompRestoreClaim)
+	return claim != nil && claim.foreign && claim.held.Load()
+}
+
+// SetForeignRestoreCommit joins agentctl's MCP rollover to the native bind.
+// The claim owner registers it before entering the adapter.
+func SetForeignRestoreCommit(ctx context.Context, commit func(publish func())) {
+	claim, _ := ctx.Value(ompRestoreClaimKey{}).(*ompRestoreClaim)
+	if claim != nil && claim.foreign && claim.held.Load() {
+		claim.commitAttachment = commit
+	}
 }
 
 // ClaimNativeRestore holds the session transition from handle classification
@@ -121,20 +138,19 @@ func (a *Adapter) restoreContextError(ctx context.Context) error {
 	return context.Cause(a.lifetimeCtx)
 }
 
-func (a *Adapter) lockRestoreTransition(ctx context.Context, sessionID string, resumeOnly bool) (func(), error) {
+func (a *Adapter) lockRestoreTransition(ctx context.Context, sessionID string, resumeOnly bool) (context.Context, func(), error) {
 	if a.omp == nil {
 		if err := a.lockSessionTransition(ctx); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
-		return a.sessionTransitionMu.Unlock, nil
+		return ctx, a.sessionTransitionMu.Unlock, nil
 	}
 	lease, _ := ctx.Value(ompRestoreClaimKey{}).(*ompRestoreClaim)
 	if lease != nil && lease.adapter == a && lease.sessionID == sessionID && lease.held.Load() {
 		if resumeOnly && lease.foreign {
-			return nil, errOMPForeignResume
+			return nil, nil, errOMPForeignResume
 		}
-		return func() {}, a.restoreContextError(ctx)
+		return ctx, func() {}, a.restoreContextError(ctx)
 	}
-	_, release, err := a.claimNativeRestore(ctx, sessionID, resumeOnly)
-	return release, err
+	return a.claimNativeRestore(ctx, sessionID, resumeOnly)
 }

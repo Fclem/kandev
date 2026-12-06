@@ -236,8 +236,10 @@ func (a *Adapter) handleQueuedACPUpdate(item notifWork) {
 	if a.ompReduceQueued(item) {
 		return
 	}
+	if item.ompEvidence != nil && ompMetadataUpdate(&item.notif.Update) && !a.omp.consumeMetadata(&item) {
+		return
+	}
 	if item.ompMode == ompIngressLoadReplay {
-		a.captureOMPReplayUI(&item.notif.Update, item.ompEvidence.replayLoad)
 		return
 	}
 	// Ambiguous tools may inform inspection, but must not create active
@@ -713,19 +715,7 @@ func (a *Adapter) convertACPSessionNotification(n acp.SessionNotification) (*Age
 
 	switch {
 	case u.Plan != nil:
-		entries := make([]PlanEntry, len(u.Plan.Entries))
-		for i, e := range u.Plan.Entries {
-			entries[i] = PlanEntry{
-				Description: e.Content,
-				Status:      string(e.Status),
-				Priority:    string(e.Priority),
-			}
-		}
-		return &AgentEvent{
-			Type:        streams.EventTypePlan,
-			SessionID:   sessionID,
-			PlanEntries: entries,
-		}, true
+		return convertACPPlan(sessionID, u.Plan), true
 
 	case u.AvailableCommandsUpdate != nil:
 		return a.convertAvailableCommands(sessionID, u.AvailableCommandsUpdate), true
@@ -1075,10 +1065,6 @@ func (a *Adapter) convertAvailableCommands(sessionID string, update *acp.Session
 		commands = append(commands, ac)
 	}
 	a.mu.Lock()
-	// A live catalog after the load response supersedes staged replay.
-	if a.loadingSessionID == sessionID {
-		a.ompReplayCommands = nil
-	}
 	if !a.closed {
 		if a.availableCommandsBySession == nil {
 			a.availableCommandsBySession = make(map[string][]streams.AvailableCommand)

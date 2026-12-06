@@ -1,7 +1,9 @@
 package acp
 
 import (
+	"context"
 	"encoding/json"
+	"sync"
 
 	"github.com/coder/acp-go-sdk"
 	"github.com/kandev/kandev/internal/agentctl/types/streams"
@@ -257,23 +259,35 @@ func (a *Adapter) recordNativeGaugeMaxSize(sessionID string, size int64) int64 {
 	return a.nativeGaugeMaxSize[sessionID]
 }
 
-// installNativeBindingBarrier atomically publishes the native conversation
+type foreignBindingCommit struct {
+	ctx     context.Context
+	prepare func()
+	publish func()
+}
+
+func (a *Adapter) installNativeBindingBarrier(sessionID string, clearLoading, emitAvailableReporting bool) bool {
+	return a.commitNativeBinding(sessionID, clearLoading, emitAvailableReporting, nil)
+}
+
+// commitNativeBinding atomically publishes the native conversation
 // identity and drains events buffered during creation/load/resume. The callback
 // runs on the single notification worker, so an event queued after the barrier
 // cannot overtake the buffered events.
-func (a *Adapter) installNativeBindingBarrier(
+func (a *Adapter) commitNativeBinding(
 	sessionID string,
 	clearLoading bool,
 	emitAvailableReporting bool,
+	foreign *foreignBindingCommit,
 ) bool {
-	var startupWarnings []AgentEvent
-	var replayCommands *acp.SessionAvailableCommandsUpdate
 	bound := false
 	bind := func() {
 		a.mu.Lock()
-		if a.closed {
+		if a.closed || (foreign != nil && foreign.ctx.Err() != nil) {
 			a.mu.Unlock()
 			return
+		}
+		if foreign != nil {
+			foreign.prepare()
 		}
 		previousSessionID := a.sessionID
 		if a.sessionID != sessionID {
@@ -283,30 +297,20 @@ func (a *Adapter) installNativeBindingBarrier(
 				clear(a.omp.toolOwners)
 			}
 		}
-		a.ompBindScope(previousSessionID, sessionID)
+		metadata := a.ompBindScope(previousSessionID, sessionID, clearLoading)
 		a.sessionID = sessionID
 		bound = true
 		a.bindingCopilotNative = false
-		if a.sessionCreationPending {
-			for _, event := range a.pendingSessionStartupWarnings {
-				if event.SessionID == sessionID {
-					startupWarnings = append(startupWarnings, event)
-				}
-			}
-			a.sessionCreationPending = false
-			a.pendingSessionStartupWarnings = nil
-		}
+		startupWarnings := a.takeBindingStartupWarningsLocked(sessionID)
 		if clearLoading {
 			a.isLoadingSession = false
 			a.loadingSessionID = ""
-			replayCommands, a.ompReplayCommands = a.ompReplayCommands, nil
 		}
 		a.mu.Unlock()
-		if replayCommands != nil {
-			event := a.convertAvailableCommands(sessionID, replayCommands)
-			event.OMPPromptOwnerCaptured = true
-			a.sendUpdate(*event)
+		if foreign != nil {
+			foreign.publish()
 		}
+		a.emitOMPBindingMetadata(sessionID, metadata)
 		for _, event := range startupWarnings {
 			a.sendUpdate(event)
 		}
@@ -320,5 +324,29 @@ func (a *Adapter) installNativeBindingBarrier(
 		}
 		a.flushPendingCopilotNative()
 	}
-	return a.syncNotifQueueThen(bind) && bound
+	if foreign == nil {
+		return a.syncNotifQueueThen(bind) && bound
+	}
+	// If shutdown wins the FIFO wait, either abort the unstarted commit or
+	// join the commit already executing on the worker before returning.
+	var once sync.Once
+	if !a.syncNotifQueueThen(func() { once.Do(bind) }) {
+		once.Do(func() {})
+	}
+	return bound
+}
+
+func (a *Adapter) takeBindingStartupWarningsLocked(sessionID string) []AgentEvent {
+	if !a.sessionCreationPending {
+		return nil
+	}
+	warnings := a.pendingSessionStartupWarnings[:0]
+	for _, event := range a.pendingSessionStartupWarnings {
+		if event.SessionID == sessionID {
+			warnings = append(warnings, event)
+		}
+	}
+	a.sessionCreationPending = false
+	a.pendingSessionStartupWarnings = nil
+	return warnings
 }

@@ -1057,6 +1057,15 @@ func (s *Server) sessionMCPServers(requested []types.McpServer) ([]types.McpServ
 // receives MCP configuration. The context is passed only to the adapter call;
 // agents cannot choose the task, session, execution, or attempt identities.
 func (s *Server) startMCPAttachmentAttempt(ctx context.Context, servers []types.McpServer, resolution ...[]streams.MCPResolutionEntry) context.Context {
+	ctx = s.prepareMCPAttachmentAttempt(ctx, servers, resolution...)
+	if s.mcpServer != nil {
+		attachment, _ := streams.MCPAttachmentContextFromContext(ctx)
+		s.mcpServer.BeginAttachmentAttempt(attachment.Attempt)
+	}
+	return ctx
+}
+
+func (s *Server) prepareMCPAttachmentAttempt(ctx context.Context, servers []types.McpServer, resolution ...[]streams.MCPResolutionEntry) context.Context {
 	attempt := streams.MCPAttachmentAttempt{
 		AttemptID:   uuid.NewString(),
 		TaskID:      s.cfg.TaskID,
@@ -1067,9 +1076,6 @@ func (s *Server) startMCPAttachmentAttempt(ctx context.Context, servers []types.
 	}
 	if s.cfg.McpProfile != nil {
 		attempt.BuiltinPackages = s.cfg.McpProfile.BuiltinPackages.Clone()
-	}
-	if s.mcpServer != nil {
-		s.mcpServer.BeginAttachmentAttempt(attempt)
 	}
 	var initialEvidence []streams.MCPAttachmentEvidence
 	var entries []streams.MCPResolutionEntry
@@ -1279,11 +1285,9 @@ func (s *Server) handleWSLoadSession(ctx context.Context, msg *ws.Message) *ws.M
 	}
 	defer release()
 
-	// Reset MCP backend client state to clear any pending requests from previous session.
-	// This prevents stale MCP requests from interfering with the loaded session.
-	if s.mcpBackendClient != nil {
-		s.mcpBackendClient.Reset()
-		s.logger.Debug("reset MCP backend client for loaded session")
+	foreign := acptransport.IsForeignNativeRestore(ctx)
+	if !foreign {
+		s.resetLoadMCPBackend()
 	}
 
 	mcpServers, err := s.sessionMCPServers(req.McpServers)
@@ -1292,44 +1296,18 @@ func (s *Server) handleWSLoadSession(ctx context.Context, msg *ws.Message) *ws.M
 		return resp
 	}
 
-	ctx = s.startMCPAttachmentAttempt(ctx, mcpServers, req.MCPResolution)
+	if foreign {
+		ctx = s.stageForeignRestoreMCP(ctx, adapter, mcpServers, req.MCPResolution)
+	} else {
+		ctx = s.startMCPAttachmentAttempt(ctx, mcpServers, req.MCPResolution)
+	}
 	attachmentContext, _ := streams.MCPAttachmentContextFromContext(ctx)
 	ctx = streams.WithSessionSettingsPolicy(ctx, req.SessionSettingsPolicy)
-	if err := adapter.LoadSession(ctx, req.SessionID, mcpServers); err != nil {
-		s.finishMCPAttachmentAttempt(ctx, adapter, attachmentContext.Attempt.AttemptID, mcpServers, err)
-		logSessionOperationFailure(s.logger, "load session failed", "load", adapter, err)
-		code := ws.ErrorCodeInternalError
-		details := map[string]interface{}(nil)
-		var restoreErr *acptransport.SessionRestoreError
-		if errors.As(err, &restoreErr) {
-			details = map[string]interface{}{
-				"kind":       "session_restore_blocked",
-				"reason":     restoreErr.Reason,
-				"session_id": req.SessionID,
-			}
-			switch restoreErr.Reason {
-			case acptransport.SessionRestoreReasonNativeStateMissing,
-				acptransport.SessionRestoreReasonNativeResumeUnsupported:
-				code = "SESSION_RESTORE_REQUIRED"
-				details["kind"] = "session_restore_required"
-				details["recovery_action"] = "continue_from_history"
-			}
-			if code == ws.ErrorCodeInternalError {
-				details = sessionOperationErrorDetails(adapter, err, details)
-			}
-		} else {
-			details = sessionOperationErrorDetails(adapter, err, details)
-		}
-		resp, _ := ws.NewError(
-			msg.ID,
-			msg.Action,
-			code,
-			sessionOperationErrorMessage(adapter, err, err.Error()),
-			details,
-		)
-		return resp
+	err = adapter.LoadSession(ctx, req.SessionID, mcpServers)
+	s.finishLoadMCP(ctx, adapter, attachmentContext.Attempt.AttemptID, mcpServers, err)
+	if err != nil {
+		return s.loadSessionError(msg, adapter, req.SessionID, err)
 	}
-	s.finishMCPAttachmentAttempt(ctx, adapter, attachmentContext.Attempt.AttemptID, mcpServers, nil)
 
 	resp, _ := ws.NewResponse(msg.ID, msg.Action, LoadSessionResponse{
 		Success:             true,
@@ -1337,6 +1315,29 @@ func (s *Server) handleWSLoadSession(ctx context.Context, msg *ws.Message) *ws.M
 		ModelState:          sessionModelState(adapter),
 		AttachmentAttemptID: attachmentContext.Attempt.AttemptID,
 	})
+	return resp
+}
+
+const sessionRestoreSessionIDKey = "session_id"
+
+func (s *Server) loadSessionError(msg *ws.Message, agent adapter.AgentAdapter, sessionID string, err error) *ws.Message {
+	logSessionOperationFailure(s.logger, "load session failed", "load", agent, err)
+	code := ws.ErrorCodeInternalError
+	var details map[string]any
+	var restoreErr *acptransport.SessionRestoreError
+	if errors.As(err, &restoreErr) {
+		details = map[string]any{"kind": "session_restore_blocked", "reason": restoreErr.Reason, sessionRestoreSessionIDKey: sessionID}
+		switch restoreErr.Reason {
+		case acptransport.SessionRestoreReasonNativeStateMissing, acptransport.SessionRestoreReasonNativeResumeUnsupported:
+			code = "SESSION_RESTORE_REQUIRED"
+			details["kind"] = "session_restore_required"
+			details["recovery_action"] = "continue_from_history"
+		}
+	}
+	if code == ws.ErrorCodeInternalError {
+		details = sessionOperationErrorDetails(agent, err, details)
+	}
+	resp, _ := ws.NewError(msg.ID, msg.Action, code, sessionOperationErrorMessage(agent, err, err.Error()), details)
 	return resp
 }
 
@@ -1410,9 +1411,8 @@ func (s *Server) handleWSResumeSession(ctx context.Context, msg *ws.Message) *ws
 	return resp
 }
 
-// claimNativeRestore takes the adapter's restore claim before any restore side
-// effect, so a refused restore leaves pending MCP requests and attachment
-// state untouched.
+// claimNativeRestore checks the exact target before MCP setup. A foreign OMP
+// load stages setup until its transition also owns the outgoing prompt gate.
 func claimNativeRestore(ctx context.Context, agent adapter.AgentAdapter, sessionID string, resumeOnly bool) (context.Context, func(), error) {
 	claimer, ok := agent.(adapter.NativeRestoreClaimer)
 	if !ok {

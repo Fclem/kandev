@@ -30,7 +30,7 @@ func TestMCPAttachmentObserverEmitsSafeConnectionEvidence(t *testing.T) {
 	s.SetAttachmentReporter(func(evidence streams.MCPAttachmentEvidence) { events <- evidence })
 	s.SetAttachmentAttempt(streams.MCPAttachmentAttempt{AttemptID: "attempt-1"})
 
-	s.registerMCPConnection("agent session containing secret")
+	s.registerMCPConnection(t.Context(), "agent session containing secret")
 	<-events
 	s.observeMCPConnection("agent session containing secret", streams.MCPAttachmentEvidenceInitializeObserved, 0, "")
 	s.observeMCPConnection("agent session containing secret", streams.MCPAttachmentEvidenceToolsListObserved, 7, "")
@@ -57,7 +57,7 @@ func TestMCPAttachmentObserverPublishesToolSummaries(t *testing.T) {
 	s.SetAttachmentReporter(func(evidence streams.MCPAttachmentEvidence) { events <- evidence })
 	s.SetAttachmentAttempt(streams.MCPAttachmentAttempt{AttemptID: "attempt-1"})
 
-	s.registerMCPConnection("connection-1")
+	s.registerMCPConnection(t.Context(), "connection-1")
 	<-events
 	tool := mcplib.Tool{
 		Name:           "create_task_kandev",
@@ -94,7 +94,7 @@ func TestMCPAttachmentObserverPublishesStructuredInputSchema(t *testing.T) {
 	events := make(chan streams.MCPAttachmentEvidence, 4)
 	s.SetAttachmentReporter(func(evidence streams.MCPAttachmentEvidence) { events <- evidence })
 	s.SetAttachmentAttempt(streams.MCPAttachmentAttempt{AttemptID: "attempt-1"})
-	s.registerMCPConnection("connection-1")
+	s.registerMCPConnection(t.Context(), "connection-1")
 	<-events
 
 	s.observeMCPToolsList("connection-1", []mcplib.Tool{{
@@ -120,12 +120,12 @@ func TestMCPAttachmentObserverKeepsConnectionAttemptAcrossRollover(t *testing.T)
 	s.SetAttachmentReporter(func(evidence streams.MCPAttachmentEvidence) { events <- evidence })
 
 	s.SetAttachmentAttempt(streams.MCPAttachmentAttempt{AttemptID: "attempt-old"})
-	s.registerMCPConnection("old")
+	s.registerMCPConnection(t.Context(), "old")
 	if event := <-events; event.AttemptID != "attempt-old" {
 		t.Fatalf("old register attempt = %q", event.AttemptID)
 	}
 	s.SetAttachmentAttempt(streams.MCPAttachmentAttempt{AttemptID: "attempt-new"})
-	s.registerMCPConnection("new")
+	s.registerMCPConnection(t.Context(), "new")
 	if event := <-events; event.AttemptID != "attempt-new" {
 		t.Fatalf("new register attempt = %q", event.AttemptID)
 	}
@@ -150,7 +150,7 @@ func TestMCPAttachmentObserverBuffersSessionEvidenceUntilAttemptCommit(t *testin
 	attempt := streams.MCPAttachmentAttempt{AttemptID: "load-attempt"}
 	s.BeginAttachmentAttempt(attempt)
 
-	s.registerMCPConnection("connection-during-load")
+	s.registerMCPConnection(t.Context(), "connection-during-load")
 	s.observeMCPToolsList("connection-during-load", []mcplib.Tool{{Name: "create_task_kandev"}})
 	assert.Empty(t, events, "load observations must wait until the adapter publishes its attempt")
 
@@ -182,7 +182,7 @@ func TestMCPAttachmentObserverDiscardsEvidenceAfterAuthenticationFailure(t *test
 	s.SetAttachmentReporter(func(evidence streams.MCPAttachmentEvidence) { events <- evidence })
 	attempt := streams.MCPAttachmentAttempt{AttemptID: "auth-attempt"}
 	s.BeginAttachmentAttempt(attempt)
-	s.registerMCPConnection("connection-during-auth-failure")
+	s.registerMCPConnection(t.Context(), "connection-during-auth-failure")
 	s.CompleteAttachmentAttempt(attempt.AttemptID, false)
 	assert.Empty(t, events, "authentication failure must discard provisional attachment observations")
 }

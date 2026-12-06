@@ -41,8 +41,8 @@ func (s *Server) addBuiltinObservationHooks(hooks *server.Hooks, name string) {
 			s.observeMCPRequest(ctx, streams.MCPAttachmentEvidenceProtocolAccepted, 0, "", name)
 		}
 	})
-	hooks.AddOnRegisterSession(func(_ context.Context, session server.ClientSession) {
-		s.registerMCPConnection(session.SessionID(), name)
+	hooks.AddOnRegisterSession(func(ctx context.Context, session server.ClientSession) {
+		s.registerMCPConnection(ctx, session.SessionID(), name)
 	})
 	hooks.AddAfterInitialize(func(ctx context.Context, _ any, _ *mcp.InitializeRequest, _ *mcp.InitializeResult) {
 		s.observeMCPRequest(ctx, streams.MCPAttachmentEvidenceInitializeObserved, 0, "", name)

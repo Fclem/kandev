@@ -199,7 +199,9 @@ type ompPromptWireWriter struct {
 }
 
 func (w ompPromptWireWriter) Write(frame []byte) (int, error) {
-	if bytes.Contains(frame, []byte(acp.AgentMethodSessionPrompt)) || bytes.Contains(frame, []byte(acp.AgentMethodSessionLoad)) {
+	if bytes.Contains(frame, []byte(acp.AgentMethodSessionPrompt)) ||
+		bytes.Contains(frame, []byte(acp.AgentMethodSessionLoad)) ||
+		bytes.Contains(frame, []byte(acp.AgentMethodSessionResume)) {
 		var header struct {
 			ompWireHeader
 			Params ompWireSession
@@ -212,6 +214,8 @@ func (w ompPromptWireWriter) Write(frame []byte) (int, error) {
 				}
 			case acp.AgentMethodSessionLoad:
 				w.adapter.omp.noteLoadWrite(header.Params.SessionID, header.requestID())
+			case acp.AgentMethodSessionResume:
+				w.adapter.omp.noteResumeWrite(header.Params.SessionID, header.requestID())
 			}
 		}
 	}

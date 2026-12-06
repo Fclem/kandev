@@ -3865,3 +3865,63 @@ Changed-file `gofmt -l` was empty. No SQL, schema, or migration changes;
 PostgreSQL and SQL guard not triggered. No browser, live OMP, or steering
 changes or checks. The concurrency regressions are driven at the ACP wire
 and journal boundaries; the browser fixture remains owned by WO04.
+
+### Round 30: exact foreign restore commit and metadata ownership
+
+- **AC-012.6, AC-012.7 / attachment and terminal:** A foreign OMP load
+  stages its own MCP attachment without resetting the backend or displacing
+  the bound attachment. Injected MCP requests carry the staged attempt's
+  evidence identity, not a tool authorization credential. An admitted
+  outgoing prompt still wins at the provider reply. Refusal discards only
+  the staged attempt and its observations; a retry promotes its own
+  attempt at the native binding barrier, with the prompt gate held.
+- **AC-012.6 / command catalogs:** Wire ingress captures the exact current
+  binding or pending restore installer. The worker revalidates that
+  identity before conversion or caching. A target's ready catalog stays
+  provisional until commit; a refused, never-bound, or retired handle
+  cannot publish to the outgoing session.
+- **AC-012.6 / Plan FIFO:** The same installer stages Plan and commands
+  through the binding barrier. A qualified post-reply snapshot displaces
+  replay, including an explicit empty live Plan. An empty historical Plan
+  retains its existing no-op semantics.
+
+On `b17986c83e5670cefc04345e7cf452f849e857b8`, focused race RED through the
+public agent-stream dispatch and ACP pipes reproduced all three defects:
+both prompt orderings returned `MCP request cancelled: session reset` and
+displaced A's attachment evidence; the refused catalog case emitted B and
+never-bound metadata, and the success control emitted retired A metadata;
+the live nonempty and empty Plan snapshots were both followed by the
+historical Plan. The round-30 API regressions now also drive a WebSocket
+upgrade through the production router and send the pending MCP reply over
+that socket. The existing round-29 process regression exercises the actual
+durable delivery journal separately.
+
+The final focused GREEN race run passed ACP, the API, process delivery,
+runtime lifecycle, and the MCP server:
+
+```bash
+cd apps/backend
+pattern='^(TestRound30.*|TestReview(28|29).*|TestReviewRound(24|25|27).*|TestRefusedRestoreClaimLeavesMCPRequestIntact|TestOMP.*(Restore|Replay|Load|Background).*|TestMCP(Attachment|ProtocolCompatibility).*|TestLoadSuppression.*|TestBuiltinSession.*|TestSessionAuthentication.*)$'
+go test -trimpath -race -p=5 -count=1 -timeout=90s -run "$pattern" \
+  ./internal/agentctl/server/{api,adapter/transport/acp,process} \
+  ./internal/mcp/server ./internal/agent/runtime/lifecycle
+```
+
+The first wider run exposed a round-25 fixture tied to L1's old reset
+timing. It now inserts the protected MCP request after L1 binds, while L2
+is still waiting; L2's exact same-handle refusal remains before the RPC.
+Changed-file `gofmt -l` reported no differences. No SQL, schema, or migration
+changes; no PostgreSQL or SQL guard rerun. No browser, live OMP, steering,
+or broad suite run in this round.
+
+After the lint-driven extraction of binding helpers, the focused race
+rerun passed API, ACP, and process delivery with:
+
+```bash
+pattern='^(TestRound30.*|TestReview(28|29).*|TestReviewRound(24|25|27).*|TestRefusedRestoreClaimLeavesMCPRequestIntact|TestHandleWSLoadSession.*|TestLoadSession.*|TestCodexMCPStartupWarningBuffersUntilNewSessionBinding)$'
+go test -trimpath -race -p=5 -count=1 -timeout=90s -run "$pattern" \
+  ./internal/agentctl/server/{api,adapter/transport/acp,process}
+```
+
+Changed-package Go lint (`scripts/lint-go-changed` on the round-30 Go files)
+passed with zero issues, using the normal deadline.

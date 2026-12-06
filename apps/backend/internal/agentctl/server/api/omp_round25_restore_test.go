@@ -92,13 +92,13 @@ func testRound25ForeignRestore(t *testing.T, method string) {
 	s.procMgr.SetAdapterForTest(a)
 	first := startRound25WSRestore(t, s, context.WithValue(ctx, round25RestoreKey{}, true), sdk.AgentMethodSessionLoad, round25NativeB)
 	firstID := peer.request(t, method)
-	mcpDone := make(chan error, 1)
-	go func() { mcpDone <- backend.RequestPayload(ctx, "mcp.tools.call", nil, nil) }()
-	held := <-backend.GetRequestChannel()
 	second := startRound25WSRestore(t, s, ctx, method, round25NativeB)
 	synctest.Wait()
 	peer.reply(t, firstID, sdk.LoadSessionResponse{})
 	<-a.bound
+	mcpDone := make(chan error, 1)
+	go func() { mcpDone <- backend.RequestPayload(ctx, "mcp.tools.call", nil, nil) }()
+	held := <-backend.GetRequestChannel()
 	prompt := make(chan error, 1)
 	go func() { prompt <- a.Prompt(ctx, "B's prompt", nil, 2) }()
 	peer.request(t, sdk.AgentMethodSessionPrompt)
@@ -197,6 +197,7 @@ func startRound25WSRestore(t *testing.T, s *Server, ctx context.Context, method,
 type round25RestoreRequest struct {
 	ID     json.RawMessage
 	Method string
+	Params json.RawMessage
 }
 
 type round25RestoreWire struct {
@@ -240,6 +241,7 @@ func (p round25RestoreWire) serve(in io.Reader, restoreMethod string) {
 		switch req.Method {
 		case sdk.AgentMethodInitialize:
 			caps := sdk.AgentCapabilities{LoadSession: true}
+			caps.McpCapabilities.Http = true
 			if restoreMethod == sdk.AgentMethodSessionResume {
 				caps.SessionCapabilities.Resume = &sdk.SessionResumeCapabilities{}
 			}

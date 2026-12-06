@@ -141,6 +141,7 @@ type Server struct {
 	running                    bool
 	attachmentMu               sync.RWMutex
 	attachmentAttempt          streams.MCPAttachmentAttempt
+	stagedAttachmentAttempt    streams.MCPAttachmentAttempt
 	attachmentAttempts         map[string]streams.MCPAttachmentAttempt
 	attachmentReporter         func(streams.MCPAttachmentEvidence)
 	pendingAttachmentEvidence  map[string][]streams.MCPAttachmentEvidence
@@ -337,8 +338,8 @@ func newServerWithProfile(backend BackendClient, sessionID, taskID string, log *
 			s.observeMCPRequest(ctx, streams.MCPAttachmentEvidenceProtocolAccepted, 0, "")
 		}
 	})
-	hooks.AddOnRegisterSession(func(_ context.Context, session server.ClientSession) {
-		s.registerMCPConnection(session.SessionID())
+	hooks.AddOnRegisterSession(func(ctx context.Context, session server.ClientSession) {
+		s.registerMCPConnection(ctx, session.SessionID())
 	})
 	hooks.AddAfterInitialize(func(ctx context.Context, _ any, _ *mcp.InitializeRequest, _ *mcp.InitializeResult) {
 		s.observeMCPRequest(ctx, streams.MCPAttachmentEvidenceInitializeObserved, 0, "")
@@ -473,6 +474,7 @@ func (s *Server) CompleteAttachmentAttempt(attemptID string, publish bool) {
 	if !publish {
 		s.attachmentMu.Lock()
 		delete(s.pendingAttachmentEvidence, attemptID)
+		s.discardStagedAttachmentLocked(attemptID)
 		s.rememberDiscardedAttachmentAttemptLocked(attemptID)
 		s.attachmentMu.Unlock()
 		return
@@ -518,7 +520,7 @@ func (s *Server) rememberDiscardedAttachmentAttemptLocked(attemptID string) {
 // lifecycle operation rolls the server over to a new attempt.
 func (s *Server) mcpHTTPContext(ctx context.Context, _ *http.Request) context.Context {
 	s.attachmentMu.RLock()
-	attempt := s.attachmentAttempt
+	attempt := s.attachmentForRequestLocked(ctx)
 	s.attachmentMu.RUnlock()
 	return context.WithValue(ctx, mcpAttachmentAttemptContextKey{}, attempt)
 }
@@ -610,7 +612,9 @@ func (s *Server) observeMCPRequestWithTools(
 		s.attachmentMu.RLock()
 		attempt, ok := s.attachmentAttempts[mcpAttachmentKey(connectionID, serverNames...)]
 		reporter := s.attachmentReporter
-		if !ok && connectionID != "" && kind == streams.MCPAttachmentEvidenceInitializeObserved {
+		if scoped, tagged := ctx.Value(stagedAttachmentContextKey{}).(streams.MCPAttachmentAttempt); tagged {
+			attempt, ok = scoped, scoped.AttemptID != ""
+		} else if !ok && connectionID != "" && kind == streams.MCPAttachmentEvidenceInitializeObserved {
 			// Streamable HTTP registers a legacy POST initialize session after
 			// handling the request. Attribute its initialize evidence to the
 			// current attempt until the registration hook records the connection.
@@ -638,11 +642,12 @@ func (s *Server) observeMCPRequestWithTools(
 	s.reportMCPConnectionWithTools(reporter, attempt, "", kind, toolCount, summary, tools, serverNames...)
 }
 
-func (s *Server) registerMCPConnection(connectionID string, serverNames ...string) {
+func (s *Server) registerMCPConnection(ctx context.Context, connectionID string, serverNames ...string) {
 	s.attachmentMu.Lock()
-	attempt := s.attachmentAttempt
+	attempt := s.attachmentForRequestLocked(ctx)
 	reporter := s.attachmentReporter
-	if connectionID != "" && attempt.AttemptID != "" {
+	_, discarded := s.discardedAttachmentAttempt[attempt.AttemptID]
+	if !discarded && connectionID != "" && attempt.AttemptID != "" {
 		s.attachmentAttempts[mcpAttachmentKey(connectionID, serverNames...)] = attempt
 	}
 	s.attachmentMu.Unlock()
@@ -760,10 +765,11 @@ func opaqueMCPConnectionID(connectionID string) string {
 // RegisterRoutes adds MCP routes to the gin router at the root.
 // Used by agentctl which serves the MCP transport at /sse, /message, /mcp.
 func (s *Server) RegisterRoutes(router gin.IRouter) {
-	s.registerBuiltinRoutes(router)
-	router.GET("/sse", gin.WrapH(s.sseServer.SSEHandler()))
-	router.POST("/message", gin.WrapH(s.sseServer.MessageHandler()))
-	router.Any("/mcp", s.serveCurrentStreamableHTTP)
+	routes := router.Group("", s.scopeAttachmentRequest)
+	s.registerBuiltinRoutes(routes)
+	routes.GET("/sse", gin.WrapH(s.sseServer.SSEHandler()))
+	routes.POST("/message", gin.WrapH(s.sseServer.MessageHandler()))
+	routes.Any("/mcp", s.serveCurrentStreamableHTTP)
 
 	s.logger.Info("registered MCP routes", zap.String("sse", "/sse"), zap.String("http", "/mcp"))
 }

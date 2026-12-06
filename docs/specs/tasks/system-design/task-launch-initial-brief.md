@@ -69,19 +69,42 @@ after commit, leaving tagged followers queued in their original order
 behind that receipt; notify the queue owner only after release. An
 uncertain send cannot use that release path.
 
-Use the existing durable delivery reservation (`IsReservedInFlight`)
-for an immediate atomic winner, set in its admission transaction. Only
-the handler may use the exact reservation in the queue claim /
-`claimEntryID` path, with the ticket above. All other queue actions
-honor the reservation at the repository boundary: notify/replay and
-capacity sweep do not dispatch it, Send Now returns
-`ErrSendNowReservationConflict`, and merge, reorder and transfer cannot
-take it. On proved pre-effect workspace refusal, atomically block the
-message and remove the reserved queue entry with its tagged followers.
-Keep the idempotency receipt. On acceptance settle via ordinary queue
-acceptance. Startup enumerates reservations with `ListDurableDeliveryEntries`;
-it must reconcile exact delivery evidence before making a row visible
-or permitting takeover. Missing evidence is not permission to resend.
+## Exact brief reservation
+
+An immediately admitted atomic winner uses a distinct non-expiring
+brief owner, not the plan-comment delivery lease. Bind the exact queue
+entry, brief message, session/queue incarnation and unique launch
+attempt token to the reservation in the admission transaction, along
+with backend boot ID and ownership target for dead-owner proof. Record
+the scheduling token if the launch owns one; tokenless starts still
+have a distinct brief owner. Keep `MetadataLifecycleReserved` so
+`IsReservedInFlight` protects Send Now, merge, reorder, transfer and
+pending counts.
+
+Check brief ownership before expiry and stale-incarnation logic in
+`reserveHeadTx`, `reserveHeadLocked` and stale-head discard. A brief-owned
+head blocks ordinary drain without retokening, deleting or skipping it.
+Only the exact handler claim with a valid ticket can enter `claimEntryID`.
+Before any possible send, `MarkDeliveryAttemptedForSession` must CAS the
+exact brief owner and current incarnation; acceptance also validates
+the exact owner, not a time lease. An incarnation change denies new
+dispatch but cannot erase the entry or idempotency receipt.
+
+On proved pre-effect workspace refusal, atomically block the message
+and remove its queue entry with the tagged followers. On acceptance,
+settle via ordinary queue acceptance under the exact owner. Only the
+explicit proved-no-send capacity handoff may return it to ordinary
+queue ownership. No notification, sweep or Send Now may steal it.
+
+`reconcileDurablePlanCommentDeliveriesOnStartup` routes brief-owned
+rows from `ListDurableDeliveryEntries` to exact launch recovery before
+generic plan-comment handling. Do not notify or register a capacity
+wait for them. A matching accepted turn settles the receipt; after
+proving the old owner cannot send, an unattempted row can settle as
+undelivered with its followers, allowing a new brief selection.
+An attempted row without acceptance remains protected as uncertain,
+not marked as a proven-undelivered message eligible for takeover.
+Neither expiry, restart nor missing evidence authorizes a resend.
 
 Tag each follower parked solely behind a first-brief dispatch with the
 exact selected message ID and its own saved message ID. Serialize the

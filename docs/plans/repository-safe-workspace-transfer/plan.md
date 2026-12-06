@@ -354,6 +354,10 @@ Round 62 reviewed `e43b68575c`: two findings. Keep capacity and workflow
 admission for atomic brief winners, and enforce their exact durable
 reservation against Send Now and other queue dispatchers.
 
+Round 63 reviewed `545a94fdf0`: one finding. Separate brief ownership
+from the expiring plan-comment lease and reconcile its exact delivery
+evidence before release.
+
 ## Verification results
 
 The SQLite diagnostic probe used `seedTaskTransferFixture` and the real

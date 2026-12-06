@@ -105,15 +105,24 @@ back the old fallback. A stale rollback or successor primary cannot
 promote. Revalidate profile inputs before either write.
 
 Only a turn-start requeue of an admitted prompt claim that revived a
-terminal primary can create a stop recheck. In
-`claimSessionRunningForPrompt`, capture the locked COMPLETED primary's
-state, `completed_at`, start-attempt identity and queue incarnation
-before the RUNNING update refreshes `freshSession` in place. Bind this
-snapshot to the successful revival CAS. After turn creation, pair it
-with the exact reservation's dispatch token and turn ID on
-`promptClaimRollback`. `acknowledgePromptClaim` passes that authority
-through `applyQueuedTurnStartAfterClaim` and
-`newQueuedTurnStartTransitionRequeue` to `requeueQueuedTurnStartEntry`.
+terminal primary can create a stop recheck. The queued revival writer
+in `sqlite/session.go` reads the pre-update session under the task
+barrier and session row lock (`FOR UPDATE` on PostgreSQL, the writer
+transaction on SQLite). Use this row for admission checks, the RUNNING
+CAS, fallback retirement and any recheck rekey in that transaction.
+Return the locked pre-image on commit: state, primary status,
+`completed_at`, start-attempt identity and queue incarnation. Never
+derive authority from the earlier `GetTaskSession` result. A refused
+revival returns no authority.
+
+`claimSessionRunningForPrompt` takes the rollback state and terminal
+identity from that pre-image. After turn creation, pair it with the
+exact reservation's dispatch token and turn ID on `promptClaimRollback`.
+`acknowledgePromptClaim` passes the authority through the once-only
+after-claim callback to `applyQueuedTurnStartAfterClaim`,
+`newQueuedTurnStartTransitionRequeue` and `requeueQueuedTurnStartEntry`.
+The callback wrapper for `workflowEntry` forwards the authority, and
+the variadic claim argument decoder recognizes the new callback type.
 Lifecycle prompts do not use this requeue and carry no such authority.
 Use that same authority on the `processed=false` path; a queue
 reservation or a terminal state read is not proof of a prompt claim.

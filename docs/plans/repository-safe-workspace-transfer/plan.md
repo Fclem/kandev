@@ -495,6 +495,10 @@ Round 95 reviewed `358f2a0405`: one finding. Capture the locked terminal
 identity before the queued claim clears `completed_at`, then carry it
 through prompt claim rollback and the turn-start callback.
 
+Round 96 reviewed `a6067e4f04`: one finding. Return the pre-revival
+identity from the locked writer transaction, so an intervening resume
+and rollback cannot bind the queued claim to a stale terminal event.
+
 ## Verification results
 
 The SQLite diagnostic probe used `seedTaskTransferFixture` and the real

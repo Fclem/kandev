@@ -57,6 +57,9 @@ scheduling write, replacement preparation/promotion or source end
 policy. Reserve the exact switch under session admission so an
 independent first-turn claimant cannot appear between preflight and
 cutover. A staged destination is not yet a launch owner.
+Take session admissions in ID order, then task ceiling admission,
+then the repository writer transaction. Do not hold SQL fences across
+attachment preparation or the source end policy.
 
 For the protected WIP cutover, use one repository transaction for the
 queue transfer, ownership/follower rewrite, destination nonterminal
@@ -74,8 +77,25 @@ attachments. On an unknown commit outcome, read back the exact
 promotion/entry route and owner before compensating or choosing a
 fresh destination. Committed-route replay resumes its exact destination,
 including its own rebound queue; it is not an unrelated occupied
-candidate. Only after proven commit run the source end policy. A
-postcommit teardown failure cannot reverse first-turn ownership.
+candidate. Persist the exact source end-policy obligation in the same
+cutover transaction, keyed by route operation and source incarnation.
+
+Propagate two distinct protected switch outcomes through the shared
+helpers and `prepareWorkflowStepSession`:
+
+- **Precommit refusal:** no source or task-state projection write.
+  `maybySwitchSessionForProfile` must not call `setSessionWaitingForInput`.
+  Propagate the refusal through `processOnEnter` and `finalizeStepEnter`
+  so the caller retains or restores the exact entry/promotion token.
+  Defer the protected switch's SCHEDULING projection until cutover.
+- **Committed, source end policy pending:** return the destination as
+  success and continue `on_enter` there. A Park/Complete failure leaves
+  the durable obligation pending, not a switch error. Lifecycle
+  reconciliation, including committed-route replay for the profile
+  path as well as `SessionTarget`, retries that exact source obligation
+  in the same boot and after restart, idempotently and without replaying
+  completed hooks. CAS completion for the matching route and source;
+  never change a successor's state or move the first turn back.
 
 The WIP entry cannot dispatch until its promotion resolves the target
 session, even if the task's WIP flag is already admitted. Use the same
@@ -84,6 +104,29 @@ restore its exact lifecycle token on a precommit refusal and resume
 its pending switch through lifecycle reconciliation. Do not repeat
 completed step hooks or resend the description. On successful rebind,
 resolve the entry against the destination only.
+
+### Terminalized destination
+
+The same protected cutover covers `replaceTerminalizedAutoStartSession`
+and both implicit-profile async replacement arms (terminalized before
+or during dispatch). Require the non-cancelled terminal source to
+still be the same step operation's committed primary destination
+(`workflowReplacementRoute`), with the exact WIP owner bound to its
+incarnation. This case does not require the terminal source to be
+CREATED. Keep the prior route and first turn intact until the atomic
+cutover recommits the route to the replacement.
+
+Taking a protected WIP prompt in `takeAndMergeHandoffMessage` claims
+that entry alone. `requeueAutoStartStepMessage` may return the exact
+claim, at its original FIFO position and with its owner binding, only
+with proved no-send. Replacement requires an untouched head or a
+committed exact return, and no surviving claim, attempt or acceptance.
+Use matching acceptance if present; settle a possibly-sent prompt as
+terminal uncertain. Do not reconstruct its description for the replacement.
+On explicit cancellation, settle the predecessor and followers on
+the cancelled incarnation using exact no-send or uncertain settlement,
+with no replacement, resend or reselection on that incarnation.
+Unreadable evidence keeps the owner for the exact settlement retrier.
 
 ## MCP review rollback
 
@@ -97,12 +140,16 @@ if still held, release it after handoff or on refusal, never wait on
 another launch while holding it. If already released, acquire the
 rollback reservations and revalidate against all captured identities.
 
-Carry the reservation token through snapshot writes, queue move and
-selected-session deletion; transactional rechecks must validate it.
-Keep the reservations, not the prompt mutexes, throughout those
-operations so required hooks do not invert lifecycle lock order. New
-first-turn claimants wait or return the retryable conflict. Release
-all reservations on every exit. If protected ownership or an existing
+Carry the reservation token through the reachable session, task and
+queue snapshot writes; transactional rechecks must validate it.
+Preserve the pre-existing refusal for a selected session absent from
+the original capture. A fresh replacement is not a rollback-owned
+session; do not extend capture or enable the unreachable queue-owner
+move and selected-session deletion branches. Keep the reservations,
+not the prompt mutexes, throughout the writes so required hooks do
+not invert lifecycle lock order. New first-turn claimants wait or
+return the retryable conflict. Release all reservations on every exit.
+If protected ownership or an existing
 claim prevents reservation, change nothing; the selected session
 retains its primary and dispatch/settlement authority. Do not retry
 by forcibly moving its queue or deleting it. Never overwrite an

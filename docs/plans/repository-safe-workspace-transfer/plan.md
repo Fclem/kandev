@@ -418,6 +418,10 @@ Round 77 reviewed `21e1b936fe`: three findings. Apply the WIP cutover
 to every workflow switch branch, commit queue/route/primary together,
 and reserve all affected sessions before MCP rollback writes.
 
+Round 78 reviewed `4ead61c935`: three findings. Cover terminalized
+promotion destinations, preserve route and dispatch across source
+teardown failure, and exercise rollback on a pre-captured reused session.
+
 ## Verification results
 
 The SQLite diagnostic probe used `seedTaskTransferFixture` and the real

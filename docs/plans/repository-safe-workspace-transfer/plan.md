@@ -312,6 +312,10 @@ Round 52 reviewed `a7e56c3035`: three findings. Validate reset's inventory
 epoch, atomically release its cleanup claim after containment, and surface
 safe reset conflicts on desktop and phone.
 
+Round 53 reviewed `2a7e218c8b`: two findings. Reject already-active
+writers in the initial inventory snapshot, and deliver reset conflicts
+through launch recovery without prompting another reset.
+
 ## Verification results
 
 The SQLite diagnostic probe used `seedTaskTransferFixture` and the real

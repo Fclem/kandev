@@ -183,6 +183,16 @@ The run header shows localized containment guidance without the block
 reference. Do not retry on a timer, charge a retry or escalate to the
 CEO while the attempt owns the fence.
 
+## Capture quiescent inventory
+
+Use one read-only database snapshot (SQLite read transaction, PostgreSQL
+`REPEATABLE READ READ ONLY`) for the canonical task's root epoch, active
+or stopping attempt, unfinished removal checkpoints, and the environment
+and repository inventory those rows protect. Refuse busy at capture
+if any attempt or checkpoint is unsettled, even if it later settles
+without changing the epoch. Do not retain the snapshot during Git or
+filesystem inspection. Recheck epoch and blockers in the write reservation.
+
 ## Durable removal checkpoint
 
 Use `task_worktree_removal_checkpoints`, separate from
@@ -227,12 +237,12 @@ with the reset claim in the same transaction, checking for competing
 root attempts and unfinished removal checkpoints. Either reservation
 refusing rolls back both.
 
-Capture the root epoch with the pre-admission environment and repository
-inventory in one consistent read. Under the claim transaction recheck
-epoch, environment identity and ownership generation before exposing
-either claim. An epoch mismatch is retryable `cleanup_active`. Derive
-the push target, planned children and teardown only from that admitted
-inventory; do not use an earlier unvalidated snapshot.
+Use the quiescent inventory capture above for reset. Recheck epoch,
+environment identity and ownership generation under the claim transaction
+before exposing either claim. If the environment is gone return
+`ErrNoEnvironment`; a replacement, ownership change or stale epoch is
+retryable `cleanup_active`. Derive the push target, planned children and
+teardown only from the admitted inventory.
 Hold admission before push and through teardown and removal; nested
 writers use that token. Release only this
 caller's reset claim. A push whose tree is not confirmed closed returns
@@ -248,10 +258,12 @@ a successor's claim.
 
 The reset HTTP handler maps typed containment and cleanup conflicts
 to 409 with closed codes `process_containment_pending` and `cleanup_active`.
-Keep these errors typed through launch recovery. In the existing reset
-surface on desktop and phone, explain to wait for cleanup or contact
+`task.launch.recover` returns the same closed reason in WebSocket error
+details and safe text, preserving the existing source launch error and
+stamp. Neither reset nor launch recovery suggests repeating reset while
+blocked. On desktop and phone, explain to wait for cleanup or contact
 the operator if closure cannot be verified. Do not expose paths, PIDs
-or attempt references, or suggest repeating reset while still blocked.
+or internal attempt references.
 
 Reconciliation must never promote a synchronous checkpoint. Match the
 exact caller token, backend ownership and checkpoint on busy close,

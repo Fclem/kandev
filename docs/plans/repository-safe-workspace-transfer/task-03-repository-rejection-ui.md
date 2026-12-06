@@ -38,6 +38,7 @@ system_design:
 6. Office run details on desktop and phone show the localized preparation badge and owner-task guidance while the run is parked. The status shows no retry action or internal reference. After the specific block clears, the notice disappears.
 7. When a host command has not stopped, start/resume and Office run details show localized cleanup-pending guidance on desktop and phone, without paths, PIDs, or internal block references. Verify the run notice clears after exact settlement, not on a generic routing release.
 8. The existing reset dialog on desktop and phone presents localized 409 guidance: wait for active cleanup, or contact the operator if process closure cannot be verified. No paths, PIDs, or internal references; do not advise another reset while blocked.
+9. Launch recovery on desktop and phone shows the same localized wait or operator guidance for the two typed refusals. Preserve the source error and suppress the generic repeat-reset prompt for these reasons.
 
 ## ASCII UI preview
 
@@ -62,10 +63,21 @@ Start or resume a session on the task that owns this workspace to finish setup.
 Keep the guidance visible on desktop and phone without hover. The
 run's status does not carry an authorized link to the owning task.
 
+**UI-03: Existing reset and launch recovery surfaces, blocked cleanup**
+
+```text
+[Existing reset dialog or launch error]
+Workspace cleanup is still running. Wait for it to finish.
+```
+
+For unconfirmed termination, offer operator guidance rather than another
+reset prompt. Keep the message visible without hover on both viewports.
+
 ## Files likely touched
 
 - Add the `workspace_preparation_required` branch to `RoutingBlockBadge` in `apps/web/app/office/agents/[id]/runs/components/run-header.tsx`. Localize the badge and guidance in the shipped Office locales and regenerate `pseudo`. Use separate desktop `apps/web/e2e/tests/office/workspace-preparation-required.spec.ts` and phone `apps/web/e2e/tests/office/mobile-workspace-preparation-required.spec.ts` specs. Both verify visible guidance without a link or retry control and that a refreshed unblocked run no longer shows the notice. Follow `mobile-session-recovery-required.spec.ts` for phone containment and `assertNoDocumentHorizontalOverflow`.
 - Update `apps/web/hooks/domains/session/use-task-environment.ts` and the existing reset dialog, shipped locales and pseudo-locale. Test both 409 reason mappings at the hook and verify the guidance in the actual desktop and phone reset surfaces using their matching Playwright projects.
+- Update `apps/web/components/task/simple/components/task-launch-error-entry.tsx` to consume the WebSocket details reason. Test both recovery reasons and the fallback for unrelated failures. Cover direct reset and launch recovery in the desktop and phone conflict specs below.
 
 - `apps/web/lib/kanban/task-workspace-move-operation.ts` and `task-workspace-move-operation.test.ts`: classify new domain 409s without settling a same-key check unless the backend confirms commit or terminal rejection. `apps/web/components/task/task-workspace-move-form-sections.tsx` maps each reason to `task.json` in shipped locales; regenerate `pseudo`. No layout or menu changes.
 - Update `workspaceMoveErrorRelationUnmapped` and the existing cleanup message in shipped `task.json` locales and regenerate `pseudo`. Exercise same-key recovery after root handoff and unchanged placement after an unverified root refusal.
@@ -94,6 +106,9 @@ Bootstrap dependencies once for a fresh worktree: `cd apps && pnpm install --fro
 (cd apps/web && pnpm e2e:run --host --no-build --project mobile-chrome --retries=0 tests/kanban/mobile-task-workspace-move.spec.ts)
 (cd apps/web && pnpm e2e:run --host --no-build --project chromium --retries=0 tests/office/workspace-preparation-required.spec.ts)
 (cd apps/web && pnpm e2e:run --host --no-build --project mobile-chrome --retries=0 tests/office/mobile-workspace-preparation-required.spec.ts)
+(cd apps/web && pnpm run test components/task/simple/components/task-launch-error-entry.test.tsx hooks/domains/session/use-task-environment.test.ts)
+(cd apps/web && pnpm e2e:run --host --no-build --project chromium --retries=0 tests/kanban/task-reset-conflicts.spec.ts)
+(cd apps/web && pnpm e2e:run --host --no-build --project mobile-chrome --retries=0 tests/kanban/mobile-task-reset-conflicts.spec.ts)
 ```
 
 Reuse `--no-build` for the phone command only after a successful fresh desktop build of the same tree. Record actual rendered evidence, cleanup and results here and in the plan.

@@ -91,6 +91,12 @@ The existing `session.recover` action is unchanged. A failed recovery
 preserves the source error record, keeps it visible, and updates its typed
 category, bounded details, and valid actions. A successful recovery clears the
 source error only after its write and relaunch or move succeed.
+For `task.launch.recover`, a reset blocked by
+[root cleanup or containment](cross-workspace-task-transfer-root-writers.md)
+reports the closed reason in WebSocket error details. Preserve the source
+record and stamp; show the current blocker instead of retry-reset guidance.
+[A fresh authorized recovery](#recovery-action-contract) remains possible
+after settlement.
 
 ## Initial prompt admission
 

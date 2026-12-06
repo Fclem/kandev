@@ -42,11 +42,11 @@ bytes and replace that marker through the normal CAS, not the absent-marker
 create path. A nonempty foreign workspace ID never matches.
 Reject foreign, ambiguous, symlinked, invalid, or unverifiable roots. For
 repository-free tasks use `workspace_relation_unmapped`, not a
-repository-specific rejection. An operational I/O error is not proof
-of an unsafe root. Capture the task's root mutation epoch before filesystem
-inspection. Re-read it under the transfer reservation and refuse stale proof
-or an unfinished mutation; all root writers advance the epoch on admission,
-including for first creation. Do not do filesystem I/O in the reservation.
+repository-specific rejection. I/O failure is not proof of unsafe ownership.
+[Capture a quiescent root epoch](cross-workspace-task-transfer-root-writers.md#capture-quiescent-inventory)
+before proof. Refuse busy at capture even if the writer could settle
+before commit. Revalidate under reservation; stale epoch retries proof.
+No disk I/O under reservation. Writers advance the epoch on admission.
 
 Store the epoch in `task_root_mutations`, keyed by `task_id` and present
 independently of transfer. Keep the epoch after release. Active rows hold

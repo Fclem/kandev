@@ -487,6 +487,10 @@ Round 93 reviewed `17f7fe38a4`: two findings. Retained turn-start
 failures do not self-redrain. Exact recovery remains armed across a
 live-owner skip and is signaled by reservation release.
 
+Round 94 reviewed `e978d00738`: one finding. Only an admitted prompt
+claim can create a turn-start restore marker. Pre-claim model-switch
+admission requeues without one.
+
 ## Verification results
 
 The SQLite diagnostic probe used `seedTaskTransferFixture` and the real

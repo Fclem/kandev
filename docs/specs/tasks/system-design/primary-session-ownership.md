@@ -104,8 +104,14 @@ best eligible Park obligation, or leave primary unchanged. Do not copy
 back the old fallback. A stale rollback or successor primary cannot
 promote. Revalidate profile inputs before either write.
 
-Only `requeueQueuedTurnStartEntry` supplies the exact dispatch token,
-turn ID and previous terminal state/identity for a stop recheck.
+Only a turn-start requeue of an admitted prompt claim that revived a
+terminal primary can create a stop recheck. Pass the claim's exact
+dispatch token, turn ID and previous terminal identity from
+`claimPromptDispatch` and `acknowledgePromptClaim` through the after-claim
+callback, `applyQueuedTurnStartAfterClaim` and
+`newQueuedTurnStartTransitionRequeue` to `requeueQueuedTurnStartEntry`.
+Use that same authority on the `processed=false` path; a queue
+reservation or a terminal state read is not proof of a prompt claim.
 Carry them through `RequeueAtHeadForSession` into
 `RequeuePreservingFIFOForSession`. In that writer transaction insert
 the turn-start requeue recheck as `awaiting_restore`, keyed by source
@@ -114,6 +120,14 @@ Generic requeue callers do not create rechecks. Publish the row and
 recheck together. Queue writers can record removal or successor
 handoff while restore is pending; no successor may admit that entry
 before the original restore settles, even if it moved sessions.
+
+`runModelSwitchAfterDispatchAdmission`, called by
+`attemptModelSwitchForPromptWithAdmission` before any prompt claim,
+passes no claim authority to the shared callback. It cannot create an
+`awaiting_restore` record: there is no turn claim or rollback to settle
+it. The requeue retains ordinary queue ownership. A successful switch
+uses the existing recipient redrain after reservation release; a
+retained failure waits for an independent signal.
 
 Whichever restore path wins the original dispatch/turn claim CAS
 settles the record in the same writer transaction under task-then-session

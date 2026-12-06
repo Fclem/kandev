@@ -324,6 +324,10 @@ Round 55 reviewed `e93baa06c9`: two findings. Intercept pre-effect
 deferral before executor failure writes, and roll back only the losing
 launch's provisional scheduling state.
 
+Round 56 reviewed `a2de6a4ed6`: two findings. Remove the unowned HTTP
+create-and-start scheduling write and fence rollback against queued
+and concurrent scheduling owners.
+
 ## Verification results
 
 The SQLite diagnostic probe used `seedTaskTransferFixture` and the real

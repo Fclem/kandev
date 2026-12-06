@@ -117,14 +117,34 @@ or schedule a transient retry. Preserve source/active errors and their
 stamps, open turns and queue. A launch whose own root command reached
 containment pending after it ran is not a pre-effect deferral.
 
-Keep the existing task scheduling claim until the launch outcome is
-known, including for `startCreatedSession`. For a pre-effect deferral,
-this launch does not commit its provisional `SCHEDULING` transition just
-because profile resolution succeeded. Restore the recorded prior task
-state only after the last overlapping start releases the same scheduling
-claim with no committed launch. CAS the owned scheduling transition;
-do not roll back a successor, including a newer `SCHEDULING` transition.
-Keep existing scheduling behavior for non-deferral outcomes.
+Web create-with-start prepares a session without publishing `SCHEDULING`
+in `prepareStartAgentSession`. Its asynchronous `startCreatedSession`
+owns scheduling. Keep `scheduleTaskForSession`'s existing session and
+task-state guards: only create a claim when this start transitions the
+task, and only join `SCHEDULING` when the same active claim owns it.
+Do not write `SCHEDULING` over `IN_PROGRESS` or record `IN_PROGRESS`
+or `SCHEDULING` as a restorable prior state.
+
+Hold `taskSchedulingClaim` through launch outcome; successful profile
+resolution does not commit a pre-effect deferral. Record the prior
+state in the claim; publish a nullable `tasks.launch_scheduling_token`
+in the guarded state write. Existing rows start without a token. Every
+writer that leaves `SCHEDULING` or takes it over without this claim
+invalidates the token in the same write, including a same-state
+takeover by ceiling deferral/replay or workflow switch. Use the same
+task-row serialization for token publication and invalidation on both
+dialects; a plain state-only CAS is insufficient.
+
+On the last release with no committed launch, take
+`lockCeilingEntryAdmission` before `taskRuntimeStateMu`. Restore only if
+the current task still has this token, `readValidCeilingDeferredLaunch`
+finds no queued destination, and `otherWorkingSessionID` is readable
+and empty. CAS the state and token together. Otherwise leave the
+projection to existing reconcilers; an unreadable guard is not
+quiescence. After releasing provisional session state, run existing
+runtime projection reconciliation if a sibling's completion was
+masked by this launch, without re-emitting a terminal outcome. Keep
+existing behavior for launch outcomes other than pre-effect deferral.
 
 ## Initial prompt admission
 

@@ -259,10 +259,11 @@ func (a *Adapter) recordNativeGaugeMaxSize(sessionID string, size int64) int64 {
 	return a.nativeGaugeMaxSize[sessionID]
 }
 
-type foreignBindingCommit struct {
-	ctx     context.Context
-	prepare func()
-	publish func()
+type nativeBindingCommit struct {
+	ctx        context.Context
+	cancelWait bool
+	prepare    func()
+	publish    func()
 }
 
 func (a *Adapter) installNativeBindingBarrier(sessionID string, clearLoading, emitAvailableReporting bool) bool {
@@ -277,17 +278,17 @@ func (a *Adapter) commitNativeBinding(
 	sessionID string,
 	clearLoading bool,
 	emitAvailableReporting bool,
-	foreign *foreignBindingCommit,
+	commit *nativeBindingCommit,
 ) bool {
 	bound := false
 	bind := func() {
 		a.mu.Lock()
-		if a.closed || (foreign != nil && foreign.ctx.Err() != nil) {
+		if a.closed || (commit != nil && commit.ctx.Err() != nil) {
 			a.mu.Unlock()
 			return
 		}
-		if foreign != nil {
-			foreign.prepare()
+		if commit != nil {
+			commit.prepare()
 		}
 		previousSessionID := a.sessionID
 		if a.sessionID != sessionID {
@@ -307,8 +308,8 @@ func (a *Adapter) commitNativeBinding(
 			a.loadingSessionID = ""
 		}
 		a.mu.Unlock()
-		if foreign != nil {
-			foreign.publish()
+		if commit != nil {
+			commit.publish()
 		}
 		a.emitOMPBindingMetadata(sessionID, metadata)
 		for _, event := range startupWarnings {
@@ -324,16 +325,24 @@ func (a *Adapter) commitNativeBinding(
 		}
 		a.flushPendingCopilotNative()
 	}
-	if foreign == nil {
+	if commit == nil {
 		return a.syncNotifQueueThen(bind) && bound
 	}
-	// If shutdown wins the FIFO wait, either abort the unstarted commit or
-	// join the commit already executing on the worker before returning.
+	a.joinNativeBindingCommit(commit, bind)
+	return bound
+}
+
+func (a *Adapter) joinNativeBindingCommit(commit *nativeBindingCommit, bind func()) {
+	// Either abort the unstarted commit or join the one already executing
+	// on the worker before releasing the transition.
 	var once sync.Once
-	if !a.syncNotifQueueThen(func() { once.Do(bind) }) {
+	waitCtx := context.Background()
+	if commit.cancelWait {
+		waitCtx = commit.ctx
+	}
+	if !a.syncNotifQueueThenContext(waitCtx, func() { once.Do(bind) }) {
 		once.Do(func() {})
 	}
-	return bound
 }
 
 func (a *Adapter) takeBindingStartupWarningsLocked(sessionID string) []AgentEvent {

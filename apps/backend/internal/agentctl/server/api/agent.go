@@ -1215,11 +1215,9 @@ func (s *Server) handleWSNewSession(ctx context.Context, msg *ws.Message) *ws.Me
 		return resp
 	}
 
-	// Reset MCP backend client state to clear any pending requests from previous session.
-	// This prevents stale MCP requests from interfering with the new session.
-	if s.mcpBackendClient != nil {
-		s.mcpBackendClient.Reset()
-		s.logger.Debug("reset MCP backend client for new session")
+	staged := usesOMPCreateInstaller(adapter)
+	if !staged {
+		s.resetNewSessionMCPBackend()
 	}
 
 	mcpServers, err := s.sessionMCPServers(req.McpServers)
@@ -1228,10 +1226,12 @@ func (s *Server) handleWSNewSession(ctx context.Context, msg *ws.Message) *ws.Me
 		return resp
 	}
 
-	ctx = s.startMCPAttachmentAttempt(ctx, mcpServers, req.MCPResolution)
+	ctx = s.prepareSessionCreateMCP(ctx, adapter, mcpServers, req.MCPResolution, true, staged)
 	attachmentContext, _ := streams.MCPAttachmentContextFromContext(ctx)
 	sessionID, err := adapter.NewSession(ctx, mcpServers)
-	s.finishMCPAttachmentAttempt(ctx, adapter, attachmentContext.Attempt.AttemptID, mcpServers, err)
+	if !staged {
+		s.finishMCPAttachmentAttempt(ctx, adapter, attachmentContext.Attempt.AttemptID, mcpServers, err)
+	}
 	if err != nil {
 		logSessionOperationFailure(s.logger, "new session failed", "new", adapter, err)
 		details := sessionOperationErrorDetails(adapter, err, nil)
@@ -1962,10 +1962,13 @@ func (s *Server) handleWSResetSession(ctx context.Context, msg *ws.Message) *ws.
 		return resp
 	}
 
-	ctx = s.startMCPAttachmentAttempt(ctx, mcpServers, req.MCPResolution)
+	staged := usesOMPCreateInstaller(agentAdapter)
+	ctx = s.prepareSessionCreateMCP(ctx, agentAdapter, mcpServers, req.MCPResolution, false, staged)
 	attachmentContext, _ := streams.MCPAttachmentContextFromContext(ctx)
 	sessionID, err := sr.ResetSession(ctx, mcpServers)
-	s.finishMCPAttachmentAttempt(ctx, agentAdapter, attachmentContext.Attempt.AttemptID, mcpServers, err)
+	if !staged {
+		s.finishMCPAttachmentAttempt(ctx, agentAdapter, attachmentContext.Attempt.AttemptID, mcpServers, err)
+	}
 	if err != nil {
 		logSessionOperationFailure(s.logger, "session reset failed", "reset", agentAdapter, err)
 		details := sessionOperationErrorDetails(agentAdapter, err, nil)

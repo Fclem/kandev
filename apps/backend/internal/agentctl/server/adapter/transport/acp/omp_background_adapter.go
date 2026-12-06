@@ -37,13 +37,13 @@ type ompAdapterState struct {
 	provenText      bool
 	// A zero value keeps attribution fenced when a reply was already consumed
 	// but invalid, so no later duplicate can claim this request's boundary.
-	foregroundFence map[string]uint64
-	loadRequests    map[uint64]string
-	replays         map[string]int
-	installingLoad  *ompLoadInstall
-	metadataBinding ompMetadataBinding
-	metadataEpoch   uint64
-	unreduced       []*ompEvidence
+	foregroundFence   map[string]uint64
+	loadRequests      map[uint64]string
+	replays           map[string]int
+	installingSession *ompSessionInstall
+	metadataBinding   ompMetadataBinding
+	metadataEpoch     uint64
+	unreduced         []*ompEvidence
 
 	// A late wire reply can reopen foreground attribution without proving
 	// restore safety. That needs a subsequent observed prompt on this handle.
@@ -328,11 +328,11 @@ func (a *Adapter) ompBindScope(previousSessionID, sessionID string, restoring bo
 	return metadata
 }
 
-type ompLoadInstall struct {
+type ompSessionInstall struct {
 	ctx      context.Context
 	binding  ompMetadataBinding
 	wireID   uint64
-	replay   bool
+	method   string
 	ready    bool
 	rejected bool
 	metadata ompMetadataSnapshot
@@ -343,19 +343,23 @@ type ompLoadInstall struct {
 func (s *ompAdapterState) beginLoadInstall(ctx context.Context, sessionID string, replay bool) {
 	s.claim.Lock()
 	defer s.claim.Unlock()
-	s.installingLoad = &ompLoadInstall{ctx: ctx, binding: s.nextMetadataBindingLocked(sessionID), replay: replay}
+	method := acp.AgentMethodSessionResume
+	if replay {
+		method = acp.AgentMethodSessionLoad
+	}
+	s.installingSession = &ompSessionInstall{ctx: ctx, binding: s.nextMetadataBindingLocked(sessionID), method: method}
 }
 
 func (s *ompAdapterState) endLoadInstall() {
 	s.claim.Lock()
 	defer s.claim.Unlock()
-	s.installingLoad = nil
+	s.installingSession = nil
 }
 
 func (s *ompAdapterState) noteResumeWrite(sessionID string, id uint64) {
 	s.claim.Lock()
 	defer s.claim.Unlock()
-	if load := s.installingLoad; load != nil && !load.replay && load.binding.sessionID == sessionID {
+	if load := s.installingSession; load != nil && load.method == acp.AgentMethodSessionResume && load.binding.sessionID == sessionID {
 		load.wireID = id
 	}
 }
@@ -367,7 +371,7 @@ func (s *ompAdapterState) noteLoadWrite(sessionID string, id uint64) {
 		s.loadRequests = make(map[uint64]string)
 	}
 	s.loadRequests[id] = sessionID
-	if load := s.installingLoad; load != nil && load.replay && load.binding.sessionID == sessionID {
+	if load := s.installingSession; load != nil && load.method == acp.AgentMethodSessionLoad && load.binding.sessionID == sessionID {
 		load.wireID = id
 	}
 	if s.replays == nil {
@@ -393,7 +397,11 @@ func (s *ompAdapterState) observeWireResponse(frame ompWireHeader) {
 		s.observeLoadReplyLocked(frame, id, handle)
 		return
 	}
-	if load := s.installingLoad; load != nil && !load.replay && load.wireID == id && !load.ready && !load.rejected {
+	if install := s.installingSession; install != nil && install.wireID == id && !install.ready && !install.rejected {
+		if install.method == acp.AgentMethodSessionNew {
+			s.qualifyNewSessionReplyLocked(install, frame)
+			return
+		}
 		s.qualifyLoadMetadataLocked(frame, id, frame.decodeResponse(&acp.ResumeSessionResponse{}))
 		return
 	}
@@ -436,7 +444,7 @@ func (s *ompAdapterState) observeLoadReplyLocked(frame ompWireHeader, id uint64,
 }
 
 func (s *ompAdapterState) qualifyLoadMetadataLocked(frame ompWireHeader, id uint64, valid bool) {
-	if load := s.installingLoad; load != nil && load.wireID == id {
+	if load := s.installingSession; load != nil && load.wireID == id {
 		if !valid || frame.Error != nil {
 			load.rejected = true
 		} else {

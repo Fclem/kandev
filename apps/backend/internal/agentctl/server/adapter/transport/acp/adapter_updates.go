@@ -114,14 +114,22 @@ func (a *Adapter) syncNotifQueue() bool {
 // barrier boundary. This is useful when state must be finalized after all
 // preceding notifications but before the worker can process later ones.
 func (a *Adapter) syncNotifQueueThen(afterBarrier func()) bool {
+	return a.syncNotifQueueThenContext(context.Background(), afterBarrier)
+}
+
+func (a *Adapter) syncNotifQueueThenContext(ctx context.Context, afterBarrier func()) bool {
 	ch := make(chan struct{})
 	select {
 	case <-a.lifetimeCtx.Done():
+		return false
+	case <-ctx.Done():
 		return false
 	case a.notifQueue <- notifWork{sync: ch, afterBarrier: afterBarrier}:
 	}
 	select {
 	case <-a.lifetimeCtx.Done():
+		return false
+	case <-ctx.Done():
 		return false
 	case <-ch:
 		return true

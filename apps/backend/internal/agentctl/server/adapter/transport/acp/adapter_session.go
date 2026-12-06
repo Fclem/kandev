@@ -176,7 +176,7 @@ func (a *Adapter) NewSession(ctx context.Context, mcpServers []types.McpServer) 
 	return a.newSession(ctx, mcpServers)
 }
 
-//nolint:funlen // pre-existing session creation flow retained for transition ordering
+// The caller holds sessionTransitionMu until the new session either binds or fails.
 func (a *Adapter) newSession(ctx context.Context, mcpServers []types.McpServer) (string, error) {
 	// Session replacement and live config changes share one ordering boundary:
 	// each ACP response carries a complete config snapshot for its session.
@@ -190,9 +190,11 @@ func (a *Adapter) newSession(ctx context.Context, mcpServers []types.McpServer) 
 	a.mu.Lock()
 	conn := a.acpConn
 	priorSessionID := a.sessionID
-	a.pendingCopilotNative = nil
-	a.pendingCopilotNativeDropped = false
-	a.clearCopilotInterruptionLocked()
+	if a.omp == nil {
+		a.pendingCopilotNative = nil
+		a.pendingCopilotNativeDropped = false
+		a.clearCopilotInterruptionLocked()
+	}
 	a.mu.Unlock()
 
 	if conn == nil {
@@ -203,88 +205,158 @@ func (a *Adapter) newSession(ctx context.Context, mcpServers []types.McpServer) 
 	}
 	priorPromptTurn := a.currentPromptTurn()
 
-	// A fresh session invalidates any pending wakeup keyed to the prior
-	// session. Reset pendingWakeups and cancel the scheduler under one
-	// a.mu critical section so a concurrent handleWakeupEvent can't slip
-	// a stale entry between the two operations.
-	a.mu.Lock()
-	a.pendingWakeups = make(map[string]*pendingWakeup)
-	a.clearCodexSubagentCorrelationsLocked("")
-	a.clearClaudeSubagentsLocked("")
-	a.clearCursorTaskMetaLocked("")
-	a.clearPromptHandoffToolTrackingLocked()
-	clear(a.usageBySession)
-	clear(a.contextCompactions)
-	a.wakeup.cancel()
-	a.mu.Unlock()
-	a.cancelAllAsyncTurnCompletes()
+	if a.omp == nil {
+		a.mu.Lock()
+		a.clearLoadTransitionStateLocked(true)
+		clear(a.usageBySession)
+		a.mu.Unlock()
+		a.cancelAllAsyncTurnCompletes()
+	}
 
 	ctx, span := shared.TraceProtocolRequest(ctx, shared.ProtocolACP, a.agentID, "session.new")
 	defer span.End()
+	attachment, staged := ctx.Value(ompCreateAttachmentKey{}).(ompCreateAttachment)
 
-	caps := effectiveMcpCapabilities(a.capabilities.McpCapabilities, a.cfg)
-	filteredServers, decisions := filterMcpServersWithDecisions(mcpServers, caps, a.logger)
-	if err := requireBuiltinMCPDelivery(mcpServers, filteredServers, a.projectDeliveryEvidence()); err != nil {
-		a.emitMCPAttachmentPreflightFailure(ctx, mcpServers, filteredServers, decisions, err)
+	filteredServers, decisions, err := a.preflightNewSessionMCP(ctx, mcpServers, staged)
+	if err != nil {
 		return "", err
 	}
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
-	a.mu.Lock()
-	// Publish the binding barrier only once every pre-RPC return has been
-	// cleared, so a failed preparation cannot strand the previous session.
-	a.bindingCopilotNative = a.copilotNativeSessionEvents
-	a.sessionCreationPending = true
-	a.pendingSessionStartupWarnings = nil
-	a.mu.Unlock()
+	bound := false
+	if a.omp != nil {
+		defer a.omp.beginNewSessionInstall(ctx)()
+		if staged {
+			attachment.stage()
+			defer func() {
+				if !bound {
+					attachment.discard()
+				}
+			}()
+		}
+	} else {
+		a.markLegacySessionCreationPending()
+	}
 	resp, err := conn.NewSession(ctx, acp.NewSessionRequest{
 		Cwd:        a.cfg.WorkDir,
 		McpServers: toACPMcpServers(filteredServers),
 		Meta:       a.promptSuggestionSessionMeta(),
 	})
 	if err != nil {
-		authenticationFailure := ProjectSessionOperationFailure(err, nil) != nil
-		if !authenticationFailure {
-			a.emitMCPAttachmentStart(ctx)
-			a.emitMCPDecisionEvidence(ctx, decisions)
-			for _, server := range filteredServers {
-				a.emitMCPAttachmentEvidence(ctx, server, streams.MCPAttachmentEvidenceExplicitError, "session_new_failed", err.Error())
-			}
-		}
-		// An agent may have emitted provisional usage before returning an RPC
-		// error. Clear at the FIFO boundary so an already queued notification
-		// cannot repopulate the tracker after this failure cleanup.
-		clearFailedCreation := func() {
-			a.mu.Lock()
-			a.bindingCopilotNative = false
-			a.pendingCopilotNative = nil
-			a.pendingCopilotNativeDropped = false
-			a.sessionCreationPending = false
-			a.pendingSessionStartupWarnings = nil
-			a.mu.Unlock()
-			a.clearUsageTrackers()
-		}
-		if !a.syncNotifQueueThen(clearFailedCreation) {
-			clearFailedCreation()
-		}
 		span.RecordError(err)
-		if a.maybeEmitAuthRequired(err) {
-			return "", fmt.Errorf("authentication required: %w", err)
-		}
-		if authenticationFailure {
-			return "", fmt.Errorf("authentication required: %w", err)
-		}
-		return "", fmt.Errorf("failed to create session: %w", err)
+		return "", a.failNewSession(ctx, err, filteredServers, decisions, staged)
 	}
-	a.emitMCPAttachmentStart(ctx)
-	projectAccepted := a.emitMCPDecisionEvidence(ctx, decisions)
-	for _, server := range filteredServers {
-		a.emitMCPAttachmentEvidence(ctx, server, streams.MCPAttachmentEvidenceSessionAccepted, "", "")
+	publish := func() { a.emitAcceptedMCPAttachment(ctx, filteredServers, decisions) }
+	if staged {
+		emit := publish
+		publish = func() { attachment.publish(emit) }
 	}
-	a.emitProjectMCPSessionAccepted(ctx, projectAccepted)
-
+	if err := a.installNewSession(ctx, priorSessionID, priorPromptTurn, &resp, publish); err != nil {
+		span.RecordError(err)
+		return "", err
+	}
+	bound = true
 	sessionID := string(resp.SessionId)
+	span.SetAttributes(attribute.String("session_id", sessionID))
+	a.logger.Info("created new session", zap.String("session_id", sessionID))
+	return sessionID, nil
+}
+
+func (a *Adapter) preflightNewSessionMCP(
+	ctx context.Context, servers []types.McpServer, staged bool,
+) ([]types.McpServer, []mcpServerFilterDecision, error) {
+	caps := effectiveMcpCapabilities(a.capabilities.McpCapabilities, a.cfg)
+	filtered, decisions := filterMcpServersWithDecisions(servers, caps, a.logger)
+	err := requireBuiltinMCPDelivery(servers, filtered, a.projectDeliveryEvidence())
+	if err != nil && !staged {
+		a.emitMCPAttachmentPreflightFailure(ctx, servers, filtered, decisions, err)
+	}
+	return filtered, decisions, err
+}
+
+func (a *Adapter) markLegacySessionCreationPending() {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.bindingCopilotNative = a.copilotNativeSessionEvents
+	a.sessionCreationPending = true
+	a.pendingSessionStartupWarnings = nil
+}
+
+func (a *Adapter) failNewSession(ctx context.Context, err error, servers []types.McpServer, decisions []mcpServerFilterDecision, staged bool) error {
+	authenticationFailure := ProjectSessionOperationFailure(err, nil) != nil
+	if !authenticationFailure && !staged {
+		a.emitMCPAttachmentStart(ctx)
+		a.emitMCPDecisionEvidence(ctx, decisions)
+		for _, server := range servers {
+			a.emitMCPAttachmentEvidence(ctx, server, streams.MCPAttachmentEvidenceExplicitError, "session_new_failed", err.Error())
+		}
+	}
+	if a.omp == nil {
+		a.clearFailedLegacyNewSession()
+	}
+	if a.maybeEmitAuthRequired(err) || authenticationFailure {
+		return fmt.Errorf("authentication required: %w", err)
+	}
+	return fmt.Errorf("failed to create session: %w", err)
+}
+
+func (a *Adapter) clearFailedLegacyNewSession() {
+	// Clear at the FIFO boundary so provisional usage cannot repopulate the
+	// tracker after failure cleanup.
+	clearFailedCreation := func() {
+		a.mu.Lock()
+		a.bindingCopilotNative = false
+		a.pendingCopilotNative = nil
+		a.pendingCopilotNativeDropped = false
+		a.sessionCreationPending = false
+		a.pendingSessionStartupWarnings = nil
+		clear(a.usageBySession)
+		a.mu.Unlock()
+	}
+	if !a.syncNotifQueueThen(clearFailedCreation) {
+		clearFailedCreation()
+	}
+}
+
+func (a *Adapter) installNewSession(
+	ctx context.Context, priorSessionID string, priorPromptTurn *promptTurnState, resp *acp.NewSessionResponse, publish func(),
+) error {
+	sessionID := string(resp.SessionId)
+	initialModels, initialConfigOptions := a.initialSessionConfigState(resp.Meta, resp.ConfigOptions, resp.LegacyModels)
+	var retiredWatches []AgentEvent
+	prepare := func() {
+		retiredWatches = a.advanceNativeGenerationLocked(sessionID)
+		a.prepareNewSessionSettingsLocked(sessionID, initialModels, initialConfigOptions, resp.Modes)
+	}
+	retirePrompt := func() { a.retireNewSessionPredecessor(sessionID, priorSessionID, priorPromptTurn) }
+	if a.omp != nil {
+		err := a.commitOMPNewSession(ctx, sessionID, func() {
+			a.clearLoadTransitionStateLocked(true)
+			a.retainConsumedUsageBaselineLocked(sessionID)
+			prepare()
+		}, func() {
+			retirePrompt()
+			a.cancelAllAsyncTurnCompletes()
+			publish()
+		})
+		if err != nil {
+			return err
+		}
+	} else if err := a.commitLegacyNewSession(sessionID, prepare, retirePrompt, publish); err != nil {
+		return err
+	}
+	for _, event := range retiredWatches {
+		a.sendUpdate(event)
+	}
+	a.resetClaudeMonitorReadersForSessionTransition(priorSessionID, sessionID)
+	a.attachMgr.SetSessionID(sessionID)
+	a.emitNewSessionSettings(sessionID, resp, initialModels, initialConfigOptions)
+	return nil
+}
+
+func (a *Adapter) commitLegacyNewSession(sessionID string, prepare, retirePrompt, publish func()) error {
+	publish()
 	if !a.syncNotifQueueThen(func() {
 		a.mu.Lock()
 		a.retainConsumedUsageBaselineLocked(sessionID)
@@ -292,35 +364,40 @@ func (a *Adapter) newSession(ctx context.Context, mcpServers []types.McpServer) 
 	}) {
 		a.clearUsageTrackers()
 		a.discardPendingSessionStartupWarnings()
-		barrierErr := context.Cause(a.lifetimeCtx)
-		if barrierErr == nil {
-			barrierErr = context.Canceled
-		}
-		return "", fmt.Errorf("failed to synchronize new session notifications: %w", barrierErr)
+		return fmt.Errorf("failed to synchronize new session notifications: %w", a.sessionBindingShutdown())
 	}
-
-	initialModels, initialConfigOptions := a.initialSessionConfigState(resp.Meta, resp.ConfigOptions, resp.LegacyModels)
 	a.mu.Lock()
-	retiredWatches := a.advanceNativeGenerationLocked(sessionID)
+	prepare()
+	a.mu.Unlock()
+	retirePrompt()
+	if !a.installNativeBindingBarrier(sessionID, false, a.copilotNativeSessionEvents) {
+		a.discardPendingSessionStartupWarnings()
+		return fmt.Errorf("failed to bind new session notifications: %w", a.sessionBindingShutdown())
+	}
+	return nil
+}
+
+func (a *Adapter) prepareNewSessionSettingsLocked(
+	sessionID string, models *sessionModelState, options []streams.ConfigOption, modes *acp.SessionModeState,
+) {
 	a.sessionSettingsPolicy = ""
 	a.configGeneration++
 	clear(a.contextSamples)
 	clear(a.nativeGaugeMaxSize)
-	// Reset session-scoped model caches before computing the new session's
-	// state so a session without a model surface can't reuse the previous
-	// session's models / configOptions for validation in SetModel.
 	a.availableModels = nil
 	a.retainAvailableCommandsForSessionLocked(sessionID)
-	a.availableConfigOptions = cloneConfigOptions(initialConfigOptions)
+	a.availableConfigOptions = cloneConfigOptions(options)
 	a.modelCatalog = modelCatalogEvidence{}
 	a.resetSessionModeLocked()
-	if initialModels != nil {
-		a.availableModels = initialModels.AvailableModels
+	if models != nil {
+		a.availableModels = models.AvailableModels
 	}
-	if resp.Modes == nil {
-		a.availableModes, _ = a.sessionModesFromConfig(initialConfigOptions)
+	if modes == nil {
+		a.availableModes, _ = a.sessionModesFromConfig(options)
 	}
-	a.mu.Unlock()
+}
+
+func (a *Adapter) retireNewSessionPredecessor(sessionID, priorSessionID string, priorPromptTurn *promptTurnState) {
 	if sessionID != priorSessionID {
 		// Only a proven conversation replacement discards the prior suggestion
 		// window. A failed transition or a same-ID restore keeps the old
@@ -328,19 +405,11 @@ func (a *Adapter) newSession(ctx context.Context, mcpServers []types.McpServer) 
 		a.resetPromptSuggestionOrigin(priorPromptTurn)
 	}
 	a.invalidatePromptTurnOwnership(priorPromptTurn)
-	if !a.installNativeBindingBarrier(sessionID, false, a.copilotNativeSessionEvents) {
-		a.discardPendingSessionStartupWarnings()
-		return "", fmt.Errorf("failed to bind new session notifications: %w", a.sessionBindingShutdown())
-	}
-	for _, event := range retiredWatches {
-		a.sendUpdate(event)
-	}
-	a.resetClaudeMonitorReadersForSessionTransition(priorSessionID, sessionID)
-	a.attachMgr.SetSessionID(sessionID)
+}
 
-	span.SetAttributes(attribute.String("session_id", sessionID))
-	a.logger.Info("created new session", zap.String("session_id", sessionID))
-
+func (a *Adapter) emitNewSessionSettings(
+	sessionID string, resp *acp.NewSessionResponse, initialModels *sessionModelState, initialConfigOptions []streams.ConfigOption,
+) {
 	// Emit initial session mode if the agent returned mode state
 	if resp.Modes != nil {
 		a.emitInitialModeState(sessionID, resp.Modes, "")
@@ -366,8 +435,6 @@ func (a *Adapter) newSession(ctx context.Context, mcpServers []types.McpServer) 
 			"init":           true,
 		},
 	})
-
-	return sessionID, nil
 }
 
 // initialSessionModelState resolves the initial model state for a session.
@@ -782,7 +849,7 @@ func (a *Adapter) performSessionRestore(
 			return &SessionRestoreError{Reason: SessionRestoreReasonUnknown, Cause: errOMPForeignRestorePromptActive}
 		}
 	}
-	publishAttachment := func() { a.emitLoadedMCPAttachment(ctx, filteredServers, decisions) }
+	publishAttachment := func() { a.emitAcceptedMCPAttachment(ctx, filteredServers, decisions) }
 	if err := a.installLoadedSession(ctx, sessionID, priorSessionID, loadEpoch, &resp, priorPromptTurn, publishAttachment, foreign); err != nil {
 		return err
 	}
@@ -814,7 +881,7 @@ func (a *Adapter) installLoadedSession(
 	}
 	if foreign {
 		publish := func() { a.publishForeignRestoreAttachment(ctx, publishAttachment) }
-		if !a.commitNativeBinding(sessionID, true, a.copilotNativeSessionEvents, &foreignBindingCommit{
+		if !a.commitNativeBinding(sessionID, true, a.copilotNativeSessionEvents, &nativeBindingCommit{
 			ctx: ctx, prepare: prepare, publish: publish,
 		}) {
 			a.clearFailedSessionLoad(loadEpoch)
@@ -938,7 +1005,7 @@ func (a *Adapter) prepareLoadedSessionLocked(
 	}
 }
 
-func (a *Adapter) emitLoadedMCPAttachment(ctx context.Context, servers []types.McpServer, decisions []mcpServerFilterDecision) {
+func (a *Adapter) emitAcceptedMCPAttachment(ctx context.Context, servers []types.McpServer, decisions []mcpServerFilterDecision) {
 	a.emitMCPAttachmentStart(ctx)
 	projectAccepted := a.emitMCPDecisionEvidence(ctx, decisions)
 	for _, server := range servers {

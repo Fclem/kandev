@@ -26,15 +26,7 @@ func (s *Server) stageForeignRestoreMCP(
 	attempt := attachment.Attempt
 	if s.mcpServer != nil {
 		s.mcpServer.StageAttachmentAttempt(attempt)
-		for i, server := range servers {
-			if server.Name != kandevMcpServerName && !server.IsInjectedBuiltin() {
-				continue
-			}
-			headers := make(map[string]string, len(server.Headers)+1)
-			maps.Copy(headers, server.Headers)
-			headers[mcpserver.HeaderAttachmentAttempt] = attempt.AttemptID
-			servers[i].Headers = headers
-		}
+		tagStagedMCPServers(servers, attempt.AttemptID)
 	}
 	acptransport.SetForeignRestoreCommit(ctx, func(publish func()) {
 		s.resetLoadMCPBackend()
@@ -45,6 +37,66 @@ func (s *Server) stageForeignRestoreMCP(
 		s.finishMCPAttachmentAttempt(ctx, agent, attempt.AttemptID, servers, nil)
 	})
 	return ctx
+}
+
+func usesOMPCreateInstaller(agent adapter.AgentAdapter) bool {
+	installer, ok := agent.(interface{ UsesOMPSessionInstaller() bool })
+	return ok && installer.UsesOMPSessionInstaller()
+}
+
+func (s *Server) prepareSessionCreateMCP(
+	ctx context.Context, agent adapter.AgentAdapter, servers []types.McpServer, resolution []streams.MCPResolutionEntry,
+	resetBackendOnCommit bool, staged bool,
+) context.Context {
+	if !staged {
+		return s.startMCPAttachmentAttempt(ctx, servers, resolution)
+	}
+	ctx = s.prepareMCPAttachmentAttempt(ctx, servers, resolution)
+	attachment, _ := streams.MCPAttachmentContextFromContext(ctx)
+	attempt := attachment.Attempt
+	if s.mcpServer != nil {
+		tagStagedMCPServers(servers, attempt.AttemptID)
+	}
+	stage := func() {
+		if s.mcpServer != nil {
+			s.mcpServer.StageAttachmentAttempt(attempt)
+		}
+	}
+	publish := func(emit func()) {
+		if resetBackendOnCommit {
+			s.resetNewSessionMCPBackend()
+		}
+		if s.mcpServer != nil {
+			s.mcpServer.PromoteAttachmentAttempt(attempt.AttemptID)
+		}
+		emit()
+		s.finishMCPAttachmentAttempt(ctx, agent, attempt.AttemptID, servers, nil)
+	}
+	discard := func() {
+		if s.mcpServer != nil {
+			s.mcpServer.CompleteAttachmentAttempt(attempt.AttemptID, false)
+		}
+	}
+	return acptransport.WithOMPCreateAttachment(ctx, stage, publish, discard)
+}
+
+func tagStagedMCPServers(servers []types.McpServer, attemptID string) {
+	for i, server := range servers {
+		if server.Name != kandevMcpServerName && !server.IsInjectedBuiltin() {
+			continue
+		}
+		headers := make(map[string]string, len(server.Headers)+1)
+		maps.Copy(headers, server.Headers)
+		headers[mcpserver.HeaderAttachmentAttempt] = attemptID
+		servers[i].Headers = headers
+	}
+}
+
+func (s *Server) resetNewSessionMCPBackend() {
+	if s.mcpBackendClient != nil {
+		s.mcpBackendClient.Reset()
+		s.logger.Debug("reset MCP backend client for new session")
+	}
 }
 
 func (s *Server) finishLoadMCP(ctx context.Context, agent adapter.AgentAdapter, id string, servers []types.McpServer, err error) {

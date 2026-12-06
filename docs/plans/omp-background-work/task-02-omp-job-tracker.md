@@ -3925,3 +3925,49 @@ go test -trimpath -race -p=5 -count=1 -timeout=90s -run "$pattern" \
 
 Changed-package Go lint (`scripts/lint-go-changed` on the round-30 Go files)
 passed with zero issues, using the normal deadline.
+
+### Round 31: exact OMP create and reset installation
+
+- **AC-012.6 / initial metadata:** The outbound `session/new` request and
+  its first matched valid reply give the provisional installer an exact native
+  handle and metadata epoch. Only the successful bind FIFO entry promotes
+  its staged Plan and command catalog. Canceling before binding leaves the
+  previous handle in place; refused, malformed, unmatched, abandoned, and
+  never-bound handles cannot publish their metadata.
+- **AC-012.6 / MCP attachment:** New and Reset stage a request-tagged attempt
+  inside the same serialized transition before writing the RPC. A pending
+  foreign load can finish without losing its own evidence to queued creation.
+  The create attempt promotes and drains only at the native bind; refusal
+  discards it without displacing the current attachment.
+
+On `45f0af97c6bd7e9db42f7835220603d43db110b6`, race RED with `-run '^TestRound31'`
+lost both initial metadata events for New and Reset, bound after cancellation
+and on an empty handle, and attributed create-time and post-bind MCP HTTP
+evidence to B instead of C. The regressions use the real two-pipe ACP FIFO
+with forwarding parked, and the production agent-stream WebSocket and MCP
+HTTP routes with B's restore held and C queued.
+
+Focused GREEN: ACP, agentctl API, and MCP server passed:
+
+```bash
+cd apps/backend
+pattern='^(TestRound3[01].*|TestReview(28|29).*|TestReviewRound(24|25|27).*|TestOMP.*(Restore|Replay|Load).*|Test(NewSession|ResetSession|HandleWS(New|Load|Reset|Resume)Session|LoadSuppression|BuiltinSession|SessionAuthentication|MCPAttachmentObserver|MCPProtocolCompatibility_(LegacyDeleteKeepsConnectionOwnedEvidence|ModernEvidenceUsesRequestAttemptSnapshotAcrossRollover)).*|TestCodexMCPStartupWarningBuffersUntilNewSessionBinding|TestCopilotNativeBindingBuffersAcrossNewSessionReplacement|TestRefusedRestoreClaimLeavesMCPRequestIntact)$'
+go test -trimpath -race -p=5 -count=1 -timeout=90s -run "$pattern" \
+  ./internal/agentctl/server/{adapter/transport/acp,api} ./internal/mcp/server
+```
+
+After extracting the binding wait helper for the cyclomatic-complexity limit,
+ACP and API passed the final focused race rerun:
+
+```bash
+pattern='^(TestRound3[01].*|TestCodexMCPStartupWarningBuffersUntilNewSessionBinding|TestCopilotNativeBindingBuffersAcrossNewSessionReplacement|TestReviewRound(24|25|27).*|TestHandleWS(New|Reset)Session.*)$'
+go test -trimpath -race -p=5 -count=1 -timeout=90s -run "$pattern" \
+  ./internal/agentctl/server/{adapter/transport/acp,api}
+```
+
+Changed-package Go lint passed with zero issues and the normal deadline.
+
+Changed-file `gofmt -l` was empty. No SQL, schema or migration changes;
+no PostgreSQL or SQL guard rerun. No rendered surface, live-provider,
+or steering changes or checks; WO04 still owns browser and real OMP
+release evidence.

@@ -232,6 +232,7 @@ func newRound25RestoreWire(t *testing.T, method string) (*round25RestoreAdapter,
 
 func (p round25RestoreWire) serve(in io.Reader, restoreMethod string) {
 	d := json.NewDecoder(in)
+	firstNew := true
 	for {
 		var req round25RestoreRequest
 		if d.Decode(&req) != nil {
@@ -247,6 +248,11 @@ func (p round25RestoreWire) serve(in io.Reader, restoreMethod string) {
 			}
 			result = sdk.InitializeResponse{ProtocolVersion: sdk.ProtocolVersionNumber, AgentCapabilities: caps}
 		case sdk.AgentMethodSessionNew:
+			if !firstNew {
+				p.pending <- req
+				continue
+			}
+			firstNew = false
 			result = sdk.NewSessionResponse{SessionId: "native-A"}
 		case sdk.AgentMethodSessionLoad, sdk.AgentMethodSessionResume, sdk.AgentMethodSessionPrompt:
 			p.pending <- req

@@ -25,10 +25,10 @@ func (s *ompAdapterState) nextMetadataBindingLocked(sessionID string) ompMetadat
 }
 
 func (s *ompAdapterState) metadataOwnerLocked(sessionID string, mode ompIngressMode) uint64 {
-	load := s.installingLoad
-	if load != nil && load.wireID != 0 && load.binding.sessionID == sessionID {
-		if s.ownsInstallerMetadataLocked(load, mode) {
-			return load.binding.epoch
+	install := s.installingSession
+	if install != nil && install.wireID != 0 && install.binding.sessionID == sessionID {
+		if s.ownsInstallerMetadataLocked(install, mode) {
+			return install.binding.epoch
 		}
 		return 0
 	}
@@ -38,15 +38,15 @@ func (s *ompAdapterState) metadataOwnerLocked(sessionID string, mode ompIngressM
 	return 0
 }
 
-func (s *ompAdapterState) ownsInstallerMetadataLocked(load *ompLoadInstall, mode ompIngressMode) bool {
-	if load.rejected || load.ctx.Err() != nil {
+func (s *ompAdapterState) ownsInstallerMetadataLocked(install *ompSessionInstall, mode ompIngressMode) bool {
+	if install.rejected || install.ctx.Err() != nil {
 		return false
 	}
 	if mode == ompIngressLoadReplay {
-		sessionID := load.binding.sessionID
-		return s.replays[sessionID] == 1 && s.loadRequests[load.wireID] == sessionID
+		sessionID := install.binding.sessionID
+		return s.replays[sessionID] == 1 && s.loadRequests[install.wireID] == sessionID
 	}
-	return !load.replay || load.ready
+	return install.method == acp.AgentMethodSessionResume || install.ready
 }
 
 // Only the worker stages or emits metadata. A live frame queued behind the
@@ -58,12 +58,12 @@ func (s *ompAdapterState) consumeMetadata(item *notifWork) bool {
 	}
 	s.claim.Lock()
 	defer s.claim.Unlock()
-	if load := s.installingLoad; load != nil && owner == load.binding.epoch && !load.rejected && load.ctx.Err() == nil {
+	if install := s.installingSession; install != nil && owner == install.binding.epoch && !install.rejected && install.ctx.Err() == nil {
 		if update := item.notif.Update; update.Plan != nil {
-			load.metadata.plan = update.Plan
-			load.metadata.livePlan = item.ompMode == ompIngressLive
+			install.metadata.plan = update.Plan
+			install.metadata.livePlan = item.ompMode == ompIngressLive
 		} else if update.AvailableCommandsUpdate != nil {
-			load.metadata.commands = update.AvailableCommandsUpdate
+			install.metadata.commands = update.AvailableCommandsUpdate
 		}
 		return false
 	}
@@ -71,12 +71,12 @@ func (s *ompAdapterState) consumeMetadata(item *notifWork) bool {
 }
 
 func (s *ompAdapterState) bindMetadataLocked(sessionID string, restoring bool) ompMetadataSnapshot {
-	if restoring {
-		load := s.installingLoad
-		s.installingLoad = nil
-		if load != nil && load.ready && load.binding.sessionID == sessionID {
-			s.metadataBinding = load.binding
-			return load.metadata
+	install := s.installingSession
+	if restoring || (install != nil && install.method == acp.AgentMethodSessionNew) {
+		s.installingSession = nil
+		if install != nil && install.ready && install.binding.sessionID == sessionID {
+			s.metadataBinding = install.binding
+			return install.metadata
 		}
 	}
 	if restoring || s.metadataBinding.sessionID != sessionID {

@@ -20,9 +20,10 @@ applies this supervision to host commands for all tasks, not just transfers
 At startup recover dead owners before reconciling handoffs or starting
 ownership cleanup. The dispatch ownership proof covers the backend, not
 its subprocesses. While holding a root mutation, start host-side writers
-through a gated child launcher: mutating Git operations (including
-`git init` and any hooks they run), repository setup/cleanup, and
-task-level prepare commands, including the no-message paths. Bounded
+through a gated child launcher: scratch `git init` and its initial commit,
+worktree add/remove, checkout, restore, recreate and adoption writers
+and their hooks and filters, repository setup/cleanup, and task-level
+prepare commands, including the no-message paths. Bounded
 inspection commands are not writers and never acquire a child permit.
 Keep the existing adoption commit-time proof, but allow only explicit
 read-only Git subcommands with optional locks, hooks, lazy fetch and
@@ -79,11 +80,12 @@ an unexpected helper exit (even exit zero), or an incomplete handshake
 enters recovery. Never interpret the helper exit code as workload exit
 or cleanup proof. On Windows terminate and wait on the held Job Object.
 
-Use a cancellation-independent cleanup context bounded by 30 seconds and,
-for launch preparation, by the remaining launch phase deadline. It runs
-after the command's execution budget, within the existing launch allowance
-when applicable. Clear the child record only after the whole tree is
-proven closed. On timeout, retain the exact child and attempt, return a
+Use a cancellation-independent cleanup context of at most 30 seconds
+starting when the command exits, reaches its own budget or is canceled.
+It is not part of the command budget or any runtime launch phase; the next
+phase starts only after verified closure and gets its full budget.
+Clear the child record only after the whole tree is proven closed.
+On timeout, retain the exact child and attempt, return a
 retryable preparation error and let reconciliation observe the same
 anchor/job, including after restart. Do not start the agent, admit a new
 writer, or remove that workspace while closure is unconfirmed. Propagate
@@ -93,6 +95,29 @@ The live owner relinquishes write authority by CAS to `stopping`;
 only the cleanup reconciler can settle
 that exact attempt in this boot. After a crash require the normal
 backend-owner proof instead.
+
+Use a distinct `ProcessContainmentPendingError` with reason
+`process_containment_pending` and an internal exact attempt reference.
+Do not wrap `ErrWorkspacePreparing`: the legacy ready wait is not a
+containment check. Error text and public responses contain no paths,
+process IDs or internal attempt references. Web start/resume and MCP
+`spawn_session` surface a recoverable conflict; MCP `create_task` records
+the safe reason in its asynchronous auto-start diagnostic. Guide users
+to wait for cleanup or contact the operator if identity is unprovable,
+not to reset the workspace.
+
+Office direct and routed launches use a `process_containment_pending`
+routing status with an exact-attempt block reference. Apply the same
+generic-release exclusions and CAS principle as the preparation park.
+Only verified settlement of that attempt (checked in the lift pass and
+at startup as well as on settlement) returns the run to normal dispatch.
+The run header shows localized containment guidance without the block
+reference. Do not retry on a timer, charge a retry or escalate to the
+CEO while the attempt owns the fence. Cleanup scripts must propagate
+this error through best-effort cleanup. Move the durable cleanup job to
+retry-wait on the exact dependency; time spent awaiting proof must
+not exhaust the ordinary cleanup retry limit or replay the script.
+After closure is proven, continue removal from the settled checkpoint.
 
 On recovery check termination of each recorded OS session or job. A
 matching live Unix anchor continues cleanup after control-pipe EOF; wait
@@ -111,11 +136,15 @@ for positive evidence or require offline attestation. Do not infer
 death from a different host or PID namespace. No SQL lock spans a
 gated command or its cleanup.
 
-Mutating Git commands on task roots and their hooks, setup, cleanup and
+Git writers under task-root admission and their hooks and filters, setup, cleanup and
 prepare commands are foreground work. Background descendants in the
 same session or job are stopped with the command. A service intended to
 outlive a command must use a separate service or dev-script lifecycle,
 outside the owned session/job. Stop independently
 detached workspace writers before attempting a move; command
 containment does not supervise them.
+Agentctl Git actions, turn checkpoints and branch renames while a runtime
+is live retain the existing command behavior in `common/subproc`; this
+design does not put them under task-root admission. Repository transfer
+requires runtime quiescence rather than supervising those actions.
 

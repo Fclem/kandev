@@ -10,11 +10,11 @@ The host setup or cleanup shell can exit while descendants continue writing to a
 
 ## Decision
 
-Treat Kandev-run host Git commands that mutate task roots, including their hooks, host repository setup and cleanup, and host executor preparation as foreground work on every task. Kandev owns their process session or job and stops its remaining members on normal exit, timeout or cancellation. A service meant to outlive the command belongs to a separately managed service or dev-script lifecycle. Do not treat independently detached programs or an unrelated process with the same working directory as members of the command tree.
+Treat host commands run by backend task-root admission as foreground work, including scratch and worktree Git writers, their hooks and filters, repository setup and cleanup, and host preparation. Kandev stops the command's owned session or job on exit, timeout or cancellation. Persistent services use a separate service or dev-script lifecycle. Agent-runtime Git actions, including Changes-panel Git, keep their current process handling.
 
 ## Consequences
 
-Scripts and hooks that depended on an in-session background service surviving setup must move that service to its regular lifecycle. Existing preparation budgets and ordinary script failure behavior remain unchanged after the tree is proven closed. Unconfirmed termination is a distinct retryable preparation error: keep the root fenced and delay agent start or worktree removal until reconciliation verifies closure. Containment has a 30-second ceiling within the remaining launch-phase allowance where applicable. Remote scripts and the terminal workspace reaper are unchanged.
+Scripts and hooks that relied on an in-session background service must move it to that separate lifecycle. Existing budgets and ordinary script failure behavior remain unchanged after verified closure. Containment has its own 30-second ceiling after exit, timeout or cancellation, before any runtime launch phase begins. Unconfirmed termination is retryable and delays agent start or worktree removal until reconciliation verifies closure. Remote scripts and the terminal workspace reaper are unchanged.
 
 ## Alternatives Considered
 

@@ -24,9 +24,10 @@ without treating persistent services as setup work.
 #### Acceptance criteria
 
 - **AC-TASKS-HOST-SETUP-PROCESS-LIFETIME-001.1:** For any task, including one
-  that never moves, when a Kandev-managed host Git command that mutates a
-  task root (including its hooks), repository setup or cleanup command, or
-  executor prepare command exits, times out, or is canceled,
+  that never moves, when a backend-owned host command for creating,
+  preparing, restoring, adopting, or cleaning up a workspace exits, times
+  out, or is canceled, including Git commands in those operations and
+  their hooks and filters,
   Kandev shall stop the remaining processes in that command's owned session
   or job before treating the operation as settled.
 - **AC-TASKS-HOST-SETUP-PROCESS-LIFETIME-001.2:** Kandev shall not stop
@@ -34,15 +35,16 @@ without treating persistent services as setup work.
   service lifecycle as part of host command settlement. A service that must
   outlive setup uses that separate lifecycle.
 - **AC-TASKS-HOST-SETUP-PROCESS-LIFETIME-001.3:** When Kandev cannot
-  confirm the owned tree stopped within 30 seconds, or before the current
-  launch phase deadline if sooner, it shall return a retryable preparation
-  error. Agent start and worktree removal shall remain blocked until
+  confirm the owned tree stopped within 30 seconds of command exit,
+  timeout or cancellation, it shall return a retryable preparation error.
+  Agent start and worktree removal shall remain blocked until
   reconciliation, including after restart, verifies the tree has stopped.
-  The containment window does not consume the script budget or extend the
-  launch phase deadline.
+  Containment runs separately from the script and runtime launch budgets.
 
 ## Out of scope
 
 - Remote executor script lifetimes, timeout configuration, and whether a script
   error is fatal once its process tree is proven closed.
 - Terminal cleanup of other processes left in deleted task workspaces.
+- Git actions inside live runtimes, including Changes-panel Git actions,
+  turn checkpoints and live branch renames.

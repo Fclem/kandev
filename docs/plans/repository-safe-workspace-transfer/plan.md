@@ -320,6 +320,10 @@ Round 54 reviewed `dd1b1a3f21`: three findings. Map gate refusals at
 both recovery stages, defer pre-effect refusals without failing the task,
 and define containment-versus-cleanup reason precedence at capture.
 
+Round 55 reviewed `e93baa06c9`: two findings. Intercept pre-effect
+deferral before executor failure writes, and roll back only the losing
+launch's provisional scheduling state.
+
 ## Verification results
 
 The SQLite diagnostic probe used `seedTaskTransferFixture` and the real

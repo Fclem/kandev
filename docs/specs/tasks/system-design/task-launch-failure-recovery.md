@@ -100,18 +100,31 @@ only after the same reach check as Web start/resume. Preserve the source
 record and stamp. Render wait, operator or finish-setup guidance,
 respectively, not generic retry-reset guidance.
 
-For these types, a pre-effect admission refusal is a deferral, not a
-terminal launch failure. Carry proof the launch has neither performed
-root effects nor started the agent to `handleSessionLaunchFailureWithRetry`.
-Before any terminal handling, release only this launch's provisional
-admissions and CAS any session it prepared from `STARTING` back to its
-pre-launch state (`CREATED` for a new unstarted session). Do not
-overwrite a successor's state. Preserve the task, source launch record
-and stamp, open turns and queue. Do not create a recovery block, mark
-FAILED, wake the parent, process dependency completion or start a
-transient retry. Apply this to start, resume and both recovery relaunch
-paths. A launch whose own root command reached containment pending
-after it ran is not a pre-effect deferral.
+For these types, classify a pre-effect admission refusal with one shared
+typed predicate. The refusal must prove this launch has neither performed
+root effects nor started the agent; the reason alone is not proof.
+Apply it before terminal handling in executor `handleLaunchFailure` /
+`transitionLaunchFailure`, the resume failure switch, both quick-chat
+failure handlers, and `handleSessionLaunchFailureWithRetry`. Use the
+resume inspection-contention rollback to restore the prior session
+state, error and credential snapshot. Release only this launch's
+provisional admissions and CAS its prepared `STARTING` session back
+to its prior state (`CREATED` for a new unstarted session). Never
+overwrite a successor's state. Do not write an agent-error record or
+bootstrap failure transcript, run failure callbacks, mark FAILED,
+create a recovery block, wake a parent, process dependency completion,
+or schedule a transient retry. Preserve source/active errors and their
+stamps, open turns and queue. A launch whose own root command reached
+containment pending after it ran is not a pre-effect deferral.
+
+Keep the existing task scheduling claim until the launch outcome is
+known, including for `startCreatedSession`. For a pre-effect deferral,
+this launch does not commit its provisional `SCHEDULING` transition just
+because profile resolution succeeded. Restore the recorded prior task
+state only after the last overlapping start releases the same scheduling
+claim with no committed launch. CAS the owned scheduling transition;
+do not roll back a successor, including a newer `SCHEDULING` transition.
+Keep existing scheduling behavior for non-deferral outcomes.
 
 ## Initial prompt admission
 

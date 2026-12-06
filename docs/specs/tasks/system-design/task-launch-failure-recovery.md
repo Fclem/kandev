@@ -91,12 +91,27 @@ The existing `session.recover` action is unchanged. A failed recovery
 preserves the source error record, keeps it visible, and updates its typed
 category, bounded details, and valid actions. A successful recovery clears the
 source error only after its write and relaunch or move succeed.
-For `task.launch.recover`, a reset blocked by
-[root cleanup or containment](cross-workspace-task-transfer-root-writers.md)
-reports the closed reason in WebSocket error details. Preserve the source
-record and stamp; show the current blocker instead of retry-reset guidance.
-[A fresh authorized recovery](#recovery-action-contract) remains possible
-after settlement.
+
+In `wsRecoverTaskLaunch`, map typed or wrapped gate errors regardless of
+stage (reset or relaunch). Return `ErrorCodeConflict` with safe text and
+a closed `details.reason`: `cleanup_active`, `process_containment_pending`
+or `workspace_preparation_required`. Include an owning-task reference
+only after the same reach check as Web start/resume. Preserve the source
+record and stamp. Render wait, operator or finish-setup guidance,
+respectively, not generic retry-reset guidance.
+
+For these types, a pre-effect admission refusal is a deferral, not a
+terminal launch failure. Carry proof the launch has neither performed
+root effects nor started the agent to `handleSessionLaunchFailureWithRetry`.
+Before any terminal handling, release only this launch's provisional
+admissions and CAS any session it prepared from `STARTING` back to its
+pre-launch state (`CREATED` for a new unstarted session). Do not
+overwrite a successor's state. Preserve the task, source launch record
+and stamp, open turns and queue. Do not create a recovery block, mark
+FAILED, wake the parent, process dependency completion or start a
+transient retry. Apply this to start, resume and both recovery relaunch
+paths. A launch whose own root command reached containment pending
+after it ran is not a pre-effect deferral.
 
 ## Initial prompt admission
 

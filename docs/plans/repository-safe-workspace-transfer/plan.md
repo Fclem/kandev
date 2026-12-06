@@ -316,6 +316,10 @@ Round 53 reviewed `2a7e218c8b`: two findings. Reject already-active
 writers in the initial inventory snapshot, and deliver reset conflicts
 through launch recovery without prompting another reset.
 
+Round 54 reviewed `dd1b1a3f21`: three findings. Map gate refusals at
+both recovery stages, defer pre-effect refusals without failing the task,
+and define containment-versus-cleanup reason precedence at capture.
+
 ## Verification results
 
 The SQLite diagnostic probe used `seedTaskTransferFixture` and the real

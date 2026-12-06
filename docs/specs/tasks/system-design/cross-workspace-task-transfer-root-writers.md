@@ -192,6 +192,11 @@ and repository inventory those rows protect. Refuse busy at capture
 if any attempt or checkpoint is unsettled, even if it later settles
 without changing the epoch. Do not retain the snapshot during Git or
 filesystem inspection. Recheck epoch and blockers in the write reservation.
+At either check, reset returns `process_containment_pending` for a
+stopping attempt with unconfirmed containment and `cleanup_active` for
+other unsettled work. Transfer deliberately projects both as retryable
+`cleanup_active`; its generic guidance includes contacting the operator
+if cleanup remains blocked, without disclosing any attempt.
 
 ## Durable removal checkpoint
 
@@ -258,12 +263,11 @@ a successor's claim.
 
 The reset HTTP handler maps typed containment and cleanup conflicts
 to 409 with closed codes `process_containment_pending` and `cleanup_active`.
-`task.launch.recover` returns the same closed reason in WebSocket error
-details and safe text, preserving the existing source launch error and
-stamp. Neither reset nor launch recovery suggests repeating reset while
-blocked. On desktop and phone, explain to wait for cleanup or contact
-the operator if closure cannot be verified. Do not expose paths, PIDs
-or internal attempt references.
+`task.launch.recover` maps both reset and relaunch refusals as specified
+in the [launch recovery contract](task-launch-failure-recovery.md#recovery-action-contract).
+On desktop and phone, explain to wait for cleanup or contact the operator
+if closure cannot be verified. Do not expose paths, PIDs or internal
+attempt references, or suggest repeating reset while still blocked.
 
 Reconciliation must never promote a synchronous checkpoint. Match the
 exact caller token, backend ownership and checkpoint on busy close,

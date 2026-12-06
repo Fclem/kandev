@@ -296,6 +296,9 @@ type AgentExecution struct {
 	teardownWaiter            atomic.Bool
 	agentctlSourceMu          sync.RWMutex
 	remoteInstanceLifecycleMu ctxmutex.Mutex
+	// restartStop is a subprocess-only attempt under remoteInstanceLifecycleMu.
+	// A refused or interrupted restart never gives it runtime-disposal authority.
+	restartStop *executionTeardownAttempt
 	// contextResetMu owns the reset attempt boundary. While a session reset is
 	// in flight, bounded setup events and all retired-watch projections are
 	// retained until the lifecycle manager commits the new ACP session. A

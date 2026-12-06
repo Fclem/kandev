@@ -1275,15 +1275,9 @@ func (m *Manager) ResetAgentContext(ctx context.Context, executionID string) err
 		return err
 	}
 	defer operationRelease()
-	// Close the stream boundary only once previously admitted operations have
-	// finished; their preambles and evidence still belong to the outgoing owner.
-	if err := execution.beginContextReset(); err != nil {
-		return err
-	}
 
 	client, releaseClient := execution.AcquireAgentCtlClient()
 	if client == nil {
-		execution.failContextReset(false, "agentctl client is unavailable")
 		return fmt.Errorf("execution %q has no agentctl client", executionID)
 	}
 
@@ -1292,38 +1286,17 @@ func (m *Manager) ResetAgentContext(ctx context.Context, executionID string) err
 	// it must not replace the task's pre-reset restoration intent.
 	runtimeConfig := m.captureSessionRuntimeConfigForReset(ctx, execution)
 
-	// Clear the old catalog before creating the fresh session. The new
-	// session_models event is delivered asynchronously and must be the only
-	// catalog consulted by the reset decision.
-	_ = m.executionStore.WithLock(executionID, func(exec *AgentExecution) {
-		exec.SetModelState(nil)
-	})
-
-	// Resolve agent config and MCP servers for session reset
-	agentConfig, err := m.getAgentConfigForExecution(execution)
+	// Local preparation leaves the outgoing stream and catalog admitted.
+	agentConfig, _, err := m.getAgentConfigAndProfileForExecution(ctx, execution)
 	if err != nil {
 		releaseClient()
-		execution.failContextReset(false, err.Error())
-		m.logger.Info("cannot resolve agent config for session reset, falling back to process restart",
-			zap.String("execution_id", executionID), zap.Error(err))
-		if restartErr := m.restartAgentProcess(ctx, executionID, &runtimeConfig); restartErr != nil {
-			execution.failContextReset(true, restartErr.Error())
-			return restartErr
-		}
-		return nil
+		return fmt.Errorf("resolve agent config for session reset: %w", err)
 	}
 
 	operation, err := m.prepareExecutionMCP(ctx, execution, agentConfig)
 	if err != nil {
 		releaseClient()
-		execution.failContextReset(false, err.Error())
-		m.logger.Warn("cannot resolve MCP servers for session reset, falling back to process restart",
-			zap.String("execution_id", executionID), zap.Error(err))
-		if restartErr := m.restartAgentProcess(ctx, executionID, &runtimeConfig); restartErr != nil {
-			execution.failContextReset(true, restartErr.Error())
-			return restartErr
-		}
-		return nil
+		return fmt.Errorf("resolve MCP servers for session reset: %w", err)
 	}
 
 	ctx = operation.context(ctx)
@@ -1336,6 +1309,18 @@ func (m *Manager) ResetAgentContext(ctx context.Context, executionID string) err
 	// execution lifecycle lock indefinitely.
 	mcpStartupGeneration := execution.startupAttemptSnapshot()
 	resetCtx, cancelReset := context.WithTimeout(ctx, resetAgentContextRequestTimeout)
+	if err := resetCtx.Err(); err != nil {
+		cancelReset()
+		releaseClient()
+		return err
+	}
+	if err := execution.beginContextReset(); err != nil {
+		cancelReset()
+		releaseClient()
+		return err
+	}
+	// Only the new session's catalog can qualify configuration restoration.
+	execution.SetModelState(nil)
 	resetResult, err := client.ResetSessionWithResult(resetCtx, execution.WorkspacePath, mcpServers)
 	newSessionID := resetResult.SessionID
 	resetErr := resetCtx.Err()
@@ -1945,9 +1930,8 @@ func (m *Manager) RestartAgentProcess(ctx context.Context, executionID string) e
 	return nil
 }
 
-// restartAgentProcess restarts an ACP process. When runtimeConfigOverride is
-// supplied, it is the immutable pre-reset snapshot and must be used instead of
-// reading state again after ResetAgentContext has cleared the old catalog.
+// restartAgentProcess restarts an ACP process under the caller's exclusive
+// lease. A runtimeConfigOverride is the pre-reset snapshot.
 func (m *Manager) restartAgentProcess(
 	ctx context.Context,
 	executionID string,
@@ -1982,6 +1966,9 @@ func (m *Manager) restartAgentProcess(
 			return err
 		}
 	}
+	if err := m.stopAgentProcessForRestart(ctx, execution, client); err != nil {
+		return err
+	}
 	if preparation.profileInfo != nil {
 		_ = m.executionStore.WithLock(executionID, func(current *AgentExecution) {
 			if preparation.profileInfo.ProfileID != "" {
@@ -1992,11 +1979,7 @@ func (m *Manager) restartAgentProcess(
 	}
 	execution.beginStartupAttemptPreservingIdentity()
 
-	// 1. Close WebSocket streams (updates + workspace). Use per-stream Close
-	// methods rather than client.Close — the latter is a terminal drain
-	// barrier that flips the client into a closed state and would block
-	// every StreamUpdates/StreamWorkspace call that this same restart path
-	// makes a few lines below.
+	// Only the outgoing streams close; the retained helper serves the successor.
 	client, releaseClient = execution.AcquireAgentCtlClient()
 	if client == nil {
 		return fmt.Errorf("execution %q has no agentctl client", executionID)
@@ -2005,10 +1988,7 @@ func (m *Manager) restartAgentProcess(
 	client.CloseWorkspaceStream()
 	releaseClient()
 
-	// 2. Stop the agent subprocess via agentctl (keeps agentctl server alive)
-	m.stopAgentProcessForRestart(ctx, execution)
-
-	// 3. Reset execution state after the replacement command has been validated.
+	// Reset execution state only after the outgoing child's retained stop.
 	m.resetAgentRestartState(executionID, preparation)
 
 	// 4. Wait for agentctl to be ready (it should still be running)
@@ -2079,20 +2059,6 @@ func (m *Manager) restartAgentProcess(
 
 	m.eventPublisher.PublishAgentEvent(ctx, events.AgentContextReset, execution)
 	return nil
-}
-
-func (m *Manager) stopAgentProcessForRestart(ctx context.Context, execution *AgentExecution) {
-	client, releaseClient := execution.AcquireAgentCtlClient()
-	defer releaseClient()
-	if client == nil {
-		return
-	}
-	if err := client.Stop(ctx); err != nil {
-		m.logger.Warn("failed to stop agent subprocess during restart",
-			zap.String("execution_id", execution.ID),
-			zap.Error(err))
-		// Continue — the process may already be stopped
-	}
 }
 
 type agentRestartPreparation struct {

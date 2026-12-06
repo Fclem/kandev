@@ -519,9 +519,8 @@ func (s *Server) rememberDiscardedAttachmentAttemptLocked(attemptID string) {
 }
 
 // mcpHTTPContext snapshots the backend-owned attachment attempt before the MCP
-// transport dispatches a request. Modern requests are stateless, so their
-// hooks must retain the attempt that accepted the request even if a later
-// lifecycle operation rolls the server over to a new attempt.
+// transport dispatches a request. Legacy initialize and registration share it;
+// modern requests carry it across their stateless hooks.
 func (s *Server) mcpHTTPContext(ctx context.Context, _ *http.Request) context.Context {
 	s.attachmentMu.RLock()
 	attempt := s.attachmentForRequestLocked(ctx)
@@ -616,14 +615,14 @@ func (s *Server) observeMCPRequestWithTools(
 		s.attachmentMu.RLock()
 		attempt, ok := s.attachmentAttempts[mcpAttachmentKey(connectionID, serverNames...)]
 		reporter := s.attachmentReporter
-		if scoped, tagged := ctx.Value(stagedAttachmentContextKey{}).(streams.MCPAttachmentAttempt); tagged {
-			attempt, ok = scoped, scoped.AttemptID != ""
-		} else if !ok && connectionID != "" && kind == streams.MCPAttachmentEvidenceInitializeObserved {
-			// Streamable HTTP registers a legacy POST initialize session after
-			// handling the request. Attribute its initialize evidence to the
-			// current attempt until the registration hook records the connection.
-			attempt = s.attachmentAttempt
+		if !ok && connectionID != "" && kind == streams.MCPAttachmentEvidenceInitializeObserved {
+			// HTTP registers the session after initialize. Use the same
+			// request snapshot for both hooks, not the current attempt.
+			attempt = s.attachmentSnapshotLocked(ctx)
 			ok = attempt.AttemptID != ""
+		}
+		if tag, tagged := ctx.Value(stagedAttachmentContextKey{}).(streams.MCPAttachmentAttempt); tagged && tag.AttemptID != attempt.AttemptID {
+			ok = false
 		}
 		s.attachmentMu.RUnlock()
 		if !ok || reporter == nil || attempt.AttemptID == "" {
@@ -633,11 +632,8 @@ func (s *Server) observeMCPRequestWithTools(
 		return
 	}
 
-	attempt, hasSnapshot := mcpAttachmentAttemptFromContext(ctx)
 	s.attachmentMu.RLock()
-	if !hasSnapshot {
-		attempt = s.attachmentAttempt
-	}
+	attempt := s.attachmentSnapshotLocked(ctx)
 	reporter := s.attachmentReporter
 	s.attachmentMu.RUnlock()
 	if reporter == nil || attempt.AttemptID == "" {
@@ -646,16 +642,28 @@ func (s *Server) observeMCPRequestWithTools(
 	s.reportMCPConnectionWithTools(reporter, attempt, "", kind, toolCount, summary, tools, serverNames...)
 }
 
+// The caller holds attachmentMu.
+func (s *Server) attachmentSnapshotLocked(ctx context.Context) streams.MCPAttachmentAttempt {
+	if attempt, ok := mcpAttachmentAttemptFromContext(ctx); ok {
+		return attempt
+	}
+	return s.attachmentForRequestLocked(ctx)
+}
+
 func (s *Server) registerMCPConnection(ctx context.Context, connectionID string, serverNames ...string) {
 	s.attachmentMu.Lock()
-	attempt := s.attachmentForRequestLocked(ctx)
-	reporter := s.attachmentReporter
+	attempt := s.attachmentSnapshotLocked(ctx)
+	key := mcpAttachmentKey(connectionID, serverNames...)
 	_, discarded := s.discardedAttachmentAttempt[attempt.AttemptID]
-	if !discarded && connectionID != "" && attempt.AttemptID != "" {
-		s.attachmentAttempts[mcpAttachmentKey(connectionID, serverNames...)] = attempt
+	_, registered := s.attachmentAttempts[key]
+	if discarded || registered || connectionID == "" || attempt.AttemptID == "" {
+		s.attachmentMu.Unlock()
+		return
 	}
+	s.attachmentAttempts[key] = attempt
+	reporter := s.attachmentReporter
 	s.attachmentMu.Unlock()
-	if reporter == nil || attempt.AttemptID == "" {
+	if reporter == nil {
 		return
 	}
 	s.reportMCPConnection(reporter, attempt, connectionID, streams.MCPAttachmentEvidenceSessionAccepted, 0, "", serverNames...)
@@ -701,7 +709,7 @@ func (s *Server) reportMCPConnectionWithTools(
 		// a defense for any other evidence producer.
 		tools, _ = streams.NormalizeMCPToolCatalog(tools, toolCount)
 	}
-	s.publishAttachmentEvidence(reporter, streams.MCPAttachmentEvidence{
+	s.publishAttachmentEvidence(reporter, connectionID, streams.MCPAttachmentEvidence{
 		NativeBindingScoped: attempt.NativeBindingScoped,
 		BuiltinPackage:      builtinEvidencePackage(attempt.BuiltinPackages, mcpEvidenceServerName(serverNames...)),
 		AttemptID:           attempt.AttemptID,
@@ -719,9 +727,15 @@ func (s *Server) reportMCPConnectionWithTools(
 
 func (s *Server) publishAttachmentEvidence(
 	reporter func(streams.MCPAttachmentEvidence),
+	connectionID string,
 	evidence streams.MCPAttachmentEvidence,
 ) {
 	s.attachmentMu.Lock()
+	if connectionID != "" && needsMCPRegistration(evidence.Kind) &&
+		s.attachmentAttempts[mcpAttachmentKey(connectionID, evidence.ServerName)].AttemptID != evidence.AttemptID {
+		s.attachmentMu.Unlock()
+		return
+	}
 	if _, discarded := s.discardedAttachmentAttempt[evidence.AttemptID]; discarded {
 		s.attachmentMu.Unlock()
 		return
@@ -741,6 +755,15 @@ func (s *Server) publishAttachmentEvidence(
 	s.attachmentMu.Unlock()
 	if reporter != nil {
 		reporter(evidence)
+	}
+}
+
+func needsMCPRegistration(kind streams.MCPAttachmentEvidenceKind) bool {
+	switch kind {
+	case streams.MCPAttachmentEvidenceInitializeObserved, streams.MCPAttachmentEvidenceSessionAccepted, streams.MCPAttachmentEvidenceConnectionClosed:
+		return false
+	default:
+		return true
 	}
 }
 

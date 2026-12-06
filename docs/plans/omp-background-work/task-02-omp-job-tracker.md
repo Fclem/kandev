@@ -4217,3 +4217,74 @@ the local Go lint deadline extended to twenty minutes.
 
 No SQL, schema, steering, or rendered UI changes. WO04 retains browser and
 live-provider release evidence.
+
+### Round 36: reset dispatch, MCP lifetimes, retained restart
+
+AC-AGENTS-BACKGROUND-WORK-012.6:
+
+1. Exclusive reset admission blocks new provider work without closing the
+   outgoing stream boundary during local configuration and MCP resolution.
+   Local failure leaves the native binding, model catalog, and reader intact
+   and hands the deferred MCP selection back to that native session.
+2. The reset drains and staged HTTP replay coalesce by server and exact
+   connection lifetime. Activity cannot rotate a lifetime. Under the
+   existing per-class bound, obsolete closed lifetimes are compacted by
+   close order, preferring the churning server's own history. Retained
+   setup, catalog, and transitions replay in producer order.
+3. A legacy registration owns its observations and close. A mismatched
+   request tag does not publish evidence. Initialize and registration use
+   the same HTTP request snapshot; stateless requests keep their own path.
+4. Explicit and fallback process restart retain the predecessor's stream
+   and startup generation until the exact producer/child retained stop
+   has reaped and the journal acknowledges its flush target. An uncertain
+   stop retains its claim on the execution for a retry; it cannot mark
+   the producer dead or grant instance disposal authority.
+
+RED on the round-36 repros before their production corrections:
+
+- `TestReview36CancelAfterExclusiveBeforeProviderDispatch`: outgoing
+  evidence hidden; fallback advanced startup, cleared the binding and model,
+  and left the reset fenced.
+- `TestReview36ResetConnectionPressure`: both drains lost the final
+  connection/catalog or authoritative close after transition churn.
+  `TestReview36StagedHTTP/connection-pressure` lost the same ordering
+  through the tagged HTTP transport.
+- `TestReview36StagedHTTP/registered-owner`: an A connection produced
+  a tools/list observation for B; its DELETE remained attributed to A.
+- `TestReview36FallbackRestartRetainsOutgoingInspectionReader`: both
+  restart entry points sent legacy stop to a supporting peer and had no
+  exact retained receipt; the child mismatch still permitted replacement.
+
+The base for the affected production paths was
+`37283dfa35122a7d835902fda12f308ad75ba14e`.
+
+Focused race GREEN:
+
+```bash
+cd apps/backend
+pattern='^(TestReview3[56].*'
+pattern+='|TestManager_ResetAgentContext_(DelayedProviderSessionIsFenced|CallerDeadlinePrecedesRequestTimeout|FallbackReusesCapturedRuntimeConfig|ReappliesSessionRuntimeConfig)'
+pattern+='|TestManager_RestartAgentProcess_(Success|StopErrorIsNonFatal)'
+pattern+='|TestMCPAttachmentHistoryConnectionClosedOnlyClearsMatchingConnection'
+pattern+='|TestMCPProtocolCompatibility_.*Evidence.*|TestBuiltinAttachment.*'
+pattern+='|TestGuardedStopRefusesForeignProducerAndSealedAttempt'
+pattern+='|TestGuardedRetainedStopReportsStalledAppendWithoutReleasingOwner'
+pattern+='|TestInspectionTeardownKeepsJournalUntilTerminalACK)$'
+go test -trimpath -race -p=5 -count=1 -timeout=90s -run "$pattern" \
+  ./internal/agent/runtime/lifecycle ./internal/agentctl/types/streams \
+  ./internal/mcp/server ./internal/agentctl/server/api ./internal/agentctl/server/process
+```
+
+The restart regression runs a scripted ACP child through agentctl HTTP/WS,
+projects retirement into SQLite, and observes its bbolt ACK before the
+replacement start request, including when that request fails. It also checks
+exact child mismatch, successful restart, and absence of a producer death
+fence. The queued-cancel and late-provider controls preserve the admission and
+uncertainty behavior.
+
+After flattening the retained-stop admission branch for `nestif`, the
+round-36 lifecycle tests and the legacy restart and captured-config controls
+passed again with `-race`.
+
+Changed Go files are gofmt-clean. No SQL, schema, steering, or rendered UI
+changes. WO04 retains browser and live-provider release evidence.

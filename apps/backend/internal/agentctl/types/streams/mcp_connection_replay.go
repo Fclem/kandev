@@ -13,18 +13,20 @@ type MCPReplayItem[T any] struct {
 
 // MCPConnectionReplay buffers one attachment attempt until its preamble is
 // published. Callers own synchronization and keep attempts in separate buffers.
-// A connection transition starts a new coalescing segment for that server.
+// Activity never opens a new coalescing segment for another connection.
 type MCPConnectionReplay[T any] struct {
-	items     []MCPReplayItem[T]
-	servers   map[string]mcpReplaySegment
+	buckets   [mcpReplayClassCount]map[mcpReplayKey]MCPReplayItem[T]
 	lastOrder int
-	counts    [mcpReplayClassCount]int
-	reordered bool
 }
 
-type mcpReplaySegment struct {
-	connection string
-	slots      [mcpReplayTransition]int // one-based indices; zero is absent
+type mcpReplayConnection struct {
+	server string
+	id     string
+}
+
+type mcpReplayKey struct {
+	mcpReplayConnection
+	kind MCPAttachmentEvidenceKind
 }
 
 const (
@@ -46,33 +48,27 @@ func (r *MCPConnectionReplay[T]) Keep(order int, evidence *MCPAttachmentEvidence
 		order = r.lastOrder + 1
 	}
 	r.lastOrder = order
-	class := mcpReplayClass(evidence.Kind)
-	if class == mcpReplayTransition {
-		if r.append(class, order, value) {
-			delete(r.servers, evidence.ServerName)
-		}
+	connection := mcpReplayConnection{server: evidence.ServerName, id: evidence.ConnectionID}
+	key := mcpReplayKey{connection, evidence.Kind}
+	if connection.id != "" && r.closeOrder(connection) != 0 {
 		return
 	}
-	segment := r.servers[evidence.ServerName]
-	if segment.connection != evidence.ConnectionID {
-		segment = mcpReplaySegment{connection: evidence.ConnectionID}
-	}
-	if slot := segment.slots[class]; slot != 0 {
-		// Protocol acceptance establishes the first observation. Usage and
-		// catalog snapshots carry the newest evidence in this segment.
-		if class != mcpReplayProtocol {
-			r.items[slot-1] = MCPReplayItem[T]{Order: order, Value: *value}
-			r.reordered = r.reordered || slot != len(r.items)
+	class := mcpReplayClass(key.kind)
+	bucket := r.buckets[class]
+	if _, ok := bucket[key]; ok {
+		switch key.kind {
+		case MCPAttachmentEvidenceProtocolAccepted, MCPAttachmentEvidenceInitializeObserved,
+			MCPAttachmentEvidenceSessionAccepted, MCPAttachmentEvidenceConnectionClosed:
+			return // Keep the first evidence of each boundary.
 		}
-		return
+	} else if len(bucket) == maxMCPConnectionReplaySlotsPerClass {
+		r.makeRoom(bucket, connection.server)
 	}
-	if r.append(class, order, value) {
-		segment.slots[class] = len(r.items)
-		if r.servers == nil {
-			r.servers = make(map[string]mcpReplaySegment)
-		}
-		r.servers[evidence.ServerName] = segment
+	if bucket == nil {
+		bucket = make(map[mcpReplayKey]MCPReplayItem[T])
+		r.buckets[class] = bucket
 	}
+	bucket[key] = MCPReplayItem[T]{Order: order, Value: *value}
 }
 
 func mcpReplayClass(kind MCPAttachmentEvidenceKind) int {
@@ -88,21 +84,58 @@ func mcpReplayClass(kind MCPAttachmentEvidenceKind) int {
 	}
 }
 
-func (r *MCPConnectionReplay[T]) append(class, order int, value *T) bool {
-	if r.counts[class] >= maxMCPConnectionReplaySlotsPerClass {
-		return false
+func (r *MCPConnectionReplay[T]) closeOrder(connection mcpReplayConnection) int {
+	return r.buckets[mcpReplayTransition][mcpReplayKey{connection, MCPAttachmentEvidenceConnectionClosed}].Order
+}
+
+// Under pressure reclaim an obsolete lifetime before replacing live evidence.
+// Prefer compaction within the same server so churn cannot erase unrelated
+// servers' close/reconnect evidence while it has obsolete evidence of its own.
+func (r *MCPConnectionReplay[T]) makeRoom(bucket map[mcpReplayKey]MCPReplayItem[T], server string) {
+	var victim mcpReplayKey
+	var priority, oldest int
+	for key, item := range bucket {
+		rank, order := 0, item.Order
+		if closed := r.closeOrder(key.mcpReplayConnection); key.id != "" && closed != 0 {
+			order = closed
+			rank = 1
+			if key.server == server {
+				rank = 2
+			}
+		}
+		if oldest == 0 || rank > priority || (rank == priority && order < oldest) {
+			victim, priority, oldest = key, rank, order
+		}
 	}
-	r.counts[class]++
-	r.items = append(r.items, MCPReplayItem[T]{Order: order, Value: *value})
-	return true
+	if priority == 0 {
+		delete(bucket, victim)
+		return
+	}
+	for _, retained := range r.buckets {
+		for key := range retained {
+			if key.mcpReplayConnection == victim.mcpReplayConnection {
+				delete(retained, key)
+			}
+		}
+	}
 }
 
 // Drain transfers the retained events in stream order and resets the buffer.
 func (r *MCPConnectionReplay[T]) Drain() []MCPReplayItem[T] {
-	items := r.items
-	if r.reordered {
-		slices.SortFunc(items, func(a, b MCPReplayItem[T]) int { return cmp.Compare(a.Order, b.Order) })
+	count := 0
+	for _, bucket := range r.buckets {
+		count += len(bucket)
 	}
+	if count == 0 {
+		return nil
+	}
+	items := make([]MCPReplayItem[T], 0, count)
+	for _, bucket := range r.buckets {
+		for _, item := range bucket {
+			items = append(items, item)
+		}
+	}
+	slices.SortFunc(items, func(a, b MCPReplayItem[T]) int { return cmp.Compare(a.Order, b.Order) })
 	*r = MCPConnectionReplay[T]{}
 	return items
 }

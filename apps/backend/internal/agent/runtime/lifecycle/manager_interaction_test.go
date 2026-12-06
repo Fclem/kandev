@@ -210,6 +210,9 @@ func newRestartMockAgentctlServer(t *testing.T, failStop, failSessionNew bool) *
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte(`{"ok":true}`))
 	})
+	mux.HandleFunc("/api/v1/status", func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"agent_status":"running"}`))
+	})
 	mux.HandleFunc("/identity", func(w http.ResponseWriter, _ *http.Request) {
 		m.mu.Lock()
 		supportsPreparation := m.supportsManagedRuntimePreparation

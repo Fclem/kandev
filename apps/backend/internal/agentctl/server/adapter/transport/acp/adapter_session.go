@@ -659,10 +659,11 @@ func mapToHTTPHeaders(headers map[string]string) []acp.HttpHeader {
 //
 //nolint:funlen // pre-existing length preserved from adapter.go file split
 func (a *Adapter) LoadSession(ctx context.Context, sessionID string, mcpServers []types.McpServer) error {
-	if err := a.lockSessionTransition(ctx); err != nil {
+	release, err := a.lockRestoreTransition(ctx, sessionID)
+	if err != nil {
 		return err
 	}
-	defer a.sessionTransitionMu.Unlock()
+	defer release()
 	if err := a.lockConfigChange(ctx); err != nil {
 		return err
 	}
@@ -899,7 +900,18 @@ func (a *Adapter) sessionBindingShutdown() error {
 // replay. It is used for idle MCP reconfiguration when initialize advertised
 // sessionCapabilities.resume.
 func (a *Adapter) ResumeSession(ctx context.Context, sessionID string, mcpServers []types.McpServer) error {
-	a.configChangeMu.Lock()
+	if a.omp != nil {
+		release, err := a.lockRestoreTransition(ctx, sessionID)
+		if err != nil {
+			return err
+		}
+		defer release()
+		if err := a.lockConfigChange(ctx); err != nil {
+			return err
+		}
+	} else {
+		a.configChangeMu.Lock()
+	}
 	defer a.configChangeMu.Unlock()
 	a.mu.Lock()
 	conn := a.acpConn

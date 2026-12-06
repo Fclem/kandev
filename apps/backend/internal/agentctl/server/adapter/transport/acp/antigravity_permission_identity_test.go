@@ -25,7 +25,7 @@ func TestAntigravityCallIdentityPublishesWithActiveCall(t *testing.T) {
 	writerDone := make(chan struct{})
 	go func() {
 		close(writerStarted)
-		a.trackToolCallPayload("session-1", "call-1", &streams.NormalizedPayload{}, call)
+		a.trackToolCallPayload("session-1", "call-1", &streams.NormalizedPayload{}, call, 0)
 		close(writerDone)
 	}()
 	<-writerStarted

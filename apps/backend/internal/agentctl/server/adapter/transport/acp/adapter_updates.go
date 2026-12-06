@@ -47,6 +47,7 @@ type notifWork struct {
 
 type ompIngressPrompt struct {
 	ref       ompLaunchRef
+	wireID    uint64
 	captured  bool
 	uncertain bool
 }
@@ -370,7 +371,7 @@ func (a *Adapter) handleACPUpdate(
 	var event, leadingEvent *AgentEvent
 	var claudeResumeUpdate *AgentEvent
 	if !suppressed {
-		event = a.convertNotificationForGeneration(n, promptGeneration)
+		event = a.convertNotificationForGeneration(n, promptGeneration, owner.wireID)
 		if copilotNotice != "" && event != nil {
 			if event.Data == nil {
 				event.Data = make(map[string]any)
@@ -644,11 +645,11 @@ func (a *Adapter) emitDialectContextWindow(sessionID string, meta map[string]any
 
 // convertNotification converts an ACP SessionNotification to an AgentEvent.
 func (a *Adapter) convertNotification(n acp.SessionNotification) *AgentEvent {
-	return a.convertNotificationForGeneration(n, a.currentPromptGeneration())
+	return a.convertNotificationForGeneration(n, a.currentPromptGeneration(), 0)
 }
 
-func (a *Adapter) convertNotificationForGeneration(n acp.SessionNotification, promptGeneration uint64) *AgentEvent {
-	if event, handled := a.convertACPContentNotification(n, promptGeneration); handled {
+func (a *Adapter) convertNotificationForGeneration(n acp.SessionNotification, promptGeneration, wireID uint64) *AgentEvent {
+	if event, handled := a.convertACPContentNotification(n, promptGeneration, wireID); handled {
 		return event
 	}
 	event, _ := a.convertACPSessionNotification(n)
@@ -657,7 +658,7 @@ func (a *Adapter) convertNotificationForGeneration(n acp.SessionNotification, pr
 
 func (a *Adapter) convertACPContentNotification(
 	n acp.SessionNotification,
-	promptGeneration uint64,
+	promptGeneration, wireID uint64,
 ) (*AgentEvent, bool) {
 	u := n.Update
 	sessionID := string(n.SessionId)
@@ -691,7 +692,7 @@ func (a *Adapter) convertACPContentNotification(
 		return nil, true
 
 	case u.ToolCall != nil:
-		return a.convertToolCallUpdateForGeneration(sessionID, u.ToolCall, promptGeneration), true
+		return a.convertToolCallUpdateForGeneration(sessionID, u.ToolCall, promptGeneration, wireID), true
 
 	case u.ToolCallUpdate != nil:
 		return a.convertToolCallResultUpdateForGeneration(sessionID, u.ToolCallUpdate, promptGeneration), true

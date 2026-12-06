@@ -108,13 +108,13 @@ func (a *Adapter) convertContentBlockToStreams(cb acp.ContentBlock) *streams.Con
 
 // convertToolCallUpdate converts a ToolCall notification to an AgentEvent.
 func (a *Adapter) convertToolCallUpdate(sessionID string, tc *acp.SessionUpdateToolCall) *AgentEvent {
-	return a.convertToolCallUpdateForGeneration(sessionID, tc, a.currentPromptGeneration())
+	return a.convertToolCallUpdateForGeneration(sessionID, tc, a.currentPromptGeneration(), 0)
 }
 
 func (a *Adapter) convertToolCallUpdateForGeneration(
 	sessionID string,
 	tc *acp.SessionUpdateToolCall,
-	promptGeneration uint64,
+	promptGeneration, wireID uint64,
 ) *AgentEvent {
 	args := map[string]any{}
 
@@ -153,6 +153,7 @@ func (a *Adapter) convertToolCallUpdateForGeneration(
 		toolCallID,
 		normalizedPayload,
 		tc,
+		wireID,
 	)
 	if suppress {
 		return nil
@@ -235,6 +236,7 @@ func (a *Adapter) trackToolCallPayload(
 	toolCallID string,
 	payload *streams.NormalizedPayload,
 	call *acp.SessionUpdateToolCall,
+	wireID uint64,
 ) (*streams.NormalizedPayload, string, codexSubagentSignal, string, string, bool) {
 	eventType := streams.EventTypeToolCall
 	signal := codexSubagentSignalNone
@@ -258,6 +260,7 @@ func (a *Adapter) trackToolCallPayload(
 		a.applyPendingCursorTaskMetaLocked(sessionID, toolCallID, payload)
 		a.trackAntigravityPermissionToolNameLocked(sessionID, call)
 		a.activeToolCalls[toolCallID] = payload
+		a.recordOMPToolOwnerLocked(toolCallID, wireID)
 		return payload, eventType, signal, toolCallID, "", false
 	}
 
@@ -1014,6 +1017,9 @@ func (a *Adapter) convertToolCallResultUpdateForGeneration(
 		})
 		if payload == nil || !payload.IsActiveBackgroundWork() {
 			delete(a.activeToolCalls, emittedToolCallID)
+			if a.omp != nil {
+				delete(a.omp.toolOwners, emittedToolCallID)
+			}
 			a.forgetPromptHandoffToolLocked(emittedToolCallID)
 		}
 		// Also drop tracked Monitor: this terminal update is the

@@ -2,7 +2,6 @@ package acp
 
 import (
 	"context"
-	"errors"
 	"sync"
 
 	"github.com/coder/acp-go-sdk"
@@ -12,18 +11,14 @@ import (
 	"github.com/kandev/kandev/internal/agentctl/types/streams"
 )
 
-// errRestoreAfterUnobservedPrompt refuses a same-handle restore while a
-// prompt's session/prompt response was never observed: OMP handles
-// session/load independently of its prompt queue, so the remote prompt may
-// still be open and its live job frames would be indistinguishable from
-// replay. Only a transport replacement clears it.
-var errRestoreAfterUnobservedPrompt = errors.New(
-	"same-handle restore refused: the previous prompt's response was not observed; replace the transport")
-
 // ompAdapterState wires the OMP job tracker into one adapter incarnation.
 type ompAdapterState struct {
 	tracker *ompJobTracker
 	wake    chan struct{}
+
+	// Active ordinary cards carry the exact opening prompt RPC. Adapter.mu
+	// guards this map together with activeToolCalls.
+	toolOwners map[string]uint64
 
 	// claim serializes frame admission, reduction, and inspection boundaries.
 	// Nothing under it waits for the foreground worker or queue capacity.
@@ -32,7 +27,6 @@ type ompAdapterState struct {
 	intakeClosed    bool
 	promptSessionID string
 	promptRef       ompLaunchRef
-	promptUncertain bool
 	promptWireID    uint64
 	promptReplied   bool
 	launchQualified bool
@@ -44,6 +38,10 @@ type ompAdapterState struct {
 	replays         map[string]int
 	installingLoad  *ompLoadInstall
 	unreduced       []*ompEvidence
+
+	// A late wire reply can reopen foreground attribution without proving
+	// restore safety. That needs a subsequent observed prompt on this handle.
+	uncertainRestores map[string]struct{}
 
 	// Only the prompt-gate owner reads or replaces this admission fence.
 	cancelQueued <-chan struct{}
@@ -74,6 +72,28 @@ func newOMPAdapterState(agentID string, backgroundWorkEnabled bool) *ompAdapterS
 	state := &ompAdapterState{wake: make(chan struct{}, 1), rpcSlot: make(chan struct{}, 1)}
 	state.tracker = newOMPJobTracker(uuid.NewString(), nil, state.signal)
 	return state
+}
+
+func (a *Adapter) recordOMPToolOwnerLocked(toolCallID string, wireID uint64) {
+	if a.omp == nil {
+		return
+	}
+	if wireID == 0 {
+		delete(a.omp.toolOwners, toolCallID)
+		return
+	}
+	if a.omp.toolOwners == nil {
+		a.omp.toolOwners = make(map[string]uint64)
+	}
+	a.omp.toolOwners[toolCallID] = wireID
+}
+
+func (a *Adapter) ownsToolForPromptSweepLocked(toolCallID string, turn *promptTurnState) bool {
+	if a.omp == nil {
+		return true
+	}
+	owner := a.omp.toolOwners[toolCallID]
+	return owner != 0 && turn != nil && turn.ompDispatch != nil && owner == turn.ompDispatch.wireID
 }
 
 func (s *ompAdapterState) signal() {
@@ -152,6 +172,7 @@ func (s *ompAdapterState) capturePromptLocked(sessionID string) ompIngressPrompt
 	owner.uncertain = s.foregroundFence[sessionID] != 0 || (ownsSession && s.promptReplied)
 	if ownsSession && !owner.uncertain {
 		owner.ref = s.promptRef
+		owner.wireID = s.promptWireID
 	}
 	return owner
 }
@@ -237,14 +258,25 @@ func (a *Adapter) ompPromptClosed(responseObserved, cancelAbandoned bool) (bool,
 		}
 		s.foregroundFence[s.promptSessionID] = s.promptWireID
 	}
+	s.noteRestoreBoundaryLocked(responseObserved)
 	s.promptWireID, s.promptReplied = 0, false
-	a.omp.promptSessionID, a.omp.promptRef = "", ompLaunchRef{}
-	a.omp.promptUncertain = !responseObserved
+	s.promptSessionID, s.promptRef = "", ompLaunchRef{}
 	if cancelAbandoned {
 		a.omp.tracker.cancelUnacknowledged()
 	}
 	a.omp.tracker.promptClosed(responseObserved)
 	return lostAnswer, toolTail
+}
+
+func (s *ompAdapterState) noteRestoreBoundaryLocked(observed bool) {
+	if observed {
+		delete(s.uncertainRestores, s.promptSessionID)
+	} else if s.promptSessionID != "" {
+		if s.uncertainRestores == nil {
+			s.uncertainRestores = make(map[string]struct{})
+		}
+		s.uncertainRestores[s.promptSessionID] = struct{}{}
+	}
 }
 
 // promptResponseObserved reports whether the RPC returned with a response the
@@ -337,11 +369,6 @@ func (s *ompAdapterState) loadReplayPending(sessionID string) bool {
 }
 
 func (s *ompAdapterState) observeWireResponse(frame ompWireHeader) {
-	remoteError := frame.Error != nil && !frame.Result.present
-	validResult := frame.Error == nil && frame.Result.object
-	if !remoteError && !validResult {
-		return
-	}
 	id := frame.requestID()
 	if id == 0 {
 		return
@@ -349,27 +376,34 @@ func (s *ompAdapterState) observeWireResponse(frame ompWireHeader) {
 	s.claim.Lock()
 	defer s.claim.Unlock()
 	if handle, ok := s.loadRequests[id]; ok {
-		delete(s.loadRequests, id)
-		if s.replays[handle] <= 1 {
-			delete(s.replays, handle)
-		} else {
-			s.replays[handle]--
-		}
+		s.observeLoadReplyLocked(frame, id, handle)
 		return
 	}
-	if !remoteError && frame.Result.StopReason == "" {
-		return
-	}
-	if id == s.promptWireID {
+	if id == s.promptWireID && frame.isPromptResponse() {
 		s.promptReplied = true
 		delete(s.foregroundFence, s.promptSessionID)
 		return
 	}
 	for handle, predecessor := range s.foregroundFence {
-		if id == predecessor {
+		if id == predecessor && frame.isPromptResponse() {
 			delete(s.foregroundFence, handle)
 			return
 		}
+	}
+}
+
+func (s *ompAdapterState) observeLoadReplyLocked(frame ompWireHeader, id uint64, handle string) {
+	if !frame.decodeResponse(&acp.LoadSessionResponse{}) {
+		if load := s.installingLoad; load != nil && load.wireID == id {
+			s.installingLoad = nil
+		}
+		return
+	}
+	delete(s.loadRequests, id)
+	if s.replays[handle] <= 1 {
+		delete(s.replays, handle)
+	} else {
+		s.replays[handle]--
 	}
 }
 
@@ -386,41 +420,6 @@ func (a *Adapter) ompReplayUIUpdate(update *acp.SessionUpdate, load *ompLoadInst
 	}
 	a.mu.Unlock()
 	return installing && update.AvailableCommandsUpdate != nil
-}
-
-// ClaimNativeRestore takes the prompt gate before any restore side effect. A
-// same-handle restore while the tracker runs needs the previous prompt's
-// response to have been observed; other restores keep today's behavior.
-func (a *Adapter) ClaimNativeRestore(ctx context.Context, sessionID string) (func(), error) {
-	if a.omp == nil {
-		return func() {}, nil
-	}
-	a.mu.RLock()
-	sameHandle := a.sessionID != "" && a.sessionID == sessionID
-	a.mu.RUnlock()
-	if !sameHandle {
-		return func() {}, nil
-	}
-	select {
-	case a.promptGate <- struct{}{}:
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	case <-a.lifetimeCtx.Done():
-		return nil, context.Cause(a.lifetimeCtx)
-	}
-	a.omp.claim.Lock()
-	uncertain := a.omp.promptUncertain
-	a.omp.claim.Unlock()
-	if uncertain {
-		<-a.promptGate
-		return nil, errRestoreAfterUnobservedPrompt
-	}
-	if err := a.waitOMPCancelAdmission(ctx, nil); err != nil {
-		<-a.promptGate
-		return nil, err
-	}
-	var once sync.Once
-	return func() { once.Do(func() { <-a.promptGate }) }, nil
 }
 
 // SetInspectionHost installs the process manager's attach-epoch source.

@@ -31,9 +31,8 @@ type InspectionSource interface {
 	ReapInspection()
 }
 
-// NativeRestoreClaimer gates a same-handle restore behind an observed prompt
-// boundary. The claim is taken before any restore side effect and released
-// after the restore returns.
+// NativeRestoreClaimer owns native-session classification before restore side
+// effects. Pass the claimed context to load/resume and release after it returns.
 type NativeRestoreClaimer interface {
-	ClaimNativeRestore(ctx context.Context, sessionID string) (release func(), err error)
+	ClaimNativeRestore(ctx context.Context, sessionID string) (claimed context.Context, release func(), err error)
 }

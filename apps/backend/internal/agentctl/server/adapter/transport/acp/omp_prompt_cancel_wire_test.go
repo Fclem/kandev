@@ -43,7 +43,7 @@ func TestOMPAbandonedCancelReleasesPromptWhileForwardingIsParked(t *testing.T) {
 		case <-time.After(time.Second):
 			t.Fatal("abandoned prompt still holds the gate behind foreground forwarding")
 		}
-		_, err := a.ClaimNativeRestore(t.Context(), "native-1")
+		_, _, err := a.ClaimNativeRestore(t.Context(), "native-1")
 		require.ErrorIs(t, err, errRestoreAfterUnobservedPrompt)
 
 		second := startOMPPrompt(a, 2)
@@ -61,7 +61,7 @@ func TestOMPAbandonedCancelReleasesPromptWhileForwardingIsParked(t *testing.T) {
 		}
 		drained := drainOMPWireEvents(a)
 		require.NoError(t, <-second)
-		release, err := a.ClaimNativeRestore(t.Context(), "native-1")
+		_, release, err := a.ClaimNativeRestore(t.Context(), "native-1")
 		require.NoError(t, err)
 		release()
 
@@ -239,7 +239,7 @@ func TestOMPCancelSuccessorWaitingForFullNotificationFIFO(t *testing.T) {
 		require.Equal(t, uint64(2), a.currentPromptGeneration())
 		require.NoError(t, awaitOMPWireResult(t, startOMPWireCancel(a)))
 		require.ErrorIs(t, awaitOMPWireResult(t, second), errPromptAbandonedAfterCancel)
-		_, err := a.ClaimNativeRestore(t.Context(), "native-1")
+		_, _, err := a.ClaimNativeRestore(t.Context(), "native-1")
 		require.ErrorIs(t, err, errRestoreAfterUnobservedPrompt, "pre-wire cancellation cannot clear the predecessor's fence")
 
 		drained := drainOMPWireEvents(a)
@@ -382,7 +382,7 @@ func testOMPCancelWithParkedToolCard(t *testing.T, acknowledge bool) {
 			wire.replyWithStopReason(t, firstID, acpsdk.StopReasonCancelled)
 			require.NoError(t, awaitOMPWireResult(t, cancelled))
 			require.ErrorIs(t, awaitOMPWireResult(t, first), streams.ErrPromptCancellationTerminalPending)
-			release, err := a.ClaimNativeRestore(t.Context(), "native-1")
+			_, release, err := a.ClaimNativeRestore(t.Context(), "native-1")
 			require.NoError(t, err, "an acknowledged cancellation does not fence same-handle restore")
 			release()
 		} else {

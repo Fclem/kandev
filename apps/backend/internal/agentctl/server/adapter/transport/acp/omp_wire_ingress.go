@@ -44,8 +44,8 @@ type ompWireHeader struct {
 	JSONRPC string
 	ID      *json.RawMessage
 	Method  string
-	Result  ompWireResult
-	Error   *acp.RequestError
+	Result  json.RawMessage
+	Error   json.RawMessage
 }
 
 // Keep a FIFO slot even for invalid params: the SDK invokes the raw handler
@@ -74,18 +74,25 @@ func (s *ompWireSession) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-type ompWireResult struct {
-	present, object bool
-	StopReason      string
+// Match the SDK's typed result decoder and strict remote-error envelope.
+// The tap also sees replies after the SDK has dropped the local waiter.
+func (h ompWireHeader) decodeResponse(result any) bool {
+	if h.Error == nil {
+		return json.Unmarshal(h.Result, result) == nil
+	}
+	if h.Result != nil {
+		return false
+	}
+	var remote struct {
+		Code    *int    `json:"code"`
+		Message *string `json:"message"`
+	}
+	return json.Unmarshal(h.Error, &remote) == nil && remote.Code != nil && remote.Message != nil
 }
 
-func (r *ompWireResult) UnmarshalJSON(data []byte) error {
-	type result ompWireResult
-	*r = ompWireResult{present: true, object: data[0] == '{'}
-	if r.object {
-		_ = json.Unmarshal(data, (*result)(r))
-	}
-	return nil
+func (h ompWireHeader) isPromptResponse() bool {
+	var response acp.PromptResponse
+	return h.decodeResponse(&response) && (h.Error != nil || response.StopReason != "")
 }
 
 func (h ompWireHeader) requestID() uint64 {

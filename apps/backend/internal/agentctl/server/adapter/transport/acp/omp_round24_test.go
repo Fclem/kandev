@@ -27,7 +27,7 @@ func TestReviewRound24AbandonOwnsStampedSDKBacklog(t *testing.T) {
 		wire.read(t, acpsdk.AgentMethodSessionCancel)
 		require.ErrorIs(t, awaitOMPWireResult(t, cancelled), ErrTurnCancelNotAcknowledged)
 		require.ErrorIs(t, awaitOMPWireResult(t, first), errPromptAbandonedAfterCancel)
-		_, err := a.ClaimNativeRestore(t.Context(), "native-1")
+		_, _, err := a.ClaimNativeRestore(t.Context(), "native-1")
 		require.ErrorIs(t, err, errRestoreAfterUnobservedPrompt)
 
 		second := startOMPPrompt(a, 2)

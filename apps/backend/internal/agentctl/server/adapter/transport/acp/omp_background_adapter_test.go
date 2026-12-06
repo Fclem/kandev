@@ -116,7 +116,7 @@ func TestOMPAdapterLoadReplayFramesStayUntracked(t *testing.T) {
 
 func observeTestOMPLoadResponse(a *Adapter) {
 	raw := json.RawMessage("1")
-	a.omp.observeWireResponse(ompWireHeader{ID: &raw, Result: ompWireResult{present: true, object: true}})
+	a.omp.observeWireResponse(ompWireHeader{ID: &raw, Result: json.RawMessage("{}")})
 }
 
 func TestOMPAdapterRestoreClaim(t *testing.T) {
@@ -125,10 +125,10 @@ func TestOMPAdapterRestoreClaim(t *testing.T) {
 	a.ompPromptClosed(false, true) // cancel never acknowledged
 	a.clearPromptTurn(turn)
 
-	if _, err := a.ClaimNativeRestore(context.Background(), "native-1"); !errors.Is(err, errRestoreAfterUnobservedPrompt) {
+	if _, _, err := a.ClaimNativeRestore(context.Background(), "native-1"); !errors.Is(err, errRestoreAfterUnobservedPrompt) {
 		t.Fatalf("same-handle claim err = %v, want refusal", err)
 	}
-	release, err := a.ClaimNativeRestore(context.Background(), "native-other")
+	_, release, err := a.ClaimNativeRestore(context.Background(), "native-other")
 	if err != nil {
 		t.Fatalf("different-handle claim err = %v", err)
 	}
@@ -137,7 +137,7 @@ func TestOMPAdapterRestoreClaim(t *testing.T) {
 	turn = openOMPPrompt(a, 2)
 	a.ompPromptClosed(true, false)
 	a.clearPromptTurn(turn)
-	release, err = a.ClaimNativeRestore(context.Background(), "native-1")
+	_, release, err = a.ClaimNativeRestore(context.Background(), "native-1")
 	if err != nil {
 		t.Fatalf("claim after an observed response err = %v", err)
 	}
@@ -175,7 +175,7 @@ func TestOMPAdapterDisabledKeepsTodayBehavior(t *testing.T) {
 	if got := toolUpdatesFor(drainEvents(a), "call-a"); got != 3 {
 		t.Fatalf("card events = %d, want every frame on the tool path", got)
 	}
-	release, err := a.ClaimNativeRestore(context.Background(), "native-1")
+	_, release, err := a.ClaimNativeRestore(context.Background(), "native-1")
 	if err != nil {
 		t.Fatalf("disabled claim err = %v", err)
 	}

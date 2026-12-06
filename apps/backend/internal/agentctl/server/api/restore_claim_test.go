@@ -19,8 +19,8 @@ type refusingRestoreAdapter struct {
 	restores atomic.Int32
 }
 
-func (a *refusingRestoreAdapter) ClaimNativeRestore(context.Context, string) (func(), error) {
-	return nil, errors.New("previous prompt response not observed")
+func (a *refusingRestoreAdapter) ClaimNativeRestore(context.Context, string) (context.Context, func(), error) {
+	return nil, nil, errors.New("previous prompt response not observed")
 }
 
 func (a *refusingRestoreAdapter) LoadSession(context.Context, string, []types.McpServer) error {

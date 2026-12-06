@@ -44,7 +44,7 @@ func TestReviewRound24WireBacklogSurvivesJournalProjection(t *testing.T) {
 		Type: streams.EventTypeComplete, DeliverySubmissionID: "predecessor", PromptGeneration: 1,
 		PromptCounterEpoch: epoch, Data: map[string]any{"stop_reason": string(sdk.StopReasonCancelled)},
 	})
-	completeRound23PredecessorSettlement(t, repo)
+	completeRound23PredecessorSettlement(t, repo, 1)
 	delivered = nil
 	owner.promptGeneration, owner.promptTurnID = 2, "successor-turn"
 	owner.promptTurnIDs[2] = owner.promptTurnID

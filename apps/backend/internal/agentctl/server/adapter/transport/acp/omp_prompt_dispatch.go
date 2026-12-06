@@ -33,6 +33,7 @@ type ompPromptDispatch struct {
 	committed      bool
 	refused        bool
 	written        bool
+	wireID         uint64
 	cancelWire     chan struct{}
 	cancelError    error
 	writeError     error
@@ -212,7 +213,7 @@ func (a *Adapter) startOMPPromptWrite(id uint64) error {
 		a.promptTurnMu.Unlock()
 		return errOMPLoadReplayPending
 	}
-	dispatch.written = true
+	dispatch.written, dispatch.wireID = true, id
 	a.promptTurnMu.Unlock()
 	a.consumeOMPPendingContext(dispatch)
 	a.recordPromptDispatchTime(dispatch.sessionID)

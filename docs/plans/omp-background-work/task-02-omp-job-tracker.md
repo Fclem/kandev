@@ -3608,3 +3608,75 @@ go test -trimpath -race -p=6 -count=1 -timeout=90s -run "$pattern" \
 
 No SQL, schema, or migration changes. PostgreSQL and SQL guard not
 triggered. No broad suite, browser, live OMP provider, or steering validation.
+
+### Round 25: exact ordinary-tool, restore, and reply ownership
+
+1. Stamp each tracked ordinary tool start with the prompt RPC ID read at
+   ingress. A cancellation or normal-end sweep can remove only that
+   request's active cards. The exact predecessor tool-tail barrier still
+   orders the sweep behind its backlog; cancellation still returns without
+   waiting for foreground delivery.
+2. Own the native session transition before classifying a restore and before
+   resetting MCP or starting attachment. The claim spans the provider RPC
+   and native binding. Initially foreign contenders reclassify after the
+   previous install. Only a current-handle claim needs that handle's prompt
+   gate and an observed prompt boundary. Load, resume, and resume-to-load
+   fallback use the same claim.
+3. Only a typed SDK load result or a well-formed remote-error envelope for
+   that exact request resolves its replay quarantine. A malformed reply
+   cannot qualify the installer for new Plan or command-catalog frames.
+   The fence lasts through local failure; proof for a different request
+   does not clear it.
+
+RED against `d1efe5bc538006a5905636cf64593bf4f7b70d78` (the restore test
+was isolated with fixes 1 and 3 already applied):
+
+- `TestReviewRound25TwoAbandonedSweeps`: the nil-tail sweep emitted A's
+  already-forwarded read cancellation as B's current activity, rather than a
+  stale cancellation for A's settled turn.
+- `TestReviewRound25ForeignClaimBecomesSameHandle`: both WS entry points
+  wrote while B was open, reset a held MCP request and published an extra
+  attachment attempt. `session/load` also swallowed B's actual bash offer.
+- `TestReviewRound25MalformedLoadReplyDoesNotQualifyReplay`: `models:false`
+  and an incomplete remote error released the old fence, publishing an
+  ambiguous Plan and command catalog. A later valid typed result still
+  left the wrongly admitted command in the event stream.
+
+The RED selection from `apps/backend` was `go test -trimpath -p=4 -count=1
+-timeout=40s -run '^TestReviewRound25'`, against the three owning packages:
+`./internal/agent/runtime/lifecycle`, `./internal/agentctl/server/api`, and
+`./internal/agentctl/server/adapter/transport/acp`.
+
+GREEN: the three round-25 regressions and adjacent OMP, cancellation, and
+restore controls passed under `-race` in ACP, agentctl API, lifecycle, and
+process. The journal fixture uses two ACP pipes, both backed-up FIFOs,
+bbolt, and SQLite projection. It also checks that B can still cancel a
+tool it actually opened. The restore fixture uses the real adapters and WS
+handlers for load and resume, proves the MCP request and attachment
+attempt isolation, and checks cancellation releases the claim. The replay
+fixture admits UI again only after typed-success or valid-error proof, and
+keeps replay text, cards, and workload offers suppressed.
+
+```bash
+pattern='^(TestReviewRound(23|24|25).*|TestOMP.*|TestRound21StaleOMPCancellationReconcilesOnlyItsExistingCard|TestBackgroundWorkUpdatedLeavesClarificationWatchdogArmed|TestRefusedRestoreClaimLeavesMCPRequestIntact|TestLoadSession.*|TestProviderRestoredLoad.*|TestResetSessionSerializesConcurrentLoadDuringClose)$'
+go test -trimpath -race -p=5 -count=1 -timeout=90s -run "$pattern" \
+  ./internal/agentctl/server/adapter/transport/acp ./internal/agentctl/server/api \
+  ./internal/agent/runtime/lifecycle ./internal/agentctl/server/process \
+  ./internal/orchestrator
+```
+
+The outer command reached its deadline after returning the four passing
+package results above and before returning an orchestrator result. A separate
+watchdog/card-only `-race` invocation and its non-race fallback also reached
+their outer deadlines without a package result. The two-pipe journal fixture
+did verify that no B-attributed cancellation for A reaches the projection.
+
+The initial hook flagged nested load-reply validation. After extracting
+it, `go test -trimpath -race -p=5 -count=1 -timeout=90s -run
+'^TestReviewRound25'` passed again in ACP, agentctl API, and lifecycle.
+Changed-package Go lint reported zero issues with a local deadline-only
+extension. No hook configuration or tracked lint wrapper was changed.
+
+`gofmt -l` reported no differences on the changed Go files. No production
+SQL, schema, or migration changes; PostgreSQL and SQL guard not triggered.
+No broad test, browser, live OMP provider, or steering validation.

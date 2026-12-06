@@ -843,7 +843,7 @@ func (a *Adapter) cancelActiveToolCallsPreservingHandoff(
 		a.mu.Unlock()
 		return
 	}
-	if !preserveHandoff {
+	if !preserveHandoff && a.omp == nil {
 		a.clearPromptHandoffToolTrackingLocked()
 	}
 	monitorToolCallIDs := make(map[string]bool)
@@ -858,6 +858,8 @@ func (a *Adapter) cancelActiveToolCallsPreservingHandoff(
 	preserved := make(map[string]*streams.NormalizedPayload)
 	for tcID, payload := range a.activeToolCalls {
 		switch {
+		case !a.ownsToolForPromptSweepLocked(tcID, turn):
+			preserved[tcID] = payload
 		case preserveHandoff && a.isPromptHandoffToolProtectedLocked(tcID):
 			preserved[tcID] = payload
 		case monitorToolCallIDs[tcID]:
@@ -872,6 +874,9 @@ func (a *Adapter) cancelActiveToolCallsPreservingHandoff(
 			backgroundWork := a.endUnconfirmedClaudeBackgroundShellLocked(payload, tcID)
 			toCancel[tcID] = cancelledToolCall{payload: payload, backgroundWork: backgroundWork}
 			a.forgetPromptHandoffToolLocked(tcID)
+			if a.omp != nil {
+				delete(a.omp.toolOwners, tcID)
+			}
 		}
 	}
 	a.activeToolCalls = preserved

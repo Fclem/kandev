@@ -3,6 +3,7 @@ package lifecycle
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"path/filepath"
 	"testing"
@@ -86,7 +87,7 @@ func TestReviewRound23PromptEndSweepKeepsOriginalOwner(t *testing.T) {
 		Type: streams.EventTypeComplete, DeliverySubmissionID: "predecessor", PromptGeneration: 1,
 		PromptCounterEpoch: prior.CounterEpoch(), Data: map[string]any{"stop_reason": string(sdk.StopReasonEndTurn)},
 	})
-	completeRound23PredecessorSettlement(t, repo)
+	completeRound23PredecessorSettlement(t, repo, 1)
 	settled, err := repo.GetAgentDeliverySubmission(ctx, "predecessor")
 	require.NoError(t, err)
 	require.Equal(t, models.DeliverySubmissionCompleted, settled.State)
@@ -111,18 +112,18 @@ func TestReviewRound23PromptEndSweepKeepsOriginalOwner(t *testing.T) {
 	}, 2*time.Second, time.Millisecond)
 }
 
-func completeRound23PredecessorSettlement(t *testing.T, repo *tasksqlite.Repository) {
+func completeRound23PredecessorSettlement(t *testing.T, repo *tasksqlite.Repository, sequence int64) {
 	t.Helper()
 	ctx, now := t.Context(), time.Now().UTC()
 	recorded, err := repo.RecordAgentDeliveryWorkflowOutcome(ctx, "task", &models.AgentDeliveryEffect{
 		EffectKey: "workflow.on_turn_complete:predecessor-turn", EffectType: "workflow.on_turn_complete",
 		State: models.DeliveryEffectCompleted, TaskID: "task", SessionID: "session", TurnID: "predecessor-turn",
-		StreamID: "stream", Sequence: 1, IncarnationID: "incarnation", HarnessGeneration: 2,
+		StreamID: "stream", Sequence: sequence, IncarnationID: "incarnation", HarnessGeneration: 2,
 		SubmissionID: "predecessor", Outcome: models.DeliveryWorkflowOutcomeNotRequired, CreatedAt: now, CompletedAt: &now,
 	})
 	require.NoError(t, err)
 	require.True(t, recorded)
-	settled, err := repo.CompleteAgentDeliveryTerminalSettlement(ctx, "agent_delivery.terminal:stream:1", now)
+	settled, err := repo.CompleteAgentDeliveryTerminalSettlement(ctx, fmt.Sprintf("agent_delivery.terminal:stream:%d", sequence), now)
 	require.NoError(t, err)
 	require.True(t, settled)
 }

@@ -277,6 +277,10 @@ func (a *Adapter) installNativeBindingBarrier(
 		previousSessionID := a.sessionID
 		if a.sessionID != sessionID {
 			a.clearVerifiedClaudeShellBindingsLocked()
+			if a.omp != nil {
+				clear(a.activeToolCalls)
+				clear(a.omp.toolOwners)
+			}
 		}
 		a.sessionID = sessionID
 		bound = true

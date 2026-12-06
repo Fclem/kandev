@@ -117,27 +117,47 @@ or schedule a transient retry. Preserve source/active errors and their
 stamps, open turns and queue. A launch whose own root command reached
 containment pending after it ran is not a pre-effect deferral.
 
-Web create-with-start prepares a session without publishing `SCHEDULING`
-in `prepareStartAgentSession`. Its asynchronous `startCreatedSession`
-owns scheduling. Keep `scheduleTaskForSession`'s existing session and
-task-state guards: only create a claim when this start transitions the
-task, and only join `SCHEDULING` when the same active claim owns it.
-Do not write `SCHEDULING` over `IN_PROGRESS` or record `IN_PROGRESS`
-or `SCHEDULING` as a restorable prior state.
+Web create-with-start persists `CREATED` instead of a client-supplied
+runtime state (`IN_PROGRESS` or `SCHEDULING`). After `IntentPrepare`,
+`prepareStartAgentSession` acquires the guarded scheduling claim and
+returns the existing `SCHEDULING` response for an admitted start. Carry
+the exact server-issued token, task and prepared session in the internal
+`startAgentDispatch`. `IntentStartCreated` adopts only that claim; a stale
+handoff does not launch or acquire a replacement. The synchronous owner
+releases on every no-dispatch exit, including settlement failure and
+`CreatedIdentityLost`. Once handed off, the async owner releases on
+every exit, even before reaching `startCreatedSession`. Do not dispatch
+before identity settlement. A capacity deferral that retained a queued
+destination keeps `SCHEDULING` under the queued owner's rules.
+
+Apply the existing `scheduleTaskForSession` session and task-state
+guards to both `startCreatedSession` and `beginTaskScheduling` for
+`startTask`. Create a claim only on a guarded state transition. Do not
+write `SCHEDULING` over `IN_PROGRESS` or record `IN_PROGRESS` or
+`SCHEDULING` as restorable. Key the in-process registry by token, not
+task alone: join only the active claim matching the row's token and task;
+release or remove only that claim. An unowned `SCHEDULING` row is not a
+rollback target.
 
 Hold `taskSchedulingClaim` through launch outcome; successful profile
 resolution does not commit a pre-effect deferral. Record the prior
 state in the claim; publish a nullable `tasks.launch_scheduling_token`
-in the guarded state write. Existing rows start without a token. Every
-writer that leaves `SCHEDULING` or takes it over without this claim
-invalidates the token in the same write, including a same-state
-takeover by ceiling deferral/replay or workflow switch. Use the same
-task-row serialization for token publication and invalidation on both
-dialects; a plain state-only CAS is insufficient.
+in the guarded state write. Existing rows start without a token.
+Only the claim publication CAS can store a non-null token, and only its
+restore CAS can use it to roll back state. Never persist one from a task
+snapshot. Every other actual state change clears the token in the same
+statement, including full-row writes (`UpdateTask`,
+`UpdateTaskPreservingDeferredLaunch`, `UpdateTaskExactOperation` and
+their shared transaction path). Compare against the current row, not
+the snapshot's prior state; a same-state metadata write leaves the
+current token untouched. Explicit same-state ownership takeovers
+(including ceiling deferral/replay and workflow switch) clear it too.
+Use task-row serialization on both dialects; a state-only CAS is insufficient.
 
-On the last release with no committed launch, take
-`lockCeilingEntryAdmission` before `taskRuntimeStateMu`. Restore only if
-the current task still has this token, `readValidCeilingDeferredLaunch`
+Every release takes `lockCeilingEntryAdmission` before
+`taskRuntimeStateMu`; only then determine whether it is the last release
+with no committed launch. Restore only if this claim still owns the
+current task token, `readValidCeilingDeferredLaunch`
 finds no queued destination, and `otherWorkingSessionID` is readable
 and empty. CAS the state and token together. Otherwise leave the
 projection to existing reconcilers; an unreadable guard is not

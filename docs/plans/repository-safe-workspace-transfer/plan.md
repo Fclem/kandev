@@ -328,6 +328,10 @@ Round 56 reviewed `a2de6a4ed6`: two findings. Remove the unowned HTTP
 create-and-start scheduling write and fence rollback against queued
 and concurrent scheduling owners.
 
+Round 57 reviewed `f0df4b2ca4`: two findings. Keep the synchronous
+create-and-start indicator with an owned handoff, and fence all
+scheduling claims and full-row writes by exact token ownership.
+
 ## Verification results
 
 The SQLite diagnostic probe used `seedTaskTransferFixture` and the real

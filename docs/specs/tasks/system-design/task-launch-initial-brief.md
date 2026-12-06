@@ -157,11 +157,12 @@ conflict; idempotent lookups still return their prior receipt.
 ### Startup and admission guard
 
 Use one brief-owner check for the live attempt marker and its durable
-reservation. If no local owner is present, read the persisted owner
+reservation. If no local owner is present, read persisted ownership
 under session prompt admission and fail closed on read errors. An
-unresolved persisted owner (including a previous backend boot)
-blocks fresh admission after readiness until exact settlement. Never
-infer absence from an empty in-process map.
+unresolved exclusive reservation (including from a previous backend
+boot) blocks fresh admission after readiness until exact settlement.
+Passive and deferred FIFO owners follow the rules below instead.
+Never infer absence from an empty in-process map.
 
 Use the check in `startCreatedSession` and at
 `LaunchSession(IntentStartCreated)` entry, before startup effects,
@@ -221,23 +222,45 @@ owner was published, continue with ordinary start admission. Only a
 live selected brief or an exact deferred first-turn owner with a
 restart-capable replay path permits yielding without an error.
 
-A first brief saved to an ordinary capacity queue can be passive
-after restart. Record its exact brief-bearing queue identity in the
-message/queue transaction, including plain capacity bundling. It does
-not permit silent yield: return a retryable session-state conflict
-without launching a second description prompt or changing that row.
-The existing queue owner or an explicit user action can dispatch it.
-Do not add startup replay for passive capacity waits.
+Capacity-wait startup, deferred-ceiling replay and Send Now do not wait
+on a provisional request claim. Check before acquiring a slot or queue
+claim, then recheck before startup; if the request wins the race,
+release any acquired ticket, return any exact unsent Send Now claim to
+the FIFO, and leave registered and durable waits pending. Do not stop a
+sweep pass or consume its retry budget. Every request-claim exit wakes
+direct waiters and signals `signalCeilingSweep` after releasing the
+admission fence.
+
+A first brief saved to an ordinary capacity queue can be passive after
+restart. Record its exact brief-bearing queue identity in the message/queue
+transaction, including plain capacity bundling. Refuse an independent
+start that would compose another first turn with a retryable session-state
+conflict; do not change the row. The exact current FIFO head can instead
+authorize a prompt-less queue startup or a Send Now claim. Validate
+the bound incarnation and entry at admission and dispatch; a generic
+`claimEntryID`, a later entry or an unrelated prompt-less start cannot
+bypass the owner. Send Now may send that head by itself; reject a merge
+or multi-entry selection that would skip or combine it with followers.
+
+The Web probe treats that passive head as a deferred first-turn owner:
+append fresh messages as non-first turns, then call
+`NotifyQueuedUserPrompt` to register the exact queue head and wake the
+normal capacity sweep. Startup alone never registers or sends it.
+Keep the head ahead of its followers until exact acceptance or
+settlement; generic reordering or removal cannot orphan the first turn.
 
 On workflow or ceiling deferral, publish the existing deferred owner
 before compare-deleting the live marker: the exact `queueInitialCreatePrompt`
 passthrough entry or `start_created` ceiling record for that session
 incarnation. Resolve ambiguous handoff by exact read-back. The durable
 owner reserves the first turn, **not** exclusive message admission.
-On the deferred path, accept Web messages and feedback as ordinary
-untagged FIFO work with no bundled brief or immediate startup. Treat
-them as non-first turns even if the session is `CREATED`: no title
-claim, first-turn builtin-profile preparation, MCP/canvas wrapper,
+On the deferred path, accept Web messages and feedback as FIFO work with
+no bundled brief or immediate startup. Bind each follower row to its
+own saved message and the exact durable predecessor for settlement;
+these are not immediate-brief follower tags. Unrelated queue work
+keeps its existing disposition.
+Treat followers as non-first turns even if the session is `CREATED`:
+no title claim, first-turn builtin-profile preparation, MCP/canvas wrapper,
 brief candidate or capacity bundling. Preserve the ordinary saved
 content, references and attachments through dispatch. Omit
 `MetaKeyTurnStartAlreadyProcessed` in every follower queue writer
@@ -252,18 +275,28 @@ after restart. Its replay starts the description before follower drain.
 If the live direct start exits proved no-send, leaves the session CREATED
 and has no deferred owner, compare-delete its marker: the refused
 request did not consume the sequence, so the next fresh message can
-select the brief. If a durable predecessor has already admitted
-followers and later ends without send, release those rows to ordinary
-queue ownership without changing their saved content. Uncertain send
-does not authorize an automatic replacement brief.
+select the brief. If a durable predecessor settles proved no-send
+while the session is still CREATED with no accepted prompt, atomically
+retire its ownership, dequeue its exact unclaimed followers and mark
+their saved messages `blocked` with `launch_not_dispatched`. Keep saved
+content, references and receipts unchanged; do not retry those rows.
+Retain exact no-send evidence on the sequence for a new selection by
+the next distinct message even if those followers advanced the prompt
+index. Consume that evidence in the new selection CAS and apply ordinary
+first-turn composition. Never reopen selection for a legacy sequence
+without evidence or after uncertain send. If first-turn acceptance
+already exists, release the followers to ordinary FIFO, without
+recomposing or changing their saved messages.
 
 `launchAutoStartTask` suppresses `auto_start_error` only for a proved
 yield to another first-turn owner. Record a safe retryable conflict when
 provisional-claim waiting expires or a passive brief is queued. Use a
 bounded diagnostic-write context independent of the expired request
-deadline, owned by the service lifecycle; do not overwrite a newer
-successful launch or another attempt's diagnostic. Keep ordinary
-typed failure handling for other callers and refusal reasons.
+deadline, owned by the service lifecycle. Patch only the auto-start
+metadata field by CAS on the attempted session incarnation, still
+unstarted state and expected prior error, not a task snapshot rewrite.
+Do not overwrite a newer successful launch or another attempt's diagnostic.
+Keep ordinary typed failure handling for other callers and refusal reasons.
 
 Bind startup callbacks and brief workers to the service generation
 that scheduled them. Under the same generation guard used by `Stop`,

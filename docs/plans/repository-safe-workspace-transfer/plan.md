@@ -386,6 +386,11 @@ Round 70 reviewed `a098482ad2`: two findings. A provisional message
 claim cannot consume a direct start, and deferred followers must not
 take on first-turn composition or title ownership.
 
+Round 71 reviewed `89b165a134`: four findings. Let exact queue owners
+dispatch passive briefs, keep the shared sweep nonblocking, settle
+unsent predecessor followers without replay, and preserve scheduling
+across a proved first-turn handoff.
+
 ## Verification results
 
 The SQLite diagnostic probe used `seedTaskTransferFixture` and the real

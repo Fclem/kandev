@@ -205,6 +205,17 @@ runtime projection reconciliation if a sibling's completion was
 masked by this launch, without re-emitting a terminal outcome. Keep
 existing behavior for launch outcomes other than pre-effect deferral.
 
+An exact first-turn handoff is not an unowned deferral. On yield to a
+live selected brief, let that owner join the matching scheduling claim
+before the yielding reference releases it; the selected owner's final
+outcome can still restore the prior state on proved no-effect failure.
+An exact durable workflow/ceiling owner or passive brief-bearing queue
+head counts as a queued destination, including for a passive conflict.
+Release without restoring while that destination owns the projection;
+its normal queue/launch reconciliation handles startup or settlement.
+Validate under task admission and exact token/incarnation checks.
+Do not preserve `SCHEDULING` for an uncommitted provisional message claim.
+
 ## Initial prompt admission
 
 ### Asynchronous startup amendment

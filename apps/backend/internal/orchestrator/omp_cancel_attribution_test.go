@@ -102,6 +102,11 @@ func TestRound21StaleOMPCancellationReconcilesOnlyItsExistingCard(t *testing.T) 
 	}
 	createCard("prior", "predecessor-card")
 	createCard("live", "reused-id")
+	watchCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	svc.clarificationWatchdogs.Store(svc.clarificationWatchdogKey("session", "pending"), &clarificationWatchdogEntry{cancel: cancel})
+	evidence := &promptAttemptEvidence{executionID: "execution", promptGeneration: 1, evidenceKnown: true}
+	svc.dynamicAttemptEvidence.Store("session", evidence)
 	for _, card := range []string{"predecessor-card", "reused-id", "missing"} {
 		svc.handleAgentStreamEvent(ctx, &lifecycle.AgentStreamEventPayload{
 			TaskID: "task", SessionID: "session", ExecutionID: "execution", AgentType: "omp-acp",
@@ -109,6 +114,8 @@ func TestRound21StaleOMPCancellationReconcilesOnlyItsExistingCard(t *testing.T) 
 				TurnID: "prior", ToolCallID: card, ToolStatus: "cancelled"},
 		})
 	}
+	require.NoError(t, watchCtx.Err(), "reconciling A's existing card must not disarm B's watchdog")
+	require.False(t, evidence.effect)
 	messages, err := repo.ListMessages(ctx, "session")
 	require.NoError(t, err)
 	statuses := make(map[string]any, len(messages))

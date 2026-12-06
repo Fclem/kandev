@@ -274,7 +274,7 @@ func TestCodexCapacityContinuationFencesBackgroundWorkAcrossPrompts(t *testing.T
 
 	// The first prompt settles while the Codex child remains live. The prompt-end
 	// sweep intentionally preserves it so a later authoritative update can land.
-	a.cancelPromptEndToolCalls("capacity-session")
+	a.cancelActiveToolCallsPreservingHandoff("capacity-session", true, nil)
 	_, childStillTracked := a.activeToolCalls[spawn.ToolCallID]
 	require.True(t, childStillTracked, "prompt-end cleanup must retain the live child identity")
 

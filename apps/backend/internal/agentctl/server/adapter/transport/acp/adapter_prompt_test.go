@@ -76,7 +76,7 @@ func TestPromptEndSweepsPreserveHandoffBackgroundLineage(t *testing.T) {
 	// This tool belongs to the human successor and should still receive normal
 	// prompt-end cleanup.
 	a.activeToolCalls["successor-bash-1"] = streams.NewShellExec("false", "", "successor work", 0, false)
-	a.cancelPromptEndToolCalls("session-1")
+	a.cancelActiveToolCallsPreservingHandoff("session-1", true, nil)
 
 	a.mu.RLock()
 	_, parentTracked := a.activeToolCalls["subagent-1"]

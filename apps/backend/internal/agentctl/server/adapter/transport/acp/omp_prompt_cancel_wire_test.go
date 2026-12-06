@@ -72,8 +72,147 @@ func TestOMPAbandonedCancelReleasesPromptWhileForwardingIsParked(t *testing.T) {
 		require.NoError(t, <-third)
 		assertOMPPromptWireOffers(t, a.InspectionOffers())
 		require.NoError(t, a.Close())
-		assertOMPUncertainWireOutput(t, <-drained)
+		require.Zero(t, toolUpdatesFor(<-drained, "ambiguous"))
 	})
+}
+
+func TestReviewRound23SuccessorLosesOwnReply(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a, wire := newOMPPromptWire(t)
+		first := startOMPPrompt(a, 1)
+		firstID := wire.read(t, acpsdk.AgentMethodSessionPrompt)
+		wire.launch(t, "original")
+		cancelled := startOMPWireCancel(a)
+		wire.read(t, acpsdk.AgentMethodSessionCancel)
+		require.ErrorIs(t, awaitOMPWireResult(t, cancelled), ErrTurnCancelNotAcknowledged)
+		require.ErrorIs(t, awaitOMPWireResult(t, first), errPromptAbandonedAfterCancel)
+
+		second := startOMPPrompt(a, 2)
+		secondID := wire.read(t, acpsdk.AgentMethodSessionPrompt)
+		sendRound23Text(t, wire, "ambiguous prefix")
+		wire.reply(t, firstID)
+		wire.update(t, ompToolUpdate("original", acpsdk.ToolCallStatusCompleted,
+			ompAsyncOutput("completed", "job-original", "bash", "settled", nil)))
+		wire.launch(t, "successor-job")
+		sendRound23Text(t, wire, "successor answer")
+		wire.reply(t, secondID)
+		require.NoError(t, awaitOMPWireResult(t, second))
+
+		var messages []AgentEvent
+		for _, event := range drainEvents(a) {
+			if event.Type == streams.EventTypeMessageChunk {
+				messages = append(messages, event)
+			}
+		}
+		require.Len(t, messages, 2)
+		require.Equal(t, "ambiguous prefix", messages[0].Text)
+		require.Equal(t, "successor answer", messages[1].Text)
+		require.True(t, messages[0].OMPPromptUncertain)
+		require.Empty(t, messages[0].DeliverySubmissionID)
+		require.False(t, messages[1].OMPPromptUncertain)
+		require.Equal(t, "submission-successor", messages[1].DeliverySubmissionID)
+		require.EqualValues(t, 2, messages[1].PromptGeneration)
+		offers := a.InspectionOffers()
+		require.Len(t, offers, 2)
+		require.Equal(t, "settled", offers[0].Output)
+		require.Equal(t, "submission-1", offers[0].LaunchSubmissionID)
+		require.Empty(t, offers[1].LaunchSubmissionID, "foreground proof does not reopen the launch window")
+	})
+}
+
+func TestReviewRound23UnprovenSuccessorAnswerFails(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a, wire := newOMPPromptWire(t)
+		first := startOMPPrompt(a, 1)
+		wire.read(t, acpsdk.AgentMethodSessionPrompt)
+		cancelled := startOMPWireCancel(a)
+		wire.read(t, acpsdk.AgentMethodSessionCancel)
+		require.ErrorIs(t, awaitOMPWireResult(t, cancelled), ErrTurnCancelNotAcknowledged)
+		require.ErrorIs(t, awaitOMPWireResult(t, first), errPromptAbandonedAfterCancel)
+
+		second := startOMPPrompt(a, 2)
+		secondID := wire.read(t, acpsdk.AgentMethodSessionPrompt)
+		sendRound23Text(t, wire, "unprovable answer")
+		wire.reply(t, secondID)
+		require.ErrorIs(t, awaitOMPWireResult(t, second), errOMPUnprovenOutput)
+		for _, event := range drainEvents(a) {
+			require.NotEqual(t, streams.EventTypeComplete, event.Type)
+		}
+		third := startOMPPrompt(a, 3)
+		wire.reply(t, wire.read(t, acpsdk.AgentMethodSessionPrompt))
+		require.NoError(t, awaitOMPWireResult(t, third))
+	})
+}
+
+func sendRound23Text(t *testing.T, wire ompPromptWire, text string) {
+	t.Helper()
+	wire.update(t, acpsdk.SessionNotification{SessionId: "native-1", Update: acpsdk.SessionUpdate{
+		AgentMessageChunk: &acpsdk.SessionUpdateAgentMessageChunk{Content: acpsdk.TextBlock(text)},
+	}})
+}
+
+func TestReviewRound23LateLoadReplayDoesNotReachLivePrompt(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a, wire := newOMPPromptWire(t)
+		ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+		defer cancel()
+		pending := startRound23Load(a, ctx)
+		firstID := wire.read(t, acpsdk.AgentMethodSessionLoad)
+		require.Error(t, awaitOMPWireResult(t, pending))
+		wire.read(t, "$/cancel_request")
+		later := startRound23Load(a, t.Context())
+		wire.replyResult(t, wire.read(t, acpsdk.AgentMethodSessionLoad), acpsdk.LoadSessionResponse{})
+		require.NoError(t, awaitOMPWireResult(t, later))
+
+		wire.launch(t, "historical")
+		sendRound23Text(t, wire, "historical text")
+		synctest.Wait()
+		require.Empty(t, drainEvents(a), "late replay must not become live cards or transcript")
+		require.Empty(t, a.InspectionOffers())
+		refused := startOMPPrompt(a, 1)
+		synctest.Wait()
+		select {
+		case err := <-refused:
+			require.ErrorIs(t, err, errOMPLoadReplayPending)
+		case req := <-wire.in:
+			t.Fatalf("poisoned handle wrote %s before the exact load response", req.Method)
+		default:
+			t.Fatal("poisoned handle did not reject prompt admission")
+		}
+
+		wire.replyResult(t, firstID, acpsdk.LoadSessionResponse{})
+		synctest.Wait()
+		live := startOMPPrompt(a, 2)
+		id := wire.read(t, acpsdk.AgentMethodSessionPrompt)
+		sendRound23Text(t, wire, "live text")
+		wire.launch(t, "live")
+		wire.reply(t, id)
+		require.NoError(t, awaitOMPWireResult(t, live))
+		require.Len(t, a.InspectionOffers(), 1)
+		require.Equal(t, "live", a.InspectionOffers()[0].SourceCallID)
+		events := drainEvents(a)
+		require.Equal(t, 2, toolUpdatesFor(events, "live"))
+		require.Equal(t, 0, toolUpdatesFor(events, "historical"))
+		var text string
+		for _, event := range events {
+			if event.Type == streams.EventTypeMessageChunk {
+				text += event.Text
+				require.Equal(t, "submission-successor", event.DeliverySubmissionID)
+			}
+		}
+		require.Equal(t, "live text", text)
+	})
+}
+
+func startRound23Load(a *Adapter, ctx context.Context) <-chan error {
+	done := make(chan error, 1)
+	go func() {
+		_, err := a.loadSessionWithReplay(ctx, a.acpConn, acpsdk.LoadSessionRequest{
+			SessionId: "native-1", Cwd: a.cfg.WorkDir, McpServers: []acpsdk.McpServer{},
+		})
+		done <- err
+	}()
+	return done
 }
 
 func TestOMPCancelSuccessorWaitingForFullNotificationFIFO(t *testing.T) {
@@ -345,20 +484,6 @@ func assertOMPPromptWireOffers(t *testing.T, offers []streams.WorkloadRunObserva
 	require.Equal(t, "successor-epoch", byCall["qualified"].LaunchCounterEpoch)
 }
 
-func assertOMPUncertainWireOutput(t *testing.T, events []AgentEvent) {
-	t.Helper()
-	for _, event := range events {
-		if event.Type == streams.EventTypeToolCall && event.ToolCallID == "ambiguous" {
-			require.True(t, event.OMPPromptUncertain)
-			require.Empty(t, event.DeliverySubmissionID)
-			require.Empty(t, event.PromptCounterEpoch)
-			require.Zero(t, event.PromptGeneration)
-			return
-		}
-	}
-	t.Fatal("wire output without a proven prompt owner was not retained")
-}
-
 func startOMPPrompt(a *Adapter, generation uint64) <-chan error {
 	done := make(chan error, 1)
 	go func() {
@@ -407,7 +532,10 @@ func newOMPPromptWireWithWriter(t *testing.T, wrapWriter func(io.Writer) io.Writ
 	if wrapWriter != nil {
 		writer = wrapWriter(writer)
 	}
-	a.acpConn = acpsdk.NewClientSideConnection(client, a.ompPromptWriter(writer), clientIn)
+	capacity := acpNotifQueueCapacity(a.cfg.NotificationQueueCapacity)
+	sdkClient, reader := a.ompWireIngress(client, clientIn, capacity)
+	a.acpConn = acpsdk.NewClientSideConnection(sdkClient, a.ompPromptWriter(writer), reader,
+		acpsdk.WithMaxQueuedNotifications(capacity))
 	in := make(chan ompWireRequest, 8)
 	go func() {
 		defer close(in)
@@ -465,6 +593,11 @@ func (w ompPromptWire) reply(t *testing.T, id json.RawMessage) {
 
 func (w ompPromptWire) replyWithStopReason(t *testing.T, id json.RawMessage, stopReason acpsdk.StopReason) {
 	t.Helper()
+	w.replyResult(t, id, acpsdk.PromptResponse{StopReason: stopReason})
+}
+
+func (w ompPromptWire) replyResult(t *testing.T, id json.RawMessage, result any) {
+	t.Helper()
 	require.NotEmpty(t, id)
-	require.NoError(t, w.out.Encode(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]string{"stopReason": string(stopReason)}}))
+	require.NoError(t, w.out.Encode(map[string]any{"jsonrpc": "2.0", "id": id, "result": result}))
 }

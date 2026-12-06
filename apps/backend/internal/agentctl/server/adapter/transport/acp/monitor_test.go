@@ -625,7 +625,7 @@ func TestPromptEndCleanupPreservesLiveMonitor(t *testing.T) {
 	}
 	drainEvents(a) // ignore the initial events
 
-	a.cancelPromptEndToolCalls("s1")
+	a.cancelActiveToolCallsPreservingHandoff("s1", true, nil)
 
 	events := drainEvents(a)
 	if len(events) != 0 {

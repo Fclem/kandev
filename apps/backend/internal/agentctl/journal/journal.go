@@ -648,16 +648,22 @@ func recordAppendJournalError(err error) {
 
 func prepareAppendEvents(events []Event) error {
 	for i := range events {
-		event := &events[i]
-		if event.StreamID == "" || event.SessionID == "" || event.Type == "" {
-			return fmt.Errorf("event stream, session, and type are required")
+		if err := prepareAppendEvent(&events[i]); err != nil {
+			return err
 		}
-		if len(event.Identity) > maxEventIdentityBytes {
-			return fmt.Errorf("event identity exceeds the maximum length")
-		}
-		if event.CreatedAt.IsZero() {
-			event.CreatedAt = time.Now().UTC()
-		}
+	}
+	return nil
+}
+
+func prepareAppendEvent(event *Event) error {
+	if event.StreamID == "" || event.SessionID == "" || event.Type == "" {
+		return fmt.Errorf("event stream, session, and type are required")
+	}
+	if len(event.Identity) > maxEventIdentityBytes {
+		return fmt.Errorf("event identity exceeds the maximum length")
+	}
+	if event.CreatedAt.IsZero() {
+		event.CreatedAt = time.Now().UTC()
 	}
 	return nil
 }

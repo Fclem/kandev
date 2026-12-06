@@ -2,6 +2,7 @@ package acp
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"testing"
 	"time"
@@ -47,7 +48,7 @@ func ompToolUpdate(callID string, status acp.ToolCallStatus, rawOutput map[strin
 // stamps frames with its generation, and opens the tracker window.
 func openOMPPrompt(a *Adapter, generation uint64) *promptTurnState {
 	_, turn := a.registerPromptTurn(context.Background(), generation)
-	a.ompPromptOpened("native-1", ompLaunchRef{SubmissionID: "submission-for-prompt", Generation: generation, Epoch: "counter-epoch"})
+	a.ompPromptOpened("native-1", ompLaunchRef{SubmissionID: "submission-for-prompt", Generation: generation, Epoch: "counter-epoch"}, 0)
 	return turn
 }
 
@@ -97,12 +98,12 @@ func TestOMPAdapterTracksLiveJobAndKeepsJobFramesOffTerminalCard(t *testing.T) {
 
 func TestOMPAdapterLoadReplayFramesStayUntracked(t *testing.T) {
 	a := newOMPTestAdapter(t, true)
-	a.ompBeginLoadReplay("native-1")
+	a.omp.noteLoadWrite("native-1", 1)
 	a.enqueueACPUpdate(ompToolCall("call-r", map[string]any{"command": "old", "async": true}))
 	a.enqueueACPUpdate(ompToolUpdate("call-r", acp.ToolCallStatusCompleted, ompAsyncOutput("running", "bg_1", "bash", "", nil)))
 	// The flip happens after the replay frames were stamped but possibly
 	// before the worker processed them; their stamp still holds.
-	a.ompEndLoadReplay("native-1", true)
+	observeTestOMPLoadResponse(a)
 	turn := openOMPPrompt(a, 1)
 	a.enqueueACPUpdate(ompToolCall("call-r", map[string]any{"command": "new", "async": true}))
 	a.enqueueACPUpdate(ompToolUpdate("call-r", acp.ToolCallStatusCompleted, ompAsyncOutput("running", "bg_2", "bash", "", nil)))
@@ -111,6 +112,11 @@ func TestOMPAdapterLoadReplayFramesStayUntracked(t *testing.T) {
 	if offers := a.InspectionOffers(); len(offers) != 0 {
 		t.Fatalf("offers = %+v, want none for a raw call ID seen in replay", offers)
 	}
+}
+
+func observeTestOMPLoadResponse(a *Adapter) {
+	raw := json.RawMessage("1")
+	a.omp.observeWireResponse(ompWireHeader{ID: &raw, Result: ompWireResult{present: true, object: true}})
 }
 
 func TestOMPAdapterRestoreClaim(t *testing.T) {

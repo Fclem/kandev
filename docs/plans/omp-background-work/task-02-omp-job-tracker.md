@@ -37,17 +37,18 @@ liveness as the design specifies.
 
 - `omp_background.go`: the `ompAgentID` constant, a pure `details.async`
   reader, and the tracker, gated on `omp-acp` and
-  `features.agentBackgroundWork`. The ACP client callback stamps each
-  notification at ingress as `live` or `load-replay`, with mode transitions in
-  the same FIFO and applied before replay suppression or any tool-state
-  mutation. `load-replay` frames cannot create, mutate, or rebind anything.
+  `features.agentBackgroundWork`. The ACP read loop stamps each notification
+  as `live` or `load-replay`; the SDK delivers the stamp in its notification
+  FIFO before replay suppression or tool-state mutation. Replay cannot create,
+  mutate, or rebind a live workload or foreground card.
   While the tracker runs, a same-handle restore starts only after the previous
   prompt's `session/prompt` response was observed, and it holds `promptGate`
   from before the restore RPC until after the mode flip. If that response was
   never observed, for example after an unacknowledged cancel, the restore is
-  rejected until the transport is replaced. A load returns to `live` only on
-  its own response watermark or on transport replacement. A local timeout or
-  error leaves the handle in `load-replay` for the life of the transport.
+  rejected until the transport is replaced or a subsequent prompt establishes
+  the boundary. An outstanding load fences live admission on its target
+  handle until its own exact response is read or the transport is replaced.
+  A local timeout or another load's response does not resolve that fence.
   With `features.agentBackgroundWork` off, restores keep today's behavior.
 - Bindings and observations, keyed by the launch triple (type, launching tool
   call ID, `jobId`):
@@ -3472,3 +3473,75 @@ go test -trimpath -race -p=6 -count=1 -timeout=90s -run "$pattern" \
   ./internal/agentctl/{journal,server/process,server/adapter/transport/acp} \
   ./internal/agent/runtime/lifecycle
 ```
+
+### Round 23: exact foreground/replay boundaries and inspection sizing
+
+1. Keep exact response IDs in ACP read order even after the SDK waiter has
+   exited. Frames before the abandoned predecessor's response remain
+   unowned. The successor's later foreground frames carry its submission,
+   counter epoch, and generation; the independent inspection launch window
+   stays closed through its reply. Bound job settlement still reduces the
+   original launch. A dropped ambiguous answer with no attributable successor
+   text is a deterministic prompt failure, not an empty success.
+2. Qualify normal prompt-end tool cancellations with the completing turn
+   before forwarding. The predecessor owns its cancellation even when the
+   successor is already active with the same counter in a new epoch.
+3. Keep replay classification attached through the SDK and adapter queues.
+   Replay skips foreground transcript and tool state; an installing load
+   retains its Plan and commands UI. Ordinary prompt admission refuses the
+   poisoned handle until that exact load reply, independently of other handles.
+4. Size the actual prepared journal envelope (timestamp and pinned sequence),
+   inner payload, first-item replay budget, and empty occupancy separately.
+   Current fullness parks the untouched offer; terminal drain uses teardown
+   room. Snapshot occupancy still uses retained counters, not a record scan.
+
+RED: the focused race selection `^TestReviewRound23` in ACP and process failed
+on the post-boundary message marked uncertain, unprovable success returning nil,
+historical tool/text delivery, missing predecessor ownership, and truncation in
+both the finite-stream and finite-journal exact-fit fixtures.
+
+GREEN (agentctl): bbolt journal, real ACP SDK over two pipes, and process
+forwarding all passed with `-race`. The inspection matrix replays exact-fit
+titles intact and sets the flag and marker at one byte below the same record's
+size, for finite stream and journal configurations. A terminal drain with zero
+ordinary occupancy budget still retains output that fits teardown room. From
+`apps/backend`:
+
+```bash
+pattern='^(TestReviewRound2[23].*|TestOMP.*|TestInspection.*|TestFitInspectionEventDropsOutputThenCutsTitle|TestForegroundCapacityExcludesInspectionBytes|TestQueuedACPContentKeepsGenerationAfterPromptEnds)$'
+go test -v -trimpath -race -p=6 -count=1 -timeout=90s -run "$pattern" \
+  ./internal/agentctl/{journal,server/adapter/transport/acp,server/process}
+```
+
+GREEN (lifecycle): `TestReviewRound23SuccessorLosesOwnReply` replays real SDK
+output from the bbolt journal through SQLite-backed lifecycle projection; only
+the successor's post-boundary answer reaches the transcript, its exact terminal
+settles, and the cumulative ACK includes the ambiguous prefix. The prompt-end
+sweep regression resolves the predecessor's card through its exact settled turn
+without changing the same-counter successor's ownership or active tool.
+
+```bash
+go test -v -trimpath -race -p=6 -count=1 -timeout=90s -run '^TestReviewRound23' \
+  ./internal/agent/runtime/lifecycle
+```
+
+GREEN (orchestrator): exact predecessor-card reconciliation leaves the
+successor's watchdog armed and activity evidence unchanged. The race wrapper
+did not return an orchestrator result; the focused non-race run passed:
+
+```bash
+pattern='^(TestOMPPredecessorMarkersReconcileWithoutSuccessorActivity|TestRound21StaleOMPCancellationReconcilesOnlyItsExistingCard)$'
+go test -v -trimpath -p=6 -count=1 -timeout=90s -run "$pattern" \
+  ./internal/orchestrator
+```
+
+Changed Go files were formatted, and `gofmt -l` reported no remaining
+formatting changes. `python3 -B scripts/lint-architecture.py --all` passed.
+Changed-package Go lint identified two repeated strings in the ACP reader;
+the revision uses a protocol-version constant and reports validation errors
+without duplicating a field key. The focused ACP race selection passed after
+the lint corrections and after the late-load fixture joined the SDK's timeout
+cancellation notification before testing prompt admission.
+
+No production SQL, schema, or migration changes. PostgreSQL and SQL guard were
+not triggered. No broad suite, Playwright, live provider, or steering validation.

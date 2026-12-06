@@ -10,6 +10,17 @@ import (
 	"github.com/kandev/kandev/internal/agentctl/types/streams"
 )
 
+type ompPromptBoundaryError string
+
+func (e ompPromptBoundaryError) Error() string { return string(e) }
+
+func (ompPromptBoundaryError) DeterministicPromptFailure() bool { return true }
+
+const (
+	errOMPLoadReplayPending = ompPromptBoundaryError("OMP history replay has no response boundary for this session")
+	errOMPUnprovenOutput    = ompPromptBoundaryError("OMP prompt ended without an attributable answer after an unacknowledged cancel")
+)
+
 // The prompt gate owns dispatch; promptTurnMu arbitrates its write against
 // cancellation. Closing ready publishes the decision to the FIFO start marker.
 type ompPromptDispatch struct {
@@ -24,12 +35,17 @@ type ompPromptDispatch struct {
 	written        bool
 	cancelWire     chan struct{}
 	cancelError    error
+	writeError     error
+	outputUnproven bool
 }
 
 func (a *Adapter) admitOMPPromptStart(turn *promptTurnState, sessionID string) error {
 	dispatch := turn.ompDispatch
 	if err := a.waitOMPCancelAdmission(dispatch.ctx, turn.abortCh); err != nil {
 		return err
+	}
+	if a.omp.loadReplayPending(sessionID) {
+		return errOMPLoadReplayPending
 	}
 	select {
 	case a.notifQueue <- notifWork{afterBarrier: func() {
@@ -159,28 +175,39 @@ type ompPromptWireWriter struct {
 }
 
 func (w ompPromptWireWriter) Write(frame []byte) (int, error) {
-	if bytes.Contains(frame, []byte(`"method":"session/prompt"`)) {
-		var header struct{ Method string }
-		if json.Unmarshal(frame, &header) == nil && header.Method == acp.AgentMethodSessionPrompt {
-			if !w.adapter.startOMPPromptWrite() {
-				return 0, errPromptAbandonedAfterCancel
+	if bytes.Contains(frame, []byte(acp.AgentMethodSessionPrompt)) || bytes.Contains(frame, []byte(acp.AgentMethodSessionLoad)) {
+		var header ompWireHeader
+		if json.Unmarshal(frame, &header) == nil {
+			switch header.Method {
+			case acp.AgentMethodSessionPrompt:
+				if err := w.adapter.startOMPPromptWrite(header.requestID()); err != nil {
+					return 0, err
+				}
+			case acp.AgentMethodSessionLoad:
+				w.adapter.omp.noteLoadWrite(header.Params.SessionID, header.requestID())
 			}
 		}
 	}
 	return w.Writer.Write(frame)
 }
 
-func (a *Adapter) startOMPPromptWrite() bool {
+func (a *Adapter) startOMPPromptWrite(id uint64) error {
 	a.promptTurnMu.Lock()
 	turn := a.omp.request
 	if turn == nil {
 		a.promptTurnMu.Unlock()
-		return false
+		return errPromptAbandonedAfterCancel
 	}
 	dispatch := turn.ompDispatch
 	if dispatch.refused || dispatch.ctx.Err() != nil || a.lifetimeCtx.Err() != nil {
 		a.promptTurnMu.Unlock()
-		return false
+		return errPromptAbandonedAfterCancel
+	}
+	if a.omp.loadReplayPending(dispatch.sessionID) {
+		dispatch.writeError = errOMPLoadReplayPending
+		dispatch.refuseWrite()
+		a.promptTurnMu.Unlock()
+		return errOMPLoadReplayPending
 	}
 	dispatch.written = true
 	a.promptTurnMu.Unlock()
@@ -188,9 +215,9 @@ func (a *Adapter) startOMPPromptWrite() bool {
 	a.recordPromptDispatchTime(dispatch.sessionID)
 	a.ompPromptOpened(dispatch.sessionID, ompLaunchRef{
 		SubmissionID: dispatch.submissionID, Generation: turn.promptGeneration, Epoch: dispatch.counterEpoch,
-	})
+	}, id)
 	close(dispatch.ready)
-	return true
+	return nil
 }
 
 func (a *Adapter) consumeOMPPendingContext(dispatch *ompPromptDispatch) {
@@ -309,10 +336,13 @@ func (a *Adapter) settleOMPPromptRPC(turn *promptTurnState, sessionID string, re
 		if err := dispatch.ctx.Err(); err != nil {
 			return true, err
 		}
+		if dispatch.writeError != nil {
+			return true, dispatch.writeError
+		}
 		return true, rpcErr
 	}
 	observed := promptResponseObserved(waitErr, rpcErr)
-	a.ompPromptClosed(observed, !observed)
+	dispatch.outputUnproven = a.ompPromptClosed(observed, !observed)
 	if dispatch.cancelWire == nil {
 		return false, waitErr
 	}

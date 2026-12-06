@@ -47,9 +47,9 @@ func TestOMPFirstLoadReplayKeepsReplayedCallIDAmbiguous(t *testing.T) {
 	a := newOMPTestAdapter(t, true)
 	replayed := ompToolCall("reused", map[string]any{"command": "old", "async": true})
 	replayed.SessionId = "native-2"
-	a.ompBeginLoadReplay("native-2")
+	a.omp.noteLoadWrite("native-2", 1)
 	a.enqueueACPUpdate(replayed)
-	a.ompEndLoadReplay("native-2", true)
+	observeTestOMPLoadResponse(a)
 	a.installNativeBindingBarrier("native-2", true, false)
 	turn := openOMPPrompt(a, 1)
 	live := ompToolCall("reused", map[string]any{"command": "new", "async": true})

@@ -436,7 +436,7 @@ func TestClaudeBackgroundTerminalPromptCleanupScope(t *testing.T) {
 		name string
 		run  func(*Adapter)
 	}{
-		{name: "prompt end", run: func(a *Adapter) { a.cancelPromptEndToolCalls("session-claude") }},
+		{name: "prompt end", run: func(a *Adapter) { a.cancelActiveToolCallsPreservingHandoff("session-claude", true, nil) }},
 		{name: "explicit cancel", run: func(a *Adapter) { a.cancelActiveToolCalls("session-claude") }},
 	}
 	identities := []struct {
@@ -523,7 +523,7 @@ func TestClaudeBackgroundTerminalExit(t *testing.T) {
 		// The foreground turn can end while a detached command still runs; the
 		// verified binding must survive prompt-end cleanup so its later terminal
 		// frame can settle the exact job.
-		a.cancelPromptEndToolCalls("session-claude")
+		a.cancelActiveToolCallsPreservingHandoff("session-claude", true, nil)
 		for _, event := range drainEvents(a) {
 			require.NotEqual(t, toolStatusCancelled, event.ToolStatus,
 				"a verified detached shell must not be cancelled at prompt end")

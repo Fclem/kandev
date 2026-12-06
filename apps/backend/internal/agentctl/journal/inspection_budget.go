@@ -2,8 +2,11 @@ package journal
 
 import (
 	"context"
+	"encoding/json"
 	"math"
 	"path/filepath"
+
+	bolt "go.etcd.io/bbolt"
 )
 
 const (
@@ -61,15 +64,71 @@ func encodedRecordBytes(payloadBytes int64) int64 {
 	return 4*((payloadBytes+2)/3) + inspectionRecordOverhead
 }
 
-// InspectionReplayRecordBytes is the ceiling for one inspection event's
-// encoded outer record, so a single-item replay page with stream metadata of
-// up to inspectionRecordOverhead bytes still carries it. The inner payload
-// is bounded separately by MaxEventBytes.
-func (j *Journal) InspectionReplayRecordBytes() int64 {
-	if j == nil {
-		return 0
+// InspectionRecordLimits describes a prepared record's exact JSON envelope
+// and its hard ceilings, independent of temporary retained-byte pressure.
+type InspectionRecordLimits struct {
+	EnvelopeBytes int64
+	RecordBytes   int64
+}
+
+// PrepareInspectionRecord stamps the time and next sequence used in the
+// encoded envelope. If another writer advances the stream before append, the
+// pinned sequence is rejected and the caller can reoffer the original slot.
+func (j *Journal) PrepareInspectionRecord(ctx context.Context, event *Event, occupancyLimit int64) (InspectionRecordLimits, error) {
+	stream, err := j.prepareInspectionSequence(ctx, event)
+	if err != nil {
+		return InspectionRecordLimits{}, err
 	}
-	return max(0, j.config.MaxReplayBytes-inspectionRecordOverhead-replayEnvelopeAllowanceBytes)
+	empty := *event
+	empty.Payload = []byte{}
+	envelope, err := json.Marshal(empty)
+	if err != nil {
+		return InspectionRecordLimits{}, err
+	}
+	room := j.inspectionReplayRecordBytes(stream)
+	for _, maximum := range [...]int64{j.config.MaxStreamBytes, j.config.MaxJournalBytes} {
+		if maximum > 0 {
+			room = min(room, logicalLimit(maximum, j.config.ReserveBytes))
+		}
+	}
+	if occupancyLimit >= 0 {
+		room = min(room, occupancyLimit)
+	}
+	return InspectionRecordLimits{EnvelopeBytes: int64(len(envelope)), RecordBytes: room}, nil
+}
+
+func (j *Journal) prepareInspectionSequence(ctx context.Context, event *Event) (Stream, error) {
+	if err := prepareAppendEvent(event); err != nil {
+		return Stream{}, err
+	}
+	j.mu.RLock()
+	defer j.mu.RUnlock()
+	db, err := j.dbLocked()
+	if err != nil {
+		return Stream{}, err
+	}
+	var stream Stream
+	err = db.View(func(tx *bolt.Tx) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		current, err := appendStream(tx, *event)
+		if err != nil {
+			return err
+		}
+		stream = current
+		return assignAppendSequence(&stream, event)
+	})
+	return stream, err
+}
+
+func (j *Journal) inspectionReplayRecordBytes(stream Stream) int64 {
+	// A retained record must still fit after mutable stream counters grow.
+	// Preserve the actual owner strings and allow only the variable widths.
+	stream.HighWater, stream.FirstRetained, stream.Acknowledged = math.MaxUint64, math.MaxUint64, math.MaxUint64
+	stream.Bytes, stream.InspectionBytes = math.MaxInt64, math.MaxInt64
+	stream.Sealed = false // "false" is one byte longer than "true".
+	return replayPageBytes(stream, j.config.MaxReplayBytes) - replayRecordOverheadBytes
 }
 
 // physicalGuardBytes is the free disk space below which the physical guard

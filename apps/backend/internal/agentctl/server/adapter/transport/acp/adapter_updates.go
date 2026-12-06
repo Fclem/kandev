@@ -74,9 +74,13 @@ func (owner ompIngressPrompt) stamp(event *AgentEvent) {
 // means we're in a catastrophic stall and slowing the SDK is preferable to
 // silently losing notifications.
 func (a *Adapter) enqueueACPUpdate(n acp.SessionNotification) {
+	a.enqueueStampedACPUpdate(n, nil)
+}
+
+func (a *Adapter) enqueueStampedACPUpdate(n acp.SessionNotification, stamp *ompIngressStamp) {
 	item := notifWork{notif: n}
 	if a.omp != nil {
-		a.omp.admit(&item)
+		a.omp.admit(&item, stamp)
 	} else {
 		item.promptGeneration = a.currentPromptGeneration()
 	}
@@ -221,12 +225,24 @@ func (a *Adapter) runUpdateWorker() {
 				a.handleCopilotNativeWork(*item.native)
 				continue
 			}
-			if a.ompReduceQueued(item) {
-				continue
-			}
-			a.handleACPUpdate(item.notif, item.promptGeneration, item.ompPrompt)
+			a.handleQueuedACPUpdate(item)
 		}
 	}
+}
+
+func (a *Adapter) handleQueuedACPUpdate(item notifWork) {
+	if a.ompReduceQueued(item) {
+		return
+	}
+	if item.ompMode == ompIngressLoadReplay && !a.ompReplayUIUpdate(item.notif) {
+		return
+	}
+	// Ambiguous tools may inform inspection, but must not create active
+	// cards that a successor's cleanup would later claim.
+	if item.ompPrompt.uncertain && (item.notif.Update.ToolCall != nil || item.notif.Update.ToolCallUpdate != nil) {
+		return
+	}
+	a.handleACPUpdate(item.notif, item.promptGeneration, item.ompPrompt)
 }
 
 // handleACPUpdate converts a notification using its ingress identity, never
@@ -254,7 +270,7 @@ func (a *Adapter) handleACPUpdate(
 		a.mu.Unlock()
 		return
 	}
-	isLoading := a.isLoadingSession
+	isLoading := a.isLoadingSession && !owner.captured
 	startupWarningOwned := !a.closed &&
 		((isLoading && a.loadingSessionID == sessionID) || (!isLoading && a.sessionID == sessionID))
 	a.mu.Unlock()

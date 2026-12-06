@@ -16,7 +16,7 @@ func TestClaudeMonitorSurvivesPromptCompletion(t *testing.T) {
 	a.activeToolCalls[toolCallID] = payload
 	drainEvents(a)
 
-	a.cancelPromptEndToolCalls(sessionID)
+	a.cancelActiveToolCallsPreservingHandoff(sessionID, true, nil)
 
 	if !a.isTrackedMonitor(sessionID, toolCallID) {
 		t.Fatal("live Monitor binding was removed when the foreground prompt completed")

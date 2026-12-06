@@ -3,7 +3,6 @@ package acp
 import (
 	"context"
 	"io"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -23,8 +22,6 @@ type heldReplayAgent struct {
 	entered  chan struct{}
 	release  chan struct{}
 	replayed chan struct{}
-	// delivered counts notifications the client handed to the adapter.
-	delivered atomic.Int64
 }
 
 func (a *heldReplayAgent) LoadSession(ctx context.Context, req acpsdk.LoadSessionRequest) (acpsdk.LoadSessionResponse, error) {
@@ -65,28 +62,23 @@ func newHeldReplayAdapter(t *testing.T) (*Adapter, *heldReplayAgent, *acpsdk.Cli
 			close(fake.release)
 		}
 	})
-	client := acpclient.NewClient(acpclient.WithUpdateHandler(func(n acpsdk.SessionNotification) {
-		a.enqueueACPUpdate(n)
-		fake.delivered.Add(1)
-	}))
-	conn := acpsdk.NewClientSideConnection(client, fromClient, toClient)
+	capacity := acpNotifQueueCapacity(a.cfg.NotificationQueueCapacity)
+	client, reader := a.ompWireIngress(acpclient.NewClient(), toClient, capacity)
+	conn := acpsdk.NewClientSideConnection(client, a.ompPromptWriter(fromClient), reader,
+		acpsdk.WithMaxQueuedNotifications(capacity))
 	fake.conn = acpsdk.NewAgentSideConnection(fake, fromAgent, toAgent)
 	return a, fake, conn
 }
 
-// waitForDelivered waits until the client delivered want notifications to
-// the adapter, then until the worker processed them.
-func waitForDelivered(t *testing.T, a *Adapter, fake *heldReplayAgent, want int64) {
+// The SDK RPC waits for the notifications preceding its response, then the
+// worker barrier joins normalization for this fixture.
+func waitForHeldReplayUpdates(t *testing.T, a *Adapter, conn *acpsdk.ClientSideConnection) {
 	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		if fake.delivered.Load() >= want {
-			a.syncNotifQueue()
-			return
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
-	t.Fatalf("fewer than %d notifications were delivered", want)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	_, err := conn.SetSessionMode(ctx, acpsdk.SetSessionModeRequest{SessionId: "native-1", ModeId: "test"})
+	require.NoError(t, err)
+	require.True(t, a.syncNotifQueue())
 }
 
 // A load that timed out locally may still stream replay after a later load
@@ -109,7 +101,7 @@ func TestOMPTimedOutLoadReplayStaysFencedAfterLaterLoadSucceeds(t *testing.T) {
 	turn := openOMPPrompt(a, 1)
 	close(fake.release)
 	<-fake.replayed
-	waitForDelivered(t, a, fake, 2)
+	waitForHeldReplayUpdates(t, a, conn)
 	a.ompPromptClosed(true, false)
 	a.clearPromptTurn(turn)
 	if offers := a.InspectionOffers(); len(offers) != 0 {
@@ -130,7 +122,7 @@ func TestOMPLiveFramesAfterSuccessfulLoadAreTracked(t *testing.T) {
 	_ = fake.conn.SessionUpdate(t.Context(), ompToolCall("call-l", map[string]any{"command": "new", "async": true}))
 	_ = fake.conn.SessionUpdate(t.Context(), ompToolUpdate("call-l", acpsdk.ToolCallStatusCompleted,
 		ompAsyncOutput("running", "bg_2", "bash", "", nil)))
-	waitForDelivered(t, a, fake, 2)
+	waitForHeldReplayUpdates(t, a, conn)
 	a.ompPromptClosed(true, false)
 	a.clearPromptTurn(turn)
 	if offers := a.InspectionOffers(); len(offers) != 1 {
@@ -148,7 +140,7 @@ func TestOMPForeignLoadAndItsFailureDoNotSwallowCurrentTerminals(t *testing.T) {
 		require.NoError(t, fake.conn.SessionUpdate(ctx, ompToolUpdate(call, acpsdk.ToolCallStatusCompleted,
 			ompAsyncOutput("running", "job-"+call, "bash", "", nil))))
 	}
-	waitForDelivered(t, a, fake, 4)
+	waitForHeldReplayUpdates(t, a, conn)
 	require.Len(t, a.InspectionOffers(), 2)
 
 	loadCtx, cancel := context.WithCancel(ctx)
@@ -169,7 +161,7 @@ func TestOMPForeignLoadAndItsFailureDoNotSwallowCurrentTerminals(t *testing.T) {
 			ompAsyncOutput("completed", "job-"+call, "bash", "done-"+call, nil))))
 	}
 	sendTerminal("during")
-	waitForDelivered(t, a, fake, 5)
+	waitForHeldReplayUpdates(t, a, conn)
 	cancel()
 	select {
 	case err := <-done:
@@ -179,7 +171,8 @@ func TestOMPForeignLoadAndItsFailureDoNotSwallowCurrentTerminals(t *testing.T) {
 	}
 	close(fake.release)
 	sendTerminal("after")
-	waitForDelivered(t, a, fake, 8)
+	<-fake.replayed
+	waitForHeldReplayUpdates(t, a, conn)
 	a.ompPromptClosed(true, false)
 	a.clearPromptTurn(turn)
 

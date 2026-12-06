@@ -79,10 +79,24 @@ func TestSampleInspectionHeadroomRequiresMarginAboveGuard(t *testing.T) {
 // page, or a cursor parked behind it could never advance.
 func TestInspectionReplayRecordBytesFitsReplayPage(t *testing.T) {
 	j := openBudgetJournal(t, Config{MaxEventBytes: 1 << 20, MaxReplayBytes: 64 << 10})
-	got := j.InspectionReplayRecordBytes()
-	if got <= 0 || got > replayPageBytes(Stream{StreamID: "stream-1"}, 64<<10) {
-		t.Fatalf("inspection record ceiling = %d, want within one replay page", got)
+	event := Event{SessionID: "session", StreamID: "stream-1", Type: inspectionWorkloadEventType}
+	room, err := j.PrepareInspectionRecord(t.Context(), &event, InspectionBudgetUnlimited)
+	require.NoError(t, err)
+	if room.RecordBytes <= 0 || room.RecordBytes > replayPageBytes(Stream{StreamID: "stream-1"}, 64<<10) {
+		t.Fatalf("inspection record ceiling = %d, want within one replay page", room.RecordBytes)
 	}
+	const prefix = `{"background_work":{"inspection_only":true,"title":"`
+	const suffix = `"}}`
+	payloadBytes := 3 * ((room.RecordBytes - room.EnvelopeBytes) / 4)
+	event.Payload = []byte(prefix + strings.Repeat("x", int(payloadBytes)-len(prefix)-len(suffix)) + suffix)
+	_, err = j.AppendInspectionBatch(t.Context(), []Event{event}, InspectionBudgetUnlimited)
+	require.NoError(t, err)
+	_, err = j.Append(t.Context(), Event{SessionID: event.SessionID, StreamID: event.StreamID, Type: "message", Payload: []byte(`{}`)})
+	require.NoError(t, err)
+	page, _, err := j.Replay(t.Context(), event.StreamID, 0, 1)
+	require.NoError(t, err)
+	require.Len(t, page, 1)
+	require.Equal(t, event.Payload, page[0].Payload)
 }
 
 func TestForegroundCapacityExcludesInspectionBytes(t *testing.T) {

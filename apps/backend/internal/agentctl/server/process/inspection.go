@@ -25,9 +25,6 @@ const (
 	inspectionRecheckInterval = 5 * time.Second
 	inspectionCounterEpochCap = 64
 	inspectionTitleMarker     = "… [truncated]"
-	// inspectionRecordAllowance bounds the journal record fields around an
-	// inspection event's encoded payload.
-	inspectionRecordAllowance = 1024
 )
 
 // appendArbiter orders inspection and foreground journal attempts, including
@@ -369,29 +366,34 @@ func (m *Manager) appendInspection(ctx context.Context, obs streams.WorkloadRunO
 	if deliveryJournal == nil {
 		return false
 	}
-	occupancyLimit := inspectionOccupancyLimit(deliveryJournal.InspectionBudget(deliveryWriterBatchBytes))
-	event, size, fits := fitInspectionEvent(event, inspectionSizeLimits(deliveryJournal, eventLimit, occupancyLimit))
-	if !fits {
-		m.logger.Warn("inspection observation cannot fit the journal size ceiling", zap.String("work_id", obs.WorkID))
-		return true
-	}
-	if terminal {
-		occupancyLimit = journal.InspectionBudgetUnlimited
+	occupancyLimit := journal.InspectionBudgetUnlimited
+	if !terminal {
+		occupancyLimit = inspectionOccupancyLimit(deliveryJournal.InspectionBudget(deliveryWriterBatchBytes))
 	}
 	if !m.inspection.headroomOK.Load() {
 		// The off-lock recheck republishes headroom every few seconds.
 		return false
+	}
+	record, err := m.deliveryJournalRecord(event, nil)
+	if err != nil {
+		return false
+	}
+	room, err := deliveryJournal.PrepareInspectionRecord(ctx, &record, occupancyLimit)
+	if err != nil {
+		m.logger.Debug("inspection sizing held", zap.String("work_id", obs.WorkID), zap.Error(err))
+		return false
+	}
+	size, fits := fitInspectionEvent(&event, inspectionSizeLimits(deliveryJournal, eventLimit, room))
+	if !fits {
+		m.logger.Warn("inspection observation cannot fit the journal size ceiling", zap.String("work_id", obs.WorkID))
+		return true
 	}
 	release, ok := m.inspection.arbiter.tryInspection()
 	if !ok {
 		return false
 	}
 	defer release()
-	record, err := m.deliveryJournalRecord(event, size.payload)
-	if err != nil {
-		m.logger.Debug("inspection append held", zap.String("work_id", obs.WorkID), zap.Error(err))
-		return false
-	}
+	record.Payload = size.payload
 	if _, err := deliveryJournal.AppendInspectionBatch(ctx, []journal.Event{record}, occupancyLimit); err != nil {
 		m.logger.Debug("inspection append held", zap.String("work_id", obs.WorkID), zap.Error(err))
 		return false
@@ -416,25 +418,26 @@ func inspectionOccupancyLimit(budget int64) int64 {
 // journal. An event within both can always be appended once older inspection
 // records are acknowledged.
 type inspectionLimits struct {
-	payload, record int
+	payload, record, envelope int
 }
 
-func inspectionSizeLimits(deliveryJournal *journal.Journal, eventLimit, occupancyLimit int64) inspectionLimits {
+func inspectionSizeLimits(deliveryJournal *journal.Journal, eventLimit int64, room journal.InspectionRecordLimits) inspectionLimits {
 	if eventLimit <= 0 {
 		eventLimit = deliverylimits.MaxEventBytes
 	}
 	return inspectionLimits{
-		payload: int(min(eventLimit, deliveryJournal.MaxEventBytes())),
-		record:  int(min(deliveryJournal.InspectionReplayRecordBytes(), occupancyLimit)),
+		payload:  int(min(eventLimit, deliveryJournal.MaxEventBytes())),
+		record:   int(room.RecordBytes),
+		envelope: int(room.EnvelopeBytes),
 	}
 }
 
 // fitInspectionEvent applies the size fallback: drop the output and mark it
 // truncated, then cut the title UTF-8-safely with a visible marker.
-func fitInspectionEvent(event adapter.AgentEvent, limits inspectionLimits) (adapter.AgentEvent, inspectionSize, bool) {
-	size := measureInspectionEvent(event)
+func fitInspectionEvent(event *adapter.AgentEvent, limits inspectionLimits) (inspectionSize, bool) {
+	size := measureInspectionEvent(event, limits.envelope)
 	if size.within(limits) {
-		return event, size, true
+		return size, true
 	}
 	obs := *event.BackgroundWork
 	// The fallback is cumulative: an event over a limit never carries
@@ -442,34 +445,33 @@ func fitInspectionEvent(event adapter.AgentEvent, limits inspectionLimits) (adap
 	obs.Output = ""
 	obs.OutputTruncated = true
 	event.BackgroundWork = &obs
-	size = measureInspectionEvent(event)
+	size = measureInspectionEvent(event, limits.envelope)
 	for !size.within(limits) && len(obs.Title) > len(inspectionTitleMarker) {
 		cut := max(0, len(obs.Title)-size.overshoot(limits)-len(inspectionTitleMarker))
 		for cut > 0 && !utf8.RuneStart(obs.Title[cut]) {
 			cut--
 		}
 		obs.Title = obs.Title[:cut] + inspectionTitleMarker
-		event.BackgroundWork = &obs
-		size = measureInspectionEvent(event)
+		size = measureInspectionEvent(event, limits.envelope)
 		if cut == 0 {
 			break
 		}
 	}
-	return event, size, size.within(limits)
+	return size, size.within(limits)
 }
 
-// inspectionSize holds the encoded payload and a conservative record ceiling.
+// inspectionSize holds the encoded payload and its prepared record size.
 type inspectionSize struct {
 	payload []byte
 	record  int
 }
 
-func measureInspectionEvent(event adapter.AgentEvent) inspectionSize {
+func measureInspectionEvent(event *adapter.AgentEvent, envelope int) inspectionSize {
 	payload, err := json.Marshal(event)
 	if err != nil {
 		return inspectionSize{record: int(^uint(0) >> 1)}
 	}
-	return inspectionSize{payload: payload, record: 4*((len(payload)+2)/3) + inspectionRecordAllowance}
+	return inspectionSize{payload: payload, record: 4*((len(payload)+2)/3) + envelope}
 }
 
 func (s inspectionSize) within(limits inspectionLimits) bool {

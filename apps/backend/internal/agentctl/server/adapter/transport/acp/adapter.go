@@ -712,14 +712,14 @@ func (a *Adapter) Initialize(ctx context.Context) error {
 		connectionOptions = append(connectionOptions,
 			acp.WithAllowedExtensionNotifications(copilotSessionEventMethod))
 	}
-	var sessionClient acp.Client = a.acpClient
+	sessionClient, stdout := a.ompWireIngress(a.acpClient, a.stdout, notifQueueCap)
 	if a.agentID == cursorAgentID {
 		sessionClient = cursorSessionClient{Client: a.acpClient, adapter: a}
 	}
 	a.acpConn = acpclient.NewClientSideConnectionWithLogger(
 		sessionClient,
 		a.ompPromptWriter(a.stdin),
-		a.stdout,
+		stdout,
 		slog.Default().With("component", "acp-conn"),
 		connectionOptions...,
 	)

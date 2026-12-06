@@ -368,7 +368,7 @@ func (a *Adapter) sendPrompt(
 	// unknown before the generic sweep: no later terminal frame can arrive, so
 	// they must neither be reported as cancelled nor keep fencing new prompts.
 	a.settleUnverifiedOpenCodeBackgroundWork(sessionID)
-	a.cancelPromptEndToolCalls(sessionID)
+	a.cancelActiveToolCallsPreservingHandoff(sessionID, true, turn)
 
 	// Drop any Cursor `cursor/task` metadata for this session that never matched
 	// a subagent tool_call this turn.
@@ -436,6 +436,9 @@ func (a *Adapter) sendPrompt(
 		return nil
 	}
 
+	if turn.ompDispatch != nil && turn.ompDispatch.outputUnproven && stopReason != string(acp.StopReasonCancelled) {
+		return errOMPUnprovenOutput
+	}
 	a.sendUpdate(a.promptCompletionEvent(turn, sessionID, stopReason, &resp))
 	return nil
 }
@@ -828,13 +831,6 @@ func (a *Adapter) prepareSessionCancel(sessionID string) {
 // activeToolCalls lets that authoritative terminal update land naturally.
 func (a *Adapter) cancelActiveToolCalls(sessionID string) {
 	a.cancelActiveToolCallsPreservingHandoff(sessionID, false, nil)
-}
-
-// cancelPromptEndToolCalls preserves background work inherited from a
-// handed-off predecessor. Explicit cancellation also preserves work with an
-// exact terminal binding while cancelling ordinary active calls.
-func (a *Adapter) cancelPromptEndToolCalls(sessionID string) {
-	a.cancelActiveToolCallsPreservingHandoff(sessionID, true, nil)
 }
 
 func (a *Adapter) cancelActiveToolCallsPreservingHandoff(

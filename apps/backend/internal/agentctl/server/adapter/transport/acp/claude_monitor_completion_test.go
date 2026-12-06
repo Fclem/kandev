@@ -581,7 +581,7 @@ func TestClaudeMonitorTaskStopAfterPromptHandoffPreservesSibling(t *testing.T) {
 	registerClaudeMonitorTaskStopTestMonitor(t, a, sessionID, "monitor-stopped", "toolu_monitor_stopped")
 	sibling := registerClaudeMonitorTaskStopTestMonitor(t, a, sessionID, "monitor-sibling", "toolu_monitor_sibling")
 	a.protectActiveBackgroundWorkForHandoff(sessionID)
-	a.cancelPromptEndToolCalls(sessionID)
+	a.cancelActiveToolCallsPreservingHandoff(sessionID, true, nil)
 	drainEvents(a)
 
 	event := a.convertToolCallResultUpdate(sessionID, claudeTaskStopUpdate(

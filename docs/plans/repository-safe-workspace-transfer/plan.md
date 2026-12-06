@@ -366,6 +366,10 @@ Round 65 reviewed `15d2b2a7a3`: four findings. Route every queued
 brief exit through exact settlement, keep a live retrier, guard admission
 before startup recovery, and compare-delete the marker under the same fence.
 
+Round 66 reviewed `3442e90da0`: three findings. Fence direct starts
+with the persisted brief owner, retry recovery in the same boot, and
+distinguish identity read failure from a superseded incarnation.
+
 ## Verification results
 
 The SQLite diagnostic probe used `seedTaskTransferFixture` and the real

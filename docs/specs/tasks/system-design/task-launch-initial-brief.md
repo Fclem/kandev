@@ -131,14 +131,17 @@ persisted ownership, not caller metadata. Guard callers such as
 `finishQueuedTurnStartRestart` and `finishQueuedMessageExecution`.
 
 The brief invocation of `executeQueuedMessageWithReservation` returns
-typed exit evidence instead of only performing side effects. Route
-replacement and stale-incarnation exits to superseded settlement,
-and report proved no-send for required-execution refusal, reset in
-progress, workflow-entry refusal, handoff superseded or claim error,
-and builtin-intent or CI-protocol preparation failure. These branches
-cannot requeue through `requeueMessageForReservation`. Check the exact
-current owner and recorded acceptance in settlement; a losing invocation
-cannot retire an active successor.
+typed exit evidence instead of only performing side effects. A proved
+persisted incarnation mismatch settles as superseded. A
+`ResolveSessionIdentity` read error is no evidence of supersession:
+handoff and re-resolve without sending. On a matching incarnation use
+proved no-send if the invocation was stopped before the attempt mark;
+otherwise use the recorded delivery evidence. Report proved no-send
+for required-execution refusal, reset in progress, workflow-entry
+refusal, handoff superseded or claim error, and builtin-intent or
+CI-protocol preparation failure. These branches cannot requeue through
+`requeueMessageForReservation`. Check the exact current owner and
+recorded acceptance; a losing invocation cannot retire a successor.
 
 The owner commits settlement and compare-deletes its exact marker
 within one `withSessionPromptAdmission` hold; do the same after exact
@@ -151,20 +154,42 @@ only that retrier may compare-delete the matching marker. While
 settlement is pending, fresh sends return the retryable session-state
 conflict; idempotent lookups still return their prior receipt.
 
-`reconcileDurablePlanCommentDeliveriesOnStartup` routes brief-owned
-rows from `ListDurableDeliveryEntries` to exact launch recovery before
-generic handling. While an unresolved persisted brief owner has no
-live local admission (including a previous backend boot), use it as
-an owning marker even after readiness. Apply this guard before a
-fresh message, external follow-up, `NotifyQueuedUserPrompt`, and
-`tryQueueAdmissionReadiness` can admit work. Fresh sends receive the
-retryable session-state conflict; do not queue them as followers of
-an orphan. On shutdown unresolved durable reservations transfer to
-startup recovery, not to the FIFO. After proving the old owner cannot
-send, apply the same table using durable evidence and the recorded
-incarnation. After startup settlement notify the ordinary queue owner
-for any unrelated or legacy untagged rows still eligible to run, not
-for the retired brief or blocked followers.
+### Startup and admission guard
+
+Use one brief-owner check for the live attempt marker and its durable
+reservation. If no local owner is present, read the persisted owner
+under session prompt admission and fail closed on read errors. An
+unresolved persisted owner (including a previous backend boot)
+blocks fresh admission after readiness until exact settlement. Never
+infer absence from an empty in-process map.
+
+Use the check in `startCreatedSession` and at
+`LaunchSession(IntentStartCreated)` entry, before startup effects,
+and in the direct `promptTask` guard. Check and admit under the same
+fence as first-brief publication: a CREATED session start already
+admitted cannot race a fresh brief claim. Only the matching live
+owner token bypasses the guard; a generic `claimEntryID` does not.
+Cover MCP peer and plugin direct starts and the capacity sweep
+through these entry points. Use the same check in Web message
+admission, external follow-up, normal drain, `QueueUserPrompt`,
+`NotifyQueuedUserPrompt`, `tryQueueAdmissionReadiness` and runtime
+idle delivery checks. Fresh direct starts or sends that cannot proceed
+return the retryable session-state conflict as a pre-effect admission
+deferral, not a launch failure. Do not tag messages as followers of
+an orphan; independent peer/plugin queue inserts may retain their
+usual order behind the fenced head.
+
+`reconcileDurablePlanCommentDeliveriesOnStartup` retries
+`ListDurableDeliveryEntries` with capped backoff until success or
+service shutdown. Route brief rows before ordinary handling and hand
+each exact recovery claim to the same per-session settlement retrier.
+It resolves identity and durable delivery evidence after proving the
+old owner cannot send, applies the owner table, and alone compare-deletes
+its recovery marker after commit or stale CAS. Retry read/write errors
+in the same boot; never retry the send. After settlement notify the
+ordinary queue owner for eligible unrelated or legacy untagged rows,
+not the retired brief or blocked followers. On shutdown unresolved
+durable reservations transfer to startup recovery, not to the FIFO.
 
 Tag each follower parked solely behind a first-brief dispatch with the
 exact selected message ID and its own saved message ID. Serialize the

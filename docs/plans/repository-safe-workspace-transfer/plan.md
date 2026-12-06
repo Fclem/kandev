@@ -336,6 +336,11 @@ Round 58 reviewed `b2d7714530`: three findings. Preserve scheduling
 ownership through start-owned profile switches, avoid eager
 `IN_PROGRESS` on first messages, and keep non-claim starts admissible.
 
+Round 59 reviewed `f3d6ae849d`: four findings. Recover first-brief
+selection without replay, let running admission project `IN_PROGRESS`,
+preserve workflow binding versions, and fence blocked delivery and peer
+rollback.
+
 ## Verification results
 
 The SQLite diagnostic probe used `seedTaskTransferFixture` and the real

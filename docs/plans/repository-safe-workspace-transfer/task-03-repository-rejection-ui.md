@@ -39,7 +39,7 @@ system_design:
 7. When a host command has not stopped, start/resume and Office run details show localized cleanup-pending guidance on desktop and phone, without paths, PIDs, or internal block references. Verify the run notice clears after exact settlement, not on a generic routing release.
 8. The existing reset dialog on desktop and phone presents localized 409 guidance: wait for active cleanup, or contact the operator if process closure cannot be verified. No paths, PIDs, or internal references; do not advise another reset while blocked.
 9. Launch recovery on desktop and phone shows localized wait, operator or finish-setup guidance for the three typed refusals. Preserve the source error and suppress the generic repeat-reset prompt. Show an owner reference only when authorized.
-10. Show localized guidance on a blocked first-message delivery on desktop and phone, without adding an agent error message or implying delivery.
+10. Show localized guidance on a blocked first-message delivery on desktop and phone, without adding an agent error message or implying delivery. For an undelivered first brief on a CREATED session, tell the user to send a new message once the blocker clears; the blocked message is not resent.
 
 ## ASCII UI preview
 

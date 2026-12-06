@@ -134,10 +134,14 @@ before identity settlement. A capacity deferral that retained a queued
 destination keeps `SCHEDULING` under the queued owner's rules.
 
 Keep existing session and task guards for a prepared-session start.
-For `beginTaskScheduling` in `startTask`, the task-state transition
-set is empty state, `TODO`, `CREATED`, `REVIEW` and `FAILED`. A miss
-does not refuse the launch: join a matching claim or proceed without
-a claim or state write. Session guards apply only when reusing a
+In `startTask`, `beginTaskScheduling` may claim any prior state except
+`IN_PROGRESS` or `SCHEDULING`, preserving the existing follow-up
+transition for terminal, blocked and waiting tasks. A guard miss does
+not refuse the launch: join a matching claim or proceed without a claim.
+Preserve the task write ordering used by `recordWorkflowSourceBinding`:
+on a state miss, advance the current row's `UpdatedAt` strictly at
+storage precision under its state fence, without changing state or token.
+Session guards apply only when reusing a
 prepared session, not before one exists. Neither `IN_PROGRESS` nor
 `SCHEDULING` is a restorable prior state. Key the in-process registry
 by token; join and release only the claim matching the row token and
@@ -154,18 +158,42 @@ park/complete semantics. Only a switch outside that start's claim is a
 takeover that revokes the token. The matching context does not override
 task-state or successor fences.
 
-For `message.add` that starts or resumes an agent, skip the eager
-`ensureTaskInProgress` transition. The start uses guarded scheduling
-where applicable; a genuine running agent retains the existing prompt
-behavior. Hand ownership from the synchronous message admission to async
-dispatch, releasing on any path that neither starts nor retains a queued
-destination. Before acknowledging a message, return typed gate refusals
-as safe WebSocket conflicts. If the refusal occurs after message
-acceptance, do not rewrite the acknowledgement: conditionally mark the
-exact saved user-message delivery blocked with the same closed reason
-through the existing delivery-message update. Do not overwrite an already
-accepted or superseding delivery attempt. No agent failure transcript,
-automatic resend or reclassification of the message as delivered.
+Only initial-create-prompt admission and Web `message.add` opt in to
+start-owned scheduling for `ProcessOnTurnStart`. The create dispatch
+owns the claim through launch, and the Web handler hands ownership
+to async dispatch only if it dispatches. Release on every other exit;
+an existing capacity queue owns its own projection. MCP `message_task`
+/ peer admission (including its backend adapter) and queue-drain
+turn-start processing do not acquire a scheduling claim. Keep their
+existing queue and rollback behavior, but `RestoreTaskMessageRollback`
+must not restore `SCHEDULING` over a live launch token.
+
+Remove `ensureTaskInProgress`'s eager state write for every `message.add`;
+whether a WFI session will resume or switch may not be known yet.
+Keep `reconcileQueuedMessageTask` for capacity waits. Only the running
+runtime/turn reconciler sets `IN_PROGRESS`. Early gate failures return
+safe WebSocket conflicts. After acknowledgement, report a pre-effect
+refusal through the saved user message instead of an agent transcript.
+
+Add a transaction-scoped delivery-status CAS, not a read-then-update.
+Mark the exact saved user message `blocked` with the closed reason only
+when no delivery status is set and no submission for it was accepted,
+under the same session/delivery fencing used by acceptance. Never
+overwrite a newer disposition, imply delivery, or automatically resend.
+
+Retain the monotonic `task_session_prompt_seq`; add a nullable
+`initial_brief_message_id` to that row, written in the first
+message transaction. If that first dispatch was proved blocked before
+delivery and the session is still `CREATED`, the next distinct user
+message may take brief ownership. Under the existing task/session
+message admission locks, CAS the exact blocked selection to the new
+message in the same transaction that inserts it. Require no accepted
+delivery or in-flight start for the old selection; if unknown, do not
+take over. The winning selection dispatches the guarded start, rather
+than entering `initialTaskBriefQueued`. The old message stays blocked
+and is never replayed. A legacy sequence without a selection is not
+proof that a brief can be sent again. Continue to route true capacity
+waits through their existing queue.
 
 Hold `taskSchedulingClaim` through launch outcome; successful profile
 resolution does not commit a pre-effect deferral. Record the prior

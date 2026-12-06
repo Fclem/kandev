@@ -30,11 +30,20 @@ hooks, filters and other helpers those commands invoke. Classify by
 effects, not by helper name: move relocation's `worktree move`, `fetch`
 and `update-ref` out of `runBoundedGitInspect` to the gated writer path.
 
-Bounded read-only inspection never acquires a child permit. Keep the
-existing adoption commit-time proof, but allow only explicit read-only
-Git subcommands with optional locks, hooks, lazy fetch and external
-helpers disabled. A probe that needs mutations or network I/O cannot
-run in the adoption transaction.
+Only allowlisted local Git inspection that cannot invoke helpers or
+write state may bypass a permit. Apply one inspection profile across
+the worktree manager: `GIT_OPTIONAL_LOCKS=0`, `core.fsmonitor=false`,
+disabled hooks, `GIT_NO_LAZY_FETCH=1`, no external diff or textconv, and no
+network or submodule recursion. This is also the only profile permitted
+in adoption's commit-time proof. `status` and worktree diffs can still
+invoke configured clean/process filters. Route those through the gated
+launcher for cleanup audits, archive manifests and relocation whenever
+filters can run or their absence cannot be proved. Do not disable
+filters to change a cleanliness result. If a read-only proof cannot use
+the gated path (adoption's transaction or transfer preflight), refuse
+the proof rather than invoke a helper. Run network inspection such as
+`ls-remote` before root admission, or use the gated launcher outside
+any SQL transaction if the admitted operation still needs it.
 
 On Unix the gated helper starts as a dedicated OS session leader and
 stays alive as its anchor; it does not `exec` the workload. It waits on
@@ -128,34 +137,63 @@ The run header shows localized containment guidance without the block
 reference. Do not retry on a timer, charge a retry or escalate to the
 CEO while the attempt owns the fence.
 
-For repository cleanup, record the script checkpoint per cleanup
-operation and audited worktree identity (worktree ID and pinned
-incarnation), not per job retry or pathname. Use the durable cleanup
-job snapshot; for a removal without a job, use its durable cleanup
-intent and retain it until removal or terminal disposition. Commit
-`started`, bound to the exact root attempt and child, with the
-permit registration before permitting execution. On an uncertain
-commit, do not release the permit. Once tree closure is proved,
-record `settled` in the same transaction that clears the child;
-the checkpoint survives attempt release and restart.
+## Durable removal checkpoint
 
-The live writer uses the claimed job attempt to register `started`.
-Reconciliation can settle that same checkpoint by CAS even while the
-job is retry-wait or still has an orphaned running claim: match the
-job/intent, worktree incarnation, root attempt and child, not a new job
-retry. Do not overwrite another operation's checkpoint.
+Use `task_worktree_removal_checkpoints`, separate from
+`resource_snapshot`, keyed by cleanup operation ID, worktree ID and
+pinned incarnation. The existing job ID identifies a job-driven
+operation. For non-job cleanup, the row is also the durable removal
+intent: create it at the common audited removal entry point before
+any gated audit or script, with a stable operation ID, owning task and
+placement, requested cleanup policy and originating operation identity.
+Under the owner fence, find an unfinished intent by originating
+operation and worktree incarnation before allocating an ID. A retry of
+that operation reuses the intent; a competing operation returns busy.
+Reserve the relation with root mutations for SQLite and PostgreSQL
+`NOWAIT`. Unfinished removal blocks transfer as `cleanup_active`.
 
-A `started` checkpoint without settlement must wait for closure proof, not rerun
-the script. A `settled` checkpoint skips the script and re-audits the
-same worktree before resuming removal. An ordinary script failure
-remains best-effort, including when closure is proved late; an
-unavailable workload result is recorded as interrupted, not replayed.
+This applies to both `RemoveByID` and `RemoveByIDWithReceipt` and to
+batch removal. Wire automation retention, environment reset/destroy,
+single- and multi-repo handoff cleanup, workspace-source materializer
+rollback, the stored-worktree path of preparation rollback, and
+task/workspace deletion and archive cleanup that arrive without a
+cleanup job. Paths lacking durable cleanup storage cannot run the
+script. Startup and the existing cleanup reconciliation pass resume
+runnable standalone intents after exact owner/child recovery, even when
+the original in-memory retry queue is gone. Recheck the originating
+operation's authority (including retention, borrowers, placement and
+discard consent); an unavailable proof defers, a verified superseded
+operation closes without deletion. Resumption authorizes only the
+recorded worktree, not a parent resource or a replacement checkout.
+Keep unfinished evidence across task/environment deletion via retained
+cleanup inventory; it must not disappear with the live worktree row.
+
+Commit `started`, its root attempt and child ID, and the pre-script
+audit decision (path and registration identity, adoption mode, branch
+ref/OID and branch-deletion decision) with child registration, before
+releasing the permit. An uncertain commit does not release the permit.
+Commit `settled` with child clearance after verified tree closure,
+by exact checkpoint/attempt/child CAS even for a retry-wait or orphaned
+running job. Whole-blob progress writes cannot touch either transition.
+Keep the row until physical removal and inventory finalization or a
+verified terminal disposition.
+
+On retry, a `started` script waits for proof; a `settled` script is
+skipped. Reopen and verify the no-follow path incarnation, adoption
+authority, Git registration and branch identity. Reuse the pre-script
+cleanliness decision; do not report the script's own changes as a new
+pre-script dirty refusal. Preserve ref CAS and existing branch safety
+checks; a changed identity or authority never inherits permission.
+Ordinary script failure remains best-effort after closure, even when
+proven late. Record a missing result as interrupted, not replayable.
 
 Propagate `ProcessContainmentPendingError` through best-effort cleanup.
-Move the durable cleanup job to retry-wait on the exact dependency;
-time spent awaiting proof must not exhaust the ordinary cleanup retry
-limit. Don't clear the checkpoint until the job or intent reaches
-terminal disposition.
+Put the job or standalone intent in retry-wait for the exact child
+dependency without spending normal retries. Closure settlement makes
+it runnable; the next claim resumes the audit if no script started,
+or continues removal without replay if the script settled.
+
+## Restart proof
 
 On recovery check termination of each recorded OS session or job. A
 matching live Unix anchor continues cleanup after control-pipe EOF; wait

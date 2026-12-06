@@ -283,6 +283,10 @@ new admissions on exact pending containment, cover Git writers by
 effect, persist cleanup-script progress through restart, and distinguish
 runtime-phase timers from end-to-end caller deadlines.
 
+Round 46 reviewed `03c1a4cde7`: four findings. Harden unpermitted Git
+inspection, isolate checkpoints from snapshot writes, preserve the
+pre-script audit, and give non-job removals durable ownership.
+
 ## Verification results
 
 The SQLite diagnostic probe used `seedTaskTransferFixture` and the real

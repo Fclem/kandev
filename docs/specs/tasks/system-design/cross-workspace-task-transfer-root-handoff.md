@@ -53,9 +53,9 @@ independently of transfer. Keep the epoch after release. Active rows hold
 the exact attempt ID, expected placement, operation kind/reference,
 expected root and backend boot ID plus held ownership-target nonce. Advance on admission
 before any root I/O; release by exact CAS only after the writer stops.
-Include this relation and `task_transfer_root_bindings` in the SQLite
-writer and PostgreSQL `NOWAIT` transfer reservations. An active mutation
-is retryably busy; a stale epoch retries proof without a terminal barrier.
+Reserve this relation, `task_transfer_root_bindings` and removal checkpoints
+in SQLite and PostgreSQL `NOWAIT`. Check active mutations and unfinished
+removals as retryable busy; retry proof on a stale epoch.
 Use [root-writer supervision](cross-workspace-task-transfer-root-writers.md)
 to prove that subprocesses stopped before settling an attempt.
 

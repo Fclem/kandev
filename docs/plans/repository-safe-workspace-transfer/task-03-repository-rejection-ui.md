@@ -9,9 +9,12 @@ spec: ../../specs/tasks/requirements/cross-workspace-task-transfer.md
 requirements:
   - REQ-TASKS-CROSS-WORKSPACE-TRANSFER-001
   - REQ-TASKS-CROSS-WORKSPACE-TRANSFER-005
+  - REQ-TASKS-HOST-SETUP-PROCESS-LIFETIME-001
 acceptance_criteria:
   - AC-TASKS-CROSS-WORKSPACE-TRANSFER-001.7
   - AC-TASKS-CROSS-WORKSPACE-TRANSFER-001.9
+  - AC-TASKS-HOST-SETUP-PROCESS-LIFETIME-001.1
+  - AC-TASKS-HOST-SETUP-PROCESS-LIFETIME-001.2
   - AC-TASKS-CROSS-WORKSPACE-TRANSFER-005.2
 system_design:
   - ../../specs/tasks/system-design/cross-workspace-task-transfer.md
@@ -69,7 +72,7 @@ run's status does not carry an authorized link to the owning task.
 - `docs/public/tasks-and-workflows.md` and `docs/public/automation-and-mcp.md`: document verified rebind for unmaterialized attachments or a reusable local checkout. State that workspace-scoped managed clones are separate checkouts even for the same provider remote, so a task with a materialized checkout there cannot use this move. Existing mismatches are not repaired. Explain that missing/ambiguous mappings, unlike different backing, can be resolved before another attempt. Retain the same-owner, permission and replay guarantees.
 - `docs/public/cli.md` and `docs/public/operations.md`: document `kandev maintenance provider-dispatch`, its read-only preview, exact selection, version check and the requirement to stop all backends and legacy mutation subprocesses against the store before settlement. Cross-link from the integration troubleshooting instructions. Distinguish an active operation from an unresolved dispatch that needs offline settlement; no new Web recovery control.
 - Document root verification, handoff retry and offline `kandev maintenance root-handoff` in the transfer and CLI troubleshooting docs. Explain exact selection, stopping backend and detached root writers, what declaring a root lost does not recover, and how to request verification after manually resolving a preserved artifact and its Git registration. The command does not move or remove files.
-- Document that host setup/prepare scripts are foreground work. Kandev stops their owned process trees on exit, timeout or cancellation; persistent services belong to a separate lifecycle. Explain that interrupted preparation resumes only never-started steps and that first-preparation artifacts require maintenance rather than the normal adoption flow.
+- In `docs/public/git-operations.md` and `docs/public/executors.md`, document the host setup, cleanup and prepare lifetime rule. Include a release note that background services previously started by those scripts must move to the dev-script or service lifecycle; the change applies even to tasks that never move. Explain that interrupted preparation resumes only never-started steps and that first-preparation artifacts require maintenance rather than the normal adoption flow.
 - Document that an idle task with never-started preparation steps needs an explicit session start or resume in the current workspace; simply waiting or checking the move does not complete setup. For an unresolved move, reopen it afterward and use **Check result** instead of creating a replacement request.
 - Document the `workspace_preparation_required` launch conflict in `docs/public/tasks-and-workflows.md` and `docs/public/automation-and-mcp.md`: complete preparation on the owning task before retrying an inherited launch. Office waits for verified readiness instead of consuming retries.
 - Explain the maintenance outcomes in the CLI docs: confirm a recorded local admission, release a proven never-sent reservation, or record unknown delivery when a send may have occurred. The structured response reports committed settlement, not a retained audit entry. None of the outcomes resends or requeues work.

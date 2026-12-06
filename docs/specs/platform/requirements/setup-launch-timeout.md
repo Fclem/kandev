@@ -58,6 +58,8 @@ hidden session-launch deadline expires first.
 - A setup-script failure keeps the runtime-specific behavior documented in
   [Executors](../../../public/executors.md). This change does not make a non-fatal
   setup failure fatal.
+  The [host command lifetime rule](../../tasks/requirements/host-setup-process-lifetime.md)
+  also applies on timeout; it does not change these budgets or failure policies.
 
 Decision: [ADR-2026-08-12-setup-timeout-owns-launch-budget](../../../decisions/2026-08-12-setup-timeout-owns-launch-budget.md).
 

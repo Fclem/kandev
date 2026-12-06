@@ -4,11 +4,16 @@ system: tasks
 requirements:
   - REQ-TASKS-CROSS-WORKSPACE-TRANSFER-001
   - REQ-TASKS-CROSS-WORKSPACE-TRANSFER-005
+  - REQ-TASKS-HOST-SETUP-PROCESS-LIFETIME-001
 ---
 
 # Supervise task root writers
 
 The [root handoff design](cross-workspace-task-transfer-root-handoff.md) owns task admission and recovery. This design defines how a root attempt launches and closes host subprocesses.
+
+The [host setup process lifetime decision](../../../decisions/2026-12-06-host-setup-owns-process-tree.md)
+applies this supervision to host commands for all tasks, not just transfers
+(see [host setup process lifetime](../requirements/host-setup-process-lifetime.md)).
 
 ## Child permits and cleanup
 

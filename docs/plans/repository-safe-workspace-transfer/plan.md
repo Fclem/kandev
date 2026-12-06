@@ -426,6 +426,10 @@ Round 79 reviewed `df5a9785eb`: three findings. Persist source end
 obligations outside the route slot, distinguish unavailable route proof
 from supersession, and stage attachments without nested admission locks.
 
+Round 80 reviewed `7a2588ab52`: three findings. Retire stale source
+obligations on takeover, commit Complete before stopping its exact
+execution, and join recovery before stopping its dispatch dependencies.
+
 ## Verification results
 
 The SQLite diagnostic probe used `seedTaskTransferFixture` and the real

@@ -39,13 +39,23 @@ transport. This is the only profile permitted in adoption's commit-time
 proof. Never suppress submodule dirtiness: when checking cleanliness use
 `--ignore-submodules=none` even when fetch recursion is disabled.
 
-Worktree `status` and diff can invoke clean/process filters. To exempt
-them, prove absence in the effective config of the checkout and every
-populated nested submodule they inspect. If that cannot be proved,
-gate the command for cleanup, registration-failure compensation,
-archive manifests and relocation, outside SQL. Do not disable filters
-to get a different cleanliness result. Adoption's commit-time proof
-and transfer preflight have no permit path; refuse an unprovable read.
+Worktree `status` and diff can invoke clean/process filters. A global
+or system driver definition alone is not evidence that a command will
+invoke it. Inspect effective config for the checkout and each populated
+nested submodule. Where a driver is defined, prove whether it applies
+to the exact paths the command may read: for index paths pipe
+`git ls-files -z` to `git check-attr -z --stdin filter`, using the same
+working-tree attribute view as the command. Do not select an alternate
+attribute tree (`--source`, `GIT_ATTR_SOURCE` or `attr.tree`); if the
+requested view uses one, the permit-free proof is unavailable.
+Account for index fallback when reading attributes: apply the promisor
+guard below before `check-attr` can read an attribute blob. An
+attributed clean/process or required driver, an incomplete path set,
+or an unproved lookup requires a permit. Route those cases through
+the gated path for cleanup, registration-failure compensation, archive
+manifests and relocation, outside SQL. Do not disable filters to alter
+the cleanliness result. Adoption's commit-time proof and transfer
+preflight have no permit path; refuse an unprovable read.
 Task-delete preflight and admission use the same permit-free proof:
 `InspectDirtyWorktrees` returns a recoverable `CleanupInspectionError`
 without running unsafe status. Preflight reports `unknown` and requires
@@ -173,14 +183,28 @@ that operation reuses the intent. Reserve this relation with root mutations
 for SQLite and PostgreSQL `NOWAIT`. Unfinished removal blocks transfer as
 `cleanup_active`.
 
-An independent removal for the same incarnation records its own
-checkpoint as waiting on the exact active checkpoint. Persist this
-dependency before returning busy, including for non-job callers. Jobs park
-in retry-wait without spending bounded retries. Keep the claim generation
-monotonic; if a claim already counted toward the budget, credit it once
-in the exact park transaction, separate from the generation used by CAS.
-Neither jobs nor standalone waiters dispatch while blocked. Do not
-merge authority or overwrite the predecessor's policy or evidence.
+Record continuation ownership explicitly. A durable owner can finish
+the originating operation and its inventory effects after restart:
+cleanup jobs dispatched by the job runner, automation retention
+intents, and reconciler-owned operations with a durable parent. These
+owners persist a waiting checkpoint on the exact active checkpoint
+before returning or yielding. Jobs park without spending bounded retries.
+Keep the claim generation monotonic; if a claim counted toward the
+budget, credit it once in the exact park transaction, separate from the
+generation used by CAS. No waiter dispatches while blocked. Do not merge
+authority or overwrite the predecessor's policy or evidence.
+
+A synchronous owner that returns busy or fails does not authorize
+later removal. On busy, close its exact request as `superseded_by_caller`
+before responding, rather than installing a runnable dependency. A
+reset job used as a synchronous fence is not a continuation just because
+it has a job ID. Apply the same rule to synchronous destructive delete,
+handoff and rollback callers unless they explicitly transfer all
+remaining effects to a durable owner and return an accepted outcome.
+Reconciliation must never promote a synchronous checkpoint, even if a
+failed write or crash left it unclosed. A reported failure or busy
+outcome is proof of supersession, not an unavailable authority check.
+Only a fresh authorized request may perform the removal later.
 
 Retain the predecessor's terminal disposition until waiters consume it.
 On settlement and at startup, resolve the exact dependency under the owner
@@ -200,8 +224,8 @@ rollback, the stored-worktree path of preparation rollback, and
 task/workspace deletion and archive cleanup that arrive without a
 cleanup job. Paths lacking durable cleanup storage cannot run the
 script. Startup and the existing cleanup reconciliation pass resume
-runnable standalone intents after exact owner/child recovery, even when
-the original in-memory retry queue is gone. Recheck the originating
+runnable intents with a durable owner after exact owner/child recovery,
+even when the in-memory retry queue is gone. Check the originating
 operation's authority (including retention, borrowers, placement and
 discard consent); an unavailable proof defers, a verified superseded
 operation closes without deletion. Resumption authorizes only the
@@ -229,10 +253,13 @@ Ordinary script failure remains best-effort after closure, even when
 proven late. Record a missing result as interrupted, not replayable.
 
 Propagate `ProcessContainmentPendingError` through best-effort cleanup.
-Put the job or standalone intent in retry-wait for the exact child
-dependency without spending normal retries. Closure settlement makes
-it runnable; the next claim resumes the audit if no script started,
-or continues removal without replay if the script settled.
+For a durable owner, park on the exact child without spending normal
+retries. On settlement the next claim resumes the audit if no script
+started, or continues removal without replay if the script settled.
+For a synchronous owner that exited, retain process evidence and the
+root fence until closure is verified, then settle the superseded
+checkpoint without admitting any further removal; reconcile only
+effects already proved, never perform deferred destructive work.
 
 ## Restart proof
 

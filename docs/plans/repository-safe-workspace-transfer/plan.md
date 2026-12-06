@@ -291,6 +291,10 @@ Round 47 reviewed `8c9c2d12c8`: four findings. Preserve submodule
 dirtiness, cover all status launchers and delete inspection, account for
 partial-clone Git compatibility, and persist competing removal waiters.
 
+Round 48 reviewed `5f0f4fe4f2`: two findings. Check whether configured
+filters apply to inspected paths, and distinguish durable removal
+continuations from synchronous callers that already returned busy.
+
 ## Verification results
 
 The SQLite diagnostic probe used `seedTaskTransferFixture` and the real

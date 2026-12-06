@@ -132,27 +132,37 @@ superseded (including the source parked or completed by the switch,
 or an unapplied transition's completion-owned handoff), void only its
 `awaiting_restore` record without ranking or restoring source state.
 The superseding transition owns its own state and primary effects.
-Return the entry's recorded recipient as a wake intent, not an inline
-drain. A removed entry needs no wake.
+Settlement can return a wake intent for the entry's recorded
+recipient, not an inline drain. A removed entry needs no wake.
 
 On guard relock failure, unreadable ownership or ambiguous commit,
-leave the marker and schedule exact same-boot protected recovery.
-Under the source cancel-in-flight guard, recovery skips an original
-dispatch reservation that can still run its own exit. Classify only
-after the exact exit hands off, or after verifying that no live
-reservation holds that token. A restart of the service generation
-alone is not proof if an old worker can outlive its join. Skip live
-owners without restore, ranking, void or wake.
+leave the marker and arm exact recovery by original dispatch token.
+Use one idempotent release path for the restart, generic-error and
+deferred exits of the queued worker: after the source guard is released
+and `clearQueuedDispatchInFlightIfCurrent` no longer leaves that token
+live, signal the armed key. Do not clear a successor reservation. A
+recovery pass that observes the original owner still live under the
+source cancel-in-flight guard leaves the key armed, without restore,
+ranking, void or wake. Release and arming must not lose a signal if
+they race. A service generation change alone is not proof of exit if
+an old worker can outlive its join.
 
-Recovery distinguishes either committed restore, a verified superseded
-claim, and a still-owned proved unsent restore to retry. Unknown proof
-never authorizes ranking or retirement. The live queued worker calls
-`finishQueuedTurnStartRestart` with the wake intent only after releasing
-the source guard and `clearQueuedDispatchInFlightIfCurrent`. Honor the
-intent even with empty `redrainSessionID`; deduplicate against the
-existing redrain. Recovery likewise wakes the current recipient after
-commit, with no session guard held and no original dispatcher still
-owning the exit.
+After the original exit, recovery distinguishes committed restore,
+verified supersession and still-owned proved unsent restore to retry.
+Unknown proof never authorizes ranking or retirement. Apply the same
+wake decision to the live settlement and recovery. The queued worker
+passes the wake intent to `finishQueuedTurnStartRestart` after releasing
+the guard and reservation; recovery wakes after commit with no session
+guard held. Deduplicate against the existing redrain.
+
+With empty `redrainSessionID`, wake only a verified recipient change,
+recorded handoff or superseding transition that took ownership of the
+entry's dispatch (including completion-owned handoff on the source).
+A failed evaluation or application with the entry retained and no
+such handoff settles the marker but does not redrain, including the
+`processed=false` path. Preserve the existing wait for an independent
+ready or user signal; a settled stop recheck is not itself a dispatch
+trigger. If recovery cannot prove a handoff, it does not invent a wake.
 
 Whichever dispatcher claims that entry owns the recheck with its
 exact dispatch token. Publish that ownership under the queue writer

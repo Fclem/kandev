@@ -483,6 +483,10 @@ Round 92 reviewed `bc9b344bab`: two findings. Recovery cannot settle a
 live original dispatch, and recipient wakes follow source guard and
 reservation release.
 
+Round 93 reviewed `17f7fe38a4`: two findings. Retained turn-start
+failures do not self-redrain. Exact recovery remains armed across a
+live-owner skip and is signaled by reservation release.
+
 ## Verification results
 
 The SQLite diagnostic probe used `seedTaskTransferFixture` and the real

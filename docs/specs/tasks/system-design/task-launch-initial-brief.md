@@ -179,15 +179,41 @@ deferral, not a launch failure. Do not tag messages as followers of
 an orphan; independent peer/plugin queue inserts may retain their
 usual order behind the fenced head.
 
-`reconcileDurablePlanCommentDeliveriesOnStartup` retries
-`ListDurableDeliveryEntries` with capped backoff until success or
-service shutdown. Route brief rows before ordinary handling and hand
-each exact recovery claim to the same per-session settlement retrier.
-It resolves identity and durable delivery evidence after proving the
-old owner cannot send, applies the owner table, and alone compare-deletes
-its recovery marker after commit or stale CAS. Retry read/write errors
-in the same boot; never retry the send. After settlement notify the
-ordinary queue owner for eligible unrelated or legacy untagged rows,
+If a direct CREATED start wins admission before a brief selection,
+register a distinct live start marker keyed by session incarnation and
+launch attempt under the same prompt fence. Carry it across turn-start
+selection, ceiling admission and profile resolution; do not hold the
+prompt fence across launch or preparation.
+When turn-start selects a replacement, rebind the same attempt under
+the existing session replacement fences before admitting its launch;
+do not overwrite the replacement's competing ownership. A nested
+start carrying the marker validates it rather than taking another one.
+A Web message seeing that marker is ordinary untagged queued work:
+no brief selection, no follower tag and no second launch. Compare-delete only the
+owned marker on every exit (start, deferral or failure) under the fence,
+then notify the ordinary queue owner. A still-CREATED eligible session
+uses the existing bounded queue-start admission, not a drain that
+assumes a running agent. A stale release cannot clear a successor marker.
+
+If the brief won first, the background direct start observes the same
+pre-effect refusal. `launchAutoStartTask` treats a brief-owner conflict
+as yielding to the admitted start, without writing `auto_start_error`;
+keep the safe diagnostics for other typed auto-start refusals.
+
+At activation, give `reconcileDurablePlanCommentDeliveriesOnStartup`
+one bounded inline `ListDurableDeliveryEntries` attempt. If it fails,
+hand listing to one service-owned worker on `recoveryLifecycleContext()`
+with capped backoff. Do not retry inline or hold up readiness or
+activation. Register the worker before releasing the start callback;
+`Stop` cancels and joins it and the settlement retriers. The persisted
+admission guard covers the gap before listing succeeds.
+
+On success route each exact brief claim to the same per-session retrier
+before generic handling. It resolves identity and delivery evidence
+after proving the old owner cannot send, applies the owner table, and
+alone compare-deletes its recovery marker on commit or stale CAS.
+Retry read/write errors in the same boot; never retry the send.
+After settlement notify eligible unrelated or legacy untagged rows,
 not the retired brief or blocked followers. On shutdown unresolved
 durable reservations transfer to startup recovery, not to the FIFO.
 

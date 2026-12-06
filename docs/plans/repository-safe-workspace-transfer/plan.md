@@ -370,6 +370,10 @@ Round 66 reviewed `3442e90da0`: three findings. Fence direct starts
 with the persisted brief owner, retry recovery in the same boot, and
 distinguish identity read failure from a superseded incarnation.
 
+Round 67 reviewed `01fe4c6ffe`: two findings. Keep startup brief retries
+off the activation path, and publish direct-start ownership before
+releasing session admission.
+
 ## Verification results
 
 The SQLite diagnostic probe used `seedTaskTransferFixture` and the real

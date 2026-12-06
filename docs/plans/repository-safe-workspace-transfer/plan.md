@@ -260,6 +260,10 @@ packages and use CI's repository cohorts and test timeouts.
 Round 39 reviewed `3c752af58b`: one finding. Run DSN-gated tests in
 changed packages and previous-stable schema upgrades on both dialects.
 
+Round 40 reviewed `0f843e5cba`: two findings. Gate the required
+PostgreSQL packages in CI and replay upgrades against populated legacy
+fork-CI claims as well as previous-stable fixtures.
+
 ## Verification results
 
 The SQLite diagnostic probe used `seedTaskTransferFixture` and the real

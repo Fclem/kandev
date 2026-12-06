@@ -149,16 +149,49 @@ Guard queue transfer too: `TransferSession`, `TransferSessionIdentities`,
 `TransferSessionWithPreparation` and the durable preparation variants,
 including `TransferSessionWithDurableAttachmentPreparation` and their
 memory equivalents. Under the ordered source/destination fences,
-reject moving an unresolved passive or WIP predecessor or any follower
-bound to an unresolved first-turn owner. Respect the same ownership
-on the destination; do not merge into a protected first-turn queue.
-Check before attachment preparation and recheck in the move transaction.
-Conflict leaves entries, claims, pending moves and ownership unchanged;
-if preparation already ran, use the existing attachment compensation.
-Profile switching rolls back through `restoreTaskStateAfterWorkflowSwitchFailure`;
-MCP queue-owner rollback uses the same fence rather than forcing the move.
-Retry only after exact settlement; never rebind a durable first-turn owner
-as an incidental effect of moving its queue.
+reject incidental moves of an unresolved first-turn predecessor or
+its bound followers, and refuse a protected destination. A workflow
+promotion or step entry may rebind its own **WIP passthrough** only:
+prove its durable promotion/entry identity, task and step, source
+incarnation and exact passthrough entry, and an eligible destination
+with no preceding work or accepted turn. A generic transfer or rollback
+cannot supply this authority. Under the ordered source/destination
+fences and before the first attempt, move the passthrough and its bound
+followers together; rewrite the owner incarnation, follower bindings
+and any matching retry diagnostic in the same transaction. Do not copy
+historical acceptance to the destination.
+If an otherwise reusable candidate already has queue work or first-turn
+history, do not displace it; prepare a fresh eligible destination for
+the requested profile under the same promotion.
+
+Preflight in `switchSessionForStepWithPoliciesAndCandidateAndRoute`
+before the scheduling write, replacement preparation/promotion or
+parking. Reserve the exact switch under session admission so an
+independent first-turn claimant cannot appear between preflight and
+cutover. Recheck in the move transaction. For the protected WIP
+rebind, keep the source CREATED, primary and unparked until the
+rebind and destination publication commit; run the source end policy
+after commit, never before. Treat an ambiguous commit by exact
+read-back. If precommit recheck fails, leave the source undisturbed
+and compensate any staged attachment move. A postcommit teardown
+failure cannot restore the first turn to the source.
+
+The WIP entry cannot dispatch until its promotion resolves the target
+session, even if the task's WIP flag is already admitted. Use the same
+durable workflow entry/promotion operation for continuation: retain or
+restore its exact lifecycle token on a precommit refusal and resume
+its pending switch through lifecycle reconciliation. Do not repeat
+completed step hooks or resend the description. On successful rebind,
+resolve the entry against the destination only.
+
+MCP review rollback validates queue transfer and snapshot ownership
+before restoring any session or task snapshot or primary flag. Keep the
+same admission fence through its rollback writes, with transactional
+validation again before the move. If protected ownership prevents
+rollback, report the retryable conflict and keep the selected session
+and its primary ownership intact. The original owner remains responsible
+for dispatch or settlement; do not demote or delete it or force a queue
+transfer via a later rollback. Never overwrite an unrelated successor.
 
 The brief invocation of `executeQueuedMessageWithReservation` returns
 typed exit evidence instead of only performing side effects. A proved
@@ -320,10 +353,11 @@ not bypass the store check. Route `CancelAllForSession`, `CancelAll`,
 `CancelAllWithEntries` and `cancelAllLegacy` through the same bulk
 decision in `DeleteAllBySession[ForIdentity]` and the memory equivalent.
 With a passive or WIP predecessor, prove exact ownership and no claim,
-attempt or acceptance before deleting anything. Then apply the single
-removal's no-send settlement in the same writer transaction as the bulk
-delete: block the bound followers, retain reselection evidence and clear
-only the matching passive diagnostic. If proof is unavailable, return
+attempt or acceptance for that predecessor before deleting anything;
+use the legacy-unknown rule below for earlier session history. Apply
+single-removal settlement in the bulk transaction: block bound
+followers, record the resulting selection disposition and clear only
+the matching passive diagnostic. If proof is unavailable, return
 the retryable queue conflict and change nothing. Preserve the existing
 reserved-row behavior for unrelated work. Return the committed removed
 and retained rows for attachment cleanup and status publication, never
@@ -351,6 +385,18 @@ first-turn composition. Never reopen selection for a legacy sequence
 without evidence or after uncertain send. If first-turn acceptance
 already exists, release the followers to ordinary FIFO, without
 recomposing or changing their saved messages.
+
+For a marker-less legacy incarnation with readable but inconclusive
+history, an exact predecessor with no live claim, attempt or matching
+acceptance can still settle proved no-send. Retire that owner and block
+its bound unclaimed followers, including on single removal or Clear
+Queue. In the same settlement write `legacy_brief_closed` with the
+incarnation in `first_turn_accepted_json`, even if no prompt index
+exists. This is suppression evidence, not acceptance or reselection
+eligibility. A later explicit message can start without replaying the
+description. A read failure is not this
+legacy disposition: keep the exact owner and return the retryable
+conflict until evidence is readable.
 
 `launchAutoStartTask` suppresses `auto_start_error` only for a proved
 yield to another first-turn owner. Record a safe retryable conflict when
@@ -393,10 +439,10 @@ replacement and delete it with the session.
 Legacy rows start without a marker. Under the same fences inspect
 matching `queue_dispatch_claims.accepted`, `queue_send_now_claims.accepted`
 and accepted `agent_delivery_submissions`. Positive evidence is
-acceptance; a missing marker or absent/could-not-read legacy evidence
-is not proof of no acceptance. Fail closed where a mutation requires
-that proof, not for unrelated legacy queue operations. A bare claim,
-attempt or session state never establishes acceptance.
+acceptance. Readable absence on a legacy row means unknown earlier
+history, not proof of no acceptance; it permits only the no-reselection
+settlement above when the exact predecessor is proved unsent. Unreadable
+evidence fails closed; ordinary unrelated queue operations are unchanged.
 The diagnostic writer re-reads this marker and current incarnation under
 the shared session lock, then patches only `auto_start_error` against
 the expected prior record. A passive write also rechecks that its exact

@@ -408,6 +408,11 @@ Round 75 reviewed `a727dd7d1d`: three findings. Bring reconstruction
 into the common lock order, persist acceptance outside mutable session
 metadata, and prevent queue transfer from moving protected first turns.
 
+Round 76 reviewed `98df278628`: three findings. Let a workflow promotion
+rebind its own first turn before parking the source, preflight MCP
+rollback before writes, and let legacy no-send removal settle without
+reopening brief selection.
+
 ## Verification results
 
 The SQLite diagnostic probe used `seedTaskTransferFixture` and the real

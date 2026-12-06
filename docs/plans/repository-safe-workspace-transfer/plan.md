@@ -459,6 +459,10 @@ Round 86 reviewed `ab9ac9c17f`: one finding. Re-rank after a terminal
 rollback in `restoreLifecycleClaimForIdentity` and `restoreLifecycleClaim`,
 or after the unaccepted resume attempt finishes.
 
+Round 87 reviewed `5eaae96032`: two findings and a persistence gap.
+Cover quiet redispatch rollback and every suppressed terminal resume,
+with exact durable stop rechecks.
+
 ## Verification results
 
 The SQLite diagnostic probe used `seedTaskTransferFixture` and the real

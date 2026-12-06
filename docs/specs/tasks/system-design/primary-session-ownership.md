@@ -87,12 +87,12 @@ authoritative `completed_at` and start-attempt identity; unrelated
 metadata writes do not redefine a terminal event. Complete sources
 never qualify for stop fallback.
 
-An admitted start, resume or lifecycle prompt claim on that primary
-retires its stop fallback in the admission transaction before launch
-or delivery. Both `ClaimPromptableTaskSessionIfActive` variants take
-`managedDeletionBarrierTx` on the owning task before locking or writing
-the session row; retire fallback only with the successful claim that
-revives it.
+Every admitted revival of the stopped primary retires stop fallback
+before launch or delivery. This includes start/resume, both
+`ClaimPromptableTaskSessionIfActive` variants, and ordinary queued
+`claimSessionRunningForPrompt` via `setQueuedSessionRunningForIdentity`.
+Acquire the task managed-deletion barrier before the session row;
+retire fallback in the same transaction as the successful revival.
 
 A terminal rollback of an unaccepted revival re-enters stop ranking.
 `restoreLifecycleClaimForIdentity` and `restoreLifecycleClaim` apply
@@ -103,6 +103,16 @@ identity): promote an ordinary active candidate, bind fallback to the
 best eligible Park obligation, or leave primary unchanged. Do not copy
 back the old fallback. A stale rollback or successor primary cannot
 promote. Revalidate profile inputs before either write.
+
+The quiet `restoreLifecycleClaimForRedispatch` variants also apply
+that terminal CAS, without publishing an intermediate state. Persist
+a stop recheck in the quiet rollback transaction for the restored
+terminal identity and exact redispatch attempt. If same-session
+redrain does not dispatch, run the re-rank before returning. If it
+does dispatch, defer to the exact successor claim: acceptance clears
+the recheck; another terminal rollback re-ranks after that claim
+settles. On restart do not re-rank until the owning dispatch can no
+longer accept. No late restore or redrain may overwrite a newer primary.
 
 Resolve the effective step profile before the initial stop ranking or
 the settlement/retirement re-rank. Under the task lock recheck the
@@ -143,11 +153,12 @@ Generic deletion without ranking/admission inputs remains available
 for non-primary rows; it fails closed if the locked row is primary.
 It cannot silently take the removal-with-fallback path.
 
-A FAILED resume rollback does not promote while its unaccepted attempt
-is live. If admission retires fallback, record that fact in
-`primary_stop_rechecks` in the same transaction, keyed by session ID,
-incarnation and exact resume attempt. A terminal rollback advances
-that record to pending with the restored terminal identity.
+Any terminal resume rollback (FAILED, COMPLETED or CANCELLED) suppresses
+promotion while its exact unaccepted attempt is live. If admission
+retired fallback, retain that fact as a `retired` recheck. Every
+suppressed rollback writes or advances a `pending` recheck with the
+restored terminal identity in the terminal writer transaction, even if
+admission did not find a fallback.
 At deferred finish, remove the attempt from the live registry before
 running the same guarded stop ranking.
 Keep that recheck discoverable by protected workflow recovery after a
@@ -168,6 +179,14 @@ leaves the previous state, as before.
 
 Deferred fallback persists with the source end-policy obligation
 (`001.5`), including the exact stopped primary identity for stop fallback.
+Create `primary_stop_rechecks` on SQLite and PostgreSQL. Key by
+`(session_id, queue_incarnation_id, attempt_kind, attempt_id)`, where
+kind distinguishes resume from queued redispatch. Store the owning task,
+`retired` or `pending` state, and for pending the terminal state,
+`completed_at` and start-attempt identity. Cascade on session/task
+deletion. Protected workflow recovery enumerates pending records on
+startup and after transient failure, and retires stale records by
+exact key. A retired record never authorizes ranking on its own.
 No uniqueness repair for existing duplicate primary rows; the next
 promotion of their task demotes both.
 

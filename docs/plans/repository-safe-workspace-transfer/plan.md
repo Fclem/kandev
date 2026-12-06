@@ -341,6 +341,10 @@ selection without replay, let running admission project `IN_PROGRESS`,
 preserve workflow binding versions, and fence blocked delivery and peer
 rollback.
 
+Round 60 reviewed `ef9473cecc`: two findings. Settle queued brief
+followers before releasing the marker, and use committed selection
+identity rather than prompt index to dispatch each takeover once.
+
 ## Verification results
 
 The SQLite diagnostic probe used `seedTaskTransferFixture` and the real

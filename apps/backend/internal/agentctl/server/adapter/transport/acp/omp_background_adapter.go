@@ -279,26 +279,21 @@ func (s *ompAdapterState) noteRestoreBoundaryLocked(observed bool) {
 	}
 }
 
-// promptResponseObserved reports whether the RPC returned with a response the
-// peer sent, as opposed to a locally abandoned request.
-func promptResponseObserved(waitErr, rpcErr error) bool {
-	if waitErr != nil {
-		return false
-	}
-	if rpcErr == nil {
-		return true
-	}
-	_, remote := remotePromptRequestError(rpcErr)
-	return remote
+func (s *ompAdapterState) readPromptReply(wireID uint64) bool {
+	s.claim.Lock()
+	defer s.claim.Unlock()
+	return wireID != 0 && s.promptWireID == wireID && s.promptReplied
 }
 
-// ompBindScope runs on the update worker when a native session is bound. A
-// different handle retires the previous scope with projections stamped with
-// the committed session; the slots exist before the session call returns.
+// ompBindScope reduces the old ingress prefix before the accepted binding
+// becomes active. The worker holds Adapter.mu until both identities agree.
 func (a *Adapter) ompBindScope(previousSessionID, sessionID string) {
 	if a.omp == nil {
 		return
 	}
+	a.omp.claim.Lock()
+	defer a.omp.claim.Unlock()
+	a.ompReducePendingLocked()
 	if previousSessionID != "" && previousSessionID != sessionID {
 		a.omp.tracker.retireScope(previousSessionID, sessionID)
 		return

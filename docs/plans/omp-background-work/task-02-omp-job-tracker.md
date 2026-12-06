@@ -3680,3 +3680,56 @@ extension. No hook configuration or tracked lint wrapper was changed.
 `gofmt -l` reported no differences on the changed Go files. No production
 SQL, schema, or migration changes; PostgreSQL and SQL guard not triggered.
 No broad test, browser, live OMP provider, or steering validation.
+
+### Round 27: rebound native handles and prompt response proof
+
+1. A previously retired handle gets a fresh scope and workload identity when
+   an accepted native binding makes it current again. Earlier and replayed raw
+   call IDs remain ambiguous; known prior job reports stay off the card path.
+   The previous scopes keep their retirement slots and terminal evidence for
+   reap. Same-handle resume keeps the current scope.
+2. `session/prompt` proves a boundary only when the exact reply was qualified
+   at ingress and the SDK joined its notification watermark. A missing
+   `stopReason` cannot complete the prompt, acknowledge cancellation, or
+   authorize same-handle restore. A valid late wire reply still qualifies
+   foreground attribution, but only a subsequent joined prompt can clear
+   restore uncertainty on that handle.
+
+RED on `4a378558ea1f127cceb733ba19f3a46d2aa0d02b`:
+
+- `TestReviewRound27ReboundNativeHandleTracksFreshJobs`: A→B→A finished
+  restoring but the unique new call in A produced no workload.
+- `TestReviewRound27MissingPromptStopReasonIsNotRestoreProof`: `{}` left
+  `ClaimNativeRestore` successful. Valid `end_turn` and remote-error controls
+  passed.
+- `TestReviewRound27MissingPromptStopReasonRefusesPublicRestores`: both
+  WebSocket restore entry points wrote to the peer after `{}`, cancelled a
+  pending MCP request, and emitted an attachment attempt.
+- `TestReviewRound27MalformedCancelReplyIsNotAcknowledged`: cancellation
+  returned success without a valid prompt reply.
+
+GREEN: all four tests passed on the actual two-pipe ACP connection. The
+rebind test covers a fresh launch and terminal result, refusal to admit
+earlier/replayed IDs, unchanged retirement of the old running workload, and
+the old terminal result at reap. Both WebSocket entry points leave the
+pending MCP request intact and emit no attachment attempt after refusal; a
+valid successor reply allows both effects through the same endpoint.
+
+From `apps/backend`, both commands passed (the first was the RED selection
+on the base, with the malformed-cancel case reproduced separately):
+
+```bash
+go test -trimpath -p=5 -count=1 -timeout=40s -v -run '^TestReviewRound27' \
+  ./internal/agentctl/server/adapter/transport/acp ./internal/agentctl/server/api
+pattern='^(TestReviewRound(23|24|25|27).*|TestOMP.*|TestRefusedRestoreClaimLeavesMCPRequestIntact)$'
+go test -trimpath -race -p=5 -count=1 -timeout=90s -run "$pattern" \
+  ./internal/agentctl/server/adapter/transport/acp ./internal/agentctl/server/api \
+  ./internal/agent/runtime/lifecycle
+```
+
+The race selection includes abandoned cancellation, queued successors, late
+responses, foreign handles, and prior journal/SQLite projection controls.
+Changed-file `gofmt -l` was empty. Documentation catalog validation and the
+specification linter (including its 36 tests) passed. No SQL, schema, or
+migration change; PostgreSQL and SQL guard not triggered. No broad suite,
+browser, live provider, or steering validation in this round.

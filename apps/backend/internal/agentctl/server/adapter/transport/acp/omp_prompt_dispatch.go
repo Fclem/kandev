@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 
 	"github.com/coder/acp-go-sdk"
@@ -21,6 +22,8 @@ const (
 	errOMPUnprovenOutput    = ompPromptBoundaryError("OMP prompt ended without an attributable answer after an unacknowledged cancel")
 )
 
+var errOMPUnobservedPromptResponse = errors.New("OMP prompt response did not establish a terminal boundary")
+
 // The prompt gate owns dispatch; promptTurnMu arbitrates its write against
 // cancellation. Closing ready publishes the decision to the FIFO start marker.
 type ompPromptDispatch struct {
@@ -34,6 +37,7 @@ type ompPromptDispatch struct {
 	refused        bool
 	written        bool
 	wireID         uint64
+	replyJoined    bool // Written before rpcDone closes.
 	cancelWire     chan struct{}
 	cancelError    error
 	writeError     error
@@ -142,7 +146,24 @@ func (a *Adapter) callPromptRPC(ctx context.Context, conn *acp.ClientSideConnect
 		a.omp.request = nil
 		a.promptTurnMu.Unlock()
 	}()
-	return conn.Prompt(ctx, req)
+	resp, err := conn.Prompt(ctx, req)
+	return resp, a.qualifyOMPPromptReply(turn.ompDispatch, resp, err)
+}
+
+// Only a reader-qualified reply joined through the SDK's notification
+// watermark can settle the prompt. The SDK can decode an empty result as
+// a successful zero-value response.
+func (a *Adapter) qualifyOMPPromptReply(dispatch *ompPromptDispatch, resp acp.PromptResponse, err error) error {
+	if err != nil {
+		if _, remote := remotePromptRequestError(err); !remote {
+			return err
+		}
+	}
+	dispatch.replyJoined = (err != nil || resp.StopReason != "") && a.omp.readPromptReply(dispatch.wireID)
+	if !dispatch.replyJoined {
+		return errOMPUnobservedPromptResponse
+	}
+	return err
 }
 
 func (a *Adapter) resolveUnwrittenOMPPrompt(turn *promptTurnState) {
@@ -304,7 +325,13 @@ func (a *Adapter) joinOMPPromptCancel(turn *promptTurnState) error {
 	if !dispatch.written {
 		return nil
 	}
-	return a.waitForPromptRPCAfterCancel(turn)
+	if err := a.waitForPromptRPCAfterCancel(turn); err != nil {
+		return err
+	}
+	if !dispatch.replyJoined {
+		return ErrTurnCancelNotAcknowledged
+	}
+	return nil
 }
 
 // The marker owns its adapter FIFO position before the successor writes. The
@@ -363,7 +390,7 @@ func (a *Adapter) settleOMPPromptRPC(turn *promptTurnState, sessionID string, re
 		}
 		return true, rpcErr
 	}
-	observed := promptResponseObserved(waitErr, rpcErr)
+	observed := waitErr == nil && dispatch.replyJoined
 	unproven, tail := a.ompPromptClosed(observed, !observed)
 	dispatch.outputUnproven = unproven
 	if dispatch.cancelWire == nil {

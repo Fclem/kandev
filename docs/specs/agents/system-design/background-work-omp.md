@@ -126,19 +126,22 @@ mutation, and the tracker and card routing use only the stamp.
   while a prompt is open (facts 3 and 5). When the tracker runs (`omp-acp`
   with `features.agentBackgroundWork` on), Kandev therefore starts a
   same-handle restore (`session/resume` or `session/load`) only when
-  the previous prompt on that handle has a peer terminal boundary: its
-  `session/prompt` response was observed. The prompt-boundary claim is
-  taken in the agentctl WS handlers before any restore side effect: before
-  `mcpBackendClient.Reset()`, which cancels every pending MCP request
+  the last prompt on that handle has a peer terminal boundary: the exact
+  `session/prompt` response was validated at ingress and joined through
+  the SDK's notification watermark. A typed success needs a nonempty
+  `stopReason`; a remote error needs a valid error envelope. The
+  prompt-boundary claim is taken in the agentctl WS handlers before
+  `mcpBackendClient.Reset()` cancels pending MCP requests
   (`api/agent.go`, `mcp/server/backend_client.go`), and before the
   attachment attempt. The adapter's `promptGate` carries that claim across
   the restore request until after the mode flip. A refused restore
   therefore leaves pending MCP requests intact.
   - The gate alone is not proof. Kandev releases it after an unacknowledged
     cancel (`adapter_prompt_cancel.go`), and OMP handles `session/load`
-    independently of its prompt queue. If the previous prompt's response was
-    never observed, the same-handle restore is rejected until the transport
-    is replaced, rather than overlapping a possibly open remote prompt.
+    independently of its prompt queue. Without a joined response the
+    same-handle restore is refused until a subsequent prompt on that handle
+    establishes a joined boundary or the transport is replaced. A late
+    response alone can recover foreground attribution, not restore safety.
     With the flag off, restores keep today's behavior (`adapter_session.go`).
 - **Ending a load:** the mode returns to `live` only on proof that this
   load's replay ended, which is the load's own response observed through the
@@ -360,28 +363,28 @@ own owner.
 
 ## Identity, scope, and fencing
 
-A scope is the tuple (adapter incarnation, native ACP session ID).
+A scope belongs to one accepted native binding within an adapter incarnation.
 
 - **Adapter incarnation:** a random ID generated when the ACP adapter starts
   its agent process. A restarted process gets a new incarnation, so a reused
   `bg_1` cannot match an earlier row.
 - **ACP session handle:** a Kandev-observed context reset or replacement
-  creates a new handle, and therefore a new scope. The ACP `sessionId` is a
-  stable handle. It is not always OMP's conversation identity: OMP keeps the
-  handle when an extension switches the underlying session (`newSession` or
-  `switchSession`) and stamps live updates with the handle. Kandev cannot
-  observe such an internal switch. Jobs keep their scope across it, and that
-  case is out of scope (AC-012.6).
-- **Same-handle resume:** `session/resume` of a handle that is already loaded
-  in the same OMP process returns the existing managed session, and its jobs
-  survive. The scope does not change, and frames are observed normally. A
-  `session/load` cannot create, mutate, or rebind bindings (see Job tracker).
+  installs a new binding and retires the previous scope. Returning to a
+  retired handle opens a fresh scope; old workloads keep their retirement
+  and reap evidence. Earlier and replayed raw call IDs stay ambiguous on the
+  reused handle. An extension can switch the underlying OMP session via
+  `newSession` or `switchSession` without changing the ACP handle. Kandev
+  cannot observe that switch, so jobs keep their scope (AC-012.6).
+- **Same-handle resume:** `session/resume` of the currently bound handle
+  returns the existing managed session without changing its scope. Live
+  frames are observed normally. Replayed frames cannot create, mutate, or
+  rebind workloads (see Job tracker).
 
 Workload identity:
 
-- `work_id` and `run_id` are `omp:` plus a stable hash of (incarnation, native
-  session ID, type, launching tool call ID, `jobId`). They are unique in
-  `task_session_background_work`, which is keyed by `(session_id, id)`
+- `work_id` and `run_id` are `omp:` plus a stable hash of (incarnation,
+  accepted binding ordinal, type, launching tool call ID, `jobId`). They are
+  unique in `task_session_background_work`, keyed by `(session_id, id)`
   (AC-012.6).
 - `source_call_id` is the launching tool call ID. Each binding keeps its
   launch association immutably, and every tracker observation carries it,

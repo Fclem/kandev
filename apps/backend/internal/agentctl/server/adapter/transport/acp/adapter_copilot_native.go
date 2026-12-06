@@ -282,6 +282,7 @@ func (a *Adapter) installNativeBindingBarrier(
 				clear(a.omp.toolOwners)
 			}
 		}
+		a.ompBindScope(previousSessionID, sessionID)
 		a.sessionID = sessionID
 		bound = true
 		a.bindingCopilotNative = false
@@ -299,7 +300,6 @@ func (a *Adapter) installNativeBindingBarrier(
 			a.loadingSessionID = ""
 		}
 		a.mu.Unlock()
-		a.ompBindScope(previousSessionID, sessionID)
 		for _, event := range startupWarnings {
 			a.sendUpdate(event)
 		}

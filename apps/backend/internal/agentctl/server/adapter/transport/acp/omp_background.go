@@ -3,6 +3,7 @@ package acp
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"strconv"
 	"sync"
 	"time"
 
@@ -199,6 +200,8 @@ type ompBinding struct {
 
 type ompScope struct {
 	nativeSessionID string
+	bindingID       string
+	previous        *ompScope
 	retired         bool
 	invocations     map[string]*ompCallHistory
 	possiblyOwned   map[string]bool
@@ -290,26 +293,44 @@ func (t *ompJobTracker) setCurrentScope(nativeSessionID string) {
 func (t *ompJobTracker) scopeLocked(nativeSessionID string) *ompScope {
 	scope := t.scopes[nativeSessionID]
 	if scope == nil {
-		possiblyOwned := t.replayStaged[nativeSessionID]
-		delete(t.replayStaged, nativeSessionID)
-		if possiblyOwned == nil {
-			possiblyOwned = map[string]bool{}
-		}
-		scope = &ompScope{
-			nativeSessionID: nativeSessionID,
-			invocations:     map[string]*ompCallHistory{},
-			possiblyOwned:   possiblyOwned,
-			byTriple:        map[ompTriple]*ompBinding{},
-		}
-		t.scopes[nativeSessionID] = scope
-		t.scopeOrder = append(t.scopeOrder, scope)
+		return t.newScopeLocked(nativeSessionID, nil)
+	}
+	if scope.retired {
+		return t.newScopeLocked(nativeSessionID, scope)
 	}
 	return scope
 }
 
+func (t *ompJobTracker) newScopeLocked(nativeSessionID string, previous *ompScope) *ompScope {
+	possiblyOwned := t.replayStaged[nativeSessionID]
+	delete(t.replayStaged, nativeSessionID)
+	if previous != nil {
+		// Once a handle is reused, any ID seen in an earlier binding may
+		// still carry delayed updates. Its old bindings remain reapable.
+		possiblyOwned = previous.possiblyOwned
+		for id := range previous.invocations {
+			possiblyOwned[id] = true
+		}
+	}
+	if possiblyOwned == nil {
+		possiblyOwned = map[string]bool{}
+	}
+	scope := &ompScope{
+		nativeSessionID: nativeSessionID,
+		bindingID:       strconv.Itoa(len(t.scopeOrder) + 1),
+		previous:        previous,
+		invocations:     map[string]*ompCallHistory{},
+		possiblyOwned:   possiblyOwned,
+		byTriple:        map[ompTriple]*ompBinding{},
+	}
+	t.scopes[nativeSessionID] = scope
+	t.scopeOrder = append(t.scopeOrder, scope)
+	return scope
+}
+
 // ompWorkID is `omp:` plus a stable hash of the launch identity in its scope.
-func ompWorkID(incarnation, nativeSessionID string, triple ompTriple) string {
-	sum := sha256.Sum256([]byte(incarnation + "\x00" + nativeSessionID + "\x00" +
+func ompWorkID(incarnation, bindingID string, triple ompTriple) string {
+	sum := sha256.Sum256([]byte(incarnation + "\x00" + bindingID + "\x00" +
 		triple.typ + "\x00" + triple.callID + "\x00" + triple.jobID))
 	return ompWorkPrefix + hex.EncodeToString(sum[:16])
 }

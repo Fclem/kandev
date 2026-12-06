@@ -30,29 +30,34 @@ func (t *ompJobTracker) observeLocked(f ompFrame) (ompRouting, bool) {
 		t.stageReplayLocked(f)
 		return ompRouteOrdinary, false
 	}
+	if f.mode == ompIngressLoadReplay || scope.retired {
+		scope.possiblyOwned[f.callID] = true
+		if !f.toolCall && scope.matchesKnownJob(f) {
+			return ompRouteJobOnly, false
+		}
+		return ompRouteOrdinary, false
+	}
 	if f.toolCall {
 		t.startInvocationLocked(scope, f)
 		return ompRouteOrdinary, false
+	}
+	inv := scope.currentInvocation(f.callID)
+	if inv == nil {
+		// Retain the ID for a possible future rebind, not as a live start.
+		scope.invocations[f.callID] = nil
 	}
 	async, ok := readOMPAsync(f.rawOutput)
 	if !ok {
 		// An ordinary terminal result still closes the invocation's card; it
 		// is not workload evidence.
-		if f.mode != ompIngressLoadReplay {
-			t.recordOrdinaryCardTerminalLocked(scope.currentInvocation(f.callID), f)
-		}
+		t.recordOrdinaryCardTerminalLocked(inv, f)
 		return ompRouteOrdinary, false
 	}
-	if f.mode == ompIngressLoadReplay {
-		scope.possiblyOwned[f.callID] = true
-		if scope.match(async, f.callID) != nil {
-			return ompRouteJobOnly, false
-		}
-		return ompRouteOrdinary, false
-	}
-	inv := scope.currentInvocation(f.callID)
 	if b := scope.match(async, f.callID); b != nil {
 		return t.observeBoundLocked(b, inv, async, f)
+	}
+	if scope.matchesRetiredJob(async, f.callID) {
+		return ompRouteJobOnly, false
 	}
 	if b := scope.taskAggregate(inv, async); b != nil {
 		// An unfamiliar job ID of a task invocation that already has an
@@ -65,9 +70,6 @@ func (t *ompJobTracker) observeLocked(f ompFrame) (ompRouting, bool) {
 
 func (t *ompJobTracker) stageReplayLocked(f ompFrame) {
 	if f.mode != ompIngressLoadReplay || f.nativeSessionID == "" {
-		return
-	}
-	if _, async := readOMPAsync(f.rawOutput); !f.toolCall && !async {
 		return
 	}
 	if t.replayStaged == nil {
@@ -90,17 +92,9 @@ func (t *ompJobTracker) recordOrdinaryCardTerminalLocked(inv *ompInvocation, f o
 // startInvocationLocked makes a new tool_call current for its raw call ID.
 // Reusing a raw call ID makes every earlier binding on it ambiguous and drops
 // held terminals for it. A call keeps only compact ownership evidence; its
-// structured title inputs are kept only for a plausible launch. A retired
-// scope never binds again, so it records no unseen call IDs.
+// structured title inputs are kept only for a plausible launch.
 func (t *ompJobTracker) startInvocationLocked(scope *ompScope, f ompFrame) {
-	if f.mode == ompIngressLoadReplay {
-		scope.possiblyOwned[f.callID] = true
-		return
-	}
 	history := scope.invocations[f.callID]
-	if history == nil && scope.retired {
-		return
-	}
 	inv := &ompInvocation{callID: f.callID, live: true, title: f.title, launchTitles: ompLaunchTitlesFrom(f.rawInput), launch: f.launch}
 	if t.promptOpen && !f.outsidePrompt {
 		inv.promptToken = t.promptToken
@@ -141,6 +135,23 @@ func (s *ompScope) match(async ompAsync, callID string) *ompBinding {
 	return nil
 }
 
+func (s *ompScope) matchesKnownJob(f ompFrame) bool {
+	async, ok := readOMPAsync(f.rawOutput)
+	return ok && (s.match(async, f.callID) != nil || s.matchesRetiredJob(async, f.callID))
+}
+
+func (s *ompScope) matchesRetiredJob(async ompAsync, callID string) bool {
+	if !s.possiblyOwned[callID] {
+		return false
+	}
+	for prior := s.previous; prior != nil; prior = prior.previous {
+		if prior.match(async, callID) != nil {
+			return true
+		}
+	}
+	return false
+}
+
 // owns reports whether a not-yet-bound frame belongs unambiguously to the
 // current invocation.
 func (s *ompScope) owns(inv *ompInvocation, callID string) bool {
@@ -164,7 +175,7 @@ func (t *ompJobTracker) observeBoundLocked(b *ompBinding, inv *ompInvocation, as
 	if b.inv == inv && !inv.cardTerminal && t.launchPromptOpenLocked(inv) {
 		routing = t.forwardLocked(inv, f)
 	}
-	if b.ambiguous || b.retired || b.scope.retired {
+	if b.ambiguous || b.retired {
 		return routing, false
 	}
 	b.jobIDs[async.JobID] = true
@@ -175,7 +186,7 @@ func (t *ompJobTracker) observeBoundLocked(b *ompBinding, inv *ompInvocation, as
 }
 
 func (t *ompJobTracker) observeUnboundLocked(scope *ompScope, inv *ompInvocation, async ompAsync, f ompFrame) (ompRouting, bool) {
-	owned := scope.owns(inv, f.callID) && !scope.retired
+	owned := scope.owns(inv, f.callID)
 	routing := ompRouteOrdinary
 	switch {
 	case !owned:
@@ -217,7 +228,7 @@ func (t *ompJobTracker) bindLocked(scope *ompScope, inv *ompInvocation, triple o
 		inv:       inv,
 		triple:    triple,
 		jobIDs:    map[string]bool{triple.jobID: true},
-		workID:    ompWorkID(t.incarnation, scope.nativeSessionID, triple),
+		workID:    ompWorkID(t.incarnation, scope.bindingID, triple),
 		title:     ompTitle(triple.typ, inv),
 		startedAt: t.clock.Now(),
 		lastEpoch: f.attachEpoch,

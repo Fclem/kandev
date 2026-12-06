@@ -317,6 +317,10 @@ func (sm *StreamManager) processPreparedAgentEvent(
 		}
 		return sm.processInspectionDeliveryEvent(ctx, execution, client, delivery, prepared, startupGeneration)
 	}
+	prepared.event = execution.qualifyOMPPromptEvent(prepared.event)
+	if prepared.event.StaleOMPPrompt && !staleOMPCardReconciliation(prepared.event) {
+		prepared.skipCallback = true
+	}
 	if prepared.durableEvent != nil && prepared.durableEvent.Terminal {
 		if err := sm.projectDurableAgentDeliveryEventWithEffect(
 			ctx, prepared.durableEvent, delivery, prepared.deliveryEffect,
@@ -330,6 +334,12 @@ func (sm *StreamManager) processPreparedAgentEvent(
 			sm.notifyAgentEvent(execution, prepared.event, startupGeneration)
 		}
 		return nil
+	}
+	if prepared.event.StaleOMPPrompt && prepared.event.Type == streams.EventTypeShellOutputUpdate {
+		// A retained shell patch may target a call ID the successor reused.
+		// Reconcile only the predecessor card; do not apply the output patch.
+		prepared.event.Type = streams.EventTypeToolUpdate
+		prepared.event.ShellOutput = nil
 	}
 	event, canonicalProjected, notify, err := sm.projectCanonicalAgentEvent(
 		ctx, execution, prepared.event, prepared.durableEvent, delivery, client,

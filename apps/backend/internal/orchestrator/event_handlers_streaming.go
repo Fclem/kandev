@@ -90,12 +90,9 @@ func (s *Service) handleAgentStreamEvent(ctx context.Context, payload *lifecycle
 			zap.String("attempt_id", payload.AttemptID))
 		return
 	}
-	staleOMPMarker := s.staleOMPPromptMarker(payload)
-	if staleOMPMarker && eventType != agentEventComplete {
+	if s.staleOMPPromptMarker(payload) {
 		if eventType == agentEventToolUpdate && !s.shouldDropCompletedExecutionStreamEvent(payload) {
-			// A sweep can reconcile an existing predecessor card, not create
-			// a card or attach any activity to the current turn.
-			s.persistToolUpdateMessage(ctx, payload, true)
+			s.reconcileStaleOMPToolCancellation(ctx, payload)
 		}
 		return
 	}
@@ -104,7 +101,7 @@ func (s *Service) handleAgentStreamEvent(ctx context.Context, payload *lifecycle
 		eventExecutionID,
 		payload.Data.PromptGeneration,
 	) {
-		if !staleOMPMarker && eventType != streams.EventTypeMCPStartupWarning && !isWorkloadOnlyStreamEvent(eventType) {
+		if eventType != streams.EventTypeMCPStartupWarning && !isWorkloadOnlyStreamEvent(eventType) {
 			s.cancelClarificationWatchdogsForSession(payload.SessionID, eventType, payload)
 		}
 		s.logger.Debug("ignoring stream event for execution outside cancellation identity",
@@ -199,7 +196,7 @@ func (s *Service) handleAgentStreamEvent(ctx context.Context, payload *lifecycle
 			true,
 		)
 	}
-	if !staleOMPMarker && eventType != agentEventToolCall && !isWorkloadOnlyStreamEvent(eventType) {
+	if eventType != agentEventToolCall && !isWorkloadOnlyStreamEvent(eventType) {
 		s.observeContinuationActivity(ctx, taskID, sessionID, eventExecutionID, continuationActivityEventFrom(payload.Data))
 	}
 	if observedOutput || observedEffect {
@@ -223,7 +220,7 @@ func (s *Service) handleAgentStreamEvent(ctx context.Context, payload *lifecycle
 		)
 	}
 
-	if !staleOMPMarker && !terminalCompleteStream && !isWorkloadOnlyStreamEvent(eventType) {
+	if !terminalCompleteStream && !isWorkloadOnlyStreamEvent(eventType) {
 		// Any live agent stream activity means the agent resumed after clarification.
 		// Cancel primary-path clarification watchdogs for this session. Late terminal
 		// completes are excluded because they belong to an already-finished execution.
@@ -515,9 +512,21 @@ func (s *Service) streamEventIsStalePrompt(payload *lifecycle.AgentStreamEventPa
 	)
 }
 
+const ompAgentType = "omp-acp"
+
 func (s *Service) staleOMPPromptMarker(payload *lifecycle.AgentStreamEventPayload) bool {
-	if payload.AgentType != "omp-acp" {
+	if payload.AgentType != ompAgentType {
 		return false
+	}
+	if payload.Data.StaleOMPPrompt {
+		return true
+	}
+	if payload.Data.DeliverySubmissionID != "" || payload.Data.PromptCounterEpoch != "" {
+		if owner, ok := s.agentManager.(interface {
+			OMPPromptMarkerIsStale(string, string, *lifecycle.AgentStreamEventData) bool
+		}); ok {
+			return owner.OMPPromptMarkerIsStale(payload.SessionID, payload.ExecutionID, payload.Data)
+		}
 	}
 	switch payload.Data.Type {
 	case streams.EventTypeTurnStarted:
@@ -533,6 +542,22 @@ func (s *Service) staleOMPPromptMarker(payload *lifecycle.AgentStreamEventPayloa
 		return false
 	}
 	return s.streamEventIsStalePrompt(payload)
+}
+
+func (s *Service) reconcileStaleOMPToolCancellation(ctx context.Context, payload *lifecycle.AgentStreamEventPayload) {
+	data := payload.Data
+	if data.TurnID == "" || data.ToolStatus != stopReasonCancelled {
+		return
+	}
+	reconciler, ok := s.messageCreator.(interface {
+		ReconcileToolCancellation(context.Context, string, string, string, string) error
+	})
+	if !ok {
+		return
+	}
+	if err := reconciler.ReconcileToolCancellation(ctx, payload.SessionID, data.TurnID, data.ToolCallID, data.ParentToolCallID); err != nil {
+		s.logger.Warn("failed to reconcile predecessor tool cancellation", zap.String("tool_call_id", data.ToolCallID), zap.Error(err))
+	}
 }
 
 func (s *Service) completeTurnForStreamEvent(
@@ -1101,13 +1126,13 @@ func (s *Service) handleToolUpdateEvent(ctx context.Context, payload *lifecycle.
 	s.trackBackgroundToolUpdate(ctx, payload, ownership)
 	s.recordBackgroundWorkObservationFromToolPayload(ctx, payload)
 
-	s.persistToolUpdateMessage(ctx, payload, false)
+	s.persistToolUpdateMessage(ctx, payload)
 }
 
 // persistToolUpdateMessage handles the message-persistence half of a
 // tool_update event: updating (or fallback-creating) the tool call message and
 // waking the session for a terminal update that belongs to an active turn.
-func (s *Service) persistToolUpdateMessage(ctx context.Context, payload *lifecycle.AgentStreamEventPayload, updateOnly bool) {
+func (s *Service) persistToolUpdateMessage(ctx context.Context, payload *lifecycle.AgentStreamEventPayload) {
 	// Determine message type from normalized payload for fallback creation
 	msgType := toolKindToMessageType(payload.Data.Normalized)
 	status := payload.Data.ToolStatus
@@ -1117,13 +1142,13 @@ func (s *Service) persistToolUpdateMessage(ctx context.Context, payload *lifecyc
 		return
 	}
 	terminal := isTerminalToolStatus(status)
-	turnID := s.toolUpdateTurnID(ctx, payload, terminal, updateOnly)
+	turnID := s.toolUpdateTurnID(ctx, payload, terminal)
 
 	// Message persistence is optional (see SetMessageCreator); turn-id
 	// resolution and subagent-context recording below must not depend on it.
 	if s.messageCreator != nil {
 		fallbackMsgType := msgType
-		if terminal && (updateOnly || turnID == "") {
+		if terminal && turnID == "" {
 			// A late terminal update can update its existing card, but must not
 			// create a message (and implicitly a turn) after the turn settled.
 			fallbackMsgType = ""
@@ -1154,15 +1179,13 @@ func (s *Service) persistToolUpdateMessage(ctx context.Context, payload *lifecyc
 	// Terminal updates only wake an async turn that was established by prior
 	// substantive output. A standalone terminal reconciliation belongs to the
 	// already-settled turn that created the tool call.
-	if !updateOnly && terminal && status != stopReasonCancelled && turnID != "" {
+	if terminal && status != stopReasonCancelled && turnID != "" {
 		s.setSessionRunningForExecution(ctx, payload.TaskID, payload.SessionID, payload.ExecutionID)
 	}
 }
 
-func (s *Service) toolUpdateTurnID(ctx context.Context, payload *lifecycle.AgentStreamEventPayload, terminal, updateOnly bool) string {
+func (s *Service) toolUpdateTurnID(ctx context.Context, payload *lifecycle.AgentStreamEventPayload, terminal bool) string {
 	switch {
-	case updateOnly:
-		return payload.Data.TurnID
 	case terminal:
 		if isMonitorPresentationOnlyToolUpdate(payload) {
 			return ""

@@ -1570,6 +1570,13 @@ func (m *Manager) handleAgentEventAtContextResetBoundaryInternal(
 		}
 		event.Data = withoutCopilotInterruptionNotice(event.Data)
 	}
+	event = execution.qualifyOMPPromptEvent(event)
+	if event.StaleOMPPrompt {
+		if staleOMPCardReconciliation(event) && event.TurnID != "" {
+			m.eventPublisher.publishAgentStreamEventWithAttempt(execution, event, attemptID)
+		}
+		return
+	}
 	if event.PromptGeneration == 0 || (event.Type != toolStatusComplete && event.Type != toolStatusError) {
 		m.recordActivity(execution, event)
 	}
@@ -1752,6 +1759,9 @@ func (m *Manager) handleAgentEventWithoutPublication(execution *AgentExecution, 
 }
 
 func (m *Manager) handleAgentEventState(execution *AgentExecution, event agentctl.AgentEvent) agentctl.AgentEvent {
+	if event.StaleOMPPrompt {
+		return event
+	}
 	switch event.Type {
 	case streams.EventTypePromptSuggestion:
 		// Bound only to its originating prompt; an unknown origin gets no turn.
@@ -1781,8 +1791,6 @@ func (m *Manager) handleAgentEventState(execution *AgentExecution, event agentct
 	case "tool_update":
 		if event.PromptGeneration == 0 {
 			event.PromptGeneration = execution.promptGenerationSnapshot()
-		} else if reconcileOlderOMPToolCancellation(execution, &event) {
-			return event
 		}
 		m.handleToolUpdateEvent(execution, event)
 	case "plan":
@@ -1821,21 +1829,6 @@ func (m *Manager) handleAgentEventState(execution *AgentExecution, event agentct
 		m.handlePromptHandoffEvent(execution, event)
 	}
 	return event
-}
-
-func reconcileOlderOMPToolCancellation(execution *AgentExecution, event *agentctl.AgentEvent) bool {
-	if execution.AgentID != ompAgentID || event.ToolStatus != "cancelled" {
-		return false
-	}
-	execution.promptLifecycleMu.Lock()
-	defer execution.promptLifecycleMu.Unlock()
-	if !execution.olderOMPPromptLocked(event.PromptGeneration) {
-		return false
-	}
-	if event.TurnID == "" {
-		event.TurnID = execution.promptTurnIDs[event.PromptGeneration]
-	}
-	return true
 }
 
 func (m *Manager) handleResponseAttemptReset(

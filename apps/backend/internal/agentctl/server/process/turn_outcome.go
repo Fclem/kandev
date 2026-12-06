@@ -2,6 +2,8 @@ package process
 
 import "github.com/kandev/kandev/internal/agentctl/server/adapter"
 
+const ompACPAgentType = "omp-acp"
+
 // TurnOutcomeRecorder retains the last terminal outcome observed for an
 // instance so a backend that re-attaches after a restart
 // (AC-EXECUTORS-SURVIVAL-004) can learn what happened to a turn it never saw
@@ -78,6 +80,19 @@ func (m *Manager) recordTerminalOutcome(event *adapter.AgentEvent) {
 	m.turnOutcomeMu.RUnlock()
 	if recorder == nil {
 		return
+	}
+	if m.cfg != nil && m.cfg.AgentType == ompACPAgentType {
+		m.deliveryPromptMu.Lock()
+		defer m.deliveryPromptMu.Unlock()
+		if event.DeliverySubmissionID != "" && m.deliveryLatestSubmissionID != "" && m.deliveryLatestSubmissionID != event.DeliverySubmissionID {
+			// The journal retains the exact terminal, but the control slot
+			// belongs to the prompt most recently admitted.
+			return
+		}
+		if event.DeliverySubmissionID == "" && event.PromptCounterEpoch != "" &&
+			event.PromptCounterEpoch != m.promptCounterEpoch(event.PromptGeneration) {
+			return
+		}
 	}
 	retained := *event
 	if event.CapacityContinuation != nil {

@@ -102,7 +102,8 @@ func clearOrdinaryShellDelivery(update adapter.AgentEvent, baselines map[shellDe
 		return
 	}
 	for key := range baselines {
-		if key.Session == update.SessionID && key.Tool == update.ToolCallID && key.Generation == update.PromptGeneration {
+		if key.Session == update.SessionID && key.Tool == update.ToolCallID && key.Generation == update.PromptGeneration &&
+			(update.DeliverySubmissionID == "" || key.Submission == update.DeliverySubmissionID) {
 			delete(baselines, key)
 		}
 	}
@@ -188,7 +189,7 @@ func clearShellDeliveryGeneration(update adapter.AgentEvent, baselines map[shell
 		return
 	}
 	for key := range baselines {
-		if key.Generation == update.PromptGeneration {
+		if key.Generation == update.PromptGeneration && (update.DeliverySubmissionID == "" || key.Submission == update.DeliverySubmissionID) {
 			delete(baselines, key)
 		}
 	}

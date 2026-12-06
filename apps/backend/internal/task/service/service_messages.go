@@ -1492,6 +1492,40 @@ func (s *Service) UpdateToolCallMessage(ctx context.Context, sessionID, toolCall
 	return s.UpdateToolCallMessageWithCreate(ctx, sessionID, toolCallID, "", status, result, title, normalized, "", "", "")
 }
 
+const (
+	toolCallStatusPending    = "pending"
+	toolCallStatusInProgress = "in_progress"
+	toolCallStatusRunning    = "running"
+)
+
+// ReconcileToolCancellation updates only a still-open card from the captured turn.
+func (s *Service) ReconcileToolCancellation(ctx context.Context, sessionID, turnID, toolCallID, parentToolCallID string) error {
+	if turnID == "" || toolCallID == "" {
+		return nil
+	}
+	message, err := s.messages.GetMessageByToolCallID(ctx, sessionID, toolCallID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if message.TurnID != turnID || models.StringFromAny(message.Metadata["parent_tool_call_id"]) != parentToolCallID {
+		return nil
+	}
+	switch message.Metadata["status"] {
+	case toolCallStatusPending, toolCallStatusInProgress, toolCallStatusRunning:
+	default:
+		return nil
+	}
+	s.applyToolCallMessageUpdate(message, "cancelled", "", "", nil)
+	receipt, err := s.updateMessageWithReceipt(ctx, message)
+	if err != nil {
+		return err
+	}
+	return s.publishMessageEvent(ctx, events.MessageUpdated, message, receipt)
+}
+
 // UpsertAgentPlanMessage persists the latest snapshot for one plan-producing
 // tool call. Its deterministic identity makes first delivery and retries use
 // the same row without the missing-tool retry delay.

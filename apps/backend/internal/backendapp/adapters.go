@@ -307,6 +307,7 @@ type lifecycleAdapter struct {
 // always bailed out whenever a payload carried a nonzero epoch.
 var _ interface {
 	OwnsPromptGeneration(sessionID, executionID string, generation uint64) bool
+	OMPPromptMarkerIsStale(sessionID, executionID string, data *lifecycle.AgentStreamEventData) bool
 	GetPromptGenerationForSession(ctx context.Context, sessionID string) (uint64, error)
 	AcknowledgeRetainedPromptFailure(executionID string, generation uint64) bool
 	GetACPSessionIDForSession(sessionID string) (string, bool)
@@ -838,6 +839,10 @@ func (a *lifecycleAdapter) WasSessionInitialized(executionID string) bool {
 
 func (a *lifecycleAdapter) OwnsPromptGeneration(sessionID, executionID string, generation uint64) bool {
 	return a.mgr.OwnsPromptGeneration(sessionID, executionID, generation)
+}
+
+func (a *lifecycleAdapter) OMPPromptMarkerIsStale(sessionID, executionID string, data *lifecycle.AgentStreamEventData) bool {
+	return a.mgr.OMPPromptMarkerIsStale(sessionID, executionID, data)
 }
 
 func (a *lifecycleAdapter) GetPromptGenerationForSession(ctx context.Context, sessionID string) (uint64, error) {
@@ -1863,6 +1868,10 @@ func (a *messageCreatorAdapter) CreateToolCallMessage(ctx context.Context, taskI
 // If the message doesn't exist, it creates it using taskID, turnID, and msgType.
 func (a *messageCreatorAdapter) UpdateToolCallMessage(ctx context.Context, taskID, toolCallID, parentToolCallID, status, result, agentSessionID, title, turnID, msgType string, normalized *streams.NormalizedPayload) error {
 	return a.svc.UpdateToolCallMessageWithCreate(ctx, agentSessionID, toolCallID, parentToolCallID, status, result, title, normalized, taskID, turnID, msgType)
+}
+
+func (a *messageCreatorAdapter) ReconcileToolCancellation(ctx context.Context, sessionID, turnID, toolCallID, parentToolCallID string) error {
+	return a.svc.ReconcileToolCancellation(ctx, sessionID, turnID, toolCallID, parentToolCallID)
 }
 
 func (a *messageCreatorAdapter) UpsertAgentPlanMessage(

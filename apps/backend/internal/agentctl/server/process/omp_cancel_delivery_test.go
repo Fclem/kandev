@@ -34,6 +34,9 @@ func (p *ompCancelPeer) Prompt(_ context.Context, _ sdk.PromptRequest) (sdk.Prom
 	p.prompts <- reply
 	select {
 	case reason := <-reply:
+		if reason == round21ProviderError {
+			return sdk.PromptResponse{}, &sdk.RequestError{Code: -32000, Message: "provider failed"}
+		}
 		return sdk.PromptResponse{StopReason: reason}, nil
 	case <-p.fixtureDone:
 		return sdk.PromptResponse{}, context.Canceled
@@ -59,7 +62,7 @@ func (a *parkedOMPForwarder) Updates() <-chan adapter.AgentEvent {
 
 func newOMPCancelDelivery(t *testing.T, ctx context.Context) (*Manager, *ompCancelPeer, string, func()) {
 	t.Helper()
-	cfg := &config.InstanceConfig{SessionID: "task-session", DeliveryIncarnationID: "omp-instance", DeliveryHarnessGeneration: 1,
+	cfg := &config.InstanceConfig{AgentType: "omp-acp", SessionID: "task-session", DeliveryIncarnationID: "omp-instance", DeliveryHarnessGeneration: 1,
 		DeliveryStreamID: ompTestStream, DurableJournalPath: filepath.Join(t.TempDir(), "delivery.bbolt")}
 	log := newTestLogger(t)
 	m := NewManager(cfg, log)
@@ -175,11 +178,13 @@ func dispatchOMPCancelTestPrompt(t *testing.T, ctx context.Context, m *Manager, 
 	_, err := m.AdmitDeliverySubmission(ctx, journal.Submission{ID: id, Hash: id, SessionID: m.cfg.SessionID,
 		IncarnationID: m.DeliveryIncarnationID(), HarnessGeneration: 1, StreamID: ompTestStream})
 	require.NoError(t, err)
+	epoch := "epoch-" + id
+	m.TrackPromptCounterEpoch(generation, epoch)
 	m.TrackDeliverySubmission(id, generation)
 	done := make(chan error, 1)
 	go func() {
 		_, err := m.DispatchDeliverySubmission(ctx, id, func(ctx context.Context) error {
-			return m.adapter.Prompt(ctx, id, nil, generation)
+			return m.adapter.Prompt(streams.WithPromptCounterEpoch(ctx, epoch), id, nil, generation)
 		})
 		done <- err
 	}()
@@ -201,6 +206,7 @@ func assertOMPCancelSuccessor(t *testing.T, ctx context.Context, m *Manager, pee
 			if event.ToolCallID == "first-tool" && event.ToolStatus == "cancelled" {
 				require.Equal(c, "first", record.SubmissionID)
 				require.EqualValues(c, 1, event.PromptGeneration)
+				require.Equal(c, "epoch-first", event.PromptCounterEpoch)
 				return
 			}
 		}

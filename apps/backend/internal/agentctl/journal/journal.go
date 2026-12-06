@@ -565,14 +565,14 @@ func (j *Journal) AppendInspectionBatch(ctx context.Context, events []Event) ([]
 }
 
 func (j *Journal) admitAppendDisk(
-	ctx context.Context, db *bolt.DB, events []Event, writeBytes int64, inspection bool,
+	ctx context.Context, db *bolt.DB, writeBytes int64, preserveReserve, inspection bool,
 ) (diskCapacityReservation, error) {
 	if inspection {
 		if err := j.checkInspectionMargin(ctx, db); err != nil {
 			return diskCapacityReservation{}, err
 		}
 	}
-	return j.checkDiskCapacity(ctx, db, writeBytes, batchPreservesReserve(events))
+	return j.checkDiskCapacity(ctx, db, writeBytes, preserveReserve)
 }
 
 func (j *Journal) appendBatch(ctx context.Context, events []Event, inspection bool) ([]Event, error) {
@@ -588,31 +588,13 @@ func (j *Journal) appendBatch(ctx context.Context, events []Event, inspection bo
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if err := prepareAppendEvents(events, j.config.MaxEventBytes); err != nil {
+	if err := prepareAppendEvents(events); err != nil {
 		return nil, err
 	}
-	// An ordered cancellation normally arrives alone. If explicit
-	// settlement already won, do not charge disk headroom for its retry.
-	if len(events) == 1 && events[0].TerminalCancellation {
-		settled, err := j.cancellationSettled(ctx, events[0].SubmissionID, events[0])
-		if err != nil {
-			return nil, err
-		}
-		if settled {
-			events[0] = Event{}
-			return events, nil
-		}
+	err = j.updateAppendBatch(ctx, db, events, inspection)
+	if errors.Is(err, errAppendNoWrites) {
+		return events, nil
 	}
-	writeBytes, err := estimateEncodedEventBytes(events)
-	if err != nil {
-		return nil, err
-	}
-	diskReservation, err := j.admitAppendDisk(ctx, db, events, writeBytes, inspection)
-	if err != nil {
-		recordAppendJournalError(err)
-		return nil, err
-	}
-	err = j.updateAppendBatch(ctx, events, diskReservation)
 	if err != nil {
 		if errors.Is(err, ErrSequenceConflict) || errors.Is(err, ErrOwnerMismatch) {
 			RecordSequenceError(classifyJournalError(err))
@@ -624,30 +606,33 @@ func (j *Journal) appendBatch(ctx context.Context, events []Event, inspection bo
 	return events, nil
 }
 
-func (j *Journal) updateAppendBatch(ctx context.Context, events []Event, reservation diskCapacityReservation) error {
-	changed := false
+var errAppendNoWrites = errors.New("no new journal events")
+
+func (j *Journal) updateAppendBatch(ctx context.Context, db *bolt.DB, events []Event, inspection bool) error {
+	var reservation diskCapacityReservation
 	err := j.updateLocked(func(tx *bolt.Tx) error {
+		var writeBytes int64
+		var preserveReserve bool
 		for i := range events {
-			if err := j.appendEventTx(ctx, tx, &events[i]); err != nil {
+			bytes, err := j.appendEventTx(ctx, tx, &events[i])
+			if err != nil {
 				return err
 			}
-			changed = changed || events[i].Type != ""
+			writeBytes = requiredDiskBytes(writeBytes, bytes, 0)
+			preserveReserve = preserveReserve || (bytes > 0 && !events[i].Terminal)
 		}
-		return nil
+		if writeBytes == 0 {
+			// A receipt retry should not write even bbolt's metadata pages.
+			return errAppendNoWrites
+		}
+		// bbolt has only staged the writes. Reserve physical space for
+		// these events before it commits; discarded contenders cost nothing.
+		var err error
+		reservation, err = j.admitAppendDisk(ctx, db, writeBytes, preserveReserve, inspection)
+		return err
 	})
-	j.finishDiskCapacityReservation(reservation, err == nil && changed)
+	j.finishDiskCapacityReservation(reservation, err == nil)
 	return err
-}
-
-// batchPreservesReserve reports a batch with any nonterminal event, which must
-// leave the terminal reserve free.
-func batchPreservesReserve(events []Event) bool {
-	for _, event := range events {
-		if !event.Terminal {
-			return true
-		}
-	}
-	return false
 }
 
 func recordAppendJournalError(err error) {
@@ -656,7 +641,7 @@ func recordAppendJournalError(err error) {
 	}
 }
 
-func prepareAppendEvents(events []Event, maxEventBytes int64) error {
+func prepareAppendEvents(events []Event) error {
 	for i := range events {
 		event := &events[i]
 		if event.StreamID == "" || event.SessionID == "" || event.Type == "" {
@@ -665,10 +650,6 @@ func prepareAppendEvents(events []Event, maxEventBytes int64) error {
 		if len(event.Identity) > maxEventIdentityBytes {
 			return fmt.Errorf("event identity exceeds the maximum length")
 		}
-		if len(event.Payload) > int(maxEventBytes) {
-			return NewStorageError(StorageReasonEventTooLarge, ErrEventTooLarge,
-				WithEventBytes(int64(len(event.Payload))), withLimitBytes(maxEventBytes))
-		}
 		if event.CreatedAt.IsZero() {
 			event.CreatedAt = time.Now().UTC()
 		}
@@ -676,56 +657,53 @@ func prepareAppendEvents(events []Event, maxEventBytes int64) error {
 	return nil
 }
 
-func (j *Journal) appendEventTx(ctx context.Context, tx *bolt.Tx, event *Event) error {
+func (j *Journal) appendEventTx(ctx context.Context, tx *bolt.Tx, event *Event) (int64, error) {
 	if err := ctx.Err(); err != nil {
-		return err
+		return 0, err
 	}
-	if event.TerminalCancellation {
-		settled, err := cancellationSettledTx(tx, event.SubmissionID, *event)
-		if err != nil {
-			return err
-		}
-		if settled {
-			*event = Event{}
-			return nil
-		}
+	if err := discardSettledTerminal(tx, event); err != nil || event.Type == "" {
+		return 0, err
+	}
+	if int64(len(event.Payload)) > j.config.MaxEventBytes {
+		return 0, NewStorageError(StorageReasonEventTooLarge, ErrEventTooLarge,
+			WithEventBytes(int64(len(event.Payload))), withLimitBytes(j.config.MaxEventBytes))
 	}
 	if event.Identity != "" {
 		receipt, found, err := lookupEventIdentityTx(tx, event.Identity)
 		if err != nil {
-			return err
+			return 0, err
 		}
 		if found {
 			if receipt.StreamID != event.StreamID || receipt.Type != event.Type || receipt.PayloadHash != eventPayloadHash(*event) {
-				return ErrEventIdentityConflict
+				return 0, ErrEventIdentityConflict
 			}
 			event.Sequence = receipt.Sequence
 			event.CreatedAt = receipt.CreatedAt
-			return nil
+			return 0, nil
 		}
 	}
 	return j.commitEventTx(ctx, tx, event)
 }
 
-func (j *Journal) commitEventTx(ctx context.Context, tx *bolt.Tx, event *Event) error {
+func (j *Journal) commitEventTx(ctx context.Context, tx *bolt.Tx, event *Event) (int64, error) {
 	stream, err := appendStream(tx, *event)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	if err := assignAppendSequence(&stream, event); err != nil {
-		return err
+		return 0, err
 	}
 	encoded, err := json.Marshal(event)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	newBytes := int64(len(encoded))
 	journalBytes, err := decodeInt64(tx.Bucket(bucketMeta).Get(keyJournalBytes))
 	if err != nil {
-		return err
+		return 0, err
 	}
 	if err := validateAppendCapacity(j, stream, journalBytes, newBytes, event.Terminal); err != nil {
-		return err
+		return 0, err
 	}
 	stream.HighWater = event.Sequence
 	stream.Bytes += newBytes
@@ -733,17 +711,19 @@ func (j *Journal) commitEventTx(ctx context.Context, tx *bolt.Tx, event *Event) 
 		stream.FirstRetained = event.Sequence
 	}
 	if err := writeAppendedEvent(tx, stream, *event, encoded, journalBytes+newBytes); err != nil {
-		return err
+		return 0, err
 	}
 	if event.Identity != "" {
 		if err := putEventIdentityTx(tx, *event); err != nil {
-			return err
+			return 0, err
 		}
 	}
 	if event.Terminal && event.SubmissionID != "" {
-		return markSubmissionTerminalTx(ctx, tx, *event, j.config.MaxJournalBytes)
+		if err := markSubmissionTerminalTx(ctx, tx, *event, j.config.MaxJournalBytes); err != nil {
+			return 0, err
+		}
 	}
-	return nil
+	return newBytes, nil
 }
 
 func appendStream(tx *bolt.Tx, event Event) (Stream, error) {
@@ -832,23 +812,6 @@ func exceedsLimit(current, additional, limit int64) bool {
 		return false
 	}
 	return additional > limit || current > limit-additional
-}
-
-func estimateEncodedEventBytes(events []Event) (int64, error) {
-	maxInt64 := int64(^uint64(0) >> 1)
-	var total int64
-	for _, event := range events {
-		event.Sequence = ^uint64(0)
-		encoded, err := json.Marshal(event)
-		if err != nil {
-			return 0, err
-		}
-		if int64(len(encoded)) > maxInt64-total {
-			return maxInt64, nil
-		}
-		total += int64(len(encoded))
-	}
-	return total, nil
 }
 
 func writeAppendedEvent(tx *bolt.Tx, stream Stream, event Event, encoded []byte, journalBytes int64) error {

@@ -142,7 +142,9 @@ func (m *Manager) appendDeliveryWithRecovery(ctx context.Context, j *journal.Jou
 		// AppendBatch assigns sequence numbers before a transaction can roll back.
 		// Retries must use the original records, not the mutated failed attempt.
 		attempt := append([]journal.Event(nil), events...)
+		release := m.acquireForegroundAppend()
 		committed, err := j.AppendBatch(ctx, attempt)
+		release()
 		if err == nil {
 			m.deliveryEventsCommitted(committed)
 			if pressureErr := m.refreshDeliveryPressure(ctx, j, deliveryBatchSubmission(events)); pressureErr != nil {

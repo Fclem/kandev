@@ -240,19 +240,10 @@ func (s *Server) handleDeliverySubmissionRetire(c *gin.Context) {
 }
 
 func (s *Server) handleDeliverySubmissionCancel(c *gin.Context) {
-	deliveryJournal, ok := s.getDeliveryJournal(c)
-	if !ok {
+	if _, ok := s.getDeliveryJournal(c); !ok {
 		return
 	}
-	submission, err := deliveryJournal.GetSubmission(c.Request.Context(), c.Param("id"))
-	if err != nil {
-		writeDeliveryError(c, err)
-		return
-	}
-	if !s.validateDeliverySubmission(c, submission) {
-		return
-	}
-	if err := s.procMgr.CancelDeliverySubmission(c.Request.Context(), submission.ID); err != nil {
+	if err := s.procMgr.CancelDeliverySubmission(c.Request.Context(), c.Param("id")); err != nil {
 		writeDeliveryError(c, err)
 		return
 	}

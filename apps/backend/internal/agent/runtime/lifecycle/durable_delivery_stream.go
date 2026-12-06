@@ -689,7 +689,7 @@ func durableAgentEvent(execution *AgentExecution, event agentctl.AgentEvent) *mo
 		harnessGeneration = 1
 	}
 	payloadEvent := event
-	if payloadEvent.TurnID == "" && execution != nil {
+	if payloadEvent.TurnID == "" && execution != nil && !payloadEvent.StaleOMPPrompt {
 		if streams.CopilotInterruptionNoticeType(event.Data) != "" {
 			payloadEvent.TurnID = execution.promptTurnIDForGeneration(event.PromptGeneration)
 		} else {
@@ -752,6 +752,9 @@ func durableEventExpectedStreamID(execution *AgentExecution) string {
 }
 
 func canonicalAgentDeliveryEvent(event agentctl.AgentEvent) bool {
+	if event.StaleOMPPrompt {
+		return false
+	}
 	return event.Type == streams.EventTypeMessageChunk || event.Type == streams.EventTypeReasoning || event.Type == streams.EventTypeShellOutputUpdate || canonicalShellStartEvent(event) || event.Type == streams.EventTypeContextCompactionObservation
 }
 

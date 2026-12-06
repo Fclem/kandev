@@ -30,10 +30,9 @@ const (
 	inspectionRecordAllowance = 1024
 )
 
-// appendArbiter orders the stream and inspection writers. Exact explicit
-// cancellation uses the journal's terminal transaction independently.
-// Foreground appends wait for at most one inspection append already in
-// flight; an inspection append starts only when no foreground append waits.
+// appendArbiter orders inspection and foreground journal attempts, including
+// explicit settlement. A capacity retry waits without owning the arbiter.
+// Inspection starts only when no foreground attempt owns or waits for it.
 type appendArbiter struct {
 	mu      sync.Mutex
 	waiting atomic.Int32
@@ -167,11 +166,14 @@ func (m *Manager) TrackPromptCounterEpoch(promptGeneration uint64, epoch string)
 // LaunchReference resolves the submission and counter epoch of a prompt
 // generation for an inspection launch reference.
 func (m *Manager) LaunchReference(promptGeneration uint64) (string, string) {
+	return m.submissionForGeneration(promptGeneration), m.promptCounterEpoch(promptGeneration)
+}
+
+func (m *Manager) promptCounterEpoch(generation uint64) string {
 	state := &m.inspection
 	state.epochMu.Lock()
-	epoch := state.epochs[promptGeneration]
-	state.epochMu.Unlock()
-	return m.submissionForGeneration(promptGeneration), epoch
+	defer state.epochMu.Unlock()
+	return state.epochs[generation]
 }
 
 // AttachEpoch is the attach epoch current at frame ingress. A new attachment

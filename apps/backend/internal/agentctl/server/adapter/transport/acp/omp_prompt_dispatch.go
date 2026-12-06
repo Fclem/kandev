@@ -55,6 +55,7 @@ func qualifiedOMPPromptEvent(turn *promptTurnState, event AgentEvent) AgentEvent
 	if turn != nil && turn.ompDispatch != nil {
 		event.PromptGeneration = turn.promptGeneration
 		event.DeliverySubmissionID = turn.ompDispatch.submissionID
+		event.PromptCounterEpoch = streams.PromptCounterEpoch(turn.ompDispatch.ctx)
 	}
 	return event
 }

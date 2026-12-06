@@ -156,8 +156,6 @@ func managerWithStalledAppend(t *testing.T, ctx context.Context) (*Manager, <-ch
 	})
 	appended := make(chan error, 1)
 	go func() {
-		release := manager.acquireForegroundAppend()
-		defer release()
 		_, err := manager.persistDeliveryBatchRaw(ctx, []adapter.AgentEvent{{Type: streams.EventTypeMessageChunk, Text: "in flight"}})
 		appended <- err
 	}()

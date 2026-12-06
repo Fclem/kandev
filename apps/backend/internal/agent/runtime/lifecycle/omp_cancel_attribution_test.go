@@ -16,7 +16,7 @@ func TestOMPPredecessorCardDoesNotReplaceCurrentDeliveryOwner(t *testing.T) {
 		ToolStatus: "cancelled", ToolCallID: "predecessor-card", DeliverySubmissionID: "predecessor"}
 	execution.setActiveTool(activeTopLevelTool{ToolCallID: card.ToolCallID, Status: "in_progress"})
 	prepared := preparedLegacyAgentEvent(execution, card)
-	require.Equal(t, card, prepared.event)
+	require.True(t, prepared.event.StaleOMPPrompt)
 	require.Equal(t, "successor", execution.deliverySubmissionIDSnapshot())
 	reconciled := (&Manager{}).handleAgentEventState(execution, prepared.event)
 	require.Equal(t, "prior-turn", reconciled.TurnID)

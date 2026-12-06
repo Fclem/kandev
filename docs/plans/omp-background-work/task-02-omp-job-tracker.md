@@ -3322,3 +3322,82 @@ one-off; the repository hook keeps its default deadline.
 
 No SQL changes: PostgreSQL and SQL guard were not triggered. No broad suite,
 browser, live provider, or steering validation was run for these backend fixes.
+
+### Round 21: exact stream attribution and terminal append arbitration
+
+Visibility only (`AC-AGENTS-BACKGROUND-WORK-012.3`–`.7`); native OMP wake,
+queue policy, and WO01/03/04 remain unchanged.
+
+1. **Prompt ownership.** RED: zero and equal-generation predecessor starts
+   replaced the live submission during durable stream preparation; the
+   same-generation orchestrator event disarmed the live clarification
+   watchdog. An explicit predecessor terminal also consumed the successor's
+   process generation mapping. OMP markers now carry the captured submission
+   and counter epoch. Lifecycle qualifies them before turn inference and
+   rechecks before callback; the orchestrator carries and rechecks that
+   qualification. A stale terminal is projected and acknowledged against its
+   own submission and proven turn, or no turn. A stale tool update can only
+   settle the existing card in its proven turn; stale starts and shell
+   patches cannot create cards or replace successor output.
+2. **Terminal winner.** RED: parked real ACP `complete` and `error` frames
+   hit `ErrSequenceConflict` after explicit cancellation committed and
+   blocked the next admission. The journal now arbitrates exact contenders
+   inside the same transaction as append. A loser has no new sequence,
+   disk reservation, or metadata commit, including after ACK. A retained
+   `end_turn` is not overwritten. A cancel without a retained outcome must
+   commit its own terminal or fail; owner and sequence conflicts remain errors.
+3. **Foreground append claim.** RED: inspection acquired the append arbiter
+   while a real explicit cancellation was stalled in journal admission.
+   Explicit settlement holds the common claim across its owner read and
+   atomic append. The ordered writer releases it after each append attempt,
+   before capacity wait or retry, so cancellation can still use the terminal
+   reserve while ordinary output waits for ACK.
+
+The round-21 regressions exercise durable stream preparation, SQLite
+projection, bbolt replay and ACK, real ACP/process forwarding, and
+orchestrator watchdog and card handling. Coverage includes zero, lower,
+and equal counters, a reused counter on retained reattach, both marker
+orders, the live successor control, all three terminal winner pairs,
+retries after ACK, wrong owner and explicit sequence, and foreground
+progress after nonterminal capacity refusal.
+
+The focused race selection passed in process, journal, ACP, agentctl API,
+lifecycle, and orchestrator. Including `backendapp` also compiled the
+production adapters; it had no test matching this filter. From `apps/backend`:
+
+```bash
+pattern='^(TestRound21.*|TestOMP.*|TestDeliveryCancelAPI.*|TestDeliveryAPIRejectsForeignStreamIdentity'
+pattern+='|TestCancelSubmission.*|TestDisk.*|TestMixedBatchCannotSpendReserveForOrdinaryOutput'
+pattern+='|TestCapacityAccountingDuringMmapGrowth|TestGuardedRetainedStopReportsStalledAppendWithoutReleasingOwner'
+pattern+='|TestRecoveredTerminalSubmission.*|TestFullJournal.*|TestAppendArbiter.*|TestInspectionWriter.*'
+pattern+='|TestIncrementalShellProjectionDoesNotPersistAgain|TestHandleAgentStreamEvent_CancelsClarificationWatchdogs'
+pattern+='|TestNativeResumePendingTerminal.*)$'
+go test -trimpath -race -p=6 -count=1 -timeout=90s -run "$pattern" \
+  ./internal/agentctl/{server/process,journal,server/adapter/transport/acp,server/api} \
+  ./internal/agent/runtime/lifecycle ./internal/orchestrator ./internal/backendapp
+```
+
+Changed-file gofmt was clean. After replacing the four literals flagged by
+Go lint with constants, the targeted race rerun passed in lifecycle, process,
+and orchestrator. Including `task/service` also compiled that package; it had
+no independently selected test for the changed card path:
+
+```bash
+pattern='^(TestRound21.*|TestOMPPredecessor.*|TestOMPAcknowledgedCancellationRetainsExactlyOneTerminal)$'
+go test -trimpath -race -p=6 -count=1 -timeout=90s -run "$pattern" \
+  ./internal/agent/runtime/lifecycle ./internal/agentctl/server/process \
+  ./internal/orchestrator ./internal/task/service
+```
+
+The card test also passed after naming the remaining tool-status constants
+flagged by the commit hook:
+
+```bash
+go test -trimpath -race -p=6 -count=1 -timeout=90s \
+  -run '^TestRound21StaleOMPCancellationReconcilesOnlyItsExistingCard$' ./internal/orchestrator
+```
+
+An intermediate race selection timed out in `TestIncrementalShellSlowStorageBound`
+while hashing shell snapshots; that stress case was not rerun. No SQL
+statements or schema changed, so PostgreSQL and SQL guard were not triggered.
+No browser, live OMP provider, steering, or full-suite result is claimed.

@@ -247,6 +247,13 @@ type AgentEvent struct {
 	// when agentctl can establish that association.
 	DeliverySubmissionID string `json:"delivery_submission_id,omitempty"`
 
+	// PromptCounterEpoch qualifies a locally allocated prompt generation
+	// across retained attachments to different execution objects.
+	PromptCounterEpoch string `json:"prompt_counter_epoch,omitempty"`
+
+	// StaleOMPPrompt is a backend ownership verdict, not agentctl wire data.
+	StaleOMPPrompt bool `json:"-"`
+
 	// DeferredPromptCancellation is agentctl-local proof of an acknowledged
 	// cancel emitted by the ordered ACP worker.
 	DeferredPromptCancellation bool `json:"-"`

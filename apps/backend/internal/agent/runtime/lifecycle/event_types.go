@@ -254,6 +254,9 @@ type AgentStreamEventData struct {
 	SessionSettingsPolicy       streams.SessionSettingsPolicy       `json:"session_settings_policy,omitempty"`
 	SessionSettingsGeneration   uint64                              `json:"session_settings_generation,omitempty"`
 	PromptGeneration            uint64                              `json:"prompt_generation,omitempty"`
+	StaleOMPPrompt              bool                                `json:"stale_omp_prompt,omitempty"`
+	PromptCounterEpoch          string                              `json:"prompt_counter_epoch,omitempty"`
+	DeliverySubmissionID        string                              `json:"delivery_submission_id,omitempty"`
 	TurnID                      string                              `json:"turn_id,omitempty"`
 	ConfigurationCommandResult  *streams.ConfigurationCommandResult `json:"configuration_result,omitempty"`
 	Data                        interface{}                         `json:"data,omitempty"`

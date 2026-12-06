@@ -83,11 +83,7 @@ func (d *SubmissionDelivery) Dispatch(ctx context.Context, id string, call func(
 		}
 		return d.handleDispatchError(ctx, id, err)
 	}
-	completed, err := d.Journal.TransitionSubmission(ctx, id, journal.SubmissionCompleted, d.now())
-	if err != nil {
-		return journal.Submission{}, err
-	}
-	return completed, nil
+	return d.transitionDispatchOutcome(ctx, id, journal.SubmissionCompleted)
 }
 
 func (d *SubmissionDelivery) prepareDispatch(ctx context.Context, id string) (journal.Submission, bool, error) {
@@ -113,6 +109,19 @@ func (d *SubmissionDelivery) prepareDispatch(ctx context.Context, id string) (jo
 	}
 }
 
+func (d *SubmissionDelivery) transitionDispatchOutcome(ctx context.Context, id string, next journal.SubmissionState) (journal.Submission, error) {
+	settled, err := d.Journal.TransitionSubmission(ctx, id, next, d.now())
+	if errors.Is(err, journal.ErrSubmissionState) {
+		// Exact ordered/explicit settlement may have won while dispatch
+		// was recording the RPC result. Do not replace its retained outcome.
+		winner, readErr := d.Journal.GetSubmission(ctx, id)
+		if readErr == nil && winner.TerminalEventRetained {
+			return winner, nil
+		}
+	}
+	return settled, err
+}
+
 func (d *SubmissionDelivery) handleDispatchError(ctx context.Context, id string, dispatchErr error) (journal.Submission, error) {
 	interrupted := ctx.Err() != nil
 	if d.Stopping != nil && d.Stopping.Load() {
@@ -132,13 +141,13 @@ func (d *SubmissionDelivery) handleDispatchError(ctx context.Context, id string,
 		return submission, dispatchErr
 	}
 	if isDeterministicProviderFailure(dispatchErr) || (!interrupted && isKnownSubmissionFailure(dispatchErr)) {
-		failed, transitionErr := d.Journal.TransitionSubmission(settleCtx, id, journal.SubmissionFailed, d.now())
+		failed, transitionErr := d.transitionDispatchOutcome(settleCtx, id, journal.SubmissionFailed)
 		if transitionErr != nil {
 			return journal.Submission{}, errors.Join(ErrSubmissionUncertain, transitionErr)
 		}
 		return failed, dispatchErr
 	}
-	unknown, transitionErr := d.Journal.TransitionSubmission(settleCtx, id, journal.SubmissionInterruptedUnknown, d.now())
+	unknown, transitionErr := d.transitionDispatchOutcome(settleCtx, id, journal.SubmissionInterruptedUnknown)
 	journal.RecordUncertainSubmission("dispatch_error")
 	if transitionErr != nil {
 		return journal.Submission{}, errors.Join(ErrSubmissionUncertain, transitionErr)

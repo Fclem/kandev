@@ -440,6 +440,10 @@ func (p *EventPublisher) publishAgentStreamEventWithAttempt(
 
 	// event.SessionID is the ACP session ID (internal agent protocol session)
 	eventData := buildAgentStreamEventData(event)
+	if ompPromptMarker(execution, event) {
+		eventData.PromptCounterEpoch = event.PromptCounterEpoch
+		eventData.DeliverySubmissionID = event.DeliverySubmissionID
+	}
 
 	// Build agent event message payload
 	// session_id is the task session ID (execution.SessionID)
@@ -506,6 +510,7 @@ func buildAgentStreamEventData(event agentctl.AgentEvent) *AgentStreamEventData 
 		SessionSettingsPolicy:            event.SessionSettingsPolicy,
 		SessionSettingsGeneration:        event.SessionSettingsGeneration,
 		PromptGeneration:                 event.PromptGeneration,
+		StaleOMPPrompt:                   event.StaleOMPPrompt,
 		ConfigurationCommandResult:       configurationResult,
 		RetractedMessageIDs:              append([]string(nil), event.RetractedMessageIDs...),
 		TurnID:                           event.TurnID,

@@ -171,6 +171,7 @@ type Manager struct {
 	deliveryCancellationFailed  bool
 	deliveryPromptMu            sync.Mutex
 	deliveryPromptByGeneration  map[uint64]string
+	deliveryLatestSubmissionID  string
 	// inspection is the manager-lifetime transport for inspection-only
 	// workload observations and the append arbiter every append shares.
 	inspection                inspectionState
@@ -955,6 +956,7 @@ func (m *Manager) TrackDeliverySubmission(submissionID string, promptGeneration 
 		m.deliveryPromptByGeneration = make(map[uint64]string)
 	}
 	m.deliveryPromptByGeneration[promptGeneration] = submissionID
+	m.deliveryLatestSubmissionID = submissionID
 	m.recordDeliverySubmissionHistoryLocked(promptGeneration, submissionID)
 	m.deliveryPromptMu.Unlock()
 }
@@ -1005,14 +1007,22 @@ func (m *Manager) deliverySubmissionIDForEvent(update adapter.AgentEvent) string
 	active := m.activeDeliverySubmissionID()
 	m.deliveryPromptMu.Lock()
 	defer m.deliveryPromptMu.Unlock()
+	counterMatches := update.PromptCounterEpoch == "" ||
+		update.PromptCounterEpoch == m.promptCounterEpoch(update.PromptGeneration)
 	mapped := m.deliveryPromptByGeneration[update.PromptGeneration]
-	if update.Type == adapter.EventTypeComplete || update.Type == adapter.EventTypeError {
-		delete(m.deliveryPromptByGeneration, update.PromptGeneration)
-	}
 	if update.DeliverySubmissionID != "" {
+		if counterMatches && isTerminalDeliveryEvent(update) && mapped == update.DeliverySubmissionID {
+			delete(m.deliveryPromptByGeneration, update.PromptGeneration)
+		}
 		return update.DeliverySubmissionID
 	}
-	if mapped != "" {
+	if !counterMatches {
+		return ""
+	}
+	if isTerminalDeliveryEvent(update) {
+		delete(m.deliveryPromptByGeneration, update.PromptGeneration)
+	}
+	if mapped != "" || update.PromptCounterEpoch != "" {
 		return mapped
 	}
 	if active != "" {
@@ -1145,15 +1155,28 @@ func (m *Manager) CancelDeliverySubmission(ctx context.Context, id string) error
 	}
 	// Settlement uses the terminal reserve even when the ordered producer
 	// is parked on nonterminal capacity. The journal arbitrates the winner.
+	release := m.acquireForegroundAppend()
+	defer release()
 	submission, err := deliveryJournal.GetSubmission(ctx, id)
 	if err != nil {
 		return err
+	}
+	sessionID, incarnationID, harnessGeneration := m.DeliverySubmissionIdentity()
+	if submission.SessionID != sessionID || submission.IncarnationID != incarnationID ||
+		submission.HarnessGeneration != harnessGeneration {
+		return journal.ErrOwnerMismatch
+	}
+	generation := m.generationForSubmission(id)
+	trackedID, epoch := m.LaunchReference(generation)
+	if trackedID != id {
+		generation, epoch = 0, ""
 	}
 	payload, err := json.Marshal(adapter.AgentEvent{
 		Type:                 adapter.EventTypeComplete,
 		SessionID:            submission.SessionID,
 		DeliverySubmissionID: id,
-		PromptGeneration:     m.generationForSubmission(id),
+		PromptGeneration:     generation,
+		PromptCounterEpoch:   epoch,
 		Data:                 map[string]any{"stop_reason": stopReasonCancelled},
 	})
 	if err != nil {
@@ -3481,9 +3504,7 @@ func (m *Manager) persistDeliveryEventContext(ctx context.Context, update adapte
 		}
 		return persisted, err
 	}
-	release := m.acquireForegroundAppend()
 	committed, err := m.persistDeliveryBatch(ctx, []adapter.AgentEvent{update})
-	release()
 	if err != nil {
 		m.recordDeliveryWriteFailure(err, update, eventLimit)
 		return update, err
@@ -3646,13 +3667,23 @@ func (m *Manager) SendErrorEventWithProviderError(
 	if len(storage) > 0 && storage[0] != nil {
 		event.Storage = storage[0]
 	}
-	if persisted, err := m.persistDeliveryEvent(event); err != nil {
+	m.PublishPromptError(event)
+}
+
+// PublishPromptError persists a prompt failure with its captured attribution.
+func (m *Manager) PublishPromptError(event adapter.AgentEvent) {
+	event.Type = adapter.EventTypeError
+	if event.DeliverySubmissionID != "" || event.PromptCounterEpoch != "" {
+		event.DeliverySubmissionID = m.deliverySubmissionIDForEvent(event)
+	}
+	persisted, err := m.persistDeliveryEvent(event)
+	if err != nil {
 		m.logger.Error("failed to commit durable error event", zap.Error(err))
 		return
-	} else {
-		event = persisted
 	}
-	m.sendUpdateBlocking(event)
+	if persisted.Type != "" {
+		m.sendUpdateBlocking(persisted)
+	}
 }
 
 // PublishMCPAttachment forwards safe MCP attachment evidence through the

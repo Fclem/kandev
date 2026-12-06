@@ -99,7 +99,7 @@ func (a *Adapter) sendRetainedPromptError(
 		capacityContinuation = a.capacityContinuationSnapshot(turn, notificationsDrained)
 	}
 	a.cancelAsyncTurnComplete(sessionID)
-	a.sendUpdate(AgentEvent{
+	a.sendUpdate(qualifiedOMPPromptEvent(turn, AgentEvent{
 		Type:                     streams.EventTypeError,
 		SessionID:                sessionID,
 		PromptGeneration:         promptGeneration,
@@ -107,5 +107,5 @@ func (a *Adapter) sendRetainedPromptError(
 		ProviderError:            providerError,
 		CapacityContinuation:     capacityContinuation,
 		PromptFailureDisposition: disposition,
-	})
+	}))
 }

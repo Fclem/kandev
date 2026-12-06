@@ -1421,6 +1421,8 @@ func claimNativeRestore(ctx context.Context, agent adapter.AgentAdapter, session
 	return claimer.ClaimNativeRestore(ctx, sessionID)
 }
 
+const ompPromptAgentID = "omp-acp"
+
 func (s *Server) handleWSPrompt(ctx context.Context, msg *ws.Message) *ws.Message {
 	var req PromptRequest
 	if err := msg.ParsePayload(&req); err != nil {
@@ -1443,8 +1445,11 @@ func (s *Server) handleWSPrompt(ctx context.Context, msg *ws.Message) *ws.Messag
 	// The retained slot belongs to the previous terminal turn. Clear it before
 	// accepting this prompt so recovery cannot replay an old completion as the
 	// result of the new turn.
-	s.procMgr.ClearTurnOutcome(req.PromptGeneration)
-	s.procMgr.TrackPromptCounterEpoch(req.PromptGeneration, req.CounterEpoch)
+	ompPrompt := s.cfg.AgentType == ompPromptAgentID
+	if !ompPrompt {
+		s.procMgr.ClearTurnOutcome(req.PromptGeneration)
+		s.procMgr.TrackPromptCounterEpoch(req.PromptGeneration, req.CounterEpoch)
+	}
 
 	// Cancel any pending permissions so the agent isn't blocked waiting for
 	// the user to approve a previous tool call while processing the new prompt.
@@ -1480,6 +1485,12 @@ func (s *Server) handleWSPrompt(ctx context.Context, msg *ws.Message) *ws.Messag
 	// dispatch an empty replacement submission would either trip the journal's
 	// ownership checks or silently skip the steer.
 	durableDelivery := deliveryCapability.Durable && !req.Steer
+	if ompPrompt {
+		if !durableDelivery {
+			s.procMgr.TrackPromptCounterEpoch(req.PromptGeneration, req.CounterEpoch)
+		}
+		s.procMgr.ClearTurnOutcome(req.PromptGeneration)
+	}
 
 	// Start prompt processing asynchronously.
 	// Completion is signaled via the WebSocket complete event, not this response.
@@ -1491,6 +1502,9 @@ func (s *Server) handleWSPrompt(ctx context.Context, msg *ws.Message) *ws.Messag
 	pendingCanvas := s.pendingCanvasGuidance.Load()
 	go func() {
 		prompt := func(promptCtx context.Context) error {
+			if ompPrompt && req.CounterEpoch != "" {
+				promptCtx = streams.WithPromptCounterEpoch(promptCtx, req.CounterEpoch)
+			}
 			return s.promptWithCanvasGuidance(promptCtx, adapter, req, pendingCanvas)
 		}
 		var err error
@@ -1522,6 +1536,14 @@ func (s *Server) handleWSPrompt(ctx context.Context, msg *ws.Message) *ws.Messag
 				message = providerError.Message
 			}
 			s.logger.Error("async prompt failed", zap.String("error_message", message))
+			if ompPrompt {
+				s.procMgr.PublishPromptError(streams.AgentEvent{
+					Error: message, PromptGeneration: req.PromptGeneration, ProviderError: providerError,
+					Storage:              streams.DeliveryStorageDiagnosticFromError(err),
+					DeliverySubmissionID: submissionID, PromptCounterEpoch: req.CounterEpoch,
+				})
+				return
+			}
 			s.procMgr.SendErrorEventWithProviderError(
 				message,
 				req.PromptGeneration,
@@ -1588,10 +1610,13 @@ func (s *Server) admitDurablePrompt(
 			"prompt submission could not be admitted", promptErrorDetails(err))
 		return "", resp
 	}
-	s.procMgr.TrackDeliverySubmission(submission.ID, req.PromptGeneration)
 	if resp := durableSubmissionResponse(msg, submission); resp != nil {
 		return "", resp
 	}
+	if s.cfg.AgentType == ompPromptAgentID {
+		s.procMgr.TrackPromptCounterEpoch(req.PromptGeneration, req.CounterEpoch)
+	}
+	s.procMgr.TrackDeliverySubmission(submission.ID, req.PromptGeneration)
 	return submission.ID, nil
 }
 

@@ -98,59 +98,65 @@ func (sm *StreamManager) prepareAgentEventWithReceipt(
 		return preparedLegacyAgentEvent(execution, event), nil
 	}
 
+	event = execution.qualifyOMPPromptEvent(event)
+	if err := resolveStaleOMPPromptTurn(ctx, &event, execution, delivery); err != nil {
+		return preparedAgentEvent{}, fmt.Errorf("resolve predecessor prompt turn: %w", err)
+	}
+
 	// Capture the durable record before invoking lifecycle callbacks. Those
 	// callbacks can advance or clear prompt state, but the inbox payload must
 	// remain byte-identical from admission through projection.
 	durableEvent := durableAgentEvent(execution, event)
 	// A replayed event keeps its own prompt-attempt identity. Do not let it
 	// overwrite the live execution's submission before completion claims run.
-	staleSubmission := event.Recovered && deliverySubmissionIdentityMismatch(execution, event.DeliverySubmissionID)
+	staleSubmission := event.StaleOMPPrompt || (event.Recovered && deliverySubmissionIdentityMismatch(execution, event.DeliverySubmissionID))
 	process, skipCallback, effect, deferred, err := sm.prepareDurableAgentDeliveryEvent(
 		ctx, execution, durableEvent, delivery, client, deferReceipt, attempt,
 	)
 	if err != nil {
 		return preparedAgentEvent{}, fmt.Errorf("durable agent event ownership check for %q: %w", event.Type, err)
 	}
-	staleSubmission = recordStreamDeliverySubmission(execution, event, staleSubmission)
 	if !process {
 		if err := sm.acknowledgeDuplicateDurableEvent(ctx, client, event); err != nil {
 			return preparedAgentEvent{}, err
 		}
 		return preparedAgentEvent{event: event, duplicate: true}, nil
 	}
+	if !skipCallback {
+		staleSubmission = recordStreamDeliverySubmission(execution, event, staleSubmission)
+		event.StaleOMPPrompt = event.StaleOMPPrompt || (ompPromptMarker(execution, event) && staleSubmission)
+	}
 	return preparedAgentEvent{
 		event:               event,
 		durableEvent:        durableEvent,
 		deliveryEffect:      effect,
 		receiptDeferred:     deferred,
-		skipCallback:        skipCallback,
+		skipCallback:        skipCallback || (event.StaleOMPPrompt && !staleOMPCardReconciliation(event)),
 		staleOwnerOrApplied: skipCallback,
 		staleTerminal:       staleSubmission && durableEvent.Terminal,
 	}, nil
 }
 
 func preparedLegacyAgentEvent(execution *AgentExecution, event agentctl.AgentEvent) preparedAgentEvent {
-	recordStreamDeliverySubmission(execution, event, false)
-	return preparedAgentEvent{event: event}
+	event = execution.qualifyOMPPromptEvent(event)
+	stale := recordStreamDeliverySubmission(execution, event, event.StaleOMPPrompt)
+	event.StaleOMPPrompt = event.StaleOMPPrompt || (ompPromptMarker(execution, event) && stale)
+	return preparedAgentEvent{event: event, skipCallback: event.StaleOMPPrompt && !staleOMPCardReconciliation(event)}
 }
 
 func recordStreamDeliverySubmission(execution *AgentExecution, event agentctl.AgentEvent, stale bool) bool {
 	if stale || execution == nil || event.DeliverySubmissionID == "" || isCodexMCPStartupToolCall(execution, event) {
 		return stale
 	}
-	if execution.AgentID == ompAgentID && event.PromptGeneration != 0 {
+	if ompPromptMarker(execution, event) {
 		execution.promptLifecycleMu.Lock()
 		defer execution.promptLifecycleMu.Unlock()
-		if execution.olderOMPPromptLocked(event.PromptGeneration) {
+		if execution.staleOMPPromptLocked(event) {
 			return true
 		}
 	}
 	execution.setDeliverySubmissionID(event.DeliverySubmissionID)
 	return false
-}
-
-func (e *AgentExecution) olderOMPPromptLocked(generation uint64) bool {
-	return generation != 0 && generation < e.promptGeneration && !e.recoveredPromptGenerationPending.Load()
 }
 
 func (sm *StreamManager) acknowledgeDuplicateDurableEvent(

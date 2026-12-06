@@ -1233,6 +1233,13 @@ func (e *AgentExecution) promptTurnIDForEvent(event agentctl.AgentEvent) string 
 	}
 	e.promptLifecycleMu.Lock()
 	defer e.promptLifecycleMu.Unlock()
+	if e.staleOMPPromptLocked(event) {
+		return ""
+	}
+	return e.promptTurnIDForEventLocked(event)
+}
+
+func (e *AgentExecution) promptTurnIDForEventLocked(event agentctl.AgentEvent) string {
 	if event.PromptGeneration != 0 {
 		if turnID := e.promptTurnIDs[event.PromptGeneration]; turnID != "" {
 			return turnID

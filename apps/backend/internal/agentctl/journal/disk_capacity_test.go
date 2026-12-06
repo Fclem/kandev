@@ -133,6 +133,23 @@ func TestCachedDiskCapacityChargesWritesUntilNextSample(t *testing.T) {
 	}
 }
 
+func estimateEncodedEventBytes(events []Event) (int64, error) {
+	maxInt64 := int64(^uint64(0) >> 1)
+	var total int64
+	for _, event := range events {
+		event.Sequence = ^uint64(0)
+		encoded, err := json.Marshal(event)
+		if err != nil {
+			return 0, err
+		}
+		if int64(len(encoded)) > maxInt64-total {
+			return maxInt64, nil
+		}
+		total += int64(len(encoded))
+	}
+	return total, nil
+}
+
 func TestDiskReserveIncludesBboltAllocationGrowthAtLargeFileBoundary(t *testing.T) {
 	if DefaultDiskAllocationHeadroomBytes < bolt.DefaultAllocSize {
 		t.Fatalf("allocation headroom = %d, below bbolt allocation chunk %d", DefaultDiskAllocationHeadroomBytes, bolt.DefaultAllocSize)

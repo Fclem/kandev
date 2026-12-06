@@ -218,9 +218,7 @@ func (w *deliveryEventWriter) commit(batch []deliveryWriteRequest) {
 	for i, request := range batch {
 		updates[i] = request.update
 	}
-	release := w.manager.acquireForegroundAppend()
 	committed, err := w.manager.persistDeliveryBatch(w.ctx, updates)
-	release()
 	if errors.Is(err, errDeliveryCancelledTail) {
 		// The refused tail must not hold a terminal that shares its batch:
 		// refuse the cancelled submission's nonterminal output and commit the

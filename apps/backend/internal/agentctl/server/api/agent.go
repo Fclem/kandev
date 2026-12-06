@@ -1285,8 +1285,8 @@ func (s *Server) handleWSLoadSession(ctx context.Context, msg *ws.Message) *ws.M
 	}
 	defer release()
 
-	foreign := acptransport.IsForeignNativeRestore(ctx)
-	if !foreign {
+	staged := acptransport.HasOMPNativeRestoreClaim(ctx)
+	if !staged {
 		s.resetLoadMCPBackend()
 	}
 
@@ -1296,15 +1296,11 @@ func (s *Server) handleWSLoadSession(ctx context.Context, msg *ws.Message) *ws.M
 		return resp
 	}
 
-	if foreign {
-		ctx = s.stageForeignRestoreMCP(ctx, adapter, mcpServers, req.MCPResolution)
-	} else {
-		ctx = s.startMCPAttachmentAttempt(ctx, mcpServers, req.MCPResolution)
-	}
+	ctx = s.prepareRestoreMCP(ctx, adapter, mcpServers, req.MCPResolution, staged)
 	attachmentContext, _ := streams.MCPAttachmentContextFromContext(ctx)
 	ctx = streams.WithSessionSettingsPolicy(ctx, req.SessionSettingsPolicy)
 	err = adapter.LoadSession(ctx, req.SessionID, mcpServers)
-	s.finishLoadMCP(ctx, adapter, attachmentContext.Attempt.AttemptID, mcpServers, err)
+	s.finishRestoreMCP(ctx, adapter, attachmentContext.Attempt.AttemptID, mcpServers, err, staged)
 	if err != nil {
 		return s.loadSessionError(msg, adapter, req.SessionID, err)
 	}
@@ -1373,16 +1369,6 @@ func (s *Server) handleWSResumeSession(ctx context.Context, msg *ws.Message) *ws
 		return resp
 	}
 	defer release()
-	if s.mcpBackendClient != nil {
-		s.mcpBackendClient.Reset()
-	}
-	mcpServers, err := s.sessionMCPServers(req.McpServers)
-	if err != nil {
-		resp, _ := ws.NewError(msg.ID, msg.Action, ws.ErrorCodeForbidden, err.Error(), nil)
-		return resp
-	}
-	ctx = s.startMCPAttachmentAttempt(ctx, mcpServers, req.MCPResolution)
-	attachmentContext, _ := streams.MCPAttachmentContextFromContext(ctx)
 	resumer, ok := adapter.(interface {
 		ResumeSession(context.Context, string, []types.McpServer) error
 	})
@@ -1390,8 +1376,19 @@ func (s *Server) handleWSResumeSession(ctx context.Context, msg *ws.Message) *ws
 		resp, _ := ws.NewError(msg.ID, msg.Action, ws.ErrorCodeBadRequest, "agent adapter does not support session resume", nil)
 		return resp
 	}
+	staged := acptransport.HasOMPNativeRestoreClaim(ctx)
+	if !staged {
+		s.resetLoadMCPBackend()
+	}
+	mcpServers, err := s.sessionMCPServers(req.McpServers)
+	if err != nil {
+		resp, _ := ws.NewError(msg.ID, msg.Action, ws.ErrorCodeForbidden, err.Error(), nil)
+		return resp
+	}
+	ctx = s.prepareRestoreMCP(ctx, adapter, mcpServers, req.MCPResolution, staged)
+	attachmentContext, _ := streams.MCPAttachmentContextFromContext(ctx)
 	err = resumer.ResumeSession(ctx, req.SessionID, mcpServers)
-	s.finishMCPAttachmentAttempt(ctx, adapter, attachmentContext.Attempt.AttemptID, mcpServers, err)
+	s.finishRestoreMCP(ctx, adapter, attachmentContext.Attempt.AttemptID, mcpServers, err, staged)
 	if err != nil {
 		logSessionOperationFailure(s.logger, "resume session failed", "resume", adapter, err)
 		details := sessionOperationErrorDetails(adapter, err, nil)
@@ -1411,8 +1408,8 @@ func (s *Server) handleWSResumeSession(ctx context.Context, msg *ws.Message) *ws
 	return resp
 }
 
-// claimNativeRestore checks the exact target before MCP setup. A foreign OMP
-// load stages setup until its transition also owns the outgoing prompt gate.
+// claimNativeRestore checks the exact target before MCP setup. Tracked OMP
+// restores keep that claim through the joined native and MCP commit.
 func claimNativeRestore(ctx context.Context, agent adapter.AgentAdapter, sessionID string, resumeOnly bool) (context.Context, func(), error) {
 	claimer, ok := agent.(adapter.NativeRestoreClaimer)
 	if !ok {

@@ -113,6 +113,70 @@ func testResetBindingMCP(t *testing.T, preambleEarly bool) {
 	assert.Equal(t, v1.AgentStatusReady, f.execution.Status)
 }
 
+// @covers AC-AGENTS-BACKGROUND-WORK-012.6
+func TestRound33PredecessorPrefixCannotDropAcceptedMCPPreamble(t *testing.T) {
+	f := newResetSetupFixture(t)
+	f.send(t, resetMCPStart(resetNativeA, resetAttemptA))
+	early := make([]map[string]any, 0, maxContextResetBindingEvents+3)
+	for range maxContextResetBindingEvents {
+		early = append(early, resetMCPEvidence(resetNativeA, resetAttemptA, "outgoing", streams.MCPAttachmentEvidenceToolCallObserved))
+	}
+	early = append(early, resetMCPStart(resetNativeB, resetAttemptB),
+		resetMCPEvidence(resetNativeB, "refused", "refused", streams.MCPAttachmentEvidenceInitializeObserved),
+		resetMCPEvidence(resetNativeB, resetAttemptB, "kandev", streams.MCPAttachmentEvidenceInitializeObserved))
+	f.reset(t, early, nil)
+	f.send(t, resetMCPStart(resetNativeA, resetAttemptA), resetMCPStart(resetNativeB, "refused"),
+		resetMCPEvidence(resetNativeA, resetAttemptA, "old-late", streams.MCPAttachmentEvidenceToolCallObserved),
+		resetMCPEvidence(resetNativeB, resetAttemptB, "kandev", streams.MCPAttachmentEvidenceToolsListObserved))
+	assert.Equal(t, []string{resetAttemptA, resetAttemptB}, f.preambles)
+	assert.Equal(t, resetAttemptB, f.history.Current.AttemptID)
+	server, _ := f.history.CurrentServer("kandev")
+	assert.Equal(t, streams.MCPAttachmentStatusActive, server.Status)
+	assert.Len(t, f.history.Current.Servers, 1)
+	assert.Equal(t, []streams.MCPAttachmentEvidenceKind{streams.MCPAttachmentEvidenceInitializeObserved, streams.MCPAttachmentEvidenceToolsListObserved}, f.evidence)
+	require.Len(t, f.history.Previous, 1)
+	assert.Empty(t, f.history.Previous[0].Evidence)
+}
+
+// @covers AC-AGENTS-BACKGROUND-WORK-012.6
+func TestRound33ResetPreambleHasSeparateBudget(t *testing.T) {
+	f := newResetSetupFixture(t)
+	early := make([]map[string]any, 0, maxContextResetBindingEvents+1)
+	for range maxContextResetBindingEvents {
+		early = append(early, resetMCPEvidence(resetNativeB, "refused", "refused", streams.MCPAttachmentEvidenceInitializeObserved))
+	}
+	f.reset(t, append(early, resetMCPStart(resetNativeB, resetAttemptB)), nil)
+	f.send(t, resetMCPEvidence(resetNativeB, resetAttemptB, "kandev", streams.MCPAttachmentEvidenceInitializeObserved))
+	assert.Equal(t, []string{resetAttemptB}, f.preambles)
+	assert.Equal(t, resetAttemptB, f.history.Current.AttemptID)
+	server, _ := f.history.CurrentServer("kandev")
+	assert.Equal(t, streams.MCPAttachmentStatusConnected, server.Status)
+	assert.Len(t, f.history.Current.Servers, 1)
+}
+
+// @covers AC-AGENTS-BACKGROUND-WORK-012.6
+func TestRound33MCPReconfigurationAfterLifecycleReset(t *testing.T) {
+	f := newResetSetupFixture(t)
+	f.reset(t, []map[string]any{resetMCPStart(resetNativeB, resetAttemptB)}, nil)
+	const revision = "attempt-B-reconfigured"
+	reconfigure := resetMCPStart(resetNativeB, revision)
+	reconfigure["omp_previous_mcp_attachment_attempt_id"] = resetAttemptB
+	wrong := resetMCPStart(resetNativeB, "wrong-revision")
+	wrong["omp_previous_mcp_attachment_attempt_id"] = "wrong-current"
+	f.send(t, wrong, reconfigure,
+		resetMCPEvidence(resetNativeB, revision, "kandev", streams.MCPAttachmentEvidenceInitializeObserved),
+		resetPlan(resetNativeB, resetAttemptB, "same conversation"),
+		reconfigure, resetMCPStart(resetNativeB, resetAttemptB),
+		resetMCPEvidence(resetNativeB, resetAttemptB, "stale", streams.MCPAttachmentEvidenceToolCallObserved),
+		resetMCPEvidence(resetNativeB, revision, "kandev", streams.MCPAttachmentEvidenceToolsListObserved))
+	assert.Equal(t, []string{resetAttemptB, revision}, f.preambles)
+	assert.Equal(t, revision, f.history.Current.AttemptID)
+	assert.Equal(t, [][]streams.PlanEntry{{{Description: "same conversation"}}}, f.plans)
+	server, _ := f.history.CurrentServer("kandev")
+	assert.Equal(t, streams.MCPAttachmentStatusActive, server.Status)
+	assert.Equal(t, []streams.MCPAttachmentEvidenceKind{streams.MCPAttachmentEvidenceInitializeObserved, streams.MCPAttachmentEvidenceToolsListObserved}, f.evidence)
+}
+
 func resetPlan(native, owner, text string) map[string]any {
 	var entries []streams.PlanEntry
 	if text != "" {

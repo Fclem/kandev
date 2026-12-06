@@ -222,7 +222,7 @@ func (a *Adapter) newSession(ctx context.Context, mcpServers []types.McpServer) 
 	defer span.End()
 	attachment, staged := ctx.Value(ompCreateAttachmentKey{}).(ompCreateAttachment)
 
-	filteredServers, decisions, err := a.preflightNewSessionMCP(ctx, mcpServers, staged)
+	filteredServers, decisions, err := a.preflightSessionMCP(ctx, mcpServers, staged)
 	if err != nil {
 		return "", err
 	}
@@ -268,7 +268,7 @@ func (a *Adapter) newSession(ctx context.Context, mcpServers []types.McpServer) 
 	return sessionID, nil
 }
 
-func (a *Adapter) preflightNewSessionMCP(
+func (a *Adapter) preflightSessionMCP(
 	ctx context.Context, servers []types.McpServer, staged bool,
 ) ([]types.McpServer, []mcpServerFilterDecision, error) {
 	caps := effectiveMcpCapabilities(a.capabilities.McpCapabilities, a.cfg)
@@ -741,7 +741,8 @@ func (a *Adapter) LoadSession(ctx context.Context, sessionID string, mcpServers 
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	foreign := a.omp != nil && IsForeignNativeRestore(ctx)
+	claim := activeOMPRestoreClaim(ctx)
+	foreign := claim != nil && claim.foreign
 	a.mu.Lock()
 	conn := a.acpConn
 	capabilities := a.capabilities
@@ -788,13 +789,8 @@ func (a *Adapter) performSessionRestore(
 	ctx, span := shared.TraceProtocolRequest(ctx, shared.ProtocolACP, a.agentID, "session.restore")
 	defer span.End()
 
-	// Filter MCP servers by agent capabilities (same logic as NewSession).
-	caps := effectiveMcpCapabilities(a.capabilities.McpCapabilities, a.cfg)
-	filteredServers, decisions := filterMcpServersWithDecisions(mcpServers, caps, a.logger)
-	if err := requireBuiltinMCPDelivery(mcpServers, filteredServers, a.projectDeliveryEvidence()); err != nil {
-		if !foreign {
-			a.emitMCPAttachmentPreflightFailure(ctx, mcpServers, filteredServers, decisions, err)
-		}
+	filteredServers, decisions, err := a.preflightSessionMCP(ctx, mcpServers, a.omp != nil)
+	if err != nil {
 		return err
 	}
 	if err := ctx.Err(); err != nil {
@@ -828,13 +824,7 @@ func (a *Adapter) performSessionRestore(
 	})
 
 	if err != nil {
-		if !foreign && ProjectSessionOperationFailure(err, nil) == nil {
-			a.emitMCPAttachmentStart(ctx)
-			a.emitMCPDecisionEvidence(ctx, decisions)
-			for _, server := range filteredServers {
-				a.emitMCPAttachmentEvidence(ctx, server, streams.MCPAttachmentEvidenceExplicitError, "session_load_failed", err.Error())
-			}
-		}
+		a.emitLegacyRestoreMCPFailure(ctx, filteredServers, decisions, "session_load_failed", err)
 		// Notifications sent before the failed RPC response may still be queued
 		// on the adapter worker. Clear replay suppression only at a FIFO barrier,
 		// otherwise those frames can escape as live messages, tools, or plans
@@ -868,7 +858,7 @@ func (a *Adapter) installLoadedSession(
 	priorPromptTurn *promptTurnState, publishAttachment func(), foreign bool,
 ) error {
 	settingsPolicy := streams.SessionSettingsPolicyFromContext(ctx)
-	if !foreign {
+	if a.omp == nil {
 		publishAttachment()
 	}
 
@@ -884,11 +874,20 @@ func (a *Adapter) installLoadedSession(
 		a.prepareLoadedSessionLocked(sessionID, settingsPolicy, initialModels, initialConfigOptions, resp.Modes)
 		replayPlan, a.loadReplayPlan = a.loadReplayPlan, nil
 	}
-	if foreign {
-		publish := func() { a.publishForeignRestoreAttachment(ctx, publishAttachment) }
-		if !a.commitNativeBinding(sessionID, true, a.copilotNativeSessionEvents, &nativeBindingCommit{
-			ctx: ctx, prepare: prepare, publish: publish,
-		}) {
+	if a.omp != nil {
+		// Keep the same-handle replay drain before the binding barrier.
+		// Live metadata already queued behind replay can supersede its snapshot.
+		if !foreign && !a.syncNotifQueue() {
+			a.clearFailedSessionLoad(loadEpoch)
+			return a.loadSessionBindingFailure()
+		}
+		publish := func() {
+			if foreign {
+				a.cancelAllAsyncTurnCompletes()
+			}
+			publishNativeRestoreAttachment(ctx, publishAttachment)
+		}
+		if !a.commitOMPRestore(ctx, sessionID, prepare, publish) {
 			a.clearFailedSessionLoad(loadEpoch)
 			return a.loadSessionBindingFailure()
 		}
@@ -926,14 +925,26 @@ func (a *Adapter) installLoadedSession(
 	return nil
 }
 
-func (a *Adapter) publishForeignRestoreAttachment(ctx context.Context, publish func()) {
-	a.cancelAllAsyncTurnCompletes()
-	claim, _ := ctx.Value(ompRestoreClaimKey{}).(*ompRestoreClaim)
-	if claim.commitAttachment == nil {
-		publish()
+func (a *Adapter) commitOMPRestore(ctx context.Context, sessionID string, prepare, publish func()) bool {
+	if !a.omp.loadInstallReady(sessionID) {
+		return false
+	}
+	return a.commitNativeBinding(sessionID, true, a.copilotNativeSessionEvents, &nativeBindingCommit{
+		ctx: ctx, prepare: prepare, publish: publish,
+	})
+}
+
+func (a *Adapter) emitLegacyRestoreMCPFailure(
+	ctx context.Context, servers []types.McpServer, decisions []mcpServerFilterDecision, code string, err error,
+) {
+	if a.omp != nil || ProjectSessionOperationFailure(err, nil) != nil {
 		return
 	}
-	claim.commitAttachment(publish)
+	a.emitMCPAttachmentStart(ctx)
+	a.emitMCPDecisionEvidence(ctx, decisions)
+	for _, server := range servers {
+		a.emitMCPAttachmentEvidence(ctx, server, streams.MCPAttachmentEvidenceExplicitError, code, err.Error())
+	}
 }
 
 func (a *Adapter) emitLoadedSessionSettings(
@@ -1050,11 +1061,12 @@ func (a *Adapter) sessionBindingShutdown() error {
 // sessionCapabilities.resume.
 func (a *Adapter) ResumeSession(ctx context.Context, sessionID string, mcpServers []types.McpServer) error {
 	if a.omp != nil {
-		_, release, err := a.lockRestoreTransition(ctx, sessionID, true)
+		claimedCtx, release, err := a.lockRestoreTransition(ctx, sessionID, true)
 		if err != nil {
 			return err
 		}
 		defer release()
+		ctx = claimedCtx
 		if err := a.lockConfigChange(ctx); err != nil {
 			return err
 		}
@@ -1073,10 +1085,12 @@ func (a *Adapter) ResumeSession(ctx context.Context, sessionID string, mcpServer
 	if !supportsResume {
 		return fmt.Errorf("agent does not support session resume (resume capability is false)")
 	}
-	caps := effectiveMcpCapabilities(a.capabilities.McpCapabilities, a.cfg)
-	filteredServers, decisions := filterMcpServersWithDecisions(mcpServers, caps, a.logger)
-	if err := requireBuiltinMCPDelivery(mcpServers, filteredServers, a.projectDeliveryEvidence()); err != nil {
-		a.emitMCPAttachmentPreflightFailure(ctx, mcpServers, filteredServers, decisions, err)
+	return a.resumeSession(ctx, conn, sessionID, mcpServers)
+}
+
+func (a *Adapter) resumeSession(ctx context.Context, conn *acp.ClientSideConnection, sessionID string, mcpServers []types.McpServer) error {
+	filteredServers, decisions, err := a.preflightSessionMCP(ctx, mcpServers, a.omp != nil)
+	if err != nil {
 		return err
 	}
 	ctx, span := shared.TraceProtocolRequest(ctx, shared.ProtocolACP, a.agentID, "session.resume")
@@ -1090,19 +1104,13 @@ func (a *Adapter) ResumeSession(ctx context.Context, sessionID string, mcpServer
 		a.omp.beginLoadInstall(ctx, sessionID, false)
 		defer a.omp.endLoadInstall()
 	}
-	_, err := conn.ResumeSession(ctx, acp.ResumeSessionRequest{
+	_, err = conn.ResumeSession(ctx, acp.ResumeSessionRequest{
 		SessionId: acp.SessionId(sessionID), Cwd: a.cfg.WorkDir,
 		McpServers: toACPMcpServers(filteredServers),
 		Meta:       a.promptSuggestionSessionMeta(),
 	})
 	if err != nil {
-		if ProjectSessionOperationFailure(err, nil) == nil {
-			a.emitMCPAttachmentStart(ctx)
-			a.emitMCPDecisionEvidence(ctx, decisions)
-			for _, server := range filteredServers {
-				a.emitMCPAttachmentEvidence(ctx, server, streams.MCPAttachmentEvidenceExplicitError, "session_resume_failed", err.Error())
-			}
-		}
+		a.emitLegacyRestoreMCPFailure(ctx, filteredServers, decisions, "session_resume_failed", err)
 		a.mu.Lock()
 		a.bindingCopilotNative = false
 		a.pendingCopilotNative = nil
@@ -1111,30 +1119,10 @@ func (a *Adapter) ResumeSession(ctx context.Context, sessionID string, mcpServer
 		span.RecordError(err)
 		return fmt.Errorf("failed to resume session: %w", err)
 	}
-	a.emitMCPAttachmentStart(ctx)
-	projectAccepted := a.emitMCPDecisionEvidence(ctx, decisions)
-	for _, server := range filteredServers {
-		a.emitMCPAttachmentEvidence(ctx, server, streams.MCPAttachmentEvidenceSessionAccepted, "", "")
-	}
-	a.emitProjectMCPSessionAccepted(ctx, projectAccepted)
-	a.mu.Lock()
-	if a.closed {
-		a.mu.Unlock()
-		return fmt.Errorf("failed to bind resumed session: %w", a.sessionBindingShutdown())
-	}
-	currentSessionID := a.sessionID
-	if currentSessionID != "" && currentSessionID != sessionID {
-		a.mu.Unlock()
-		return fmt.Errorf("session was replaced during resume")
-	}
-	clear(a.contextSamples)
-	clear(a.nativeGaugeMaxSize)
-	retiredWatches := a.advanceNativeGenerationLocked(sessionID)
-	a.rebindClaudeMonitorReaderGenerationLocked(sessionID, a.nativeGeneration)
-	a.configGeneration++
-	a.mu.Unlock()
-	if !a.installNativeBindingBarrier(sessionID, a.omp != nil, a.copilotNativeSessionEvents) {
-		return fmt.Errorf("failed to bind resumed session: %w", a.sessionBindingShutdown())
+	publish := func() { a.emitAcceptedMCPAttachment(ctx, filteredServers, decisions) }
+	retiredWatches, err := a.bindResumedSession(ctx, sessionID, publish)
+	if err != nil {
+		return err
 	}
 	for _, event := range retiredWatches {
 		a.sendUpdate(event)
@@ -1148,6 +1136,40 @@ func (a *Adapter) ResumeSession(ctx context.Context, sessionID string, mcpServer
 		Data:          map[string]any{"session_status": streams.SessionStatusResumed, "init": true},
 	})
 	return nil
+}
+
+func (a *Adapter) bindResumedSession(ctx context.Context, sessionID string, publish func()) ([]AgentEvent, error) {
+	var retiredWatches []AgentEvent
+	prepare := func() {
+		clear(a.contextSamples)
+		clear(a.nativeGaugeMaxSize)
+		retiredWatches = a.advanceNativeGenerationLocked(sessionID)
+		a.rebindClaudeMonitorReaderGenerationLocked(sessionID, a.nativeGeneration)
+		a.configGeneration++
+	}
+	bindFailure := func() error { return fmt.Errorf("failed to bind resumed session: %w", a.sessionBindingShutdown()) }
+	if a.omp != nil {
+		if !a.commitOMPRestore(ctx, sessionID, prepare, func() { publishNativeRestoreAttachment(ctx, publish) }) {
+			return nil, bindFailure()
+		}
+		return retiredWatches, nil
+	}
+	publish()
+	a.mu.Lock()
+	if a.closed {
+		a.mu.Unlock()
+		return nil, bindFailure()
+	}
+	if a.sessionID != "" && a.sessionID != sessionID {
+		a.mu.Unlock()
+		return nil, fmt.Errorf("session was replaced during resume")
+	}
+	prepare()
+	a.mu.Unlock()
+	if !a.installNativeBindingBarrier(sessionID, false, a.copilotNativeSessionEvents) {
+		return nil, bindFailure()
+	}
+	return retiredWatches, nil
 }
 
 // ResetSession creates a new session on the existing connection, effectively resetting

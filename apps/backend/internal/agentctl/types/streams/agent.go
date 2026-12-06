@@ -447,6 +447,9 @@ type AgentEvent struct {
 	// MCPAttachmentAttempt starts a new backend-owned evidence timeline. It is
 	// present only on the first EventTypeMCPAttachment event for an attempt.
 	MCPAttachmentAttempt *MCPAttachmentAttempt `json:"mcp_attachment_attempt,omitempty"`
+	// OMPPreviousMCPAttachmentAttemptID links a reconfiguration preamble to
+	// its immediate predecessor on the same native binding.
+	OMPPreviousMCPAttachmentAttemptID string `json:"omp_previous_mcp_attachment_attempt_id,omitempty"`
 
 	// ContextCompaction carries validated native compaction evidence when Type
 	// is EventTypeContextCompactionObservation.

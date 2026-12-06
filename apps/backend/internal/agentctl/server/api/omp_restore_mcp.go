@@ -18,9 +18,12 @@ func (s *Server) resetLoadMCPBackend() {
 	}
 }
 
-func (s *Server) stageForeignRestoreMCP(
-	ctx context.Context, agent adapter.AgentAdapter, servers []types.McpServer, resolution []streams.MCPResolutionEntry,
+func (s *Server) prepareRestoreMCP(
+	ctx context.Context, agent adapter.AgentAdapter, servers []types.McpServer, resolution []streams.MCPResolutionEntry, staged bool,
 ) context.Context {
+	if !staged {
+		return s.startMCPAttachmentAttempt(ctx, servers, resolution)
+	}
 	ctx = s.prepareMCPAttachmentAttempt(ctx, servers, resolution)
 	attachment, _ := streams.MCPAttachmentContextFromContext(ctx)
 	attempt := attachment.Attempt
@@ -28,7 +31,7 @@ func (s *Server) stageForeignRestoreMCP(
 		s.mcpServer.StageAttachmentAttempt(attempt)
 		tagStagedMCPServers(servers, attempt.AttemptID)
 	}
-	acptransport.SetForeignRestoreCommit(ctx, func(publish func()) {
+	acptransport.SetNativeRestoreAttachmentCommit(ctx, func(publish func()) {
 		s.resetLoadMCPBackend()
 		if s.mcpServer != nil {
 			s.mcpServer.PromoteAttachmentAttempt(attempt.AttemptID)
@@ -99,8 +102,8 @@ func (s *Server) resetNewSessionMCPBackend() {
 	}
 }
 
-func (s *Server) finishLoadMCP(ctx context.Context, agent adapter.AgentAdapter, id string, servers []types.McpServer, err error) {
-	if !acptransport.IsForeignNativeRestore(ctx) {
+func (s *Server) finishRestoreMCP(ctx context.Context, agent adapter.AgentAdapter, id string, servers []types.McpServer, err error, staged bool) {
+	if !staged {
 		s.finishMCPAttachmentAttempt(ctx, agent, id, servers, err)
 		return
 	}

@@ -42,6 +42,7 @@ type ompAdapterState struct {
 	replays           map[string]int
 	installingSession *ompSessionInstall
 	metadataBinding   ompMetadataBinding
+	attachmentBinding ompAttachmentBinding
 	metadataEpoch     uint64
 	unreduced         []*ompEvidence
 
@@ -354,6 +355,13 @@ func (s *ompAdapterState) endLoadInstall() {
 	s.claim.Lock()
 	defer s.claim.Unlock()
 	s.installingSession = nil
+}
+
+func (s *ompAdapterState) loadInstallReady(sessionID string) bool {
+	s.claim.Lock()
+	defer s.claim.Unlock()
+	install := s.installingSession
+	return install != nil && install.ready && install.binding.sessionID == sessionID
 }
 
 func (s *ompAdapterState) noteResumeWrite(sessionID string, id uint64) {

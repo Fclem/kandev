@@ -22,16 +22,19 @@ const maxContextResetSetupEvents = 64
 // can drain a full evidence window on top of the adapter's setup preamble.
 const maxContextResetBindingEvents = 4 * streams.MaxMCPAttachmentEvidenceEvents
 
+// Only the reset reply can select a speculative preamble. Bound the number
+// of distinct candidates separately so rolling observations cannot evict it.
+const maxContextResetMCPPreambles = maxContextResetSetupEvents
+
 type contextResetSetupBinding struct {
 	sessionID         string
 	attemptID         string
 	startupGeneration uint64
-	mcpStarted        bool
 }
 
-func (b contextResetSetupBinding) owns(event agentctl.AgentEvent) bool {
-	return b.attemptID == event.OMPSetupAttemptID && b.sessionID == event.SessionID &&
-		b.startupGeneration == event.SessionSettingsSourceGeneration
+func contextResetSetupOwner(event agentctl.AgentEvent) contextResetSetupBinding {
+	return contextResetSetupBinding{sessionID: event.SessionID, attemptID: event.OMPSetupAttemptID,
+		startupGeneration: event.SessionSettingsSourceGeneration}
 }
 
 func (e *AgentExecution) setContextResetBinding(result agentctl.NewSessionResponse, generation uint64) {
@@ -39,6 +42,8 @@ func (e *AgentExecution) setContextResetBinding(result agentctl.NewSessionRespon
 	e.contextResetBinding = contextResetSetupBinding{
 		sessionID: result.SessionID, attemptID: result.AttachmentAttemptID, startupGeneration: generation,
 	}
+	e.contextResetBindingAccepted = true
+	e.contextResetMCPBinding = contextResetSetupBinding{}
 	e.contextResetMu.Unlock()
 }
 
@@ -107,10 +112,16 @@ func (e *AgentExecution) beginContextReset() error {
 		return errContextResetInProgress
 	}
 	e.contextResetInFlight = true
+	e.contextResetBindingAccepted = false
+	e.clearContextResetEventBuffer()
+	return nil
+}
+
+func (e *AgentExecution) clearContextResetEventBuffer() {
 	e.contextResetEvents = nil
 	e.contextResetSetupEventCount = 0
 	e.contextResetBindingEvents = 0
-	return nil
+	e.contextResetMCPPreambles = nil
 }
 
 // takeContextResetEvents filters the buffered prefix against the exact
@@ -124,15 +135,13 @@ func (e *AgentExecution) takeContextResetEvents(newSessionID string, finish bool
 		return nil, true
 	}
 	buffered, binding := e.contextResetEvents, e.contextResetBinding
-	e.contextResetEvents = nil
-	e.contextResetSetupEventCount = 0
-	e.contextResetBindingEvents = 0
+	e.clearContextResetEventBuffer()
 	e.contextResetMu.Unlock()
 
 	accepted := buffered[:0]
 	for _, event := range buffered {
 		if event.OMPSetupAttemptID != "" {
-			if binding.owns(event) {
+			if binding == contextResetSetupOwner(event) {
 				accepted = append(accepted, event)
 			}
 		} else if contextResetEventForSession(event, newSessionID) {
@@ -172,9 +181,7 @@ func (e *AgentExecution) failContextReset(fence bool, reason string) {
 	defer e.contextResetMu.Unlock()
 	e.contextResetInFlight = false
 	e.contextResetRecoveryInFlight = false
-	e.contextResetEvents = nil
-	e.contextResetSetupEventCount = 0
-	e.contextResetBindingEvents = 0
+	e.clearContextResetEventBuffer()
 	if fence {
 		e.contextResetFenced = true
 		e.contextResetFenceReason = reason
@@ -237,15 +244,41 @@ func (e *AgentExecution) bufferOrDropContextResetEvent(event agentctl.AgentEvent
 	case isContextResetRetiredWorkProjection(event):
 		e.contextResetEvents = append(e.contextResetEvents, event)
 	case event.OMPSetupAttemptID != "":
-		if e.validOMPBindingSetupEvent(event) && e.contextResetBindingEvents < maxContextResetBindingEvents {
-			e.contextResetEvents = append(e.contextResetEvents, event)
-			e.contextResetBindingEvents++
-		}
+		e.bufferOMPResetSetupEvent(event)
 	case isContextResetSetupEvent(event) && e.contextResetSetupEventCount < maxContextResetSetupEvents:
 		e.contextResetEvents = append(e.contextResetEvents, event)
 		e.contextResetSetupEventCount++
 	}
 	return true
+}
+
+func (e *AgentExecution) bufferOMPResetSetupEvent(event agentctl.AgentEvent) {
+	if !e.validOMPBindingSetupEvent(event) || event.OMPPreviousMCPAttachmentAttemptID != "" {
+		return
+	}
+	owner := contextResetSetupOwner(event)
+	if e.contextResetBindingAccepted {
+		if owner != e.contextResetBinding {
+			return
+		}
+	} else if owner == e.contextResetBinding || owner == e.contextResetMCPBinding {
+		return
+	}
+	if event.MCPAttachmentAttempt != nil {
+		if _, duplicate := e.contextResetMCPPreambles[owner]; duplicate || len(e.contextResetMCPPreambles) >= maxContextResetMCPPreambles {
+			return
+		}
+		if e.contextResetMCPPreambles == nil {
+			e.contextResetMCPPreambles = make(map[contextResetSetupBinding]struct{})
+		}
+		e.contextResetMCPPreambles[owner] = struct{}{}
+	} else {
+		if e.contextResetBindingEvents >= maxContextResetBindingEvents {
+			return
+		}
+		e.contextResetBindingEvents++
+	}
+	e.contextResetEvents = append(e.contextResetEvents, event)
 }
 
 func (e *AgentExecution) validOMPBindingSetupEvent(event agentctl.AgentEvent) bool {
@@ -274,24 +307,30 @@ func (e *AgentExecution) admitOMPBindingSetupEvent(event agentctl.AgentEvent) bo
 	}
 	e.contextResetMu.Lock()
 	defer e.contextResetMu.Unlock()
-	binding := &e.contextResetBinding
-	if binding.sessionID == "" || binding.startupGeneration != event.SessionSettingsSourceGeneration {
-		return true
-	}
-	if !binding.owns(event) {
-		return false
-	}
+	owner := contextResetSetupOwner(event)
+	binding := e.contextResetBinding
+	resetScoped := binding.sessionID != "" && binding.startupGeneration == owner.startupGeneration
 	if event.Type != streams.EventTypeMCPAttachment {
-		return true
+		return !resetScoped || binding == owner
 	}
 	if event.MCPAttachmentAttempt == nil {
-		return binding.mcpStarted
+		return !resetScoped || e.contextResetMCPBinding == owner
 	}
-	if binding.mcpStarted {
+	if resetScoped && !e.admitResetMCPPreamble(owner, event.OMPPreviousMCPAttachmentAttemptID) {
 		return false
 	}
-	binding.mcpStarted = true
+	e.contextResetMCPBinding = owner
 	return true
+}
+
+func (e *AgentExecution) admitResetMCPPreamble(owner contextResetSetupBinding, previous string) bool {
+	current := e.contextResetMCPBinding
+	if previous == "" {
+		return current.attemptID == "" && e.contextResetBinding == owner
+	}
+	return owner.attemptID != previous && current == (contextResetSetupBinding{
+		sessionID: owner.sessionID, attemptID: previous, startupGeneration: owner.startupGeneration,
+	})
 }
 
 // isContextResetRetiredWorkProjection reports a retirement projection the

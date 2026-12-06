@@ -13,6 +13,13 @@ type ompMetadataBinding struct {
 	attemptID string
 }
 
+// An MCP reconnect advances the attachment without replacing the native
+// binding that owns Plan and available commands.
+type ompAttachmentBinding struct {
+	attemptID         string
+	previousAttemptID string
+}
+
 type ompMetadataSnapshot struct {
 	plan      *acp.SessionUpdatePlan
 	commands  *acp.SessionAvailableCommandsUpdate
@@ -89,11 +96,11 @@ func (s *ompAdapterState) bindMetadataLocked(sessionID string, restoring bool) o
 	if restoring || (install != nil && install.method == acp.AgentMethodSessionNew) {
 		s.installingSession = nil
 		if install != nil && install.ready && install.binding.sessionID == sessionID {
-			// A same-handle restore changes the intake epoch, not the native
-			// binding that owns the accepted reset handoff.
+			attachment, _ := streams.MCPAttachmentContextFromContext(install.ctx)
+			sameBinding := install.method != acp.AgentMethodSessionNew && s.metadataBinding.sessionID == sessionID
+			s.bindAttachmentLocked(attachment.Attempt.AttemptID, sameBinding)
 			attemptID := s.metadataBinding.attemptID
-			if install.method == acp.AgentMethodSessionNew || s.metadataBinding.sessionID != sessionID || attemptID == "" {
-				attachment, _ := streams.MCPAttachmentContextFromContext(install.ctx)
+			if !sameBinding || attemptID == "" {
 				attemptID = attachment.Attempt.AttemptID
 			}
 			install.binding.attemptID = attemptID
@@ -104,8 +111,17 @@ func (s *ompAdapterState) bindMetadataLocked(sessionID string, restoring bool) o
 	}
 	if restoring || s.metadataBinding.sessionID != sessionID {
 		s.metadataBinding = s.nextMetadataBindingLocked(sessionID)
+		s.attachmentBinding = ompAttachmentBinding{}
 	}
 	return ompMetadataSnapshot{}
+}
+
+func (s *ompAdapterState) bindAttachmentLocked(attemptID string, sameBinding bool) {
+	if !sameBinding {
+		s.attachmentBinding = ompAttachmentBinding{attemptID: attemptID}
+	} else if attemptID != "" && attemptID != s.attachmentBinding.attemptID {
+		s.attachmentBinding = ompAttachmentBinding{attemptID: attemptID, previousAttemptID: s.attachmentBinding.attemptID}
+	}
 }
 
 func (a *Adapter) emitOMPBindingMetadata(sessionID string, metadata ompMetadataSnapshot) {
@@ -138,16 +154,17 @@ func (a *Adapter) qualifyOMPAttachmentEvent(event *AgentEvent) bool {
 		attemptID = event.MCPAttachment.AttemptID
 	}
 	a.omp.claim.Lock()
-	binding := a.omp.metadataBinding
+	binding, sessionID := a.omp.attachmentBinding, a.omp.metadataBinding.sessionID
 	a.omp.claim.Unlock()
 	if attemptID == "" || attemptID != binding.attemptID {
 		return event.MCPAttachment == nil || !event.MCPAttachment.NativeBindingScoped
 	}
-	event.SessionID = binding.sessionID
+	event.SessionID = sessionID
 	event.OMPSetupAttemptID = attemptID
 	event.OMPPromptOwnerCaptured = true
 	if event.MCPAttachmentAttempt != nil {
-		event.MCPAttachmentAttempt.ACPSessionID = binding.sessionID
+		event.MCPAttachmentAttempt.ACPSessionID = sessionID
+		event.OMPPreviousMCPAttachmentAttemptID = binding.previousAttemptID
 	}
 	return true
 }

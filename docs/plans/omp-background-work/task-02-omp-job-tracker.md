@@ -4031,3 +4031,66 @@ WO04 retains browser and live-provider release verification.
 The normal Go lint hook hit its 5-minute package-loading deadline. The
 commit retry extends only the local timeout to 20 minutes; the repository
 script, selected packages and hook rules are unchanged.
+
+### Round 33: keep the accepted MCP attachment through reset and reconnect
+
+- **AC-012.6 / Reset prefix:** Exclude known outgoing owners before
+  spending the reset setup budget. Retain one preamble per bounded candidate
+  independently of rolling observations, in the same FIFO. The reply still
+  selects the exact native handle, attempt and startup generation. The final
+  drain precedes live ingress, and duplicate or wrong-owner preambles never
+  restart the accepted history.
+- **AC-012.6 / Reconfiguration:** Stage same-handle OMP resume and load
+  attachments under the native restore claim. Promote the selected attempt
+  and reset the MCP backend only inside the joined successful bind. Refusal
+  discards the candidate and leaves the previous owner and in-flight MCP
+  requests intact. Lifecycle continues to record final refusal as failed apply
+  without advancing the accepted revision. A successful reconnect advances
+  the MCP attempt independently of the Plan/commands binding. A scoped
+  preamble names its exact predecessor, and late evidence cannot cross into
+  the new attachment.
+
+Race RED: `TestRound33PredecessorPrefixCannotDropAcceptedMCPPreamble` lost
+B's preamble and both observations after 256 A frames.
+`TestRound33ResetPreambleHasSeparateBudget` lost the preamble after the
+observation budget filled with a nonmatching attempt.
+`TestRound33PublicSameHandleMCPReconfiguration` drove the public agent-stream
+WebSocket, managed ACP process, MCP HTTP, and attachment reducer: both
+provider refusals replaced the accepted attempt and cancelled an outstanding
+MCP request. The accepted direct resume also lacked native attachment scope.
+`TestRound33MCPReconfigurationAfterLifecycleReset` could not project the new
+revision and still admitted evidence for the retired attachment.
+
+Focused race GREEN in ACP, API, process, runtime agentctl, lifecycle and the
+MCP server. The public test covers direct resume refusal, load fallback
+refusal, successful direct and fallback reconnects, Plan/commands
+ownership, and late old-generation callbacks. The lifecycle tests exercise
+real runtime WebSocket ingress, including round-32 early, final-drain, and
+live ordering and duplicates. The existing MCP failure tests verify that
+the applied revision remains unchanged on refusal.
+
+```bash
+cd apps/backend
+pattern='^(TestRound3[0123].*|TestContextReset.*|TestFinishContextReset.*|TestManager_ResetAgentContext_(ReappliesSessionRuntimeConfig|DelayedProviderSessionIsFenced)|TestLoadSuppression.*|TestHandleWS(New|Reset|Resume|Load)Session.*|TestReviewRound(24|25|27).*|TestMCPProtocolCompatibility_(LegacyDeleteKeepsConnectionOwnedEvidence|ModernEvidenceUsesRequestAttemptSnapshotAcrossRollover)|TestMCPSessionResultCarriesExactRequestMetadataAndIdentity|TestPublishMCPAttachment.*|TestApplyPendingSessionMCPFailurePreservesAppliedRevision|TestMCPSessionExclusionIdleAcceptanceAndFailure)$'
+go test -trimpath -race -p=5 -count=1 -timeout=90s -run "$pattern" \
+  ./internal/agentctl/server/{adapter/transport/acp,api,process} \
+  ./internal/agent/runtime/{agentctl,lifecycle} ./internal/mcp/server
+```
+
+The legacy advertised-resume, fallback, auth refusal, settings identity and
+HTTP/SSE MCP catalog cases passed separately:
+
+```bash
+pattern='^(TestLoadSession(PrefersAdvertisedResume|FallsBackToReplayOnlyWhenResumeUnsupported|AuthenticationFailureDoesNotMarkMCPServersFailed|ResumeFailurePreservesIdentity)|TestResumeSessionAuthenticationFailureDoesNotMarkMCPServersFailed|TestMCPSession(NewAndLoadUseHTTPWithSSEFallback|ResumeUsesAdvertisedCapabilityAndMCPList)|TestMCPToolCatalogRemainsAvailableAfterAgentSessionLoad)$'
+go test -trimpath -race -p=5 -count=1 -timeout=90s -run "$pattern" \
+  ./internal/agentctl/server/{adapter/transport/acp,api}
+```
+
+`scripts/lint-go-changed` reported zero issues for lifecycle, ACP, API and
+streams. The normal Go lint hook hit its 5-minute deadline. For the retry,
+a temporary worktree-local launcher delegates to the original hooks and
+extends only Go lint to 20 minutes, without changing packages or rules.
+
+Changed Go files are gofmt-clean. No SQL, migration, rendered surface or
+steering changes. No broad suites, PostgreSQL, SQL guard, or Playwright runs;
+WO04 retains browser and live-provider release evidence.

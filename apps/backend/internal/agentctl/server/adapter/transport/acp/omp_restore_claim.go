@@ -23,20 +23,33 @@ type ompRestoreClaim struct {
 	commitAttachment func(func())
 }
 
-// IsForeignNativeRestore reports a transition claim that has not yet acquired
-// the outgoing prompt gate.
-func IsForeignNativeRestore(ctx context.Context) bool {
+func activeOMPRestoreClaim(ctx context.Context) *ompRestoreClaim {
 	claim, _ := ctx.Value(ompRestoreClaimKey{}).(*ompRestoreClaim)
-	return claim != nil && claim.foreign && claim.held.Load()
+	if claim != nil && claim.held.Load() {
+		return claim
+	}
+	return nil
 }
 
-// SetForeignRestoreCommit joins agentctl's MCP rollover to the native bind.
-// The claim owner registers it before entering the adapter.
-func SetForeignRestoreCommit(ctx context.Context, commit func(publish func())) {
-	claim, _ := ctx.Value(ompRestoreClaimKey{}).(*ompRestoreClaim)
-	if claim != nil && claim.foreign && claim.held.Load() {
+// HasOMPNativeRestoreClaim reports that the exact native restore owns the
+// transition and can stage an MCP attachment without replacing the live one.
+func HasOMPNativeRestoreClaim(ctx context.Context) bool {
+	return activeOMPRestoreClaim(ctx) != nil
+}
+
+// SetNativeRestoreAttachmentCommit joins agentctl's MCP rollover to the native bind.
+func SetNativeRestoreAttachmentCommit(ctx context.Context, commit func(publish func())) {
+	if claim := activeOMPRestoreClaim(ctx); claim != nil {
 		claim.commitAttachment = commit
 	}
+}
+
+func publishNativeRestoreAttachment(ctx context.Context, publish func()) {
+	if claim := activeOMPRestoreClaim(ctx); claim != nil && claim.commitAttachment != nil {
+		claim.commitAttachment(publish)
+		return
+	}
+	publish()
 }
 
 // ClaimNativeRestore holds the session transition from handle classification

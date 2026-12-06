@@ -27,7 +27,7 @@ func (a *Adapter) ompWireIngress(client *acpclient.Client, reader io.Reader, cap
 	wire := &ompWireIngress{
 		Client: client, adapter: a, reader: bufio.NewReader(reader),
 		// One notification may be executing and one may be ahead of SDK admission.
-		stamps: make(chan ompIngressStamp, capacity+2),
+		updates: make(chan ompWireUpdate, capacity+2),
 	}
 	return wire, wire
 }
@@ -37,20 +37,34 @@ type ompWireIngress struct {
 	adapter *Adapter
 	reader  *bufio.Reader
 	pending []byte
-	stamps  chan ompIngressStamp
+	updates chan ompWireUpdate
 }
 
 type ompWireHeader struct {
 	JSONRPC string
 	ID      *json.RawMessage
 	Method  string
-	Params  ompWireSession
 	Result  ompWireResult
 	Error   *acp.RequestError
 }
 
-// These headers don't retain update payloads. Invalid params still get a FIFO
-// slot: the SDK's raw callback precedes typed notification decoding.
+// Keep a FIFO slot even for invalid params: the SDK invokes the raw handler
+// before typed decoding. Decode valid notifications only once, at read time.
+type ompWireUpdate struct {
+	evidence *ompEvidence
+	err      error
+}
+
+type ompWireNotification struct {
+	notif acp.SessionNotification
+	err   error
+}
+
+func (n *ompWireNotification) UnmarshalJSON(data []byte) error {
+	n.err = json.Unmarshal(data, &n.notif)
+	return nil
+}
+
 type ompWireSession struct{ SessionID string }
 
 func (s *ompWireSession) UnmarshalJSON(data []byte) error {
@@ -126,44 +140,44 @@ func (w *ompWireIngress) readLine() ([]byte, error) {
 }
 
 func (w *ompWireIngress) observeLine(line []byte) error {
-	var frame ompWireHeader
+	var frame struct {
+		ompWireHeader
+		Params ompWireNotification
+	}
 	if json.Unmarshal(line, &frame) != nil {
 		return nil // Let the SDK report malformed JSON-RPC.
 	}
 	s := w.adapter.omp
 	switch {
 	case frame.ID == nil && frame.Method == acp.ClientMethodSessionUpdate:
-		stamp := s.captureIngress(frame.Params.SessionID)
-		select {
-		case w.stamps <- stamp:
-		default:
+		if len(w.updates) == cap(w.updates) { // Only this reader sends.
 			return acp.ErrNotificationQueueOverflow
 		}
+		update := ompWireUpdate{err: frame.Params.err}
+		if update.err == nil {
+			update.err = frame.Params.notif.Validate()
+		}
+		if update.err == nil {
+			update.evidence = s.admit(frame.Params.notif)
+		}
+		w.updates <- update
 	case frame.Method == "" && frame.JSONRPC == ompJSONRPCVersion && frame.ID != nil:
-		s.observeWireResponse(frame)
+		s.observeWireResponse(frame.ompWireHeader)
 	}
 	return nil
 }
 
-func (w *ompWireIngress) HandleRawSessionUpdate(_ context.Context, data json.RawMessage) (bool, error) {
-	var stamp ompIngressStamp
+func (w *ompWireIngress) HandleRawSessionUpdate(context.Context, json.RawMessage) (bool, error) {
 	select {
-	case stamp = <-w.stamps:
+	case update := <-w.updates:
+		if update.err != nil {
+			return true, acp.NewInvalidParams(update.err.Error())
+		}
+		w.adapter.enqueueNotifWork(update.evidence.item)
+		return true, nil
 	default:
 		return true, acp.NewInvalidRequest(nil)
 	}
-	var n acp.SessionNotification
-	if err := json.Unmarshal(data, &n); err != nil {
-		return true, acp.NewInvalidParams(err.Error())
-	}
-	if err := n.Validate(); err != nil {
-		return true, acp.NewInvalidParams(err.Error())
-	}
-	if string(n.SessionId) != stamp.sessionID {
-		return true, acp.NewInvalidParams(nil)
-	}
-	w.adapter.enqueueStampedACPUpdate(n, &stamp)
-	return true, nil
 }
 
 // session/update must travel through the ordered notification path above.

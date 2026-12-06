@@ -4,7 +4,7 @@ import "github.com/kandev/kandev/internal/agentctl/types/streams"
 
 // promptOpened runs at the FIFO boundary before a prompt's request is sent.
 // A prompt in the scope keeps every bound job running.
-func (t *ompJobTracker) promptOpened() {
+func (t *ompJobTracker) promptOpened() (launchQualified bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.promptOpen = true
@@ -14,6 +14,7 @@ func (t *ompJobTracker) promptOpened() {
 	for _, b := range t.currentBindingsLocked() {
 		b.deadline = timeZero
 	}
+	return !t.windowClosed
 }
 
 // promptClosed runs at the prompt-close notification barrier. Every running

@@ -29,14 +29,12 @@ func TestOMPCutoffDoesNotDeadlockBehindBlockedSenderOnFullQueue(t *testing.T) {
 	filler := acpsdk.SessionNotification{SessionId: "native-1", Update: acpsdk.SessionUpdate{
 		AgentMessageChunk: &acpsdk.SessionUpdateAgentMessageChunk{Content: acpsdk.TextBlock("x")},
 	}}
-	admitted := 2
 	for len(a.notifQueue) < cap(a.notifQueue) {
 		a.enqueueACPUpdate(filler)
-		admitted++
 	}
 	go a.enqueueACPUpdate(ompToolUpdate("call-a", acpsdk.ToolCallStatusCompleted,
 		ompAsyncOutput("completed", "bg_1", "bash", "BGDONE", nil)))
-	waitForOMPUnreduced(t, a, admitted+1)
+	waitForOMPUnreduced(t, a, 3) // The two launch frames and the blocked terminal.
 
 	reaped := make(chan []streams.WorkloadRunObservation, 1)
 	go func() {

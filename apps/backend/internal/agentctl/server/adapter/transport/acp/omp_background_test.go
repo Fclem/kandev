@@ -71,12 +71,13 @@ func (c *fakeOMPClock) advance(d time.Duration) {
 // ompHarness drives a tracker and drains every emission before the next
 // frame, recording committed observations in order.
 type ompHarness struct {
-	t       *testing.T
-	clock   *fakeOMPClock
-	tracker *ompJobTracker
-	emitted []streams.WorkloadRunObservation
-	session string
-	gen     uint64
+	t               *testing.T
+	clock           *fakeOMPClock
+	tracker         *ompJobTracker
+	emitted         []streams.WorkloadRunObservation
+	session         string
+	gen             uint64
+	launchQualified bool
 }
 
 func newOMPHarness(t *testing.T) *ompHarness {
@@ -95,19 +96,24 @@ func (h *ompHarness) drain() {
 
 func (h *ompHarness) openPrompt() {
 	h.gen++
-	h.tracker.promptOpened()
+	h.launchQualified = h.tracker.promptOpened()
 }
 
 func (h *ompHarness) closePrompt() {
 	h.tracker.promptClosed(true)
+	h.launchQualified = false
 	h.drain()
 }
 
 func (h *ompHarness) toolCall(callID string, input map[string]any) {
+	var launch ompLaunchRef
+	if h.launchQualified {
+		launch = ompLaunchRef{SubmissionID: "submission-" + string(rune('0'+h.gen)), Generation: h.gen, Epoch: "epoch-1"}
+	}
 	h.tracker.observe(ompFrame{
 		nativeSessionID: h.session, toolCall: true, callID: callID, status: "pending",
 		title: "tool", rawInput: input,
-		launch: ompLaunchRef{SubmissionID: "submission-" + string(rune('0'+h.gen)), Generation: h.gen, Epoch: "epoch-1"},
+		launch: launch,
 	})
 	h.drain()
 }

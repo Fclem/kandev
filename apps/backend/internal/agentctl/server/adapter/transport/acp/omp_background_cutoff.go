@@ -29,8 +29,7 @@ func (a *Adapter) ompReduceNextLocked() {
 }
 
 func (a *Adapter) ompReduceEvidenceLocked(evidence *ompEvidence) {
-	evidence.jobOnly = a.observeOMPFrame(evidence.item.notif, evidence.item)
-	evidence.item = notifWork{}
+	evidence.jobOnly = a.observeOMPFrame(evidence)
 	evidence.reduced = true
 }
 

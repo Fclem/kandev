@@ -176,7 +176,10 @@ type ompPromptWireWriter struct {
 
 func (w ompPromptWireWriter) Write(frame []byte) (int, error) {
 	if bytes.Contains(frame, []byte(acp.AgentMethodSessionPrompt)) || bytes.Contains(frame, []byte(acp.AgentMethodSessionLoad)) {
-		var header ompWireHeader
+		var header struct {
+			ompWireHeader
+			Params ompWireSession
+		}
 		if json.Unmarshal(frame, &header) == nil {
 			switch header.Method {
 			case acp.AgentMethodSessionPrompt:
@@ -303,10 +306,10 @@ func (a *Adapter) joinOMPPromptCancel(turn *promptTurnState) error {
 	return a.waitForPromptRPCAfterCancel(turn)
 }
 
-// The cancelled turn owns this marker before it releases the gate. The next
-// prompt can wait cancellably for its admission; neither control call waits
-// for the marker to execute or for the tool cards to be forwarded.
-func (a *Adapter) queueOMPCancelForeground(turn *promptTurnState, foreground func()) {
+// The marker owns its adapter FIFO position before the successor writes. The
+// worker defers the sweep itself if the exact tool prefix is still in the SDK
+// FIFO; neither prompt control call waits for that prefix to be forwarded.
+func (a *Adapter) queueOMPCancelForeground(turn *promptTurnState, tail *ompEvidence, foreground func()) {
 	queued := make(chan struct{})
 	a.omp.cancelQueued = queued
 	go func() {
@@ -319,10 +322,28 @@ func (a *Adapter) queueOMPCancelForeground(turn *promptTurnState, foreground fun
 			return
 		}
 		select {
-		case a.notifQueue <- notifWork{afterBarrier: foreground}:
+		case a.notifQueue <- notifWork{afterBarrier: func() {
+			if tail != nil && !tail.foregroundDone {
+				tail.afterForeground = foreground
+				return
+			}
+			foreground()
+		}}:
 		case <-a.lifetimeCtx.Done():
 		}
 	}()
+}
+
+func (a *Adapter) finishOMPForeground(receipt *ompEvidence) {
+	receipt.item = notifWork{}
+	receipt.foregroundDone = true
+	if sweep := receipt.afterForeground; sweep != nil {
+		receipt.afterForeground = nil
+		a.flushShellSnapshot()
+		if a.lifetimeCtx.Err() == nil {
+			sweep()
+		}
+	}
 }
 
 // A wire refusal must not open or close the inspection window. An abandoned
@@ -342,16 +363,17 @@ func (a *Adapter) settleOMPPromptRPC(turn *promptTurnState, sessionID string, re
 		return true, rpcErr
 	}
 	observed := promptResponseObserved(waitErr, rpcErr)
-	dispatch.outputUnproven = a.ompPromptClosed(observed, !observed)
+	unproven, tail := a.ompPromptClosed(observed, !observed)
+	dispatch.outputUnproven = unproven
 	if dispatch.cancelWire == nil {
 		return false, waitErr
 	}
 	if !observed {
-		a.queueOMPCancelForeground(turn, func() { a.cancelActiveToolCallsPreservingHandoff(sessionID, false, turn) })
+		a.queueOMPCancelForeground(turn, tail, func() { a.cancelActiveToolCallsPreservingHandoff(sessionID, false, turn) })
 		return true, errPromptAbandonedAfterCancel
 	}
 	if rpcErr == nil && resp.StopReason == acp.StopReasonCancelled {
-		a.queueOMPCancelForeground(turn, func() {
+		a.queueOMPCancelForeground(turn, tail, func() {
 			a.cancelActiveToolCallsPreservingHandoff(sessionID, false, turn)
 			terminal := a.promptCompletionEvent(turn, sessionID, string(resp.StopReason), resp)
 			terminal.DeferredPromptCancellation = dispatch.submissionID != ""

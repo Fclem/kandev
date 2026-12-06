@@ -187,8 +187,33 @@ func round23SuccessorWireOutput(t *testing.T, epoch string) []streams.AgentEvent
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
+	harness, peer := newRound23Wire(t, ctx, 0)
+	first := startRound23WirePrompt(harness, ctx, "predecessor", "prior-epoch", 1)
+	firstID := <-peer.prompts
+	require.Error(t, harness.Cancel(ctx), "the script leaves A's waiter unacknowledged")
+	require.Error(t, <-first)
+	second := startRound23WirePrompt(harness, ctx, round23Successor, epoch, 1)
+	secondID := <-peer.prompts
+	require.NoError(t, peer.text("unproven prefix"))
+	require.NoError(t, peer.reply(firstID, sdk.PromptResponse{StopReason: sdk.StopReasonCancelled}))
+	require.NoError(t, peer.text(round23Answer))
+	require.NoError(t, peer.reply(secondID, sdk.PromptResponse{StopReason: sdk.StopReasonEndTurn}))
+	require.NoError(t, <-second)
+	require.NoError(t, harness.Close())
+	var frames []streams.AgentEvent
+	for event := range harness.Updates() {
+		if event.Type == streams.EventTypeMessageChunk || event.Type == streams.EventTypeComplete {
+			frames = append(frames, event)
+		}
+	}
+	return frames
+}
+
+func newRound23Wire(t *testing.T, ctx context.Context, capacity int) (adapter.AgentAdapter, round23Peer) {
+	t.Helper()
 	harness, err := adapter.NewAdapter(agent.ProtocolACP, &adapter.Config{
 		AgentID: ompAgentID, WorkDir: t.TempDir(), AgentBackgroundWorkEnabled: true,
+		NotificationQueueCapacity: capacity,
 	}, newTestLogger())
 	require.NoError(t, err)
 	peerIn, harnessOut := io.Pipe()
@@ -205,33 +230,16 @@ func round23SuccessorWireOutput(t *testing.T, epoch string) []streams.AgentEvent
 	nativeID, err := harness.NewSession(ctx, nil)
 	require.NoError(t, err)
 	require.Equal(t, round23NativeID, nativeID)
-	start := func(id, ownerEpoch string) <-chan error {
-		done := make(chan error, 1)
-		go func() {
-			owned := streams.WithPromptSubmissionID(ctx, id)
-			done <- harness.Prompt(streams.WithPromptCounterEpoch(owned, ownerEpoch), id, nil, 1)
-		}()
-		return done
-	}
-	first := start("predecessor", "prior-epoch")
-	firstID := <-peer.prompts
-	require.Error(t, harness.Cancel(ctx), "the script leaves A's waiter unacknowledged")
-	require.Error(t, <-first)
-	second := start(round23Successor, epoch)
-	secondID := <-peer.prompts
-	require.NoError(t, peer.text("unproven prefix"))
-	require.NoError(t, peer.reply(firstID, sdk.PromptResponse{StopReason: sdk.StopReasonCancelled}))
-	require.NoError(t, peer.text(round23Answer))
-	require.NoError(t, peer.reply(secondID, sdk.PromptResponse{StopReason: sdk.StopReasonEndTurn}))
-	require.NoError(t, <-second)
-	require.NoError(t, harness.Close())
-	var frames []streams.AgentEvent
-	for event := range harness.Updates() {
-		if event.Type == streams.EventTypeMessageChunk || event.Type == streams.EventTypeComplete {
-			frames = append(frames, event)
-		}
-	}
-	return frames
+	return harness, peer
+}
+
+func startRound23WirePrompt(harness adapter.AgentAdapter, ctx context.Context, id, epoch string, generation uint64) <-chan error {
+	done := make(chan error, 1)
+	go func() {
+		owned := streams.WithPromptSubmissionID(ctx, id)
+		done <- harness.Prompt(streams.WithPromptCounterEpoch(owned, epoch), id, nil, generation)
+	}()
+	return done
 }
 
 type round23Peer struct {
@@ -272,8 +280,11 @@ func (p round23Peer) reply(id json.RawMessage, result any) error {
 }
 
 func (p round23Peer) text(text string) error {
+	return p.update(sdk.SessionUpdate{AgentMessageChunk: &sdk.SessionUpdateAgentMessageChunk{Content: sdk.TextBlock(text)}})
+}
+
+func (p round23Peer) update(update sdk.SessionUpdate) error {
 	return p.out.Encode(map[string]any{"jsonrpc": "2.0", "method": sdk.ClientMethodSessionUpdate, "params": sdk.SessionNotification{
-		SessionId: round23NativeID,
-		Update:    sdk.SessionUpdate{AgentMessageChunk: &sdk.SessionUpdateAgentMessageChunk{Content: sdk.TextBlock(text)}},
+		SessionId: round23NativeID, Update: update,
 	}})
 }

@@ -74,16 +74,14 @@ func (owner ompIngressPrompt) stamp(event *AgentEvent) {
 // means we're in a catastrophic stall and slowing the SDK is preferable to
 // silently losing notifications.
 func (a *Adapter) enqueueACPUpdate(n acp.SessionNotification) {
-	a.enqueueStampedACPUpdate(n, nil)
+	if a.omp != nil {
+		a.enqueueNotifWork(a.omp.admit(n).item)
+		return
+	}
+	a.enqueueNotifWork(notifWork{notif: n, promptGeneration: a.currentPromptGeneration()})
 }
 
-func (a *Adapter) enqueueStampedACPUpdate(n acp.SessionNotification, stamp *ompIngressStamp) {
-	item := notifWork{notif: n}
-	if a.omp != nil {
-		a.omp.admit(&item, stamp)
-	} else {
-		item.promptGeneration = a.currentPromptGeneration()
-	}
+func (a *Adapter) enqueueNotifWork(item notifWork) {
 	select {
 	case <-a.lifetimeCtx.Done():
 		return
@@ -226,6 +224,9 @@ func (a *Adapter) runUpdateWorker() {
 				continue
 			}
 			a.handleQueuedACPUpdate(item)
+			if item.ompEvidence != nil {
+				a.finishOMPForeground(item.ompEvidence)
+			}
 		}
 	}
 }
@@ -234,7 +235,7 @@ func (a *Adapter) handleQueuedACPUpdate(item notifWork) {
 	if a.ompReduceQueued(item) {
 		return
 	}
-	if item.ompMode == ompIngressLoadReplay && !a.ompReplayUIUpdate(item.notif) {
+	if item.ompMode == ompIngressLoadReplay && !a.ompReplayUIUpdate(&item.notif.Update, item.ompEvidence.replayLoad) {
 		return
 	}
 	// Ambiguous tools may inform inspection, but must not create active

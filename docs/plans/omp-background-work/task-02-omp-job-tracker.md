@@ -3545,3 +3545,66 @@ cancellation notification before testing prompt admission.
 
 No production SQL, schema, or migration changes. PostgreSQL and SQL guard were
 not triggered. No broad suite, Playwright, live provider, or steering validation.
+
+### Round 24: stamped tool prefix and replay UI installer identity
+
+1. The OMP reader admits typed evidence before the SDK can park a callback.
+   The reader freezes launch origin independently of foreground ownership;
+   prompt and cutoff boundaries reduce the admitted evidence in wire order.
+   Cancellation still queues its marker without waiting for forwarding. If
+   the marker outruns the last qualified tool frame, the worker runs the
+   sweep at that frame instead. A successor can confirm its own foreground
+   output without reopening the conservative inspection launch window.
+2. Plan and available commands can cross replay quarantine only when the
+   frame was read during one uniquely attributable installing `session/load`
+   for that handle. The worker checks the stamped installer epoch and
+   cancellation context. A local timeout or another request's response does
+   not clear the abandoned load's wire fence.
+
+RED on `c9761a9ab21d9668da3429759d86236df598fa6f`: the real two-pipe backlog
+attributed A's tool cancellation to B and cleared A's bash launch origin.
+The overlapping restore published A's Plan and both same-handle command
+catalogs. Command: `go test -trimpath -p=4 -count=1 -timeout=40s -run
+'^TestReviewRound24' ./internal/agentctl/server/adapter/transport/acp`.
+
+GREEN from `apps/backend`:
+
+```bash
+pattern='^(TestReviewRound24.*|TestReviewRound23SuccessorLosesOwnReply|TestReviewRound23PromptEndSweepKeepsOriginalOwner|TestInspectionOriginFallsBackToSameEpochLaunchGeneration|TestInspectionAdmissionCarriesSameEpochLaunchOrigin|TestOMP.*)$'
+go test -trimpath -race -p=6 -count=1 -timeout=90s -run "$pattern" \
+  ./internal/agentctl/server/adapter/transport/acp ./internal/agent/runtime/lifecycle
+```
+
+The ACP tests cover both full FIFOs, abandonment without waiting for output,
+A-only cleanup and exact launch submission/generation/epoch, B's live cards
+with conservative job origin, late-load quarantine past B's reply,
+foreign-handle isolation, and a parked worker reducing replay UI after the
+exact predecessor response. The lifecycle regression journals actual
+two-pipe output in bbolt and projects it through SQLite: only A's
+cancellation reconciles A, B's current card still passes, and the bash
+effect retains A's turn after B ends.
+
+Process and orchestrator checks also passed under `-race`. The stale A
+markers leave B's activity evidence and clarification watchdog alone; a
+genuine B tool event records activity and disarms the watchdog. A separate
+inspection-only update leaves the watchdog armed.
+
+```bash
+pattern='^(TestReviewRound23PromptEndSweepKeepsOriginalOwner|TestOMPPredecessorMarkersReconcileWithoutSuccessorActivity|TestRound21StaleOMPCancellationReconcilesOnlyItsExistingCard|TestBackgroundWorkUpdatedLeavesClarificationWatchdogArmed)$'
+go test -trimpath -race -p=6 -count=1 -timeout=90s -run "$pattern" \
+  ./internal/agentctl/server/process ./internal/orchestrator
+```
+
+`gofmt -l` reported no remaining changes on the touched Go files.
+After extracting ingress text accounting to stay within the Go complexity
+limit, the round-24 regressions and both round-23 successor answer cases
+passed again:
+
+```bash
+pattern='^(TestReviewRound24.*|TestReviewRound23SuccessorLosesOwnReply|TestReviewRound23UnprovenSuccessorAnswerFails)$'
+go test -trimpath -race -p=6 -count=1 -timeout=90s -run "$pattern" \
+  ./internal/agentctl/server/adapter/transport/acp ./internal/agent/runtime/lifecycle
+```
+
+No SQL, schema, or migration changes. PostgreSQL and SQL guard not
+triggered. No broad suite, browser, live OMP provider, or steering validation.

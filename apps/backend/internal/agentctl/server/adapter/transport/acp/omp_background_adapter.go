@@ -35,11 +35,14 @@ type ompAdapterState struct {
 	promptUncertain bool
 	promptWireID    uint64
 	promptReplied   bool
+	launchQualified bool
+	promptToolTail  *ompEvidence
 	ambiguousText   bool
 	provenText      bool
 	foregroundFence map[string]uint64
 	loadRequests    map[uint64]string
 	replays         map[string]int
+	installingLoad  *ompLoadInstall
 	unreduced       []*ompEvidence
 
 	// Only the prompt-gate owner reads or replaces this admission fence.
@@ -51,13 +54,17 @@ type ompAdapterState struct {
 	request *promptTurnState
 }
 
-// ompEvidence is one admitted frame's inspection evidence. reduced and
-// jobOnly are guarded by ompAdapterState.claim.
+// Inspection reduction is guarded by claim. The worker alone consumes the
+// foreground receipt and any sweep deferred to it.
 type ompEvidence struct {
-	item          notifWork
-	reduced       bool
-	outsidePrompt bool
-	jobOnly       bool
+	item            notifWork
+	launch          ompLaunchRef
+	replayLoad      *ompLoadInstall
+	reduced         bool
+	outsidePrompt   bool
+	jobOnly         bool
+	foregroundDone  bool
+	afterForeground func()
 }
 
 func newOMPAdapterState(agentID string, backgroundWorkEnabled bool) *ompAdapterState {
@@ -76,93 +83,100 @@ func (s *ompAdapterState) signal() {
 	}
 }
 
-// admit stamps a frame at ingress with the restore mode and attach epoch,
-// read under the lock that switches the mode, and registers its evidence in
-// ingress order. A frame admitted after the teardown cutoff closed intake
-// carries no inspection evidence.
-func (s *ompAdapterState) admit(item *notifWork, stamp *ompIngressStamp) {
+// admit captures foreground and inspection ownership at read time. The SDK
+// still owns FIFO delivery to the adapter; inspection boundaries can reduce
+// already-read evidence without waiting for either queue.
+func (s *ompAdapterState) admit(n acp.SessionNotification) *ompEvidence {
 	s.claim.Lock()
 	defer s.claim.Unlock()
-	if stamp == nil {
-		captured := s.captureIngressLocked(string(item.notif.SessionId))
-		stamp = &captured
-	}
-	item.ompMode, item.attachEpoch, item.ompPrompt = stamp.mode, stamp.attachEpoch, stamp.owner
-	item.promptGeneration = stamp.owner.ref.Generation
-	if stamp.promptID != 0 && stamp.promptID == s.promptWireID && item.ompMode == ompIngressLive {
-		if text := item.notif.Update.AgentMessageChunk; text != nil && text.Content.Text != nil && text.Content.Text.Text != "" {
-			s.ambiguousText = s.ambiguousText || stamp.owner.uncertain
-			s.provenText = s.provenText || !stamp.owner.uncertain
-		}
-	}
-	evidence := &ompEvidence{}
+	sessionID := string(n.SessionId)
+	owner := s.capturePromptLocked(sessionID)
+	evidence := &ompEvidence{reduced: true}
+	item := &evidence.item
+	item.notif, item.ompPrompt, item.promptGeneration = n, owner, owner.ref.Generation
 	item.ompEvidence = evidence
-	if s.intakeClosed {
-		evidence.reduced = true
+	if s.host != nil {
+		item.attachEpoch = s.host.AttachEpoch()
+	}
+	if s.replays[sessionID] != 0 {
+		item.ompMode = ompIngressLoadReplay
+	}
+	inPrompt := item.ompMode == ompIngressLive && s.promptOwnsSessionLocked(sessionID) && !s.promptReplied
+	evidence.outsidePrompt = !inPrompt
+	if inPrompt && s.promptWireID != 0 {
+		s.notePromptTextLocked(n.Update.AgentMessageChunk, owner.uncertain)
+	}
+	if item.ompMode == ompIngressLoadReplay && (n.Update.Plan != nil || n.Update.AvailableCommandsUpdate != nil) {
+		evidence.replayLoad = s.uniqueReplayInstallLocked(sessionID)
+	}
+	if n.Update.ToolCall != nil || n.Update.ToolCallUpdate != nil {
+		s.admitToolEvidenceLocked(evidence)
+	}
+	return evidence
+}
+
+func (s *ompAdapterState) notePromptTextLocked(text *acp.SessionUpdateAgentMessageChunk, uncertain bool) {
+	if text == nil || text.Content.Text == nil || text.Content.Text.Text == "" {
 		return
 	}
-	evidence.item = *item
-	evidence.outsidePrompt = !stamp.inPrompt || stamp.promptID != s.promptWireID
-	s.unreduced = append(s.unreduced, evidence)
+	if uncertain {
+		s.ambiguousText = true
+	} else {
+		s.provenText = true
+	}
+}
+
+func (s *ompAdapterState) admitToolEvidenceLocked(evidence *ompEvidence) {
+	if !evidence.outsidePrompt && !evidence.item.ompPrompt.uncertain {
+		s.promptToolTail = evidence
+		if s.launchQualified {
+			evidence.launch = evidence.item.ompPrompt.ref
+		}
+	}
+	if !s.intakeClosed {
+		evidence.reduced = false
+		s.unreduced = append(s.unreduced, evidence)
+	}
 }
 
 func (s *ompAdapterState) promptOwnsSessionLocked(sessionID string) bool {
 	return s.promptSessionID != "" && s.promptSessionID == sessionID
 }
 
-type ompIngressStamp struct {
-	sessionID   string
-	mode        ompIngressMode
-	attachEpoch uint64
-	promptID    uint64
-	inPrompt    bool
-	owner       ompIngressPrompt
-}
-
-func (s *ompAdapterState) captureIngress(sessionID string) ompIngressStamp {
-	s.claim.Lock()
-	defer s.claim.Unlock()
-	return s.captureIngressLocked(sessionID)
-}
-
-func (s *ompAdapterState) captureIngressLocked(sessionID string) ompIngressStamp {
-	stamp := ompIngressStamp{sessionID: sessionID, owner: ompIngressPrompt{captured: true}}
-	if s.host != nil {
-		stamp.attachEpoch = s.host.AttachEpoch()
-	}
+func (s *ompAdapterState) capturePromptLocked(sessionID string) ompIngressPrompt {
+	owner := ompIngressPrompt{captured: true}
 	if s.replays[sessionID] != 0 {
-		stamp.mode = ompIngressLoadReplay
-		return stamp
+		return owner
 	}
-	stamp.inPrompt = s.promptOwnsSessionLocked(sessionID) && !s.promptReplied
-	if stamp.inPrompt {
-		stamp.promptID = s.promptWireID
+	ownsSession := s.promptOwnsSessionLocked(sessionID)
+	owner.uncertain = s.foregroundFence[sessionID] != 0 || (ownsSession && s.promptReplied)
+	if ownsSession && !owner.uncertain {
+		owner.ref = s.promptRef
 	}
-	stamp.owner.uncertain = s.foregroundFence[sessionID] != 0 ||
-		(s.promptReplied && s.promptOwnsSessionLocked(sessionID))
-	if stamp.inPrompt && !stamp.owner.uncertain {
-		stamp.owner.ref = s.promptRef
-	}
-	return stamp
+	return owner
 }
 
 func (s *ompAdapterState) capturePrompt(sessionID string) ompIngressPrompt {
 	if s == nil {
 		return ompIngressPrompt{}
 	}
-	return s.captureIngress(sessionID).owner
+	s.claim.Lock()
+	defer s.claim.Unlock()
+	return s.capturePromptLocked(sessionID)
 }
 
 // observeOMPFrame reduces raw evidence before replay suppression and tool-state
 // normalization, and reports whether the frame must stay off the tool path.
-func (a *Adapter) observeOMPFrame(n acp.SessionNotification, work notifWork) bool {
+func (a *Adapter) observeOMPFrame(evidence *ompEvidence) bool {
 	if a.omp == nil {
 		return false
 	}
+	work := &evidence.item
+	n := &work.notif
 	frame := ompFrame{
 		nativeSessionID: string(n.SessionId),
 		mode:            work.ompMode,
-		launch:          work.ompPrompt.ref,
+		launch:          work.ompEvidence.launch,
 		attachEpoch:     work.attachEpoch,
 		outsidePrompt:   work.ompEvidence.outsidePrompt,
 	}
@@ -200,21 +214,23 @@ func (a *Adapter) ompPromptOpened(sessionID string, ref ompLaunchRef, id uint64)
 	a.omp.promptSessionID, a.omp.promptRef = sessionID, ref
 	a.omp.promptWireID, a.omp.promptReplied = id, false
 	a.omp.ambiguousText, a.omp.provenText = false, false
-	a.omp.tracker.promptOpened()
+	a.omp.launchQualified = a.omp.tracker.promptOpened()
 }
 
 // ompPromptClosed reduces the admitted prefix without waiting for forwarding.
 // The tracker keeps its own launch fence through the successor's response,
 // even if the exact predecessor reply has already established foreground origin.
-func (a *Adapter) ompPromptClosed(responseObserved, cancelAbandoned bool) bool {
+func (a *Adapter) ompPromptClosed(responseObserved, cancelAbandoned bool) (bool, *ompEvidence) {
 	if a.omp == nil {
-		return false
+		return false, nil
 	}
 	a.omp.claim.Lock()
 	defer a.omp.claim.Unlock()
 	a.ompReducePendingLocked()
 	s := a.omp
 	lostAnswer := s.ambiguousText && !s.provenText
+	toolTail := s.promptToolTail
+	s.promptToolTail = nil
 	if s.promptWireID != 0 && !s.promptReplied {
 		if s.foregroundFence == nil {
 			s.foregroundFence = make(map[string]uint64)
@@ -228,7 +244,7 @@ func (a *Adapter) ompPromptClosed(responseObserved, cancelAbandoned bool) bool {
 		a.omp.tracker.cancelUnacknowledged()
 	}
 	a.omp.tracker.promptClosed(responseObserved)
-	return lostAnswer
+	return lostAnswer, toolTail
 }
 
 // promptResponseObserved reports whether the RPC returned with a response the
@@ -258,6 +274,46 @@ func (a *Adapter) ompBindScope(previousSessionID, sessionID string) {
 	a.omp.tracker.setCurrentScope(sessionID)
 }
 
+type ompLoadInstall struct {
+	ctx       context.Context
+	sessionID string
+	epoch     uint64
+	wireID    uint64 // guarded by claim
+}
+
+// LoadSession serializes installing restores, and the SDK writes the request
+// synchronously. A local timeout ends the installer, not its wire request.
+func (a *Adapter) beginOMPReplayInstall(ctx context.Context, sessionID string) bool {
+	if a.omp == nil {
+		return false
+	}
+	a.mu.RLock()
+	epoch, installing := a.loadEpoch, a.isLoadingSession && a.loadingSessionID == sessionID
+	a.mu.RUnlock()
+	if !installing {
+		return false
+	}
+	a.omp.claim.Lock()
+	a.omp.installingLoad = &ompLoadInstall{ctx: ctx, sessionID: sessionID, epoch: epoch}
+	a.omp.claim.Unlock()
+	return true
+}
+
+func (s *ompAdapterState) endReplayInstall() {
+	s.claim.Lock()
+	s.installingLoad = nil
+	s.claim.Unlock()
+}
+
+func (s *ompAdapterState) uniqueReplayInstallLocked(sessionID string) *ompLoadInstall {
+	load := s.installingLoad
+	if load != nil && load.sessionID == sessionID && load.wireID != 0 &&
+		s.replays[sessionID] == 1 && s.loadRequests[load.wireID] == sessionID && load.ctx.Err() == nil {
+		return load
+	}
+	return nil
+}
+
 func (s *ompAdapterState) noteLoadWrite(sessionID string, id uint64) {
 	s.claim.Lock()
 	defer s.claim.Unlock()
@@ -265,6 +321,9 @@ func (s *ompAdapterState) noteLoadWrite(sessionID string, id uint64) {
 		s.loadRequests = make(map[uint64]string)
 	}
 	s.loadRequests[id] = sessionID
+	if load := s.installingLoad; load != nil && load.sessionID == sessionID {
+		load.wireID = id
+	}
 	if s.replays == nil {
 		s.replays = make(map[string]int)
 	}
@@ -314,16 +373,19 @@ func (s *ompAdapterState) observeWireResponse(frame ompWireHeader) {
 	}
 }
 
-// Keep load's Plan/ready UI without letting replay enter tool or transcript
-// normalization. The plan belongs only to a restore still installing this handle.
-func (a *Adapter) ompReplayUIUpdate(n acp.SessionNotification) bool {
+// Only the exact installer stamped at ingress may consume replay UI. The
+// outstanding replay fence itself is independent and survives local timeout.
+func (a *Adapter) ompReplayUIUpdate(update *acp.SessionUpdate, load *ompLoadInstall) bool {
+	if load == nil || load.ctx.Err() != nil {
+		return false
+	}
 	a.mu.Lock()
-	loadingTarget := a.loadingSessionID == string(n.SessionId)
-	if loadingTarget && n.Update.Plan != nil {
-		a.loadReplayPlan = n.Update.Plan
+	installing := a.isLoadingSession && a.loadEpoch == load.epoch && a.loadingSessionID == load.sessionID
+	if installing && update.Plan != nil {
+		a.loadReplayPlan = update.Plan
 	}
 	a.mu.Unlock()
-	return loadingTarget && n.Update.AvailableCommandsUpdate != nil
+	return installing && update.AvailableCommandsUpdate != nil
 }
 
 // ClaimNativeRestore takes the prompt gate before any restore side effect. A

@@ -52,6 +52,9 @@ func (a *Adapter) loadSessionWithReplay(
 	ctx, span := shared.TraceProtocolRequest(ctx, shared.ProtocolACP, a.agentID, "session.load")
 	defer span.End()
 	span.SetAttributes(attribute.String("session_id", string(req.SessionId)))
+	if a.beginOMPReplayInstall(ctx, string(req.SessionId)) {
+		defer a.omp.endReplayInstall()
+	}
 	resp, err := conn.LoadSession(ctx, req)
 	if err != nil {
 		span.RecordError(err)

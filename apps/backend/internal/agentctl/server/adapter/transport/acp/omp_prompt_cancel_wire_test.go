@@ -59,12 +59,7 @@ func TestOMPAbandonedCancelReleasesPromptWhileForwardingIsParked(t *testing.T) {
 			t.Fatalf("ordinary completion overtook foreground forwarding: %v", err)
 		default:
 		}
-		drained := make(chan struct{})
-		go func() {
-			defer close(drained)
-			for range a.updatesCh {
-			}
-		}()
+		drained := drainOMPWireEvents(a)
 		require.NoError(t, <-second)
 		release, err := a.ClaimNativeRestore(t.Context(), "native-1")
 		require.NoError(t, err)
@@ -77,7 +72,7 @@ func TestOMPAbandonedCancelReleasesPromptWhileForwardingIsParked(t *testing.T) {
 		require.NoError(t, <-third)
 		assertOMPPromptWireOffers(t, a.InspectionOffers())
 		require.NoError(t, a.Close())
-		<-drained
+		assertOMPUncertainWireOutput(t, <-drained)
 	})
 }
 
@@ -346,7 +341,22 @@ func assertOMPPromptWireOffers(t *testing.T, offers []streams.WorkloadRunObserva
 	require.Zero(t, byCall["ambiguous"].LaunchPromptGeneration)
 	require.Empty(t, byCall["ambiguous"].LaunchSubmissionID)
 	require.Equal(t, uint64(3), byCall["qualified"].LaunchPromptGeneration)
-	require.Equal(t, "submission-for-prompt", byCall["qualified"].LaunchSubmissionID)
+	require.Equal(t, "submission-successor", byCall["qualified"].LaunchSubmissionID)
+	require.Equal(t, "successor-epoch", byCall["qualified"].LaunchCounterEpoch)
+}
+
+func assertOMPUncertainWireOutput(t *testing.T, events []AgentEvent) {
+	t.Helper()
+	for _, event := range events {
+		if event.Type == streams.EventTypeToolCall && event.ToolCallID == "ambiguous" {
+			require.True(t, event.OMPPromptUncertain)
+			require.Empty(t, event.DeliverySubmissionID)
+			require.Empty(t, event.PromptCounterEpoch)
+			require.Zero(t, event.PromptGeneration)
+			return
+		}
+	}
+	t.Fatal("wire output without a proven prompt owner was not retained")
 }
 
 func startOMPPrompt(a *Adapter, generation uint64) <-chan error {
@@ -356,7 +366,9 @@ func startOMPPrompt(a *Adapter, generation uint64) <-chan error {
 		if generation != 1 {
 			id = "submission-successor"
 		}
-		done <- a.Prompt(streams.WithPromptSubmissionID(context.Background(), id), "work", nil, generation)
+		ctx := streams.WithPromptSubmissionID(context.Background(), id)
+		ctx = streams.WithPromptCounterEpoch(ctx, "successor-epoch")
+		done <- a.Prompt(ctx, "work", nil, generation)
 	}()
 	return done
 }

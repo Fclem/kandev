@@ -85,12 +85,10 @@ type inspectionState struct {
 	frozen   atomic.Bool
 	terminal atomic.Bool
 
-	mu        sync.Mutex
-	sources   []*inspectionSourceEntry
-	occupancy map[inspectionCheckpoint]int
-	occupied  int
-	lastACK   inspectionCheckpoint
-	changed   chan struct{}
+	mu      sync.Mutex
+	sources []*inspectionSourceEntry
+	lastACK inspectionCheckpoint
+	changed chan struct{}
 
 	stopMu sync.Mutex
 	stop   *inspectionTeardown
@@ -161,12 +159,6 @@ func (m *Manager) TrackPromptCounterEpoch(promptGeneration uint64, epoch string)
 		delete(state.epochs, state.epochOrder[0])
 		state.epochOrder = state.epochOrder[1:]
 	}
-}
-
-// LaunchReference resolves the submission and counter epoch of a prompt
-// generation for an inspection launch reference.
-func (m *Manager) LaunchReference(promptGeneration uint64) (string, string) {
-	return m.submissionForGeneration(promptGeneration), m.promptCounterEpoch(promptGeneration)
 }
 
 func (m *Manager) promptCounterEpoch(generation uint64) string {
@@ -250,8 +242,8 @@ func (m *Manager) inspectionEntry(source adapter.InspectionSource) *inspectionSo
 	return nil
 }
 
-// DeliveryAcknowledged releases inspection occupancy at or below an
-// acknowledged sequence and re-offers held slots.
+// DeliveryAcknowledged wakes inspection offers and teardown waiters. The
+// journal released occupancy in the same transaction that advanced the ACK.
 func (m *Manager) DeliveryAcknowledged(streamID string, sequence uint64) {
 	if streamID != m.DeliveryStreamID() {
 		return
@@ -260,12 +252,6 @@ func (m *Manager) DeliveryAcknowledged(streamID string, sequence uint64) {
 	state.mu.Lock()
 	if state.lastACK.streamID != streamID || state.lastACK.sequence < sequence {
 		state.lastACK = inspectionCheckpoint{streamID: streamID, sequence: sequence}
-	}
-	for checkpoint, size := range state.occupancy {
-		if checkpoint.streamID == streamID && checkpoint.sequence <= sequence {
-			state.occupied -= size
-			delete(state.occupancy, checkpoint)
-		}
 	}
 	state.mu.Unlock()
 	state.signalProgress()
@@ -389,6 +375,9 @@ func (m *Manager) appendInspection(ctx context.Context, obs streams.WorkloadRunO
 		m.logger.Warn("inspection observation cannot fit the journal size ceiling", zap.String("work_id", obs.WorkID))
 		return true
 	}
+	if terminal {
+		occupancyLimit = journal.InspectionBudgetUnlimited
+	}
 	if !m.inspection.headroomOK.Load() {
 		// The off-lock recheck republishes headroom every few seconds.
 		return false
@@ -398,20 +387,16 @@ func (m *Manager) appendInspection(ctx context.Context, obs streams.WorkloadRunO
 		return false
 	}
 	defer release()
-	if !terminal && !m.reserveInspectionOccupancy(occupancyLimit, size) {
-		return false
-	}
-	committed, err := m.persistDeliveryBatchRaw(ctx, []adapter.AgentEvent{event})
+	record, err := m.deliveryJournalRecord(event, size.payload)
 	if err != nil {
-		if !terminal {
-			m.releaseInspectionReservation(size)
-		}
 		m.logger.Debug("inspection append held", zap.String("work_id", obs.WorkID), zap.Error(err))
 		return false
 	}
-	if !terminal {
-		m.recordInspectionOccupancy(committed[0].DeliveryStreamID, committed[0].DeliverySequence, size)
+	if _, err := deliveryJournal.AppendInspectionBatch(ctx, []journal.Event{record}, occupancyLimit); err != nil {
+		m.logger.Debug("inspection append held", zap.String("work_id", obs.WorkID), zap.Error(err))
+		return false
 	}
+	m.signalDeliveryWakeup()
 	return true
 }
 
@@ -444,62 +429,12 @@ func inspectionSizeLimits(deliveryJournal *journal.Journal, eventLimit, occupanc
 	}
 }
 
-// reserveInspectionOccupancy admits size bytes under limit.
-func (m *Manager) reserveInspectionOccupancy(limit int64, size int) bool {
-	state := &m.inspection
-	state.mu.Lock()
-	defer state.mu.Unlock()
-	if int64(state.occupied+size) > limit {
-		return false
-	}
-	state.occupied += size
-	return true
-}
-
-func (m *Manager) releaseInspectionReservation(size int) {
-	state := &m.inspection
-	state.mu.Lock()
-	state.occupied -= size
-	state.mu.Unlock()
-}
-
-// inspectionOccupiedBytes is a lower bound on the committed, unacknowledged
-// inspection bytes, which the foreground pressure guard excludes: only the
-// encoded payload of each committed event counts, never the allowance for
-// record fields or an in-flight reservation, so foreground pressure is never
-// under-measured.
-func (m *Manager) inspectionOccupiedBytes() int64 {
-	state := &m.inspection
-	state.mu.Lock()
-	defer state.mu.Unlock()
-	total := int64(0)
-	for _, size := range state.occupancy {
-		total += int64(max(0, size-inspectionRecordAllowance))
-	}
-	return total
-}
-
-func (m *Manager) recordInspectionOccupancy(streamID string, sequence uint64, size int) {
-	state := &m.inspection
-	state.mu.Lock()
-	defer state.mu.Unlock()
-	if streamID == state.lastACK.streamID && sequence <= state.lastACK.sequence {
-		state.occupied -= size
-		return
-	}
-	if state.occupancy == nil {
-		state.occupancy = make(map[inspectionCheckpoint]int)
-	}
-	state.occupancy[inspectionCheckpoint{streamID: streamID, sequence: sequence}] = size
-}
-
 // fitInspectionEvent applies the size fallback: drop the output and mark it
-// truncated, then cut the title UTF-8-safely with a visible marker. It
-// returns the encoded record size.
-func fitInspectionEvent(event adapter.AgentEvent, limits inspectionLimits) (adapter.AgentEvent, int, bool) {
+// truncated, then cut the title UTF-8-safely with a visible marker.
+func fitInspectionEvent(event adapter.AgentEvent, limits inspectionLimits) (adapter.AgentEvent, inspectionSize, bool) {
 	size := measureInspectionEvent(event)
 	if size.within(limits) {
-		return event, size.record, true
+		return event, size, true
 	}
 	obs := *event.BackgroundWork
 	// The fallback is cumulative: an event over a limit never carries
@@ -520,29 +455,29 @@ func fitInspectionEvent(event adapter.AgentEvent, limits inspectionLimits) (adap
 			break
 		}
 	}
-	return event, size.record, size.within(limits)
+	return event, size, size.within(limits)
 }
 
-// inspectionSize is an event's JSON payload length and the size of the outer
-// journal record that carries it base64-encoded.
+// inspectionSize holds the encoded payload and a conservative record ceiling.
 type inspectionSize struct {
-	payload, record int
+	payload []byte
+	record  int
 }
 
 func measureInspectionEvent(event adapter.AgentEvent) inspectionSize {
 	payload, err := json.Marshal(event)
 	if err != nil {
-		return inspectionSize{payload: int(^uint(0) >> 1), record: int(^uint(0) >> 1)}
+		return inspectionSize{record: int(^uint(0) >> 1)}
 	}
-	return inspectionSize{payload: len(payload), record: 4*((len(payload)+2)/3) + inspectionRecordAllowance}
+	return inspectionSize{payload: payload, record: 4*((len(payload)+2)/3) + inspectionRecordAllowance}
 }
 
 func (s inspectionSize) within(limits inspectionLimits) bool {
-	return s.payload <= limits.payload && s.record <= limits.record
+	return s.payload != nil && len(s.payload) <= limits.payload && s.record <= limits.record
 }
 
 // overshoot is the payload bytes to remove so the event fits both limits; a
 // payload byte costs 4/3 of a byte in the encoded record.
 func (s inspectionSize) overshoot(limits inspectionLimits) int {
-	return max(s.payload-limits.payload, (3*(s.record-limits.record)+3)/4, 1)
+	return max(len(s.payload)-limits.payload, (3*(s.record-limits.record)+3)/4, 1)
 }

@@ -122,9 +122,8 @@ func (sm *StreamManager) prepareAgentEventWithReceipt(
 		}
 		return preparedAgentEvent{event: event, duplicate: true}, nil
 	}
-	if !skipCallback {
-		staleSubmission = recordStreamDeliverySubmission(execution, event, staleSubmission)
-		event.StaleOMPPrompt = event.StaleOMPPrompt || (ompPromptMarker(execution, event) && staleSubmission)
+	if !skipCallback && !staleSubmission {
+		recordNonOMPStreamDeliverySubmission(execution, event)
 	}
 	return preparedAgentEvent{
 		event:               event,
@@ -139,24 +138,18 @@ func (sm *StreamManager) prepareAgentEventWithReceipt(
 
 func preparedLegacyAgentEvent(execution *AgentExecution, event agentctl.AgentEvent) preparedAgentEvent {
 	event = execution.qualifyOMPPromptEvent(event)
-	stale := recordStreamDeliverySubmission(execution, event, event.StaleOMPPrompt)
-	event.StaleOMPPrompt = event.StaleOMPPrompt || (ompPromptMarker(execution, event) && stale)
+	if !event.StaleOMPPrompt {
+		recordNonOMPStreamDeliverySubmission(execution, event)
+	}
 	return preparedAgentEvent{event: event, skipCallback: event.StaleOMPPrompt && !staleOMPCardReconciliation(event)}
 }
 
-func recordStreamDeliverySubmission(execution *AgentExecution, event agentctl.AgentEvent, stale bool) bool {
-	if stale || execution == nil || event.DeliverySubmissionID == "" || isCodexMCPStartupToolCall(execution, event) {
-		return stale
-	}
-	if ompPromptMarker(execution, event) {
-		execution.promptLifecycleMu.Lock()
-		defer execution.promptLifecycleMu.Unlock()
-		if execution.staleOMPPromptLocked(event) {
-			return true
-		}
+func recordNonOMPStreamDeliverySubmission(execution *AgentExecution, event agentctl.AgentEvent) {
+	// OMP admission and recovery establish ownership. Frames only carry it.
+	if execution == nil || execution.AgentID == ompAgentID || event.DeliverySubmissionID == "" || isCodexMCPStartupToolCall(execution, event) {
+		return
 	}
 	execution.setDeliverySubmissionID(event.DeliverySubmissionID)
-	return false
 }
 
 func (sm *StreamManager) acknowledgeDuplicateDurableEvent(
@@ -177,6 +170,10 @@ func (sm *StreamManager) notifyAgentEvent(
 	event agentctl.AgentEvent,
 	startupGeneration uint64,
 ) {
+	event = execution.qualifyOMPPromptEvent(event)
+	if event.StaleOMPPrompt && !staleOMPCardReconciliation(event) {
+		return
+	}
 	if sm.callbacks.OnAgentEventWithGeneration != nil {
 		sm.callbacks.OnAgentEventWithGeneration(execution, event, startupGeneration)
 		return

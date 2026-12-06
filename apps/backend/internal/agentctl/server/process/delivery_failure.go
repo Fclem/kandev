@@ -32,7 +32,8 @@ func (m *Manager) recordDeliveryWriteFailure(err error, update adapter.AgentEven
 		// storage or size failure.
 		return
 	}
-	if update.Type == adapter.EventTypeError && update.DeliverySubmissionID == "" {
+	if update.Type == adapter.EventTypeError && update.DeliverySubmissionID == "" &&
+		!update.OMPPromptOwnerCaptured && !update.OMPPromptUncertain && update.PromptCounterEpoch == "" {
 		update.DeliverySubmissionID = m.submissionForGeneration(update.PromptGeneration)
 	}
 	eventBytes := int64(0)

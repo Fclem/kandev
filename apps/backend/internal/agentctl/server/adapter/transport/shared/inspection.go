@@ -9,9 +9,6 @@ import (
 // InspectionHost supplies the process manager's identity to an adapter that
 // produces inspection-only workload observations.
 type InspectionHost interface {
-	// LaunchReference resolves the delivery submission and the lifecycle
-	// counter epoch of a prompt generation. Unknown generations return "".
-	LaunchReference(promptGeneration uint64) (submissionID, counterEpoch string)
 	// AttachEpoch is the producer's attach epoch current at frame ingress.
 	AttachEpoch() uint64
 }

@@ -175,7 +175,7 @@ type Manager struct {
 	// inspection is the manager-lifetime transport for inspection-only
 	// workload observations and the append arbiter every append shares.
 	inspection                inspectionState
-	deliverySubmissionHistory map[uint64]string
+	deliverySubmissionHistory map[uint64]deliveryPromptRef
 	deliverySubmissionOrder   []uint64
 
 	openCodePluginMu        sync.Mutex
@@ -566,7 +566,7 @@ func NewManager(cfg *config.InstanceConfig, log *logger.Logger) *Manager {
 		deliveryCtx:                deliveryCtx,
 		deliveryCancel:             deliveryCancel,
 		deliveryPromptByGeneration: make(map[uint64]string),
-		deliverySubmissionHistory:  make(map[uint64]string),
+		deliverySubmissionHistory:  make(map[uint64]deliveryPromptRef),
 		workspaceSourceRoots:       canonicalWorkspaceSourceRoots(cfg.WorkspaceSourceRoots),
 		workspaceExcludedRoots:     canonicalWorkspaceSourceRoots(cfg.WorkspaceExcludedRoots),
 		trackerGitEnv:              append([]string(nil), cfg.AgentEnv...),
@@ -943,38 +943,43 @@ func (m *Manager) activeDeliverySubmissionID() string {
 	return m.deliveryActiveID
 }
 
-// TrackDeliverySubmission associates a prompt generation with its immutable
-// submission. The ACP prompt call returns before the terminal event is
-// emitted, so the active-dispatch marker cannot be the only source of that
-// association.
-func (m *Manager) TrackDeliverySubmission(submissionID string, promptGeneration uint64) {
+type deliveryPromptRef struct {
+	submissionID string
+	counterEpoch string
+}
+
+// TrackDeliverySubmission records the admitted prompt identity. OMP ACP
+// frames carry their own immutable identity; generation lookup serves legacy
+// events and exact cancellation metadata.
+func (m *Manager) TrackDeliverySubmission(submissionID string, promptGeneration uint64, counterEpoch string) {
 	if m == nil || submissionID == "" {
 		return
 	}
 	m.deliveryPromptMu.Lock()
+	m.TrackPromptCounterEpoch(promptGeneration, counterEpoch)
 	if m.deliveryPromptByGeneration == nil {
 		m.deliveryPromptByGeneration = make(map[uint64]string)
 	}
 	m.deliveryPromptByGeneration[promptGeneration] = submissionID
 	m.deliveryLatestSubmissionID = submissionID
-	m.recordDeliverySubmissionHistoryLocked(promptGeneration, submissionID)
+	m.recordDeliverySubmissionHistoryLocked(promptGeneration, deliveryPromptRef{submissionID, counterEpoch})
 	m.deliveryPromptMu.Unlock()
 }
 
 // recordDeliverySubmissionHistoryLocked keeps bounded attribution for claims
 // captured during an older prompt. It never lets a late observation adopt the
 // current active submission.
-func (m *Manager) recordDeliverySubmissionHistoryLocked(generation uint64, submissionID string) {
-	if generation == 0 || submissionID == "" {
+func (m *Manager) recordDeliverySubmissionHistoryLocked(generation uint64, ref deliveryPromptRef) {
+	if generation == 0 {
 		return
 	}
 	if m.deliverySubmissionHistory == nil {
-		m.deliverySubmissionHistory = make(map[uint64]string)
+		m.deliverySubmissionHistory = make(map[uint64]deliveryPromptRef)
 	}
 	if _, exists := m.deliverySubmissionHistory[generation]; !exists {
 		m.deliverySubmissionOrder = append(m.deliverySubmissionOrder, generation)
 	}
-	m.deliverySubmissionHistory[generation] = submissionID
+	m.deliverySubmissionHistory[generation] = ref
 	for len(m.deliverySubmissionOrder) > 64 {
 		oldest := m.deliverySubmissionOrder[0]
 		m.deliverySubmissionOrder = m.deliverySubmissionOrder[1:]
@@ -985,50 +990,58 @@ func (m *Manager) recordDeliverySubmissionHistoryLocked(generation uint64, submi
 func (m *Manager) submissionForGeneration(generation uint64) string {
 	m.deliveryPromptMu.Lock()
 	defer m.deliveryPromptMu.Unlock()
-	return m.deliverySubmissionHistory[generation]
+	return m.deliverySubmissionHistory[generation].submissionID
 }
 
-func (m *Manager) generationForSubmission(id string) uint64 {
+func (m *Manager) counterForSubmission(id string) (uint64, string) {
 	m.deliveryPromptMu.Lock()
 	defer m.deliveryPromptMu.Unlock()
 	for i := len(m.deliverySubmissionOrder) - 1; i >= 0; i-- {
 		generation := m.deliverySubmissionOrder[i]
-		if m.deliverySubmissionHistory[generation] == id {
-			return generation
+		if ref := m.deliverySubmissionHistory[generation]; ref.submissionID == id {
+			return generation, ref.counterEpoch
 		}
 	}
-	return 0
+	return 0, ""
 }
 
 func (m *Manager) deliverySubmissionIDForEvent(update adapter.AgentEvent) string {
 	if update.Type == streams.EventTypeMCPStartupWarning || isInspectionEvent(update) {
 		return ""
 	}
-	active := m.activeDeliverySubmissionID()
+	id := update.DeliverySubmissionID
+	terminal := isTerminalDeliveryEvent(update)
+	if id != "" && !terminal {
+		return id
+	}
+	if id == "" && (update.OMPPromptOwnerCaptured || update.OMPPromptUncertain) {
+		return ""
+	}
+	var active string
+	if id == "" && update.PromptCounterEpoch == "" {
+		active = m.activeDeliverySubmissionID()
+	}
 	m.deliveryPromptMu.Lock()
 	defer m.deliveryPromptMu.Unlock()
 	counterMatches := update.PromptCounterEpoch == "" ||
 		update.PromptCounterEpoch == m.promptCounterEpoch(update.PromptGeneration)
 	mapped := m.deliveryPromptByGeneration[update.PromptGeneration]
-	if update.DeliverySubmissionID != "" {
-		if counterMatches && isTerminalDeliveryEvent(update) && mapped == update.DeliverySubmissionID {
+	if id != "" {
+		if counterMatches && mapped == id {
 			delete(m.deliveryPromptByGeneration, update.PromptGeneration)
 		}
-		return update.DeliverySubmissionID
+		return id
 	}
 	if !counterMatches {
 		return ""
 	}
-	if isTerminalDeliveryEvent(update) {
+	if terminal {
 		delete(m.deliveryPromptByGeneration, update.PromptGeneration)
 	}
 	if mapped != "" || update.PromptCounterEpoch != "" {
 		return mapped
 	}
-	if active != "" {
-		return active
-	}
-	return ""
+	return active
 }
 
 // isInspectionEvent reports a workload-only observation. It has no
@@ -1166,11 +1179,7 @@ func (m *Manager) CancelDeliverySubmission(ctx context.Context, id string) error
 		submission.HarnessGeneration != harnessGeneration {
 		return journal.ErrOwnerMismatch
 	}
-	generation := m.generationForSubmission(id)
-	trackedID, epoch := m.LaunchReference(generation)
-	if trackedID != id {
-		generation, epoch = 0, ""
-	}
+	generation, epoch := m.counterForSubmission(id)
 	payload, err := json.Marshal(adapter.AgentEvent{
 		Type:                 adapter.EventTypeComplete,
 		SessionID:            submission.SessionID,
@@ -3554,51 +3563,12 @@ func (m *Manager) persistDeliveryBatchRaw(ctx context.Context, updates []adapter
 		if err != nil {
 			return updates, err
 		}
-		sessionID := ""
-		if m.cfg != nil {
-			sessionID = m.cfg.SessionID
-		}
-		if sessionID == "" {
-			sessionID = update.SessionID
-		}
-		streamID := m.DeliveryStreamID()
-		incarnationID := streamID
-		harnessGeneration := m.DeliveryHarnessGeneration()
-		if m.DeliveryIncarnationID() != "" {
-			incarnationID = m.DeliveryIncarnationID()
-		}
-		if streamID == "" {
-			return updates, fmt.Errorf("durable delivery stream identity is missing")
-		}
-		if sessionID == "" {
-			sessionID = streamID
-		}
-		submissionID := update.DeliverySubmissionID
-		if submissionID == "" && update.DeliveryEventID == "" {
-			submissionID = m.deliverySubmissionIDForEvent(update)
-		}
-		events[i] = journal.Event{
-			SessionID:            sessionID,
-			IncarnationID:        incarnationID,
-			HarnessGeneration:    harnessGeneration,
-			StreamID:             streamID,
-			SubmissionID:         submissionID,
-			Identity:             update.DeliveryEventID,
-			Type:                 update.Type,
-			Payload:              payload,
-			Terminal:             update.Type == adapter.EventTypeComplete || update.Type == adapter.EventTypeError,
-			TerminalCancellation: update.DeferredPromptCancellation,
+		events[i], err = m.deliveryJournalRecord(update, payload)
+		if err != nil {
+			return updates, err
 		}
 	}
-	var committed []journal.Event
-	var err error
-	if len(updates) == 1 && updates[0].BackgroundWork != nil && updates[0].BackgroundWork.InspectionOnly {
-		// An inspection refusal parks the slot; it must not hold the
-		// foreground append lock or change foreground delivery pressure.
-		committed, err = deliveryJournal.AppendInspectionBatch(ctx, events)
-	} else {
-		committed, err = m.appendDeliveryWithRecovery(ctx, deliveryJournal, events)
-	}
+	committed, err := m.appendDeliveryWithRecovery(ctx, deliveryJournal, events)
 	if err != nil {
 		return updates, err
 	}
@@ -3615,6 +3585,40 @@ func (m *Manager) persistDeliveryBatchRaw(ctx context.Context, updates []adapter
 	}
 	m.signalDeliveryWakeup()
 	return updates, nil
+}
+
+func (m *Manager) deliveryJournalRecord(update adapter.AgentEvent, payload []byte) (journal.Event, error) {
+	streamID := m.DeliveryStreamID()
+	if streamID == "" {
+		return journal.Event{}, fmt.Errorf("durable delivery stream identity is missing")
+	}
+	sessionID := update.SessionID
+	if m.cfg != nil && m.cfg.SessionID != "" {
+		sessionID = m.cfg.SessionID
+	}
+	if sessionID == "" {
+		sessionID = streamID
+	}
+	incarnationID := m.DeliveryIncarnationID()
+	if incarnationID == "" {
+		incarnationID = streamID
+	}
+	submissionID := update.DeliverySubmissionID
+	if submissionID == "" && update.DeliveryEventID == "" {
+		submissionID = m.deliverySubmissionIDForEvent(update)
+	}
+	return journal.Event{
+		SessionID:            sessionID,
+		IncarnationID:        incarnationID,
+		HarnessGeneration:    m.DeliveryHarnessGeneration(),
+		StreamID:             streamID,
+		SubmissionID:         submissionID,
+		Identity:             update.DeliveryEventID,
+		Type:                 update.Type,
+		Payload:              payload,
+		Terminal:             isTerminalDeliveryEvent(update),
+		TerminalCancellation: update.DeferredPromptCancellation,
+	}, nil
 }
 
 func connectionScopedStartupControlEvent(event adapter.AgentEvent) bool {

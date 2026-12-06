@@ -38,13 +38,16 @@ func TestOMPPredecessorMarkersReconcileWithoutSuccessorActivity(t *testing.T) {
 	publish(&lifecycle.AgentStreamEventData{Type: streams.EventTypeToolUpdate, PromptGeneration: 1,
 		ToolCallID: "predecessor-card", ToolStatus: "cancelled"})
 	publish(&lifecycle.AgentStreamEventData{Type: streams.EventTypeTurnStarted, PromptGeneration: 1})
+	publish(&lifecycle.AgentStreamEventData{Type: streams.EventTypeToolUpdate, PromptGeneration: 1,
+		ToolCallID: "predecessor-card", ToolStatus: "in_progress"})
+	publish(&lifecycle.AgentStreamEventData{Type: streams.EventTypeMessageChunk, PromptGeneration: 1, Text: "old output"})
 	require.NoError(t, watchCtx.Err(), "predecessor markers cannot disarm the successor watchdog")
 	require.True(t, evidence.evidenceKnown)
 	require.False(t, evidence.effect)
 	require.Zero(t, messages.toolUpdateWrites, "no predecessor turn proof cannot update a card")
 
 	publish(&lifecycle.AgentStreamEventData{Type: streams.EventTypeToolUpdate, PromptGeneration: 2,
-		ToolCallID: "successor-card", ToolStatus: "cancelled"})
+		ToolCallID: "successor-card", ToolStatus: "in_progress"})
 	require.ErrorIs(t, watchCtx.Err(), context.Canceled, "current prompt tool activity still disarms the watchdog")
 	require.True(t, evidence.effect)
 }

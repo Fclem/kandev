@@ -90,8 +90,6 @@ func inspectionObservation(workID string, revision int64) streams.WorkloadRunObs
 
 func TestInspectionWriterAppendsSlotsWithoutSubmissionOwner(t *testing.T) {
 	manager, store := newInspectionTestManager(t, journal.Config{})
-	manager.TrackDeliverySubmission("submission-active", 3)
-	manager.TrackPromptCounterEpoch(3, "epoch-a")
 	// A prompt dispatch is active: an inspection event still has no owner.
 	manager.deliveryActiveMu.Lock()
 	manager.deliveryActiveID = "submission-active"
@@ -118,9 +116,6 @@ func TestInspectionWriterAppendsSlotsWithoutSubmissionOwner(t *testing.T) {
 	if appended.BackgroundWork == nil || appended.BackgroundWork.ProducerID != manager.ProcessManagerID() ||
 		!appended.BackgroundWork.InspectionOnly {
 		t.Fatalf("appended observation = %+v", appended.BackgroundWork)
-	}
-	if submission, epoch := source.host.LaunchReference(3); submission != "submission-active" || epoch != "epoch-a" {
-		t.Fatalf("launch reference = %q %q", submission, epoch)
 	}
 	waitForInspectionCommits(t, source, 1)
 }
@@ -183,8 +178,8 @@ func TestFitInspectionEventDropsOutputThenCutsTitle(t *testing.T) {
 	fitted, size, ok := fitInspectionEvent(adapter.AgentEvent{Type: streams.EventTypeBackgroundWorkUpdated, BackgroundWork: &long},
 		inspectionLimits{payload: 4 << 10, record: 4 << 10})
 	title := fitted.BackgroundWork.Title
-	if !ok || size > 4<<10 || !strings.HasSuffix(title, inspectionTitleMarker) || !utf8.ValidString(title) {
-		t.Fatalf("fitted title = %q (size %d, ok %v), want a UTF-8-safe cut with a marker", title, size, ok)
+	if !ok || size.record > 4<<10 || !strings.HasSuffix(title, inspectionTitleMarker) || !utf8.ValidString(title) {
+		t.Fatalf("fitted title = %q (size %d, ok %v), want a UTF-8-safe cut with a marker", title, size.record, ok)
 	}
 }
 
@@ -226,21 +221,21 @@ func TestInspectionACKBetweenRefusalAndParkingReoffersSlot(t *testing.T) {
 	})
 	source := newFakeInspectionSource(inspectionObservation("omp:a", 1))
 	manager.registerInspectionSource(source)
-	if !manager.reserveInspectionOccupancy(inspectionOccupancyNoLimit, inspectionOccupancyNoLimit) {
-		t.Fatal("could not fill inspection occupancy")
-	}
-	manager.recordInspectionOccupancy("stream-1", 7, inspectionOccupancyNoLimit)
+	checkpoint := fillInspectionJournal(t, manager, store)
 
 	manager.flushInspection()
-	if events, _, _ := store.Replay(context.Background(), "stream-1", 0, 10); len(events) != 0 {
-		t.Fatalf("journal = %+v, want the slot refused while occupancy is full", events)
+	if events, _, err := store.Replay(t.Context(), checkpoint.StreamID, checkpoint.Sequence, 10); err != nil || len(events) != 0 {
+		t.Fatalf("journal = %+v, %v; want the slot refused while occupancy is full", events, err)
 	}
 	select {
 	case <-state.wake: // The pass consumed its wake; the writer is about to park.
 	default:
 	}
 
-	manager.DeliveryAcknowledged("stream-1", 7)
+	if err := store.Acknowledge(t.Context(), checkpoint.StreamID, checkpoint.Sequence); err != nil {
+		t.Fatal(err)
+	}
+	manager.DeliveryAcknowledged(checkpoint.StreamID, checkpoint.Sequence)
 
 	select {
 	case <-state.wake:
@@ -248,7 +243,28 @@ func TestInspectionACKBetweenRefusalAndParkingReoffersSlot(t *testing.T) {
 		t.Fatal("the ACK left no pending wake; the writer would park until the recheck")
 	}
 	manager.flushInspection()
-	if events, _, _ := store.Replay(context.Background(), "stream-1", 0, 10); len(events) != 1 {
-		t.Fatalf("journal = %+v, want the held slot appended after the ACK", events)
+	if events, _, err := store.Replay(t.Context(), checkpoint.StreamID, checkpoint.Sequence, 10); err != nil || len(events) != 1 {
+		t.Fatalf("journal = %+v, %v; want the held slot appended after the ACK", events, err)
 	}
+}
+
+// Model an already retained inspection prefix above the ordinary offer cap.
+func fillInspectionJournal(t *testing.T, manager *Manager, store *journal.Journal) journal.Event {
+	t.Helper()
+	obs := inspectionObservation("omp:retained", 1)
+	obs.Output = strings.Repeat("x", 1<<20)
+	event := adapter.AgentEvent{Type: streams.EventTypeBackgroundWorkUpdated, BackgroundWork: &obs}
+	payload, err := json.Marshal(event)
+	if err != nil {
+		t.Fatal(err)
+	}
+	record, err := manager.deliveryJournalRecord(event, payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	committed, err := store.AppendInspectionBatch(t.Context(), []journal.Event{record, record, record}, journal.InspectionBudgetUnlimited)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return committed[len(committed)-1]
 }

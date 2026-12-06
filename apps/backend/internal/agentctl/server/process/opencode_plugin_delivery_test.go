@@ -99,8 +99,8 @@ func TestOpenCodePluginConflictingDuplicateFailsClosed(t *testing.T) {
 
 func TestOpenCodePluginOutcomeKeepsOrigin(t *testing.T) {
 	manager := newIncrementalShellManager(t)
-	manager.TrackDeliverySubmission("submission-origin", 7)
-	manager.TrackDeliverySubmission("submission-successor", 8)
+	manager.TrackDeliverySubmission("submission-origin", 7, "")
+	manager.TrackDeliverySubmission("submission-successor", 8, "")
 	claim := pluginClaim()
 	claim.PromptGeneration = 7
 	claim.SubmissionID = ""
@@ -114,8 +114,8 @@ func TestOpenCodePluginOutcomeKeepsOrigin(t *testing.T) {
 
 func TestOpenCodePluginOutcomeDuringSuccessorPrompt(t *testing.T) {
 	manager := newIncrementalShellManager(t)
-	manager.TrackDeliverySubmission("submission-origin", 7)
-	manager.TrackDeliverySubmission("submission-successor", 8)
+	manager.TrackDeliverySubmission("submission-origin", 7, "")
+	manager.TrackDeliverySubmission("submission-successor", 8, "")
 	claim := pluginClaim()
 	claim.PromptGeneration = 7
 	claim.SubmissionID = "submission-origin"

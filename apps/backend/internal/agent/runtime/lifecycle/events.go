@@ -440,7 +440,7 @@ func (p *EventPublisher) publishAgentStreamEventWithAttempt(
 
 	// event.SessionID is the ACP session ID (internal agent protocol session)
 	eventData := buildAgentStreamEventData(event)
-	if ompPromptMarker(execution, event) {
+	if ompPromptOwnedFrame(execution, event) {
 		eventData.PromptCounterEpoch = event.PromptCounterEpoch
 		eventData.DeliverySubmissionID = event.DeliverySubmissionID
 	}

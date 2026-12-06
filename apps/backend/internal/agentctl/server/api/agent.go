@@ -1541,6 +1541,7 @@ func (s *Server) handleWSPrompt(ctx context.Context, msg *ws.Message) *ws.Messag
 					Error: message, PromptGeneration: req.PromptGeneration, ProviderError: providerError,
 					Storage:              streams.DeliveryStorageDiagnosticFromError(err),
 					DeliverySubmissionID: submissionID, PromptCounterEpoch: req.CounterEpoch,
+					OMPPromptOwnerCaptured: true,
 				})
 				return
 			}
@@ -1613,10 +1614,7 @@ func (s *Server) admitDurablePrompt(
 	if resp := durableSubmissionResponse(msg, submission); resp != nil {
 		return "", resp
 	}
-	if s.cfg.AgentType == ompPromptAgentID {
-		s.procMgr.TrackPromptCounterEpoch(req.PromptGeneration, req.CounterEpoch)
-	}
-	s.procMgr.TrackDeliverySubmission(submission.ID, req.PromptGeneration)
+	s.procMgr.TrackDeliverySubmission(submission.ID, req.PromptGeneration, req.CounterEpoch)
 	return submission.ID, nil
 }
 

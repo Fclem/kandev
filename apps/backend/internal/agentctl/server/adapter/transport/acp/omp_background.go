@@ -136,13 +136,12 @@ type ompFrame struct {
 	title           string
 	rawInput        any
 	rawOutput       any
-	generation      uint64
+	launch          ompLaunchRef
 	attachEpoch     uint64
 	outsidePrompt   bool
 }
 
-// ompLaunchRef identifies the prompt that started an invocation. It is
-// carried for inspection only.
+// ompLaunchRef is the immutable prompt identity captured for live ACP frames.
 type ompLaunchRef struct {
 	SubmissionID string
 	Generation   uint64
@@ -235,7 +234,6 @@ type ompJobTracker struct {
 	incarnation string
 	clock       ompClock
 	grace       time.Duration
-	launchRef   func(generation uint64) ompLaunchRef
 	wake        func()
 
 	frozen bool
@@ -262,7 +260,7 @@ type ompJobTracker struct {
 	slotOrder  []*ompBinding
 }
 
-func newOMPJobTracker(incarnation string, clock ompClock, launchRef func(uint64) ompLaunchRef, wake func()) *ompJobTracker {
+func newOMPJobTracker(incarnation string, clock ompClock, wake func()) *ompJobTracker {
 	if clock == nil {
 		clock = ompRealClock{}
 	}
@@ -270,7 +268,6 @@ func newOMPJobTracker(incarnation string, clock ompClock, launchRef func(uint64)
 		incarnation: incarnation,
 		clock:       clock,
 		grace:       ompJobPromptGrace,
-		launchRef:   launchRef,
 		wake:        wake,
 		scopes:      map[string]*ompScope{},
 	}

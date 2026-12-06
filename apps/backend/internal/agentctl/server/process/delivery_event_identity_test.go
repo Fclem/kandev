@@ -8,8 +8,8 @@ import (
 
 func TestLateTerminalKeepsItsSubmissionDuringSuccessorDispatch(t *testing.T) {
 	manager := &Manager{deliveryActiveID: "successor"}
-	manager.TrackDeliverySubmission("predecessor", 1)
-	manager.TrackDeliverySubmission("successor", 2)
+	manager.TrackDeliverySubmission("predecessor", 1, "")
+	manager.TrackDeliverySubmission("successor", 2, "")
 	id := manager.deliverySubmissionIDForEvent(adapter.AgentEvent{
 		Type: adapter.EventTypeComplete, PromptGeneration: 1,
 	})
@@ -23,7 +23,7 @@ func TestLateTerminalKeepsItsSubmissionDuringSuccessorDispatch(t *testing.T) {
 
 func TestCodexMCPStartupWarningDoesNotClaimSubmission(t *testing.T) {
 	manager := &Manager{deliveryActiveID: "active-submission"}
-	manager.TrackDeliverySubmission("generation-submission", 42)
+	manager.TrackDeliverySubmission("generation-submission", 42, "")
 	warning := adapter.AgentEvent{
 		Type:                 "mcp_startup_warning",
 		PromptGeneration:     42,

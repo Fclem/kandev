@@ -20,6 +20,7 @@ func (a *Adapter) handlePermissionRequest(ctx context.Context, req *PermissionRe
 		sessionID = fallbackSessionID
 	}
 	turn := a.currentPromptTurn()
+	owner := a.omp.capturePrompt(sessionID)
 	var alreadyTracked bool
 	var observedName *string
 	var identityAmbiguous bool
@@ -75,6 +76,7 @@ func (a *Adapter) handlePermissionRequest(ctx context.Context, req *PermissionRe
 			ToolTitle:  req.Title,
 			ToolStatus: "pending_permission",
 		}
+		owner.stamp(&toolCallEvent)
 		a.sendUpdate(toolCallEvent)
 		a.logger.Debug("emitted synthetic tool_call for permission (no prior ToolCall)",
 			zap.String("tool_call_id", req.ToolCallID))

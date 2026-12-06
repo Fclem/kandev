@@ -18,10 +18,6 @@ import (
 
 type fakeInspectionHost struct{ epoch uint64 }
 
-func (h *fakeInspectionHost) LaunchReference(generation uint64) (string, string) {
-	return "submission-for-prompt", "counter-epoch"
-}
-
 func (h *fakeInspectionHost) AttachEpoch() uint64 { return h.epoch }
 
 func newOMPTestAdapter(t *testing.T, enabled bool) *Adapter {
@@ -51,7 +47,7 @@ func ompToolUpdate(callID string, status acp.ToolCallStatus, rawOutput map[strin
 // stamps frames with its generation, and opens the tracker window.
 func openOMPPrompt(a *Adapter, generation uint64) *promptTurnState {
 	_, turn := a.registerPromptTurn(context.Background(), generation)
-	a.ompPromptOpened(generation)
+	a.ompPromptOpened("native-1", ompLaunchRef{SubmissionID: "submission-for-prompt", Generation: generation, Epoch: "counter-epoch"})
 	return turn
 }
 

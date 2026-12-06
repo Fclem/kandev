@@ -81,9 +81,7 @@ type ompHarness struct {
 
 func newOMPHarness(t *testing.T) *ompHarness {
 	h := &ompHarness{t: t, clock: newFakeOMPClock(), session: "native-1"}
-	h.tracker = newOMPJobTracker("incarnation-1", h.clock, func(gen uint64) ompLaunchRef {
-		return ompLaunchRef{SubmissionID: "submission-" + string(rune('0'+gen)), Generation: gen, Epoch: "epoch-1"}
-	}, nil)
+	h.tracker = newOMPJobTracker("incarnation-1", h.clock, nil)
 	h.tracker.setCurrentScope(h.session)
 	return h
 }
@@ -108,7 +106,8 @@ func (h *ompHarness) closePrompt() {
 func (h *ompHarness) toolCall(callID string, input map[string]any) {
 	h.tracker.observe(ompFrame{
 		nativeSessionID: h.session, toolCall: true, callID: callID, status: "pending",
-		title: "tool", rawInput: input, generation: h.gen,
+		title: "tool", rawInput: input,
+		launch: ompLaunchRef{SubmissionID: "submission-" + string(rune('0'+h.gen)), Generation: h.gen, Epoch: "epoch-1"},
 	})
 	h.drain()
 }
@@ -116,7 +115,7 @@ func (h *ompHarness) toolCall(callID string, input map[string]any) {
 func (h *ompHarness) update(callID, status string, rawOutput map[string]any) ompRouting {
 	routing := h.tracker.observe(ompFrame{
 		nativeSessionID: h.session, callID: callID, status: status,
-		rawOutput: rawOutput, generation: h.gen,
+		rawOutput: rawOutput,
 	})
 	h.drain()
 	return routing
@@ -296,9 +295,9 @@ func TestOMPJobTrackerCoalescesPendingSlot(t *testing.T) {
 	h.toolCall("call-a", map[string]any{"command": "sleep 1", "async": true})
 	// The drainer is blocked: running and terminal coalesce in one slot.
 	h.tracker.observe(ompFrame{nativeSessionID: h.session, callID: "call-a", status: ompStatusDone,
-		rawOutput: ompAsyncOutput("running", "bg_1", "bash", "", nil), generation: h.gen})
+		rawOutput: ompAsyncOutput("running", "bg_1", "bash", "", nil)})
 	h.tracker.observe(ompFrame{nativeSessionID: h.session, callID: "call-a", status: ompStatusDone,
-		rawOutput: ompAsyncOutput("completed", "bg_1", "bash", "done", nil), generation: h.gen})
+		rawOutput: ompAsyncOutput("completed", "bg_1", "bash", "done", nil)})
 	offers := h.tracker.pendingOffers()
 	if len(offers) != 1 || offers[0].State != streams.RunStateCompleted || offers[0].Revision != 2 ||
 		offers[0].SourceCallID != "call-a" || offers[0].LaunchSubmissionID != "submission-1" {
@@ -320,13 +319,13 @@ func TestOMPJobTrackerFreezeKeepsSlotsAndRejectsFrames(t *testing.T) {
 	h.openPrompt()
 	h.toolCall("call-a", map[string]any{"command": "a", "async": true})
 	h.tracker.observe(ompFrame{nativeSessionID: h.session, callID: "call-a", status: ompStatusDone,
-		rawOutput: ompAsyncOutput("completed", "bg_1", "bash", "", nil), generation: h.gen})
+		rawOutput: ompAsyncOutput("completed", "bg_1", "bash", "", nil)})
 	h.tracker.observe(ompFrame{nativeSessionID: h.session, callID: "call-a", status: ompStatusDone,
-		rawOutput: ompAsyncOutput("running", "bg_1", "bash", "", nil), generation: h.gen})
+		rawOutput: ompAsyncOutput("running", "bg_1", "bash", "", nil)})
 	h.tracker.freeze()
-	h.tracker.observe(ompFrame{nativeSessionID: h.session, toolCall: true, callID: "call-b", generation: h.gen})
+	h.tracker.observe(ompFrame{nativeSessionID: h.session, toolCall: true, callID: "call-b"})
 	h.tracker.observe(ompFrame{nativeSessionID: h.session, callID: "call-b", status: ompStatusDone,
-		rawOutput: ompAsyncOutput("running", "bg_2", "bash", "", nil), generation: h.gen})
+		rawOutput: ompAsyncOutput("running", "bg_2", "bash", "", nil)})
 	h.drain()
 	requireOMPStates(t, h.emitted, streams.RunStateCompleted)
 }

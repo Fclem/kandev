@@ -12,6 +12,7 @@ const shellSnapshotInterval = 250 * time.Millisecond
 type shellSnapshotKey struct {
 	session, tool, parent, title, status string
 	generation                           uint64
+	submission, epoch                    string
 	shell                                streams.ShellExecPayload
 }
 
@@ -106,7 +107,7 @@ func (a *Adapter) sendShellSnapshot(event AgentEvent, generation uint64) {
 	shell.Output = nil
 	key := shellSnapshotKey{session: event.SessionID, tool: event.ToolCallID,
 		parent: event.ParentToolCallID, title: event.ToolTitle, status: event.ToolStatus,
-		generation: event.PromptGeneration, shell: shell}
+		generation: event.PromptGeneration, submission: event.DeliverySubmissionID, epoch: event.PromptCounterEpoch, shell: shell}
 	now := time.Now()
 	state := &a.shellSnapshots
 	if state.key != key || state.last.IsZero() {

@@ -142,6 +142,7 @@ type Stream struct {
 	Acknowledged      uint64 `json:"acknowledged"`
 	FirstRetained     uint64 `json:"first_retained"`
 	Bytes             int64  `json:"bytes"`
+	InspectionBytes   int64  `json:"inspection_bytes,omitempty"`
 	Sealed            bool   `json:"sealed"`
 }
 
@@ -178,6 +179,7 @@ type Journal struct {
 	db                       *bolt.DB
 	pageSize                 int64
 	config                   Config
+	readOnlyInspection       inspectionAccounting
 	diskCapacityMu           sync.Mutex
 	diskCapacityAt           time.Time
 	diskAvailable            int64
@@ -260,7 +262,7 @@ func (j *Journal) validateReadOnly() error {
 		if meta == nil {
 			return ErrJournalCorrupt
 		}
-		if err := validateExistingJournalReadOnly(tx, meta, meta.Get(keyVersion)); err != nil {
+		if err := validateExistingJournalReadOnly(tx, meta, meta.Get(keyVersion), &j.readOnlyInspection); err != nil {
 			return err
 		}
 		return nil
@@ -311,14 +313,18 @@ func validateExistingJournal(tx *bolt.Tx, meta *bolt.Bucket, version []byte) err
 // any new record is accepted. Older journals counted event payloads only, so
 // reopening them must include retained submission metadata and payloads.
 func reconcileJournalBytes(tx *bolt.Tx, meta *bolt.Bucket) error {
-	total, err := calculateJournalBytes(tx)
+	var inspection inspectionAccounting
+	total, _, err := calculateJournalAccounting(tx, &inspection)
 	if err != nil {
+		return err
+	}
+	if err := inspection.reconcile(tx); err != nil {
 		return err
 	}
 	return meta.Put(keyJournalBytes, encodeInt64(total))
 }
 
-func validateExistingJournalReadOnly(tx *bolt.Tx, meta *bolt.Bucket, version []byte) error {
+func validateExistingJournalReadOnly(tx *bolt.Tx, meta *bolt.Bucket, version []byte, inspection *inspectionAccounting) error {
 	if len(version) != 4 {
 		return ErrJournalCorrupt
 	}
@@ -335,19 +341,14 @@ func validateExistingJournalReadOnly(tx *bolt.Tx, meta *bolt.Bucket, version []b
 	if err != nil {
 		return err
 	}
-	actual, legacyEventOnly, err := calculateJournalAccounting(tx)
+	actual, legacyEventOnly, err := calculateJournalAccounting(tx, inspection)
 	if err != nil || (stored != actual && stored != legacyEventOnly) {
 		return ErrJournalCorrupt
 	}
 	return nil
 }
 
-func calculateJournalBytes(tx *bolt.Tx) (int64, error) {
-	total, _, err := calculateJournalAccounting(tx)
-	return total, err
-}
-
-func calculateJournalAccounting(tx *bolt.Tx) (total, legacyEventOnly int64, err error) {
+func calculateJournalAccounting(tx *bolt.Tx, inspection *inspectionAccounting) (total, legacyEventOnly int64, err error) {
 	if err := tx.Bucket(bucketEvents).ForEach(func(streamID, value []byte) error {
 		if value != nil {
 			return nil
@@ -356,6 +357,9 @@ func calculateJournalAccounting(tx *bolt.Tx) (total, legacyEventOnly int64, err 
 			size := int64(len(eventValue))
 			total += size
 			legacyEventOnly += size
+			if isInspectionRecord(eventValue) {
+				inspection.add(streamID, size)
+			}
 			return nil
 		})
 	}); err != nil {
@@ -553,15 +557,16 @@ func (j *Journal) Append(ctx context.Context, event Event) (Event, error) {
 // bbolt transaction. Sequence allocation, capacity checks, and terminal
 // submission evidence all roll back together when any member fails.
 func (j *Journal) AppendBatch(ctx context.Context, events []Event) ([]Event, error) {
-	return j.appendBatch(ctx, events, false)
+	return j.appendBatch(ctx, events, false, InspectionBudgetUnlimited)
 }
 
 // AppendInspectionBatch is AppendBatch for inspection-only events. Admission
 // re-samples free disk and additionally keeps InspectionHeadroomMargin above
 // the physical guard, so a stale periodic sample can never admit an
-// inspection write inside the margin.
-func (j *Journal) AppendInspectionBatch(ctx context.Context, events []Event) ([]Event, error) {
-	return j.appendBatch(ctx, events, true)
+// inspection write inside the margin. A nonnegative limit caps the exact
+// retained inspection bytes across the journal.
+func (j *Journal) AppendInspectionBatch(ctx context.Context, events []Event, limit int64) ([]Event, error) {
+	return j.appendBatch(ctx, events, true, limit)
 }
 
 func (j *Journal) admitAppendDisk(
@@ -575,7 +580,7 @@ func (j *Journal) admitAppendDisk(
 	return j.checkDiskCapacity(ctx, db, writeBytes, preserveReserve)
 }
 
-func (j *Journal) appendBatch(ctx context.Context, events []Event, inspection bool) ([]Event, error) {
+func (j *Journal) appendBatch(ctx context.Context, events []Event, inspection bool, inspectionLimit int64) ([]Event, error) {
 	j.mu.RLock()
 	defer j.mu.RUnlock()
 	db, err := j.dbLocked()
@@ -591,7 +596,7 @@ func (j *Journal) appendBatch(ctx context.Context, events []Event, inspection bo
 	if err := prepareAppendEvents(events); err != nil {
 		return nil, err
 	}
-	err = j.updateAppendBatch(ctx, db, events, inspection)
+	err = j.updateAppendBatch(ctx, db, events, inspection, inspectionLimit)
 	if errors.Is(err, errAppendNoWrites) {
 		return events, nil
 	}
@@ -608,13 +613,13 @@ func (j *Journal) appendBatch(ctx context.Context, events []Event, inspection bo
 
 var errAppendNoWrites = errors.New("no new journal events")
 
-func (j *Journal) updateAppendBatch(ctx context.Context, db *bolt.DB, events []Event, inspection bool) error {
+func (j *Journal) updateAppendBatch(ctx context.Context, db *bolt.DB, events []Event, inspection bool, inspectionLimit int64) error {
 	var reservation diskCapacityReservation
 	err := j.updateLocked(func(tx *bolt.Tx) error {
 		var writeBytes int64
 		var preserveReserve bool
 		for i := range events {
-			bytes, err := j.appendEventTx(ctx, tx, &events[i])
+			bytes, err := j.appendEventTx(ctx, tx, &events[i], inspectionLimit)
 			if err != nil {
 				return err
 			}
@@ -657,7 +662,7 @@ func prepareAppendEvents(events []Event) error {
 	return nil
 }
 
-func (j *Journal) appendEventTx(ctx context.Context, tx *bolt.Tx, event *Event) (int64, error) {
+func (j *Journal) appendEventTx(ctx context.Context, tx *bolt.Tx, event *Event, inspectionLimit int64) (int64, error) {
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
@@ -682,10 +687,10 @@ func (j *Journal) appendEventTx(ctx context.Context, tx *bolt.Tx, event *Event) 
 			return 0, nil
 		}
 	}
-	return j.commitEventTx(ctx, tx, event)
+	return j.commitEventTx(ctx, tx, event, inspectionLimit)
 }
 
-func (j *Journal) commitEventTx(ctx context.Context, tx *bolt.Tx, event *Event) (int64, error) {
+func (j *Journal) commitEventTx(ctx context.Context, tx *bolt.Tx, event *Event, inspectionLimit int64) (int64, error) {
 	stream, err := appendStream(tx, *event)
 	if err != nil {
 		return 0, err
@@ -703,6 +708,9 @@ func (j *Journal) commitEventTx(ctx context.Context, tx *bolt.Tx, event *Event) 
 		return 0, err
 	}
 	if err := validateAppendCapacity(j, stream, journalBytes, newBytes, event.Terminal); err != nil {
+		return 0, err
+	}
+	if err := accountInspectionAppend(tx, event, &stream, newBytes, inspectionLimit); err != nil {
 		return 0, err
 	}
 	stream.HighWater = event.Sequence
@@ -973,8 +981,12 @@ func acknowledgeStreamTx(ctx context.Context, tx *bolt.Tx, streamID string, sequ
 	if err != nil {
 		return err
 	}
+	inspectionBefore := stream.InspectionBytes
 	journalBytes, err = deleteAcknowledgedEvents(bucket, sequence, journalBytes, &stream)
 	if err != nil {
+		return err
+	}
+	if err := updateInspectionBytes(meta, stream.InspectionBytes-inspectionBefore, InspectionBudgetUnlimited); err != nil {
 		return err
 	}
 	journalBytes, err = pruneAcknowledgedSubmissionsTx(ctx, tx, stream, sequence, journalBytes)
@@ -1004,8 +1016,15 @@ func deleteAcknowledgedEvents(bucket *bolt.Bucket, sequence uint64, journalBytes
 			break
 		}
 		keyCopy := append([]byte(nil), key...)
-		stream.Bytes -= int64(len(value))
-		journalBytes -= int64(len(value))
+		size := int64(len(value))
+		if stream.InspectionBytes > 0 && isInspectionRecord(value) {
+			stream.InspectionBytes -= size
+			if stream.InspectionBytes < 0 {
+				return 0, ErrJournalCorrupt
+			}
+		}
+		stream.Bytes -= size
+		journalBytes -= size
 		if journalBytes < 0 {
 			journalBytes = 0
 		}

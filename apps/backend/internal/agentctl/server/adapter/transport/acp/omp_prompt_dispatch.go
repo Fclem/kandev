@@ -17,6 +17,7 @@ type ompPromptDispatch struct {
 	ready          chan struct{}
 	sessionID      string
 	submissionID   string
+	counterEpoch   string
 	pendingContext string
 	committed      bool
 	refused        bool
@@ -55,7 +56,8 @@ func qualifiedOMPPromptEvent(turn *promptTurnState, event AgentEvent) AgentEvent
 	if turn != nil && turn.ompDispatch != nil {
 		event.PromptGeneration = turn.promptGeneration
 		event.DeliverySubmissionID = turn.ompDispatch.submissionID
-		event.PromptCounterEpoch = streams.PromptCounterEpoch(turn.ompDispatch.ctx)
+		event.PromptCounterEpoch = turn.ompDispatch.counterEpoch
+		event.OMPPromptOwnerCaptured = true
 	}
 	return event
 }
@@ -184,7 +186,9 @@ func (a *Adapter) startOMPPromptWrite() bool {
 	a.promptTurnMu.Unlock()
 	a.consumeOMPPendingContext(dispatch)
 	a.recordPromptDispatchTime(dispatch.sessionID)
-	a.ompPromptOpened(turn.promptGeneration)
+	a.ompPromptOpened(dispatch.sessionID, ompLaunchRef{
+		SubmissionID: dispatch.submissionID, Generation: turn.promptGeneration, Epoch: dispatch.counterEpoch,
+	})
 	close(dispatch.ready)
 	return true
 }

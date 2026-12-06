@@ -23,15 +23,9 @@ type Capacity struct {
 	Recovered            bool  `json:"recovered"`
 }
 
+// Capacity reports raw retained totals and foreground-only logical pressure.
+// Both use the same journal snapshot; physical pressure still includes all writes.
 func (j *Journal) Capacity(ctx context.Context, streamID string) (Capacity, error) {
-	return j.ForegroundCapacity(ctx, streamID, 0)
-}
-
-// ForegroundCapacity reports capacity with the logical pressure flags
-// measured on foreground-owned bytes: inspectionBytes, the retained
-// inspection-only events, never count toward foreground delivery pressure.
-// Reported byte totals still include them.
-func (j *Journal) ForegroundCapacity(ctx context.Context, streamID string, inspectionBytes int64) (Capacity, error) {
 	j.mu.RLock()
 	defer j.mu.RUnlock()
 	db, err := j.dbLocked()
@@ -44,6 +38,7 @@ func (j *Journal) ForegroundCapacity(ctx context.Context, streamID string, inspe
 		DiskAvailableBytes: -1,
 		DiskReserveBytes:   j.config.DiskReserveBytes,
 	}
+	var streamInspection, journalInspection int64
 	err = db.View(func(tx *bolt.Tx) error {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -53,7 +48,18 @@ func (j *Journal) ForegroundCapacity(ctx context.Context, streamID string, inspe
 			return err
 		}
 		result.StreamBytes = stream.Bytes
-		result.JournalBytes, err = decodeInt64(tx.Bucket(bucketMeta).Get(keyJournalBytes))
+		meta := tx.Bucket(bucketMeta)
+		result.JournalBytes, err = decodeInt64(meta.Get(keyJournalBytes))
+		if err != nil {
+			return err
+		}
+		if j.config.ReadOnly {
+			streamInspection = j.readOnlyInspection.streams[streamID]
+			journalInspection = j.readOnlyInspection.total
+			return nil
+		}
+		streamInspection = stream.InspectionBytes
+		journalInspection, err = storedInspectionBytes(meta)
 		return err
 	})
 	if err != nil {
@@ -64,8 +70,8 @@ func (j *Journal) ForegroundCapacity(ctx context.Context, streamID string, inspe
 		return Capacity{}, err
 	}
 	result.JournalReusableBytes = j.reusableJournalBytes(db)
-	streamForeground := max(0, result.StreamBytes-inspectionBytes)
-	journalForeground := max(0, result.JournalBytes-inspectionBytes)
+	streamForeground := max(0, result.StreamBytes-streamInspection)
+	journalForeground := max(0, result.JournalBytes-journalInspection)
 	logicalPressure := capacityAt(streamForeground, result.StreamLimit, 75) || capacityAt(journalForeground, result.JournalLimit, 75)
 	logicalGuard := logicalCapacityGuarded(streamForeground, result.StreamLimit, j.capacityHeadroom()) ||
 		logicalCapacityGuarded(journalForeground, result.JournalLimit, j.capacityHeadroom())

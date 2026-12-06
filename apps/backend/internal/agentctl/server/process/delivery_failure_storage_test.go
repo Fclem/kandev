@@ -15,7 +15,7 @@ import (
 func TestDeliveryStorageSecondaryErrorPreservesSnapshot(t *testing.T) {
 	manager := newAllToolManager(t, 4096)
 	manager.beginManagedStartupGeneration()
-	manager.TrackDeliverySubmission("submission-1", 7)
+	manager.TrackDeliverySubmission("submission-1", 7, "")
 	update := adapter.AgentEvent{Type: adapter.EventTypeError, PromptGeneration: 7}
 	storageErr := journal.NewStorageError(
 		journal.StorageReasonStreamLimitReached,

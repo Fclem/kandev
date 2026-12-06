@@ -294,6 +294,12 @@ func compatibleCanonicalBatch(previous, next preparedAgentEvent, execution *Agen
 	if previous.event.Type != next.event.Type {
 		return false
 	}
+	if execution.AgentID == ompAgentID &&
+		(previous.event.DeliverySubmissionID != next.event.DeliverySubmissionID ||
+			previous.event.PromptCounterEpoch != next.event.PromptCounterEpoch ||
+			previous.event.PromptGeneration != next.event.PromptGeneration) {
+		return false
+	}
 	return canonicalAgentMessageID(execution, previous.event) == canonicalAgentMessageID(execution, next.event)
 }
 

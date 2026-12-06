@@ -11,38 +11,36 @@ import (
 
 const ompCancelledToolStatus = "cancelled"
 
-func ompPromptMarker(execution *AgentExecution, event agentctl.AgentEvent) bool {
-	if execution == nil || execution.AgentID != ompAgentID {
-		return false
-	}
-	switch event.Type {
-	case streams.EventTypeTurnStarted, streams.EventTypeComplete, streams.EventTypeError:
-		return true
-	case streams.EventTypeToolCall:
-		return event.DeliverySubmissionID != "" || event.PromptCounterEpoch != ""
-	case streams.EventTypeToolUpdate, streams.EventTypeShellOutputUpdate:
-		return event.ToolStatus == ompCancelledToolStatus
-	default:
-		return false
-	}
+func ompPromptOwnedFrame(execution *AgentExecution, event agentctl.AgentEvent) bool {
+	return execution != nil && execution.AgentID == ompAgentID &&
+		(event.DeliverySubmissionID != "" || event.PromptCounterEpoch != "" ||
+			event.PromptGeneration != 0 || event.OMPPromptUncertain || event.StaleOMPPrompt)
 }
 
 // A counter is local to one execution object. A retained prompt may survive
 // an attachment to a new object; only its exact submission can cross epochs.
 func (e *AgentExecution) staleOMPPromptLocked(event agentctl.AgentEvent) bool {
-	if event.StaleOMPPrompt {
-		return true
-	}
-	if !ompPromptMarker(e, event) {
+	if !ompPromptOwnedFrame(e, event) {
 		return false
 	}
-	if current := currentDeliverySubmissionID(e); current != "" && event.DeliverySubmissionID != "" {
-		return deliverySubmissionIdentityForPrompt(current, "") != deliverySubmissionIdentityForPrompt(event.DeliverySubmissionID, "")
-	}
-	if event.PromptCounterEpoch != "" && event.PromptCounterEpoch != e.CounterEpoch() {
+	if event.StaleOMPPrompt || event.OMPPromptUncertain {
 		return true
 	}
-	return event.PromptGeneration != 0 && event.PromptGeneration < e.promptGeneration && !e.recoveredPromptGenerationPending.Load()
+	epochKnown := event.PromptCounterEpoch != ""
+	foreignEpoch := epochKnown && event.PromptCounterEpoch != e.CounterEpoch()
+	if current := currentDeliverySubmissionID(e); current != "" && event.DeliverySubmissionID != "" {
+		if deliverySubmissionIdentityForPrompt(current, "") != deliverySubmissionIdentityForPrompt(event.DeliverySubmissionID, "") {
+			return true
+		}
+		if foreignEpoch || !epochKnown {
+			return false // Exact retained/legacy submission; the counters are not comparable.
+		}
+	}
+	if foreignEpoch {
+		return true
+	}
+	return event.PromptGeneration != 0 && !e.recoveredPromptGenerationPending.Load() &&
+		(event.PromptGeneration < e.promptGeneration || (epochKnown && event.PromptGeneration != e.promptGeneration))
 }
 
 // OMPPromptMarkerIsStale rechecks the owner after an asynchronous stream
@@ -58,13 +56,13 @@ func (m *Manager) OMPPromptMarkerIsStale(sessionID, executionID string, data *Ag
 		return true
 	}
 	return execution.staleOMPPromptLocked(agentctl.AgentEvent{
-		Type: data.Type, ToolStatus: data.ToolStatus, PromptGeneration: data.PromptGeneration,
+		PromptGeneration:   data.PromptGeneration,
 		PromptCounterEpoch: data.PromptCounterEpoch, DeliverySubmissionID: data.DeliverySubmissionID,
 	})
 }
 
 func (e *AgentExecution) qualifyOMPPromptEvent(event agentctl.AgentEvent) agentctl.AgentEvent {
-	if !ompPromptMarker(e, event) {
+	if !ompPromptOwnedFrame(e, event) {
 		return event
 	}
 	e.promptLifecycleMu.Lock()
@@ -77,7 +75,11 @@ func (e *AgentExecution) qualifyOMPPromptEvent(event agentctl.AgentEvent) agentc
 		return event
 	}
 	if !event.StaleOMPPrompt {
-		event.TurnID = e.promptTurnIDForEventLocked(event)
+		if event.PromptCounterEpoch != "" && event.PromptCounterEpoch != e.CounterEpoch() {
+			event.TurnID = e.promptTurnID
+		} else {
+			event.TurnID = e.promptTurnIDForEventLocked(event)
+		}
 	} else if event.PromptGeneration != 0 && event.PromptGeneration < e.promptGeneration &&
 		(event.PromptCounterEpoch == e.CounterEpoch() || (event.PromptCounterEpoch == "" && event.DeliveryStreamID == "")) {
 		event.TurnID = e.promptTurnIDs[event.PromptGeneration]
@@ -90,8 +92,13 @@ func staleOMPCardReconciliation(event agentctl.AgentEvent) bool {
 		(event.Type == streams.EventTypeToolUpdate || event.Type == streams.EventTypeShellOutputUpdate)
 }
 
+func needsStaleOMPPromptTurn(event *agentctl.AgentEvent) bool {
+	return event.StaleOMPPrompt && event.TurnID == "" && event.DeliverySubmissionID != "" &&
+		(event.Type == streams.EventTypeComplete || event.Type == streams.EventTypeError || staleOMPCardReconciliation(*event))
+}
+
 func resolveStaleOMPPromptTurn(ctx context.Context, event *agentctl.AgentEvent, execution *AgentExecution, repository AgentDeliveryRepository) error {
-	if !event.StaleOMPPrompt || event.TurnID != "" || event.DeliverySubmissionID == "" || event.Type == streams.EventTypeTurnStarted {
+	if !needsStaleOMPPromptTurn(event) {
 		return nil
 	}
 	reader, ok := repository.(agentDeliverySubmissionMetadataReader)

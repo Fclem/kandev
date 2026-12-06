@@ -2,11 +2,15 @@ package journal
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	systemmetrics "github.com/kandev/kandev/internal/system/metrics"
+	"github.com/stretchr/testify/require"
+	bolt "go.etcd.io/bbolt"
 )
 
 func openBudgetJournal(t *testing.T, cfg Config) *Journal {
@@ -81,25 +85,76 @@ func TestInspectionReplayRecordBytesFitsReplayPage(t *testing.T) {
 	}
 }
 
-// Retained inspection bytes never count toward foreground pressure, while
-// the reported totals still include them.
 func TestForegroundCapacityExcludesInspectionBytes(t *testing.T) {
-	j := openBudgetJournal(t, Config{MaxStreamBytes: 4096, MaxJournalBytes: 16384, ReserveBytes: 512})
-	ctx := context.Background()
-	for range 30 {
-		if _, err := j.Append(ctx, Event{SessionID: "session", StreamID: "stream", Type: "message", Payload: make([]byte, 200)}); err != nil {
-			break
+	cfg := Config{MaxStreamBytes: 4096, MaxJournalBytes: 8192, ReserveBytes: 512}
+	j := openBudgetJournal(t, cfg)
+	ctx := t.Context()
+	inspection := appendInspectionAccountingFixture(t, j, "previous")
+	_, err := j.Append(ctx, Event{SessionID: "session", StreamID: "active", Type: inspectionWorkloadEventType,
+		Payload: []byte(`{"background_work":{"output":"ordinary workload"}}`)})
+	require.NoError(t, err)
+	_, err = j.Append(ctx, Event{SessionID: "session", StreamID: "active", Type: "message", Payload: make([]byte, 1320)})
+	require.NoError(t, err)
+	want, err := j.Capacity(ctx, "active")
+	require.NoError(t, err)
+	require.Greater(t, want.JournalBytes, percentOf(want.JournalLimit, 60), "raw global pressure would guard")
+	require.False(t, want.Guarded, "inspection on a different stream is excluded from global pressure")
+
+	removeInspectionCounters(t, j, inspection.StreamID)
+	require.NoError(t, j.Close())
+	cfg.Path = j.config.Path
+	assertInspectionReopen(t, cfg, inspection, want)
+}
+
+func appendInspectionAccountingFixture(t *testing.T, j *Journal, streamID string) Event {
+	t.Helper()
+	payload := []byte(`{"background_work":{"work_id":"omp:retained","inspection_only":true,"output":"` + strings.Repeat("x", 2200) + `"}}`)
+	events, err := j.AppendInspectionBatch(t.Context(), []Event{{
+		SessionID: "session", StreamID: streamID, Type: inspectionWorkloadEventType, Payload: payload,
+	}}, InspectionBudgetUnlimited)
+	require.NoError(t, err)
+	return events[0]
+}
+
+func removeInspectionCounters(t *testing.T, j *Journal, streamID string) {
+	t.Helper()
+	require.NoError(t, j.db.Update(func(tx *bolt.Tx) error {
+		require.NoError(t, tx.Bucket(bucketMeta).Delete(keyInspectionBytes))
+		bucket := tx.Bucket(bucketStreamMeta)
+		stream, err := decodeStream(bucket.Get([]byte(streamID)))
+		require.NoError(t, err)
+		stream.InspectionBytes = 0 // Same stream JSON as a journal written before inspection accounting.
+		raw, err := json.Marshal(stream)
+		require.NoError(t, err)
+		return bucket.Put([]byte(streamID), raw)
+	}))
+}
+
+func assertInspectionReopen(t *testing.T, cfg Config, inspection Event, want Capacity) {
+	t.Helper()
+	ctx := t.Context()
+	for _, readOnly := range []bool{true, false} {
+		cfg.ReadOnly = readOnly
+		j, err := Open(cfg)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = j.Close() })
+		reopened, err := j.Capacity(ctx, "active")
+		require.NoError(t, err)
+		require.Equal(t, want.JournalBytes, reopened.JournalBytes)
+		require.False(t, reopened.Guarded, "legacy inspection records must be recognized in either open mode")
+		if !readOnly {
+			// A stream guard must not subtract inspection records from a different stream.
+			_, err = j.Append(ctx, Event{SessionID: "session", StreamID: "active", Type: "message", Payload: make([]byte, 200)})
+			require.NoError(t, err)
+			overflow, err := j.Capacity(ctx, "active")
+			require.NoError(t, err)
+			require.True(t, overflow.Guarded)
+			require.NoError(t, j.Acknowledge(ctx, inspection.StreamID, inspection.Sequence))
+			acked, err := j.Capacity(ctx, "active")
+			require.NoError(t, err)
+			require.True(t, acked.Guarded)
+			require.Equal(t, acked.StreamBytes, acked.JournalBytes)
 		}
-	}
-	total, err := j.Capacity(ctx, "stream")
-	if err != nil || !total.Guarded {
-		t.Fatalf("capacity = %+v, %v; want guarded on total bytes", total, err)
-	}
-	foreground, err := j.ForegroundCapacity(ctx, "stream", total.StreamBytes)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if foreground.Guarded || foreground.Pressure || !foreground.Recovered || foreground.StreamBytes != total.StreamBytes {
-		t.Fatalf("foreground capacity = %+v, want no pressure from inspection bytes and the same totals", foreground)
+		require.NoError(t, j.Close())
 	}
 }

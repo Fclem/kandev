@@ -16,6 +16,7 @@ type shellDeliveryKey struct {
 	Tool       string
 	Parent     string
 	Submission string
+	Epoch      string
 	Generation uint64
 	Shell      streams.ShellExecPayload
 }
@@ -64,6 +65,9 @@ func (m *Manager) persistDeliveryBatch(ctx context.Context, updates []adapter.Ag
 }
 
 func (m *Manager) prepareShellDelivery(update adapter.AgentEvent, baselines map[shellDeliveryKey]shellDeliveryBaseline) (adapter.AgentEvent, error) {
+	if update.OMPPromptUncertain {
+		return update, nil
+	}
 	clearShellDeliveryGeneration(update, baselines)
 	shell := compactShellPayload(update)
 	if shell == nil {
@@ -72,7 +76,9 @@ func (m *Manager) prepareShellDelivery(update adapter.AgentEvent, baselines map[
 	}
 	identity := *shell
 	identity.Output = nil
-	key := shellDeliveryKey{Session: update.SessionID, Stream: m.DeliveryStreamID(), Tool: update.ToolCallID, Parent: update.ParentToolCallID, Submission: m.deliverySubmissionIDForEvent(update), Generation: update.PromptGeneration, Shell: identity}
+	key := shellDeliveryKey{Session: update.SessionID, Stream: m.DeliveryStreamID(), Tool: update.ToolCallID,
+		Parent: update.ParentToolCallID, Submission: m.deliverySubmissionIDForEvent(update),
+		Epoch: update.PromptCounterEpoch, Generation: update.PromptGeneration, Shell: identity}
 	baseline, exists := baselines[key]
 	if !update.ShellOutputEligible && !exists {
 		return update, nil
@@ -102,8 +108,7 @@ func clearOrdinaryShellDelivery(update adapter.AgentEvent, baselines map[shellDe
 		return
 	}
 	for key := range baselines {
-		if key.Session == update.SessionID && key.Tool == update.ToolCallID && key.Generation == update.PromptGeneration &&
-			(update.DeliverySubmissionID == "" || key.Submission == update.DeliverySubmissionID) {
+		if key.Session == update.SessionID && key.Tool == update.ToolCallID && key.matchesPrompt(update) {
 			delete(baselines, key)
 		}
 	}
@@ -189,15 +194,23 @@ func clearShellDeliveryGeneration(update adapter.AgentEvent, baselines map[shell
 		return
 	}
 	for key := range baselines {
-		if key.Generation == update.PromptGeneration && (update.DeliverySubmissionID == "" || key.Submission == update.DeliverySubmissionID) {
+		if key.matchesPrompt(update) {
 			delete(baselines, key)
 		}
 	}
 }
 
+func (key shellDeliveryKey) matchesPrompt(update adapter.AgentEvent) bool {
+	if key.Generation != update.PromptGeneration || (update.PromptCounterEpoch != "" && key.Epoch != update.PromptCounterEpoch) {
+		return false
+	}
+	return (update.DeliverySubmissionID == "" && !update.OMPPromptOwnerCaptured) || key.Submission == update.DeliverySubmissionID
+}
+
 func clearSupersededShellDelivery(baselines map[shellDeliveryKey]shellDeliveryBaseline, key shellDeliveryKey) {
 	for old := range baselines {
-		if old.Session == key.Session && old.Stream == key.Stream && old.Tool == key.Tool && old.Generation == key.Generation {
+		if old.Session == key.Session && old.Stream == key.Stream && old.Tool == key.Tool &&
+			old.Generation == key.Generation && old.Submission == key.Submission && old.Epoch == key.Epoch {
 			delete(baselines, old)
 		}
 	}

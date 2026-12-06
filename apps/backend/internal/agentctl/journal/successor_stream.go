@@ -98,6 +98,9 @@ func abandonStreamTx(ctx context.Context, tx *bolt.Tx, expected Stream) error {
 	if removedBytes > journalBytes {
 		return ErrJournalCorrupt
 	}
+	if err := updateInspectionBytes(tx.Bucket(bucketMeta), -stream.InspectionBytes, InspectionBudgetUnlimited); err != nil {
+		return err
+	}
 	return removeAbandonedStreamTx(tx, stream, journalBytes-removedBytes)
 }
 

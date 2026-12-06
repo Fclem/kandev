@@ -528,19 +528,6 @@ func (s *Service) staleOMPPromptMarker(payload *lifecycle.AgentStreamEventPayloa
 			return owner.OMPPromptMarkerIsStale(payload.SessionID, payload.ExecutionID, payload.Data)
 		}
 	}
-	switch payload.Data.Type {
-	case streams.EventTypeTurnStarted:
-	case agentEventToolUpdate:
-		if payload.Data.ToolStatus != stopReasonCancelled {
-			return false
-		}
-	case agentEventComplete:
-		if extractStopReason(payload) != stopReasonCancelled {
-			return false
-		}
-	default:
-		return false
-	}
 	return s.streamEventIsStalePrompt(payload)
 }
 

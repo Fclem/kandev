@@ -74,6 +74,7 @@ func estimateRolloverWriteBytes(old, replacement Stream) (int64, error) {
 	replacement.Acknowledged = 0
 	replacement.FirstRetained = 0
 	replacement.Bytes = 0
+	replacement.InspectionBytes = 0
 	replacement.Sealed = false
 	encodedReplacement, err := json.Marshal(replacement)
 	if err != nil {
@@ -140,6 +141,7 @@ func writeRolloverStreamsTx(tx *bolt.Tx, oldStreamID string, old, replacement St
 	replacement.Acknowledged = 0
 	replacement.FirstRetained = 0
 	replacement.Bytes = 0
+	replacement.InspectionBytes = 0
 	replacement.Sealed = false
 	encodedReplacement, err := json.Marshal(replacement)
 	if err != nil {

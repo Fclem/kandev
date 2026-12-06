@@ -179,8 +179,7 @@ func dispatchOMPCancelTestPrompt(t *testing.T, ctx context.Context, m *Manager, 
 		IncarnationID: m.DeliveryIncarnationID(), HarnessGeneration: 1, StreamID: ompTestStream})
 	require.NoError(t, err)
 	epoch := "epoch-" + id
-	m.TrackPromptCounterEpoch(generation, epoch)
-	m.TrackDeliverySubmission(id, generation)
+	m.TrackDeliverySubmission(id, generation, epoch)
 	done := make(chan error, 1)
 	go func() {
 		_, err := m.DispatchDeliverySubmission(ctx, id, func(ctx context.Context) error {

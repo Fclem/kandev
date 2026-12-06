@@ -48,8 +48,8 @@ func TestDeliveryFailureDrainsActualTerminal(t *testing.T) {
 	manager := newAllToolManager(t, 1024)
 	seedDispatchingSubmission(t, manager.deliveryJournal, "submission-1")
 	seedDispatchingSubmission(t, manager.deliveryJournal, "submission-2")
-	manager.TrackDeliverySubmission("submission-1", 1)
-	manager.TrackDeliverySubmission("submission-2", 2)
+	manager.TrackDeliverySubmission("submission-1", 1, "")
+	manager.TrackDeliverySubmission("submission-2", 2, "")
 	manager.deliveryFailureDrain = 5 * time.Second
 
 	updates := make(chan adapter.AgentEvent)
@@ -231,8 +231,8 @@ func TestDeliveryFailureTimeoutSuppressesFailedOutput(t *testing.T) {
 	manager := newAllToolManager(t, 1024)
 	seedDispatchingSubmission(t, manager.deliveryJournal, "submission-1")
 	seedDispatchingSubmission(t, manager.deliveryJournal, "submission-2")
-	manager.TrackDeliverySubmission("submission-1", 1)
-	manager.TrackDeliverySubmission("submission-2", 2)
+	manager.TrackDeliverySubmission("submission-1", 1, "")
+	manager.TrackDeliverySubmission("submission-2", 2, "")
 	manager.deliveryFailureDrain = 50 * time.Millisecond
 
 	updates := make(chan adapter.AgentEvent)

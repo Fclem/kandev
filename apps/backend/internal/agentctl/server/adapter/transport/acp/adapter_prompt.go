@@ -94,6 +94,7 @@ func (a *Adapter) sendPrompt(
 	if a.omp != nil {
 		turn.ompDispatch = &ompPromptDispatch{
 			ctx: promptCtx, ready: make(chan struct{}), submissionID: streams.PromptSubmissionID(ctx),
+			counterEpoch: streams.PromptCounterEpoch(ctx),
 		}
 	}
 	// A steer initiates the handoff itself rather than waiting for a provider

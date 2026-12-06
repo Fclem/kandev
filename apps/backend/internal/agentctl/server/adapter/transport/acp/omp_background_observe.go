@@ -105,8 +105,8 @@ func (t *ompJobTracker) startInvocationLocked(scope *ompScope, f ompFrame) {
 	if t.promptOpen && !f.outsidePrompt {
 		inv.promptToken = t.promptToken
 	}
-	if !f.outsidePrompt && !t.windowClosed && f.generation != 0 && t.launchRef != nil {
-		inv.launch = t.launchRef(f.generation)
+	if !f.outsidePrompt && !t.windowClosed {
+		inv.launch = f.launch
 	}
 	if history != nil {
 		for _, b := range scope.bindings {

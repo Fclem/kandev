@@ -164,7 +164,7 @@ func TestStopDrainsTerminalBeforeClosingJournalWriter(t *testing.T) {
 	_, err := mgr.AdmitDeliverySubmission(context.Background(), journal.Submission{ID: "prompt", SessionID: "session",
 		IncarnationID: "incarnation", HarnessGeneration: 1, StreamID: "stream", Hash: "hash", Payload: []byte("old")})
 	require.NoError(t, err)
-	mgr.TrackDeliverySubmission("prompt", 1)
+	mgr.TrackDeliverySubmission("prompt", 1, "")
 	a := &terminalOnCloseAdapter{updates: make(chan adapter.AgentEvent, 1)}
 	mgr.adapter = a
 	mgr.stopCh = make(chan struct{})

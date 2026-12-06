@@ -48,20 +48,21 @@ func isAsyncTurnContentEvent(event AgentEvent) bool {
 
 // stampUpdateTurnIdentity preserves enqueue-time prompt ownership before
 // journaling. Unowned native chunks receive a replay-stable message scope.
-func (a *Adapter) stampUpdateTurnIdentity(event *AgentEvent, promptGeneration uint64) {
+func (a *Adapter) stampUpdateTurnIdentity(event *AgentEvent, promptGeneration uint64, owner ompIngressPrompt) {
 	if event == nil {
 		return
 	}
+	owner.stamp(event)
 	if event.PromptGeneration == 0 && (isAsyncTurnContentEvent(*event) || isAsyncToolTerminal(*event)) {
 		event.PromptGeneration = promptGeneration
 	}
-	if event.SessionID == "" || event.ProtocolMessageID != "" || event.PromptGeneration != 0 {
+	if event.OMPPromptUncertain || event.SessionID == "" || event.ProtocolMessageID != "" || event.PromptGeneration != 0 {
 		return
 	}
 	if event.Type != streams.EventTypeMessageChunk && event.Type != streams.EventTypeReasoning {
 		return
 	}
-	if a.currentPromptTurn() != nil {
+	if !owner.captured && a.currentPromptTurn() != nil {
 		return
 	}
 	a.asyncTurnMu.Lock()
@@ -83,7 +84,7 @@ func (a *Adapter) asyncTurnFinalizerLocked(sessionID string) *asyncTurnFinalizer
 }
 
 func (a *Adapter) maybeScheduleAsyncTurnComplete(event AgentEvent) {
-	if event.PromptGeneration != 0 || event.SessionID == "" ||
+	if event.OMPPromptUncertain || event.PromptGeneration != 0 || event.SessionID == "" ||
 		(!isAsyncTurnContentEvent(event) && !isAsyncToolTerminal(event)) {
 		return
 	}
@@ -253,8 +254,9 @@ func (a *Adapter) emitCurrentAsyncTurnComplete(sessionID string, seq uint64, pro
 		zap.String("session_id", sessionID),
 		zap.Duration("idle", currentAsyncTurnCompleteIdle()))
 	a.sendUpdate(AgentEvent{
-		Type:      streams.EventTypeComplete,
-		SessionID: sessionID,
+		Type:                   streams.EventTypeComplete,
+		SessionID:              sessionID,
+		OMPPromptOwnerCaptured: a.omp != nil,
 		Data: map[string]any{
 			"stop_reason":      "end_turn",
 			"synthetic":        true,

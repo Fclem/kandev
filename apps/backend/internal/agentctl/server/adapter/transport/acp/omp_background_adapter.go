@@ -25,18 +25,19 @@ type ompAdapterState struct {
 	tracker *ompJobTracker
 	wake    chan struct{}
 
-	// mu guards the ingress mode and the restore and inspection-host state.
-	mu           sync.Mutex
-	replays      map[string]ompLoadReplay
-	responseSeen bool
-	host         shared.InspectionHost
+	// mu guards restore replay mode and the inspection host.
+	mu      sync.Mutex
+	replays map[string]ompLoadReplay
+	host    shared.InspectionHost
 
 	// claim serializes frame admission, reduction, and inspection boundaries.
 	// Nothing under it waits for the foreground worker or queue capacity.
-	claim            sync.Mutex
-	intakeClosed     bool
-	promptGeneration uint64
-	unreduced        []*ompEvidence
+	claim           sync.Mutex
+	intakeClosed    bool
+	promptSessionID string
+	promptRef       ompLaunchRef
+	promptUncertain bool
+	unreduced       []*ompEvidence
 
 	// Only the prompt-gate owner reads or replaces this admission fence.
 	cancelQueued <-chan struct{}
@@ -67,8 +68,8 @@ func newOMPAdapterState(agentID string, backgroundWorkEnabled bool) *ompAdapterS
 	if !ompTrackerEnabled(agentID, backgroundWorkEnabled) {
 		return nil
 	}
-	state := &ompAdapterState{wake: make(chan struct{}, 1), responseSeen: true, rpcSlot: make(chan struct{}, 1)}
-	state.tracker = newOMPJobTracker(uuid.NewString(), nil, state.launchReference, state.signal)
+	state := &ompAdapterState{wake: make(chan struct{}, 1), rpcSlot: make(chan struct{}, 1)}
+	state.tracker = newOMPJobTracker(uuid.NewString(), nil, state.signal)
 	return state
 }
 
@@ -77,17 +78,6 @@ func (s *ompAdapterState) signal() {
 	case s.wake <- struct{}{}:
 	default:
 	}
-}
-
-func (s *ompAdapterState) launchReference(generation uint64) ompLaunchRef {
-	s.mu.Lock()
-	host := s.host
-	s.mu.Unlock()
-	if host == nil || generation == 0 {
-		return ompLaunchRef{}
-	}
-	submissionID, epoch := host.LaunchReference(generation)
-	return ompLaunchRef{SubmissionID: submissionID, Generation: generation, Epoch: epoch}
 }
 
 // admit stamps a frame at ingress with the restore mode and attach epoch,
@@ -108,6 +98,10 @@ func (s *ompAdapterState) admit(item *notifWork) {
 		item.attachEpoch = s.host.AttachEpoch()
 	}
 	s.mu.Unlock()
+	sessionID := string(item.notif.SessionId)
+	inPrompt := s.promptOwnsSessionLocked(sessionID) && item.ompMode == ompIngressLive
+	item.ompPrompt = s.capturePromptLocked(inPrompt, item.ompMode)
+	item.promptGeneration = item.ompPrompt.ref.Generation
 	evidence := &ompEvidence{}
 	item.ompEvidence = evidence
 	if s.intakeClosed {
@@ -115,8 +109,29 @@ func (s *ompAdapterState) admit(item *notifWork) {
 		return
 	}
 	evidence.item = *item
-	evidence.outsidePrompt = item.promptGeneration != s.promptGeneration
+	evidence.outsidePrompt = !inPrompt
 	s.unreduced = append(s.unreduced, evidence)
+}
+
+func (s *ompAdapterState) promptOwnsSessionLocked(sessionID string) bool {
+	return s.promptSessionID != "" && s.promptSessionID == sessionID
+}
+
+func (s *ompAdapterState) capturePromptLocked(inPrompt bool, mode ompIngressMode) ompIngressPrompt {
+	owner := ompIngressPrompt{captured: true, uncertain: s.promptUncertain && mode == ompIngressLive}
+	if inPrompt && !owner.uncertain {
+		owner.ref = s.promptRef
+	}
+	return owner
+}
+
+func (s *ompAdapterState) capturePrompt(sessionID string) ompIngressPrompt {
+	if s == nil {
+		return ompIngressPrompt{}
+	}
+	s.claim.Lock()
+	defer s.claim.Unlock()
+	return s.capturePromptLocked(s.promptOwnsSessionLocked(sessionID), ompIngressLive)
 }
 
 // observeOMPFrame reduces raw evidence before replay suppression and tool-state
@@ -128,7 +143,7 @@ func (a *Adapter) observeOMPFrame(n acp.SessionNotification, work notifWork) boo
 	frame := ompFrame{
 		nativeSessionID: string(n.SessionId),
 		mode:            work.ompMode,
-		generation:      work.promptGeneration,
+		launch:          work.ompPrompt.ref,
 		attachEpoch:     work.attachEpoch,
 		outsidePrompt:   work.ompEvidence.outsidePrompt,
 	}
@@ -156,14 +171,14 @@ func (a *Adapter) observeOMPFrame(n acp.SessionNotification, work notifWork) boo
 }
 
 // ompPromptOpened orders inspection at admission, not foreground delivery.
-func (a *Adapter) ompPromptOpened(generation uint64) {
+func (a *Adapter) ompPromptOpened(sessionID string, ref ompLaunchRef) {
 	if a.omp == nil {
 		return
 	}
 	a.omp.claim.Lock()
 	defer a.omp.claim.Unlock()
 	a.ompReducePendingLocked()
-	a.omp.promptGeneration = generation
+	a.omp.promptSessionID, a.omp.promptRef = sessionID, ref
 	a.omp.tracker.promptOpened()
 }
 
@@ -178,10 +193,8 @@ func (a *Adapter) ompPromptClosed(responseObserved, cancelAbandoned bool) {
 	a.omp.claim.Lock()
 	defer a.omp.claim.Unlock()
 	a.ompReducePendingLocked()
-	a.omp.promptGeneration = 0
-	a.omp.mu.Lock()
-	a.omp.responseSeen = responseObserved
-	a.omp.mu.Unlock()
+	a.omp.promptSessionID, a.omp.promptRef = "", ompLaunchRef{}
+	a.omp.promptUncertain = !responseObserved
 	if cancelAbandoned {
 		a.omp.tracker.cancelUnacknowledged()
 	}
@@ -266,10 +279,10 @@ func (a *Adapter) ClaimNativeRestore(ctx context.Context, sessionID string) (fun
 	case <-a.lifetimeCtx.Done():
 		return nil, context.Cause(a.lifetimeCtx)
 	}
-	a.omp.mu.Lock()
-	seen := a.omp.responseSeen
-	a.omp.mu.Unlock()
-	if !seen {
+	a.omp.claim.Lock()
+	uncertain := a.omp.promptUncertain
+	a.omp.claim.Unlock()
+	if uncertain {
 		<-a.promptGate
 		return nil, errRestoreAfterUnobservedPrompt
 	}
@@ -281,8 +294,7 @@ func (a *Adapter) ClaimNativeRestore(ctx context.Context, sessionID string) (fun
 	return func() { once.Do(func() { <-a.promptGate }) }, nil
 }
 
-// SetInspectionHost installs the process manager's launch and attach-epoch
-// source.
+// SetInspectionHost installs the process manager's attach-epoch source.
 func (a *Adapter) SetInspectionHost(host shared.InspectionHost) {
 	if a.omp == nil {
 		return

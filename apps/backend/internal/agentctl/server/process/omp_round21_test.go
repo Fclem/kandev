@@ -32,10 +32,8 @@ func TestRound21LivePredecessorCancellationCannotClaimNewExecutionCounter(t *tes
 			HarnessGeneration: 1, StreamID: "session", State: journal.SubmissionDispatching})
 		require.NoError(t, err)
 	}
-	m.TrackPromptCounterEpoch(1, "old-epoch")
-	m.TrackDeliverySubmission("predecessor", 1)
-	m.TrackPromptCounterEpoch(1, "new-epoch")
-	m.TrackDeliverySubmission("successor", 1) // Reattached execution reused the counter.
+	m.TrackDeliverySubmission("predecessor", 1, "old-epoch")
+	m.TrackDeliverySubmission("successor", 1, "new-epoch") // Reattached execution reused the counter.
 	require.Empty(t, m.deliverySubmissionIDForEvent(adapter.AgentEvent{
 		Type: streams.EventTypeComplete, PromptGeneration: 1, PromptCounterEpoch: "old-epoch",
 	}), "a foreign counter epoch cannot infer the successor's identity")

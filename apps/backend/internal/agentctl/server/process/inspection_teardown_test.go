@@ -36,9 +36,7 @@ func TestInspectionTeardownKeepsJournalUntilTerminalACK(t *testing.T) {
 
 	// Production caps inspection occupancy even when the journal has no
 	// logical limit. A terminal disposal may drain additional evidence.
-	if !manager.reserveInspectionOccupancy(inspectionOccupancyNoLimit, inspectionOccupancyNoLimit) {
-		t.Fatal("could not fill inspection occupancy")
-	}
+	checkpoint := fillInspectionJournal(t, manager, store)
 	terminal := inspectionObservation("omp:held-terminal", 4)
 	terminal.State = streams.RunStateCompleted
 	terminal.ScopeRetirement = true
@@ -56,7 +54,7 @@ func TestInspectionTeardownKeepsJournalUntilTerminalACK(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatalf("teardown did not offer the held terminal: %v", ctx.Err())
 	}
-	rows, descriptor, err := store.Replay(ctx, "stream-1", 0, 10)
+	rows, descriptor, err := store.Replay(ctx, checkpoint.StreamID, checkpoint.Sequence, 10)
 	if err != nil || len(rows) != 1 || descriptor.Acknowledged != 0 {
 		t.Fatalf("want the unacknowledged retirement on the open journal, got %+v, %+v: %v", rows, descriptor, err)
 	}

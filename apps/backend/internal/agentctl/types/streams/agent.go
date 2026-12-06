@@ -251,6 +251,13 @@ type AgentEvent struct {
 	// across retained attachments to different execution objects.
 	PromptCounterEpoch string `json:"prompt_counter_epoch,omitempty"`
 
+	// OMPPromptOwnerCaptured prevents agentctl from consulting a newer
+	// generation mapping, including for a frame known to have no prompt.
+	OMPPromptOwnerCaptured bool `json:"-"`
+	// OMPPromptUncertain marks frames arriving after an unobserved prompt
+	// response. They are retained but cannot contribute foreground evidence.
+	OMPPromptUncertain bool `json:"omp_prompt_uncertain,omitempty"`
+
 	// StaleOMPPrompt is a backend ownership verdict, not agentctl wire data.
 	StaleOMPPrompt bool `json:"-"`
 

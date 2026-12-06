@@ -3401,3 +3401,74 @@ An intermediate race selection timed out in `TestIncrementalShellSlowStorageBoun
 while hashing shell snapshots; that stress case was not rerun. No SQL
 statements or schema changed, so PostgreSQL and SQL guard were not triggered.
 No browser, live OMP provider, steering, or full-suite result is claimed.
+
+### Round 22: foreground ownership and inspection accounting
+
+Visibility only (`AC-AGENTS-BACKGROUND-WORK-012.3`, `.5`, `.7`). Native OMP
+wake, steering exclusion, and the existing queue policy are unchanged.
+
+1. **Lifecycle stream ownership.** RED: an ordinary predecessor tool/chunk
+   sequence rewrote the already-dispatched successor's submission before its
+   start marker. Admission and recovery, not stream frames, install the OMP
+   owner. Lifecycle qualifies identified prompt output before inferring its
+   turn or dispatching a callback, and the orchestrator rechecks ownership
+   before counting foreground evidence. A stale record can still advance
+   durable projection and ACK; its terminal settles its own submission, and
+   a cancellation update can reconcile only its proven existing card.
+2. **ACP ingress ownership.** RED: the parked process forwarder journaled
+   predecessor chunk output under the successor's reused counter. The wire
+   claim freezes the submission, epoch, and counter; `session/update` carries
+   that tuple through conversion, compacted shell output, and replay. A
+   workload launch freezes the same identity at the raw call, without a
+   worker-time generation lookup. Unobserved responses keep ingress
+   attribution uncertain until an authoritative response closes that window;
+   those frames retain their records without claiming foreground activity.
+   Pre-wire refusal and explicit cancellation still settle their exact owner.
+3. **Inspection record bytes.** RED: a finite bbolt journal just below its
+   stream or global guard armed that guard when only an inspection envelope
+   was appended. Append, abandonment, and ACK now update exact encoded
+   inspection bytes in the same transaction as the retained totals. A
+   capacity read subtracts only that stream's inspection bytes from its
+   stream total, and all streams' inspection bytes from the journal total,
+   using one snapshot. Ordinary inspection admission uses the smaller
+   configured budget (or the existing uncapped-journal offer cap).
+   Total retention, terminal reserve, and physical pressure still include
+   every record. Opening retained journals rebuilds accounting in the existing
+   validation scan; the guard path has no record scan. Capacity and ACK waits
+   happen outside the append arbiter.
+
+The three `TestReviewRound22*` regressions cover SQLite projection with a
+bbolt-backed ACK, two-pipe ACP with a parked production forwarder, and exact
+inspection exclusion/ACK on independent stream and global logical guards.
+Legacy bbolt coverage exercises writable and read-only reopen without the
+new counters. The prior exact-card and terminal-winner regressions remain
+in the focused selection. No SQL statements or schema changed, so PostgreSQL
+and SQL guard were not triggered. No browser, live OMP provider, steering,
+or full-suite result is claimed.
+
+GREEN: all six packages passed the focused race selection after formatting
+the changed Go files. From `apps/backend`:
+
+```bash
+pattern='^(TestReviewRound22.*|TestRound21.*|TestOMP.*|TestInspection.*'
+pattern+='|TestForegroundCapacityExcludesInspectionBytes|TestFitInspectionEventDropsOutputThenCutsTitle'
+pattern+='|TestAppendArbiter.*|TestGuardedRetainedStopReportsStalledAppendWithoutReleasingOwner'
+pattern+='|TestDelivery.*Pressure.*|TestDeliveryCancelAPI.*|TestCancelSubmission.*'
+pattern+='|TestLateTerminalKeepsItsSubmissionDuringSuccessorDispatch|TestDeliveryStorageSecondaryErrorPreservesSnapshot'
+pattern+='|TestQueuedACPContentKeepsGenerationAfterPromptEnds|TestIncrementalShell(NoopAndTerminal|OrdinaryTransitionResetsBaseline)'
+pattern+='|TestOpenCodePluginOutcome.*|Test.*Abandon.*Stream.*)$'
+go test -trimpath -race -p=6 -count=1 -timeout=90s -run "$pattern" \
+  ./internal/agentctl/{journal,server/process,server/adapter/transport/acp,server/api} \
+  ./internal/agent/runtime/lifecycle ./internal/orchestrator
+```
+
+The narrower race selection after the lint-driven extractions also passed:
+
+```bash
+pattern='^(TestReviewRound22.*|TestRound21LivePredecessorCancellationCannotClaimNewExecutionCounter'
+pattern+='|TestOMPAbandonedCancelReleasesPromptWhileForwardingIsParked|TestQueuedACPContentKeepsGenerationAfterPromptEnds'
+pattern+='|TestForegroundCapacityExcludesInspectionBytes)$'
+go test -trimpath -race -p=6 -count=1 -timeout=90s -run "$pattern" \
+  ./internal/agentctl/{journal,server/process,server/adapter/transport/acp} \
+  ./internal/agent/runtime/lifecycle
+```

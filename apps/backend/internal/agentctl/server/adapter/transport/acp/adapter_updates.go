@@ -36,12 +36,29 @@ type notifWork struct {
 	sync             chan struct{}
 	afterBarrier     func()
 	promptGeneration uint64
+	ompPrompt        ompIngressPrompt
 	// ompMode and attachEpoch are stamped at ingress for the OMP tracker.
 	// ompEvidence carries the frame's inspection reduction, done by the
 	// worker or the cutoff.
 	ompMode     ompIngressMode
 	attachEpoch uint64
 	ompEvidence *ompEvidence
+}
+
+type ompIngressPrompt struct {
+	ref       ompLaunchRef
+	captured  bool
+	uncertain bool
+}
+
+func (owner ompIngressPrompt) stamp(event *AgentEvent) {
+	if owner.captured {
+		event.OMPPromptOwnerCaptured = true
+		event.OMPPromptUncertain = owner.uncertain
+		event.DeliverySubmissionID = owner.ref.SubmissionID
+		event.PromptCounterEpoch = owner.ref.Epoch
+		event.PromptGeneration = owner.ref.Generation
+	}
 }
 
 // enqueueACPUpdate is the SDK-facing notification handler. It pushes the
@@ -57,8 +74,12 @@ type notifWork struct {
 // means we're in a catastrophic stall and slowing the SDK is preferable to
 // silently losing notifications.
 func (a *Adapter) enqueueACPUpdate(n acp.SessionNotification) {
-	item := notifWork{notif: n, promptGeneration: a.currentPromptGeneration()}
-	a.omp.admit(&item)
+	item := notifWork{notif: n}
+	if a.omp != nil {
+		a.omp.admit(&item)
+	} else {
+		item.promptGeneration = a.currentPromptGeneration()
+	}
 	select {
 	case <-a.lifetimeCtx.Done():
 		return
@@ -203,21 +224,25 @@ func (a *Adapter) runUpdateWorker() {
 			if a.ompReduceQueued(item) {
 				continue
 			}
-			a.handleACPUpdate(item.notif, item.promptGeneration)
+			a.handleACPUpdate(item.notif, item.promptGeneration, item.ompPrompt)
 		}
 	}
 }
 
-// handleACPUpdate converts ACP SessionNotification to protocol-agnostic AgentEvent.
-// Runs synchronously on the update worker goroutine; do not call from the SDK's
-// notification path (use enqueueACPUpdate instead). Unit tests invoke this
-// directly to exercise the conversion logic without spinning up the worker.
+// handleACPUpdate converts a notification using its ingress identity, never
+// the prompt currently holding the gate. Direct conversion callers can omit
+// the ownership envelope when it is unavailable.
 //
 //nolint:cyclop // Existing notification conversion branches; prompt identity adds no new conversion path.
 func (a *Adapter) handleACPUpdate(
 	n acp.SessionNotification,
 	promptGeneration uint64,
+	ingress ...ompIngressPrompt,
 ) {
+	var owner ompIngressPrompt
+	if len(ingress) != 0 {
+		owner = ingress[0]
+	}
 	sessionID := string(n.SessionId)
 	if a.agentID == cursorAgentID && a.ignoreCursorChildSession(sessionID) {
 		return
@@ -387,18 +412,18 @@ func (a *Adapter) handleACPUpdate(
 			}
 		}
 	}
-	a.stampUpdateTurnIdentity(leadingEvent, promptGeneration)
-	a.stampUpdateTurnIdentity(event, promptGeneration)
+	a.stampUpdateTurnIdentity(leadingEvent, promptGeneration, owner)
+	a.stampUpdateTurnIdentity(event, promptGeneration, owner)
 	a.stampSessionSettingsReports(sessionID, leadingEvent, event)
 	if n.Update.ToolCallUpdate != nil {
 		for _, controlUpdate := range a.codexControlCardUpdates(sessionID, n.Update.ToolCallUpdate) {
-			a.stampUpdateTurnIdentity(&controlUpdate, promptGeneration)
+			a.stampUpdateTurnIdentity(&controlUpdate, promptGeneration, owner)
 			shared.LogNormalizedEvent(shared.ProtocolACP, a.agentID, sessionID, &controlUpdate)
 			a.sendUpdate(controlUpdate)
 		}
 	}
 	if claudeResumeUpdate != nil {
-		a.stampUpdateTurnIdentity(claudeResumeUpdate, promptGeneration)
+		a.stampUpdateTurnIdentity(claudeResumeUpdate, promptGeneration, owner)
 		shared.LogNormalizedEvent(shared.ProtocolACP, a.agentID, sessionID, claudeResumeUpdate)
 		a.sendUpdate(*claudeResumeUpdate)
 	}

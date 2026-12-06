@@ -44,7 +44,7 @@ func (m *Manager) DeliveryHealth() DeliveryHealth {
 }
 
 func (m *Manager) refreshDeliveryPressure(ctx context.Context, j *journal.Journal, submissionID string) error {
-	capacity, err := j.ForegroundCapacity(ctx, m.DeliveryStreamID(), m.inspectionOccupiedBytes())
+	capacity, err := j.Capacity(ctx, m.DeliveryStreamID())
 	if err != nil {
 		return err
 	}

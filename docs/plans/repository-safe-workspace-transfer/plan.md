@@ -12,6 +12,7 @@ system_design:
   - ../../specs/tasks/system-design/cross-workspace-task-transfer-provider-dispatch.md
   - ../../specs/tasks/system-design/cross-workspace-task-transfer-root-handoff.md
   - ../../specs/tasks/system-design/cross-workspace-task-transfer-root-writers.md
+  - ../../specs/tasks/system-design/task-launch-initial-brief.md
   - ../../specs/tasks/system-design/cross-workspace-task-transfer-web-recovery.md
 legacy_specs: []
 ---
@@ -344,6 +345,10 @@ rollback.
 Round 60 reviewed `ef9473cecc`: two findings. Settle queued brief
 followers before releasing the marker, and use committed selection
 identity rather than prompt index to dispatch each takeover once.
+
+Round 61 reviewed `f5f775ae0b`: one finding. Give atomic feedback the
+same selected-brief ownership and follower settlement, without routing
+its reserved receipt through the sweep.
 
 ## Verification results
 

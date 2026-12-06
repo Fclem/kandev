@@ -175,53 +175,8 @@ runtime/turn reconciler sets `IN_PROGRESS`. Early gate failures return
 safe WebSocket conflicts. After acknowledgement, report a pre-effect
 refusal through the saved user message instead of an agent transcript.
 
-Add a transaction-scoped delivery-status CAS, not a read-then-update.
-Mark the exact saved user message `blocked` with the closed reason only
-when no delivery status is set and no submission for it was accepted,
-under the same session/delivery fencing used by acceptance. Never
-overwrite a newer disposition, imply delivery, or automatically resend.
-
-Retain the monotonic `task_session_prompt_seq`; add a nullable
-`initial_brief_message_id` to that row, written in the first
-message transaction. If that first dispatch was proved blocked before
-delivery and the session is still `CREATED`, the next distinct user
-message may take brief ownership. Under the existing task/session
-message admission locks, CAS the exact blocked selection to the new
-message in the same transaction that inserts it. Require no accepted
-delivery or in-flight start for the old selection; if unknown, do not
-take over. The winning selection dispatches the guarded start, rather
-than entering `initialTaskBriefQueued`. The old message stays blocked
-and is never replayed. A legacy sequence without a selection is not
-proof that a brief can be sent again. Continue to route true capacity
-waits through their existing queue.
-
-Use the committed `initial_brief_message_id == message.ID` as selection
-identity, never `PromptIndex == 1` or a request-local candidate flag.
-Return the selection and dispatch ownership from message admission; on
-an idempotent replay re-read the committed selection, but do not
-dispatch, enqueue or notify again. Replace all three index-one checks
-in `wsAddMessage` (dispatch-pending marker, feedback notify and saved
-row recovery). Register the exact winner's in-flight marker under
-session prompt admission before another request can choose to queue,
-including on takeover. Only the winning admission can dispatch.
-
-Tag each follower parked solely behind a first-brief dispatch with the
-exact selected message ID and its own saved message ID. Serialize the
-enqueue decision and write under the same `withSessionPromptAdmission`
-fence. If a follower observes its selected predecessor is already
-blocked before enqueue, mark that saved follower blocked instead of
-queuing it behind a finished dispatch.
-
-When the first brief is proved refused before effect, settle the
-selected message and its unclaimed followers together in one writer
-transaction under that fence: apply the exact blocked-status CAS,
-dequeue those followers, and retain their messages visibly blocked
-with the same reason. Do not remove unrelated capacity or workflow
-queue entries, or touch accepted or superseding deliveries. Resolve
-an uncertain commit by re-reading the exact settlement before
-clearing the in-flight marker. Release the marker only after committed
-settlement; do not invoke the normal queue drain on the blocked path.
-This keeps a later brief takeover from overtaking stale followers.
+The [initial brief delivery contract](task-launch-initial-brief.md)
+owns selection, blocked delivery, and settlement of queued followers.
 
 Hold `taskSchedulingClaim` through launch outcome; successful profile
 resolution does not commit a pre-effect deferral. Record the prior

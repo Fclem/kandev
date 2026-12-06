@@ -22,6 +22,7 @@ system_design:
   - ../../specs/tasks/system-design/cross-workspace-task-transfer-provider-dispatch.md
   - ../../specs/tasks/system-design/cross-workspace-task-transfer-root-handoff.md
   - ../../specs/tasks/system-design/cross-workspace-task-transfer-root-writers.md
+  - ../../specs/tasks/system-design/task-launch-initial-brief.md
 ---
 
 # Task 03: Explain and verify repository-backed transfers

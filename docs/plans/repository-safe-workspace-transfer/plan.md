@@ -491,6 +491,10 @@ Round 94 reviewed `e978d00738`: one finding. Only an admitted prompt
 claim can create a turn-start restore marker. Pre-claim model-switch
 admission requeues without one.
 
+Round 95 reviewed `358f2a0405`: one finding. Capture the locked terminal
+identity before the queued claim clears `completed_at`, then carry it
+through prompt claim rollback and the turn-start callback.
+
 ## Verification results
 
 The SQLite diagnostic probe used `seedTaskTransferFixture` and the real

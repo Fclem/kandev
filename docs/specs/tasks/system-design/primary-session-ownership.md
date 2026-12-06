@@ -105,11 +105,16 @@ back the old fallback. A stale rollback or successor primary cannot
 promote. Revalidate profile inputs before either write.
 
 Only a turn-start requeue of an admitted prompt claim that revived a
-terminal primary can create a stop recheck. Pass the claim's exact
-dispatch token, turn ID and previous terminal identity from
-`claimPromptDispatch` and `acknowledgePromptClaim` through the after-claim
-callback, `applyQueuedTurnStartAfterClaim` and
+terminal primary can create a stop recheck. In
+`claimSessionRunningForPrompt`, capture the locked COMPLETED primary's
+state, `completed_at`, start-attempt identity and queue incarnation
+before the RUNNING update refreshes `freshSession` in place. Bind this
+snapshot to the successful revival CAS. After turn creation, pair it
+with the exact reservation's dispatch token and turn ID on
+`promptClaimRollback`. `acknowledgePromptClaim` passes that authority
+through `applyQueuedTurnStartAfterClaim` and
 `newQueuedTurnStartTransitionRequeue` to `requeueQueuedTurnStartEntry`.
+Lifecycle prompts do not use this requeue and carry no such authority.
 Use that same authority on the `processed=false` path; a queue
 reservation or a terminal state read is not proof of a prompt claim.
 Carry them through `RequeueAtHeadForSession` into

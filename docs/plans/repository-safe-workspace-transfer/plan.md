@@ -479,6 +479,10 @@ Round 91 reviewed `b4b1e8939c`: one finding. Resolve the turn-start
 marker even when rollback loses or is skipped, then wake the actual
 recipient without ranking from a superseded claim.
 
+Round 92 reviewed `bc9b344bab`: two findings. Recovery cannot settle a
+live original dispatch, and recipient wakes follow source guard and
+reservation release.
+
 ## Verification results
 
 The SQLite diagnostic probe used `seedTaskTransferFixture` and the real

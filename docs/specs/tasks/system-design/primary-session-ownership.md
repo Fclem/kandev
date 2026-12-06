@@ -132,15 +132,27 @@ superseded (including the source parked or completed by the switch,
 or an unapplied transition's completion-owned handoff), void only its
 `awaiting_restore` record without ranking or restoring source state.
 The superseding transition owns its own state and primary effects.
-After commit, wake the ordinary drain for the entry's current recorded
-recipient, not the old source. A removed entry needs no wake.
+Return the entry's recorded recipient as a wake intent, not an inline
+drain. A removed entry needs no wake.
 
 On guard relock failure, unreadable ownership or ambiguous commit,
 leave the marker and schedule exact same-boot protected recovery.
+Under the source cancel-in-flight guard, recovery skips an original
+dispatch reservation that can still run its own exit. Classify only
+after the exact exit hands off, or after verifying that no live
+reservation holds that token. A restart of the service generation
+alone is not proof if an old worker can outlive its join. Skip live
+owners without restore, ranking, void or wake.
+
 Recovery distinguishes either committed restore, a verified superseded
 claim, and a still-owned proved unsent restore to retry. Unknown proof
-never authorizes ranking or retirement. A retry or restart must wake
-the current recipient after resolving the marker.
+never authorizes ranking or retirement. The live queued worker calls
+`finishQueuedTurnStartRestart` with the wake intent only after releasing
+the source guard and `clearQueuedDispatchInFlightIfCurrent`. Honor the
+intent even with empty `redrainSessionID`; deduplicate against the
+existing redrain. Recovery likewise wakes the current recipient after
+commit, with no session guard held and no original dispatcher still
+owning the exit.
 
 Whichever dispatcher claims that entry owns the recheck with its
 exact dispatch token. Publish that ownership under the queue writer

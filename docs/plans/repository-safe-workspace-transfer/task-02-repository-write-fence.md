@@ -9,6 +9,7 @@ spec: ../../specs/tasks/requirements/cross-workspace-task-transfer.md
 requirements:
   - REQ-TASKS-CROSS-WORKSPACE-TRANSFER-001
   - REQ-TASKS-HOST-SETUP-PROCESS-LIFETIME-001
+  - REQ-TASKS-PRIMARY-SESSION-OWNERSHIP-001
 acceptance_criteria:
   - AC-TASKS-CROSS-WORKSPACE-TRANSFER-001.7
   - AC-TASKS-CROSS-WORKSPACE-TRANSFER-001.8
@@ -16,6 +17,7 @@ acceptance_criteria:
   - AC-TASKS-HOST-SETUP-PROCESS-LIFETIME-001.1
   - AC-TASKS-HOST-SETUP-PROCESS-LIFETIME-001.2
   - AC-TASKS-HOST-SETUP-PROCESS-LIFETIME-001.3
+  - AC-TASKS-PRIMARY-SESSION-OWNERSHIP-001.5
 system_design:
   - ../../specs/tasks/system-design/cross-workspace-task-transfer.md
   - ../../specs/tasks/system-design/cross-workspace-task-transfer-repository-bindings.md
@@ -24,6 +26,7 @@ system_design:
   - ../../specs/tasks/system-design/cross-workspace-task-transfer-root-writers.md
   - ../../specs/tasks/system-design/task-launch-initial-brief.md
   - ../../specs/tasks/system-design/task-launch-first-turn-ownership.md
+  - ../../specs/tasks/system-design/primary-session-ownership.md
   - ../../specs/tasks/system-design/cross-workspace-task-transfer-web-recovery.md
 ---
 
@@ -104,7 +107,10 @@ system_design:
    On both dialects race each source policy against boot-ready on the same execution, then a crash and verified idle-reaper release. A live state change still permits policy; terminal retires without stop, the idle release still requires durable Park projection (without a stop) or Complete, and a new start-attempt identity supersedes the pending policy.
    On both dialects interrupt after the Complete CAS or Park stop intent commits, then attempt resume, Web prompt and set-primary during backoff and after restart. Each conflicts until the exact old execution stops; retry cannot reuse it or stop the new execution. Drive synchronous stop completion with a callback that needs the released cancel guard.
    On both dialects delete the destination during Park stop-pending with no other candidate, including across restart. The deletion records fallback; only proof of the exact stop permits promotion, and a newer primary is never replaced.
+   On both dialects stop the primary (COMPLETED and CANCELLED) with the only eligible Park source in pre-phase or stop-pending, including restart. Promote only after exact Park settlement and only while that same stopped incarnation stays primary; no Complete fallback and no overwrite of a user-selected replacement.
+   Inject failure after deleting the primary but before postcommit queue cleanup. The replacement or deferred fallback is already committed. Race a stale pre-read of `is_primary` with a user promotion; deletion ranks and writes from the locked primary, not the snapshot. If the next ranked source also awaits a stop, transfer the fallback without a gap.
    Fail the Park WAITING_FOR_INPUT CAS after staging writes; neither parking nor stop intent is committed. Take over the same execution and verify its terminal and failure events settle normally. For an idle-reaper-released execution, assert the durable parking marker and WAITING projection before obligation retirement.
+   On both dialects observe the accepted Park and Complete state events, task activity update and ceiling release/sweep after commit. Inject a lost commit response: exact read-back runs the committed effects before stop; stop-phase retry does not repeat the transition.
    Stop during activation and during a terminalized-destination replacement. No worker starts from a deferred callback after Stop; no new launch or stop admission after the generation gate closes. Verify cancellation reaches admitted work, the bounded join precedes scheduler/watcher shutdown, and startup recovery does not double-launch against an old admitted attempt that returns late.
    Inject a route read error and, separately, a verified mismatched route on the FAILED replacement path. The error preserves the owner and retries the exact operation without split fallback; mismatch settles only that predecessor and never launches a replacement. Run protected cutover with both source/destination ID orders and stage attachments without re-entering either admission gate.
    On both dialects attempt MCP review rollback with a protected first-turn owner on the selected session. Conflict is detected before any snapshot/primary restoration; selected session, queue, attachments and primary stay intact, and that owner can still dispatch or settle.
@@ -160,7 +166,7 @@ system_design:
 - Fence `ReplaceSession[ForIdentity]` and `RestoreSession[ForIdentity]` in the store and memory backend, including MCP queue snapshots and `restoreCoalescedAdmission`. Use the ordered task/queue/turn/delivery/session writer fences in `repository_dispatch_recovery.go`, `repository_send_now_recovery.go`, exact brief acknowledgement and `sqlite/agent_delivery.go` acceptance. Move `sqlite/attachment.go` task locking ahead of the queue lock. Persist exact first-turn acceptance before claim cleanup can remove its evidence.
 - Move the task archive lock before the inner advisories in `sqlite/agent_delivery_reconstruction.go`. Fence queue transfer and preparation/compensation in `messagequeue/service_session_transfer.go`, `service.go` and the SQL/memory transfer paths. In `prepareWorkflowStepSession` and the shared reuse/create helpers, use one queue/primary/route cutover transaction for authorized WIP moves, with durable attachment compensation and exact read-back. In MCP review rollback reserve selected and affected session incarnations before snapshot or primary writes. Keep `task_sessions.first_turn_accepted_json` out of generic writers and restore snapshots, and settle marker-less legacy predecessors without reopening brief selection.
 - In `event_handlers_workflow.go`, cover explicit and implicit terminalized auto-start destinations, exact passthrough claim/return and cancellation settlement; propagate protected refusal through `processOnEnter`/`finalizeStepEnter`. Persist independent `workflow_source_end_obligations` on both dialects; classify source identity drift, and fence takeovers behind committed stop phases. In `workflow_profile_session_lifecycle.go` commit Park then stop synchronously under the worker's context. Apply the source fence to user launch/prompt/resume, primary promotion, `primary_session_candidate.go` fallback and MCP snapshot rollback. In `orchestrator/service.go` register the generation worker after scheduler activation; gate and join its work before scheduler/watcher shutdown.
-- In `task_operations.go` and `sqlite/session_primary.go` record deferred fallback under `lockPrimaryTaskTx` with primary deletion. Commit the Park marker, stop intent, session CAS and obligation phase in one repository transaction. For MCP snapshot rollback compare current primary and restore session snapshots and primary in one transaction, without the unconditional setter.
+- In `task_operations.go`, `sqlite/session.go` and `sqlite/session_primary.go` make removal fallback part of the actual deletion transaction, using the pure shared `primary_session_candidate.go` ranking under the task lock. In `event_handlers_streaming.go`, record deferred stop fallback against the exact stopped primary. Commit Park's marker, stop intent, session CAS and phase together; reuse accepted-transition effects after Park or Complete. For MCP snapshot rollback compare current primary and restore session snapshots and primary in one transaction, without the unconditional setter.
 - Add the nullable task state token on both dialects; include `tasks.launch_scheduling_token` in the previous-stable schema replay manifest. Existing SCHEDULING rows without a token cannot be acquired as rollback ownership.
 - In lifecycle `manager_launch.go` (`shouldPrepareEnvironment`), `env_preparer_local.go` and `env_preparer_worktree.go`, run only outstanding steps after checkout validation and force `WorkspaceReuseRequired` for the elected launch. Root settlement leaves a live claim `creating`; only recovery without a live finalizer can publish `ready` itself.
 - Persist `task_sessions.root_restore_origin_json` at root loss. Wire `service_turns.go`, `executor_resume.go`, `executor_delivery_identity.go`, lifecycle `{executor_backend,manager_lifecycle,persistence,session,session_workspace_identity}.go`, launch/restore request types and harness-generation commits to carry a three-state original CWD separate from launch locators. Add `maintenance root-handoff` through the same non-migrating launcher/maintenance plumbing as provider settlement.

@@ -6,6 +6,7 @@ requirements:
   - REQ-TASKS-CROSS-WORKSPACE-TRANSFER-001
   - REQ-TASKS-CROSS-WORKSPACE-TRANSFER-005
   - REQ-TASKS-HOST-SETUP-PROCESS-LIFETIME-001
+  - REQ-TASKS-PRIMARY-SESSION-OWNERSHIP-001
 system_design:
   - ../../specs/tasks/system-design/cross-workspace-task-transfer.md
   - ../../specs/tasks/system-design/cross-workspace-task-transfer-repository-bindings.md
@@ -14,6 +15,7 @@ system_design:
   - ../../specs/tasks/system-design/cross-workspace-task-transfer-root-writers.md
   - ../../specs/tasks/system-design/task-launch-initial-brief.md
   - ../../specs/tasks/system-design/task-launch-first-turn-ownership.md
+  - ../../specs/tasks/system-design/primary-session-ownership.md
   - ../../specs/tasks/system-design/cross-workspace-task-transfer-web-recovery.md
 legacy_specs: []
 ---
@@ -439,6 +441,11 @@ Round 82 reviewed `f420fd3c79`: four findings. Persist primary
 fallback across an exact stop, commit Park and its stop intent
 atomically, retain Park's projection after idle release, and CAS the
 primary with rollback snapshots.
+
+Round 83 reviewed `525270c225`: three findings. Persist stop and
+removal fallbacks under the primary task lock, share transactional
+candidate ranking, and preserve accepted-transition effects after
+atomic Park and Complete.
 
 ## Verification results
 

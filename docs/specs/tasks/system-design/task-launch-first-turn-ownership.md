@@ -156,18 +156,11 @@ when no worker is active. Return the retryable conflict until the
 worker proves that exact execution stopped or gone. Then re-admit the
 new operation; it must never reuse the old execution.
 
-When removing the primary, resolve fallback eligibility under
-`lockPrimaryTaskTx` in the deletion transaction. Promote an ordinary
-eligible fallback there, or retire-and-promote an eligible pre-phase
-source as above. If only stop-pending candidates remain, use the
-existing ranking to record deferred primary fallback on the selected
-exact obligation. After proving the recorded stop or absence, retire
-the obligation and conditionally promote the source in one transaction
-under the same task lock. Recheck that the task still has no primary
-and that the source remains an eligible automatic candidate. If the
-source became ineligible, re-evaluate remaining candidates; never
-overwrite a newly selected primary. The intent survives restart and
-does not depend on re-running the deletion handler.
+Use the [primary session ownership contract](primary-session-ownership.md)
+for stop and removal fallbacks. Stop fallback retains the terminal
+primary's exact identity while a Park source settles. Removal
+fallback may temporarily leave no primary. Both decisions are durable
+under the task lock and retirement rechecks the primary before promoting.
 
 Complete must report an outcome. Commit the terminal session-state
 CAS before any stop, recording the exact execution as stop-pending
@@ -182,9 +175,8 @@ WAITING_FOR_INPUT CAS and the obligation's stop-pending phase together.
 If the exact execution is already gone, write the marker and state
 and retire without creating a stop intent. No pre-phase failure
 may leave a tombstone that suppresses that execution's later events.
-Pre-phase takeover or retirement compare-clears only an unconsumed
-intent and parking marker stamped with this obligation and execution,
-never a committed stop intent or a successor's marker.
+A pre-phase obligation has no stamped intent or parking marker;
+its takeover retires only the obligation, not session metadata.
 Do not enter the detached `parkSessionForProfileSwitch` branch.
 For either policy, release guards needed by synchronous terminal
 callbacks before stopping the exact execution synchronously in the
@@ -194,6 +186,13 @@ verified absence, not from an in-memory claim. Retry without rewriting
 the state or replaying workflow transitions. A committed stop phase
 uses the recorded post-step fence; unrelated state drift cannot
 authorize a stop of another execution or erase a still-live exact stop.
+
+After the Park or Complete state transaction commits, or exact
+read-back confirms an ambiguous commit, run the accepted-transition
+effects of `transitionTaskSessionState`: publish session state and
+task activity and release ceiling capacity with its sweep signal.
+Run them before releasing the guard for the stop; a retry of the
+stop is not another accepted transition and does not replay them.
 
 The WIP entry cannot dispatch until its promotion resolves the target
 session, even if the task's WIP flag is already admitted. Use the same

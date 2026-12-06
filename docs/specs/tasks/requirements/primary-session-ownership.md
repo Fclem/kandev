@@ -10,8 +10,9 @@ owners:
 
 ## Overview
 
-Each task has one primary session. Status projections, task-level prompts, and
-the default conversation use it. The task system owns this contract because it
+A task with eligible sessions normally has one primary session. Status
+projections, task-level prompts, and the default conversation use it.
+The task system owns this contract because it
 stores task sessions and their primary flag. Workflow steps choose their
 recipients under [workflow session lifecycle](workflow-profile-session-lifecycle.md);
 this document covers how the flag itself changes and how Kandev replaces a
@@ -41,16 +42,17 @@ return to an earlier conversation.
 - **AC-TASKS-PRIMARY-SESSION-OWNERSHIP-001.1:** When a session update does not
   request a promotion, an ordinary full-row write shall preserve the stored
   primary flag. A snapshot-guarded rollback may release only its still-owned
-  selection.
-  A session copy read before a promotion shall not make an earlier session
-  primary again, and the task shall keep exactly one primary session.
+  selection. A session copy read before a promotion shall not restore the
+  earlier primary. A task shall never have more than one primary, including
+  while automatic fallback is deferred.
 - **AC-TASKS-PRIMARY-SESSION-OWNERSHIP-001.2:** When the primary session stops
   or is deleted, an automatic promotion shall prefer a nonterminal session that
   uses the current step's effective profile and shall rank a parked session
   below other healthy candidates. A session with an open recovery block for
   its current incarnation and generation, an unreadable recovery block, or an
   action-required dynamic route shall not inherit the role after a stop. If
-  no other active candidate exists, the stopped primary keeps the role.
+  no other active candidate exists, the stopped primary keeps the role unless
+  an eligible deferred Park fallback resolves under `001.5`.
   After a deletion, a nonterminal session awaiting recovery shall remain the
   last fallback. Within a rank, running, then other active, then idle sessions
   win. A FAILED rollback while a live, unaccepted resume attempt still owns
@@ -60,11 +62,21 @@ return to an earlier conversation.
 - **AC-TASKS-PRIMARY-SESSION-OWNERSHIP-001.3:** An automatic promotion shall
   never select a terminal session. After a stop, it shall still require an
   active session. After a deletion, it may select any nonterminal session. When
-  only sessions without a matching profile remain, one of them shall still
-  become primary.
+  only eligible sessions without a matching profile remain, one of them
+  shall still become primary.
 - **AC-TASKS-PRIMARY-SESSION-OWNERSHIP-001.4:** An automatic promotion shall
   not move queued messages between sessions or change an explicit session
   selection.
+- **AC-TASKS-PRIMARY-SESSION-OWNERSHIP-001.5:** Ordinary automatic promotion
+  shall exclude a source with an unfinished workflow end policy. On
+  primary deletion, removal may take over an otherwise eligible source
+  before policy commit. If only stop-pending candidates remain, the task
+  may temporarily have no primary; the deletion shall persist fallback
+  until the recorded stop settles. On a primary stop, retain the stopped
+  primary while an otherwise eligible Park source finishes, then promote
+  only if that exact stopped session is still primary and the Park source
+  is eligible. A deferred promotion shall survive restart and never
+  replace a newer primary. A pending Complete source is not a stop fallback.
 
 ## Out of scope
 

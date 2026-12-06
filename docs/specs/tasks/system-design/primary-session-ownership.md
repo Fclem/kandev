@@ -33,8 +33,8 @@ its session-bound targets.
   and revision guarded variants. It writes the session's other columns.
 - `bestPrimarySessionCandidate` in `orchestrator/primary_session_candidate.go`
   chooses the session for an automatic promotion.
-- `maybePromotePrimary` runs when a session reaches a terminal state, and
-  `promoteNextPrimaryAfterRemoval` runs after a session is deleted.
+- `maybePromotePrimary` runs on a terminal transition. The session deletion
+  writer handles removal fallback in the same transaction as deletion.
 
 ## Data and contracts
 
@@ -75,20 +75,51 @@ so a task with only unmatched sessions still gets a primary (`001.3`).
 
 ## Control flow
 
-`maybePromotePrimary` passes `true, true`, retaining active-only selection and
-excluding sessions awaiting recovery. With no healthy active candidate, the
-stopped primary keeps the role. `promoteNextPrimaryAfterRemoval` passes
-`false, false`, excludes terminal sessions and keeps an awaiting-recovery
-nonterminal session as its final fallback.
+`maybePromotePrimary` retains active-only selection and excludes sessions
+awaiting recovery. Under `lockPrimaryTaskTx`, verify the stopped
+session ID and incarnation still hold primary and are terminal. Prefer
+an ordinary eligible active candidate. When blocked only by an
+otherwise eligible Park source before policy commit or while its exact
+stop is pending, record stop fallback on the top-ranked Park obligation
+with the stopped primary identity. Complete sources never qualify.
+Keep the stopped primary while waiting. On Park settlement, promote
+the source only if it is still active, parked and not awaiting recovery
+and the exact terminal primary still holds the role. Otherwise retire
+the stop-fallback record; pre-policy takeover or terminal retirement
+also drops it.
+
+Resolve task authorization and the step's effective profile before
+entering the removal transaction. Acquire lifecycle admissions for
+pending candidates in session-ID order before cancel/SQL fences. In the
+`session.go` deletion writer, under the existing task lock, re-read
+the deleted row's `is_primary` with its exact incarnation rather than
+trusting the service's snapshot. If it is primary, load remaining
+sessions, obligations and current recovery eligibility in the same
+transaction. Factor the ranking out of `rankPrimarySessionCandidate`
+into `task/models` so both the service and repository use the same
+pure function on the supplied profile, parking, recovery eligibility
+(`automaticPrimaryRecoveryActionPredicate` in SQL) and session state.
+The existing removal recovery fallback remains last among ordinary
+eligible sessions. If the set of pending candidates or workflow entry
+changed since admission, release and retry before deleting.
+
+Before commit, promote an ordinary candidate, otherwise retire-and-promote
+an eligible pre-phase source, otherwise record removal fallback on the
+top stop-pending obligation. The last case temporarily leaves no primary.
+The exact-stop retirement transaction uses the same ranking under the
+same lock, conditioned on still having no primary. If the next choice
+is stop-pending, rebind the fallback record there atomically. Do not
+re-run the deletion service after commit. Publish the actual committed
+primary change independently of postcommit queue cleanup.
 
 A FAILED rollback does not promote while the existing registry contains a live,
 unaccepted startup attempt. The lookup reads acceptance under the registry
 lock and releases it before promotion storage work. Provider acceptance
 transfers startup ownership even while the attempt remains registered until
 its deferred finish. Accepted, cancelled and finished attempts do not retain
-this suppression. Both automatic paths still use `SetPrimarySession`;
-explicit primary selection and its authorization remain unchanged. No queue
-is moved and no unknown prompt outcome is retried (`001.4`).
+this suppression. Explicit primary selection keeps its authorization and
+obeys the [protected source fence](task-launch-first-turn-ownership.md).
+No queue is moved and no unknown prompt outcome is retried (`001.4`).
 
 ## Failure and recovery
 
@@ -98,8 +129,10 @@ leaves the previous state, as before.
 
 ## Persistence
 
-No schema or migration change. Existing rows with two primaries are not
-repaired by this change; the next promotion of the task demotes both.
+Deferred fallback persists with the source end-policy obligation
+(`001.5`), including the exact stopped primary identity for stop fallback.
+No uniqueness repair for existing duplicate primary rows; the next
+promotion of their task demotes both.
 
 ## Security
 

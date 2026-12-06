@@ -332,6 +332,10 @@ Round 57 reviewed `f0df4b2ca4`: two findings. Keep the synchronous
 create-and-start indicator with an owned handoff, and fence all
 scheduling claims and full-row writes by exact token ownership.
 
+Round 58 reviewed `b2d7714530`: three findings. Preserve scheduling
+ownership through start-owned profile switches, avoid eager
+`IN_PROGRESS` on first messages, and keep non-claim starts admissible.
+
 ## Verification results
 
 The SQLite diagnostic probe used `seedTaskTransferFixture` and the real

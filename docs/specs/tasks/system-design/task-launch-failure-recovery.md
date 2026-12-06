@@ -122,22 +122,50 @@ runtime state (`IN_PROGRESS` or `SCHEDULING`). After `IntentPrepare`,
 `prepareStartAgentSession` acquires the guarded scheduling claim and
 returns the existing `SCHEDULING` response for an admitted start. Carry
 the exact server-issued token, task and prepared session in the internal
-`startAgentDispatch`. `IntentStartCreated` adopts only that claim; a stale
-handoff does not launch or acquire a replacement. The synchronous owner
-releases on every no-dispatch exit, including settlement failure and
-`CreatedIdentityLost`. Once handed off, the async owner releases on
+`startAgentDispatch`. At `LaunchSession(IntentStartCreated)` entry,
+validate a carried claim before initial-prompt admission, seam 2 or
+`claimDeferredLaunchForStart`. A stale handoff does not launch or
+acquire a replacement. A tokenless dispatch (including Quick Chat)
+uses ordinary guarded acquisition, not stale-handoff handling.
+The synchronous owner releases on every no-dispatch exit, including
+settlement failure and `CreatedIdentityLost`. Once handed off, the async owner releases on
 every exit, even before reaching `startCreatedSession`. Do not dispatch
 before identity settlement. A capacity deferral that retained a queued
 destination keeps `SCHEDULING` under the queued owner's rules.
 
-Apply the existing `scheduleTaskForSession` session and task-state
-guards to both `startCreatedSession` and `beginTaskScheduling` for
-`startTask`. Create a claim only on a guarded state transition. Do not
-write `SCHEDULING` over `IN_PROGRESS` or record `IN_PROGRESS` or
-`SCHEDULING` as restorable. Key the in-process registry by token, not
-task alone: join only the active claim matching the row's token and task;
-release or remove only that claim. An unowned `SCHEDULING` row is not a
-rollback target.
+Keep existing session and task guards for a prepared-session start.
+For `beginTaskScheduling` in `startTask`, the task-state transition
+set is empty state, `TODO`, `CREATED`, `REVIEW` and `FAILED`. A miss
+does not refuse the launch: join a matching claim or proceed without
+a claim or state write. Session guards apply only when reusing a
+prepared session, not before one exists. Neither `IN_PROGRESS` nor
+`SCHEDULING` is a restorable prior state. Key the in-process registry
+by token; join and release only the claim matching the row token and
+task. Unowned `SCHEDULING` is not a rollback target.
+
+Carry the claim in the internal launch context through
+`admitInitialCreatePrompt` and message-driven `ProcessOnTurnStart`.
+A profile switch or step change on behalf of this start preserves
+its token when it still owns scheduling; if it is the first scheduling
+write, acquire the guarded claim with the actual prior state. Rebind
+the exact claim's prepared-session admission to the selected replacement
+before launch (as for seam-2 rekeying); preserve workflow step and
+park/complete semantics. Only a switch outside that start's claim is a
+takeover that revokes the token. The matching context does not override
+task-state or successor fences.
+
+For `message.add` that starts or resumes an agent, skip the eager
+`ensureTaskInProgress` transition. The start uses guarded scheduling
+where applicable; a genuine running agent retains the existing prompt
+behavior. Hand ownership from the synchronous message admission to async
+dispatch, releasing on any path that neither starts nor retains a queued
+destination. Before acknowledging a message, return typed gate refusals
+as safe WebSocket conflicts. If the refusal occurs after message
+acceptance, do not rewrite the acknowledgement: conditionally mark the
+exact saved user-message delivery blocked with the same closed reason
+through the existing delivery-message update. Do not overwrite an already
+accepted or superseding delivery attempt. No agent failure transcript,
+automatic resend or reclassification of the message as delivered.
 
 Hold `taskSchedulingClaim` through launch outcome; successful profile
 resolution does not commit a pre-effect deferral. Record the prior

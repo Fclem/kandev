@@ -31,19 +31,40 @@ effects, not by helper name: move relocation's `worktree move`, `fetch`
 and `update-ref` out of `runBoundedGitInspect` to the gated writer path.
 
 Only allowlisted local Git inspection that cannot invoke helpers or
-write state may bypass a permit. Apply one inspection profile across
-the worktree manager: `GIT_OPTIONAL_LOCKS=0`, `core.fsmonitor=false`,
-disabled hooks, `GIT_NO_LAZY_FETCH=1`, no external diff or textconv, and no
-network or submodule recursion. This is also the only profile permitted
-in adoption's commit-time proof. `status` and worktree diffs can still
-invoke configured clean/process filters. Route those through the gated
-launcher for cleanup audits, archive manifests and relocation whenever
-filters can run or their absence cannot be proved. Do not disable
-filters to change a cleanliness result. If a read-only proof cannot use
-the gated path (adoption's transaction or transfer preflight), refuse
-the proof rather than invoke a helper. Run network inspection such as
-`ls-remote` before root admission, or use the gated launcher outside
-any SQL transaction if the admitted operation still needs it.
+write state may bypass a permit. Share the profile across
+`runBoundedGitInspect` and `gitBytes`: `GIT_OPTIONAL_LOCKS=0`,
+`core.fsmonitor=false`, disabled hooks, `GIT_NO_LAZY_FETCH=1`, no
+external diff or textconv, and no explicit recursive fetch or network
+transport. This is the only profile permitted in adoption's commit-time
+proof. Never suppress submodule dirtiness: when checking cleanliness use
+`--ignore-submodules=none` even when fetch recursion is disabled.
+
+Worktree `status` and diff can invoke clean/process filters. To exempt
+them, prove absence in the effective config of the checkout and every
+populated nested submodule they inspect. If that cannot be proved,
+gate the command for cleanup, registration-failure compensation,
+archive manifests and relocation, outside SQL. Do not disable filters
+to get a different cleanliness result. Adoption's commit-time proof
+and transfer preflight have no permit path; refuse an unprovable read.
+Task-delete preflight and admission use the same permit-free proof:
+`InspectDirtyWorktrees` returns a recoverable `CleanupInspectionError`
+without running unsafe status. Preflight reports `unknown` and requires
+discard consent. Without the existing `AllowUnverifiedWorkspaceChanges`
+acknowledgment, admission returns the retryable inspection failure, not
+dirty or clean.
+
+Before any permit-free object read, check effective
+`extensions.partialClone` and `remote.*.promisor` using config reads
+that need no objects. With a promisor (including in a Git child such as
+submodule status), require verified no-lazy-fetch support in the actual
+Git executable. Accept upstream versions known to contain the change
+or an explicit capability proof for a backport; an unrecognized version
+or merely setting the variable is not proof.
+Keep object-free identity/config reads available. For a potentially
+fetching read without proof, use a permit outside SQL where allowed;
+otherwise return an unproved inspection without starting the read.
+Run explicit network inspection such as `ls-remote` before root
+admission or through the gated launcher outside SQL.
 
 On Unix the gated helper starts as a dedicated OS session leader and
 stays alive as its anchor; it does not `exec` the workload. It waits on
@@ -148,9 +169,29 @@ any gated audit or script, with a stable operation ID, owning task and
 placement, requested cleanup policy and originating operation identity.
 Under the owner fence, find an unfinished intent by originating
 operation and worktree incarnation before allocating an ID. A retry of
-that operation reuses the intent; a competing operation returns busy.
-Reserve the relation with root mutations for SQLite and PostgreSQL
-`NOWAIT`. Unfinished removal blocks transfer as `cleanup_active`.
+that operation reuses the intent. Reserve this relation with root mutations
+for SQLite and PostgreSQL `NOWAIT`. Unfinished removal blocks transfer as
+`cleanup_active`.
+
+An independent removal for the same incarnation records its own
+checkpoint as waiting on the exact active checkpoint. Persist this
+dependency before returning busy, including for non-job callers. Jobs park
+in retry-wait without spending bounded retries. Keep the claim generation
+monotonic; if a claim already counted toward the budget, credit it once
+in the exact park transaction, separate from the generation used by CAS.
+Neither jobs nor standalone waiters dispatch while blocked. Do not
+merge authority or overwrite the predecessor's policy or evidence.
+
+Retain the predecessor's terminal disposition until waiters consume it.
+On settlement and at startup, resolve the exact dependency under the owner
+fence. If removal and inventory finalization were verified, settle the
+waiter as already removed, without touching a replacement. Otherwise
+when the predecessor is terminal (including superseded), revalidate
+waiting requests with their own authority and audit. Admit one eligible
+successor for the same incarnation in persisted registration order with
+an ID tie-break, and bind remaining waiters to it. Do not infer completion
+from absence of a checkpoint. Promote or close waiters by exact CAS so a
+restart cannot lose a removal request or start two writers.
 
 This applies to both `RemoveByID` and `RemoveByIDWithReceipt` and to
 batch removal. Wire automation retention, environment reset/destroy,

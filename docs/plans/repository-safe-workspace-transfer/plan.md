@@ -287,6 +287,10 @@ Round 46 reviewed `03c1a4cde7`: four findings. Harden unpermitted Git
 inspection, isolate checkpoints from snapshot writes, preserve the
 pre-script audit, and give non-job removals durable ownership.
 
+Round 47 reviewed `8c9c2d12c8`: four findings. Preserve submodule
+dirtiness, cover all status launchers and delete inspection, account for
+partial-clone Git compatibility, and persist competing removal waiters.
+
 ## Verification results
 
 The SQLite diagnostic probe used `seedTaskTransferFixture` and the real

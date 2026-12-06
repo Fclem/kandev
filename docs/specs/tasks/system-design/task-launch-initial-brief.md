@@ -145,6 +145,21 @@ restore a retired or attempted predecessor, or resurrect its followers.
 Refuse a whole-session replacement that would touch any such row;
 do not salvage part of a stale snapshot.
 
+Guard queue transfer too: `TransferSession`, `TransferSessionIdentities`,
+`TransferSessionWithPreparation` and the durable preparation variants,
+including `TransferSessionWithDurableAttachmentPreparation` and their
+memory equivalents. Under the ordered source/destination fences,
+reject moving an unresolved passive or WIP predecessor or any follower
+bound to an unresolved first-turn owner. Respect the same ownership
+on the destination; do not merge into a protected first-turn queue.
+Check before attachment preparation and recheck in the move transaction.
+Conflict leaves entries, claims, pending moves and ownership unchanged;
+if preparation already ran, use the existing attachment compensation.
+Profile switching rolls back through `restoreTaskStateAfterWorkflowSwitchFailure`;
+MCP queue-owner rollback uses the same fence rather than forcing the move.
+Retry only after exact settlement; never rebind a durable first-turn owner
+as an incidental effect of moving its queue.
+
 The brief invocation of `executeQueuedMessageWithReservation` returns
 typed exit evidence instead of only performing side effects. A proved
 persisted incarnation mismatch settles as superseded. A
@@ -348,22 +363,40 @@ the safe reason and time and add `session_id`, `session_incarnation_id`,
 entry for exact retirement. Legacy and ordinary failure records
 without this identity are not automatically cleared.
 
-The lock order for first-turn writers that need these fences is:
-task row, `queue_session_locks`, session-turn advisory fence,
-agent-delivery advisory fence, then `task_sessions` row. Acquire only
-the locks needed, in that order. SQLite takes its writer lock before
+Every transaction that acquires two or more of these writer fences
+takes them in order: task row, `queue_session_locks`, session-turn
+advisory fence, agent-delivery advisory fence, then `task_sessions` row.
+Acquire only the locks needed, in that order. SQLite takes its writer lock before
 read-back. Take the task row before entering `beginSessionMutationTx`
 or other helpers that acquire an inner fence; never acquire it inside
 an already queue/session-locked callback. Bring attachment claim
 (`attachment.go`) into the same order: task row before the queue lock.
+In `lockAgentDeliveryReconstructionTx`, lock and validate the task's
+archive state before the session-turn and reconstruction advisory
+locks. Reconstruction's advisory lock stays after the session-turn
+fence, before any session-row lock. Audit other overlapping writers
+for an acquisition of an outer fence while holding an inner one.
 
 Queue dispatch acceptance (`MarkPendingQueueDispatchAccepted`), Send Now
 acceptance (`MarkPendingSendNowClaimAccepted`), exact brief-owner
 acceptance/ack and direct-start agent-delivery acceptance must all
-participate. Record the first accepted turn or submission identity in
-the current incarnation's durable session state in the same transaction
-as acceptance. This marker outlives queue claim acknowledgement and
-cleanup; a bare claim, attempt or session state is not acceptance.
+participate. Store exact first-turn proof in the dedicated nullable
+`task_sessions.first_turn_accepted_json` column: incarnation, state,
+and for `accepted`, the turn/entry/claim/submission identity and time.
+New session incarnations start `pending`; only the fenced acceptance
+CAS changes that incarnation to `accepted`, in the acceptance
+transaction. It survives queue claim acknowledgement and cleanup.
+Exclude the column from generic session or metadata writes and rollback
+snapshots; clear/reinitialize only on authoritative incarnation
+replacement and delete it with the session.
+
+Legacy rows start without a marker. Under the same fences inspect
+matching `queue_dispatch_claims.accepted`, `queue_send_now_claims.accepted`
+and accepted `agent_delivery_submissions`. Positive evidence is
+acceptance; a missing marker or absent/could-not-read legacy evidence
+is not proof of no acceptance. Fail closed where a mutation requires
+that proof, not for unrelated legacy queue operations. A bare claim,
+attempt or session state never establishes acceptance.
 The diagnostic writer re-reads this marker and current incarnation under
 the shared session lock, then patches only `auto_start_error` against
 the expected prior record. A passive write also rechecks that its exact

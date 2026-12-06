@@ -404,6 +404,10 @@ Round 74 reviewed `270f1f2efc`: two findings. Fence whole-session
 restores against stale first-turn state and unify lock order and
 durable evidence across acceptance writers.
 
+Round 75 reviewed `a727dd7d1d`: three findings. Bring reconstruction
+into the common lock order, persist acceptance outside mutable session
+metadata, and prevent queue transfer from moving protected first turns.
+
 ## Verification results
 
 The SQLite diagnostic probe used `seedTaskTransferFixture` and the real

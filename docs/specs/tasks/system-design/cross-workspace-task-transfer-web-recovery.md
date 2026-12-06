@@ -69,9 +69,10 @@ independent of render timing. No optimistic workspace removal occurs.
   the redacted attempt audit and the existing no-later-same-key-commit barrier;
   do not add a duplicate outside-transaction conflict audit.
 - Destination unavailability, lane capacity, active cleanup, missing or
-  ambiguous repository mapping, and a busy repository runtime are retryable
-  (`destination_unavailable`, `destination_full`, `cleanup_active`,
-  `repository_mapping_required`, `repository_runtime_busy`). After rollback
+  ambiguous repository mapping, a busy repository runtime, and unfinished
+  workspace preparation are retryable (`destination_unavailable`,
+  `destination_full`, `cleanup_active`, `repository_mapping_required`,
+  `repository_runtime_busy`, `workspace_preparation_required`). After rollback
   and the receipt recheck, commit one non-barrier `conflict` row and return its
   specific 409. A lost response stays uncertain until a check commits or meets
   a terminal result, because the exact request may commit once the cause clears.

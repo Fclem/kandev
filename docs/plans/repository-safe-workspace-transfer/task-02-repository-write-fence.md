@@ -18,6 +18,7 @@ system_design:
   - ../../specs/tasks/system-design/cross-workspace-task-transfer-provider-dispatch.md
   - ../../specs/tasks/system-design/cross-workspace-task-transfer-root-handoff.md
   - ../../specs/tasks/system-design/cross-workspace-task-transfer-root-writers.md
+  - ../../specs/tasks/system-design/cross-workspace-task-transfer-web-recovery.md
 ---
 
 # Task 02: Verify checkout reuse and fence runtime writes

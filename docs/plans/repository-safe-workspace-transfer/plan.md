@@ -248,6 +248,9 @@ operator to finish setup on the owning task.
 Round 33 reviewed `e3e7d31381`: one finding. Split the Office browser
 specs so each Playwright project discovers its own test file.
 
+Round 35 reviewed `cfca0d2a38`: one finding. The Web recovery rule
+explicitly keeps unfinished preparation retryable under the same key.
+
 ## Verification results
 
 The SQLite diagnostic probe used `seedTaskTransferFixture` and the real

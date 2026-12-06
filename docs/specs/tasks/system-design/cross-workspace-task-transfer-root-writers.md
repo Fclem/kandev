@@ -29,6 +29,10 @@ task-level prepare, including the no-message paths. This also covers
 hooks, filters and other helpers those commands invoke. Classify by
 effects, not by helper name: move relocation's `worktree move`, `fetch`
 and `update-ref` out of `runBoundedGitInspect` to the gated writer path.
+Reset's backend `PushEnvironmentBranch` is also a gated writer: it
+can update backing refs and invoke hooks and credential helpers. Keep
+hooks and noninteractive credential behavior unchanged. The object-free
+`detectBranchRemote` config read can use the permit-free profile.
 
 Only allowlisted local Git inspection that cannot invoke helpers or
 write state may bypass a permit. Share the profile across
@@ -217,9 +221,18 @@ reset job used as a synchronous fence is not a continuation just because
 it has a job ID. Apply the same rule to synchronous destructive delete,
 handoff and rollback callers unless they explicitly transfer all
 remaining effects to a durable owner and return an accepted outcome.
-Use the per-invocation reset operation ID as its caller token. Check
-conflict under the reset admission fence before the new claim can run
-branch push or teardown; release only a reset claim owned by that token.
+Use the per-invocation reset operation ID as its caller token. Under
+the task cleanup barrier, reserve the canonical owner's root attempt
+with the reset claim in the same transaction, checking for competing
+root attempts and unfinished removal checkpoints. Either reservation
+refusing rolls back both. Hold admission before push and through
+teardown and removal; nested writers use that token. Release only this
+caller's reset claim. A push whose tree is not confirmed closed returns
+`ProcessContainmentPendingError` before teardown. Retain the reset
+claim and exact root attempt/child for reconciliation, not ordinary
+failure release. Transfer stays `cleanup_active` until settlement.
+Startup must not cancel the prepared reset barrier out from under an
+unsettled root attempt. After proof, settle it without resuming reset.
 
 Reconciliation must never promote a synchronous checkpoint. Match the
 exact caller token, backend ownership and checkpoint on busy close,

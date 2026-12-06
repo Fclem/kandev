@@ -77,7 +77,7 @@ messages the parent with the reviewed SHA and findings (or explicit clean
 verdict), then archives only itself. End the parent turn after dispatch. Address
 valid findings against the cited source and publish a new revision before
 dispatching again. Reset the clean streak on findings. Stop at three consecutive
-clean rounds or 50 rounds total. Missing, stale, or wrong-model reports do not
+clean rounds or 100 rounds total (the user extended the initial 50-round cap). Missing, stale, or wrong-model reports do not
 count as clean.
 
 Round 1 reviewed `87603fc7c9`: seven findings. The next revision adds a
@@ -303,7 +303,10 @@ Round 50 reviewed `b321fe98db`: one finding. Only durable operations
 reuse removal checkpoints; synchronous requests have unique caller
 tokens and cannot close or inherit another request's checkpoint.
 The 50-round cap was reached without three consecutive clean reviews.
-This last amendment has no subsequent Opus verdict.
+The next review starts the user-authorized extension.
+
+Round 51 reviewed `83ab0ab1ec`: one finding. Reserve reset's root and
+cleanup claims together, and contain the pre-teardown push.
 
 ## Verification results
 

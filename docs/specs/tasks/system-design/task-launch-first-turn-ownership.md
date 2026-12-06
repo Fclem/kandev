@@ -85,9 +85,10 @@ candidate. Persist the exact source end-policy obligation in
 `workflow_source_end_obligations` in the same cutover transaction.
 Key it by route operation, actual source session ID and source
 incarnation; record task, Park/Complete policy, and the source activity
-fence captured at cutover: exact execution ID (or none), session state
-and launch generation. Do not store it in the current-route slot or
-derive the source from that slot.
+identity (`queue_incarnation_id`, `agent_execution_id` or none, and
+`agent_start_attempt_id` or none). Classify current session state
+separately; it is not an identity or an equality fence. Do not store
+the obligation in the current-route slot or derive the source from it.
 Terminalized recommits can share an operation and produce a second
 obligation for a different source. Later routes cannot overwrite either.
 
@@ -104,30 +105,39 @@ helpers and `prepareWorkflowStepSession`:
   the durable obligation pending, not a switch error. Never move the
   first turn back or replay completed hooks.
 
-Feed pending obligations into startup lifecycle recovery. The
-orchestrator owns a protected workflow recovery worker for the live
-service generation: reset its stopped guard at `Service.Start`,
-start it before the startup handoff, and wake it after cutover.
-Retry with capped backoff. `Service.Stop` closes admission, cancels and
-joins it alongside `stopDynamicSuccessorWorkers`, before stopping the
-scheduler/watcher; no replacement launch can outlive that join.
-Carry the generation context through replacement dispatch; do not
-hand launches to an unjoined async callback or strip its cancellation.
-Startup and committed-route replay hand off to this worker, not to
-another end-policy invocation.
+Feed pending obligations into startup lifecycle recovery. Reset the
+stopped guard at `Service.Start`, but start the protected workflow
+recovery worker only in the current generation's `startup.AfterReadyError`
+callback, after the scheduler starts and before `startLifecycleSweepAsync`.
+An old or stopped generation cannot register it. The startup sweep and
+committed-route replay hand off to this worker. Wake after cutover and
+retry with capped backoff.
+
+Immediately before the first launch or stop side effect, check the
+generation gate and count the admitted operation under the worker's
+mutex. Use the generation context for all work, including exact
+stops; do not detach callbacks or strip cancellation. `Service.Stop`
+closes the gate, cancels and joins alongside
+`stopDynamicSuccessorWorkers`, before stopping the scheduler/watcher.
+If the bounded join expires, no new work is admitted but an already
+admitted call may return late. Keep its exact durable route/launch
+claim; the next generation must reconcile that claim and may not
+relaunch while the old attempt can send or its outcome is uncertain.
 
 Before each attempt take source lifecycle admission and revalidate
-the recorded incarnation and activity fence, with the source still
-non-primary and not owned by a later route. Acquire a fresh teardown
-claim for the exact recorded execution; an in-memory claim is not
-durable and cannot be reused across failed attempts or restarts.
-CAS completion against the obligation and source, not the current
-route. If the source is gone, replaced or a successor, retire the
-obligation without changing session state. Read failures leave it pending.
+incarnation, execution/start-attempt identity and non-primary ownership.
+Before any policy phase commits, retire on a changed identity or later
+owner without touching the session. With the same identity, a live
+state change (including boot-ready) still allows the policy; a terminal
+state retires either policy without a stop. A verified idle-reaper park
+of the same execution satisfies Park; Complete may still proceed.
+Read failures leave the obligation pending. Acquire a fresh teardown
+claim for the exact recorded execution on each attempt. CAS completion
+against the obligation and source, not the current route.
 
-Taking primary ownership, a user prompt/start/resume, or a new
-execution supersedes a pending source obligation, even for a
-non-primary session. All such admission paths serialize with the
+Before any policy phase commits, taking primary ownership, a user
+prompt/start/resume, or a new execution supersedes the obligation,
+including on a non-primary session. All such admission paths serialize with the
 worker. Validate the incoming operation first, then retire the
 obligation atomically with the primary/admission write and before
 launch or prompt side effects. If the worker already owns the fence,
@@ -138,20 +148,27 @@ If primary-removal fallback would otherwise leave no eligible primary,
 it may explicitly take over an otherwise eligible pending source
 using the same atomic retire-and-promote operation.
 
+Once a stop-pending phase commits, a takeover may not erase it even
+when no worker is active. Return the retryable conflict until the
+worker proves that exact execution stopped or gone. Then re-admit the
+new operation; it must never reuse the old execution.
+
 Complete must report an outcome. Commit the terminal session-state
 CAS before any stop, recording the exact execution as stop-pending
 in the obligation transaction. If the CAS/read/admission fails,
 leave the obligation pending and do not call `StopAgent`. A source
 already terminal without this operation's stop-pending record needs
-no new stop; normal terminal cleanup owns it. After the committed CAS,
-stop only that execution under lifecycle admission, then retire the
-obligation when it is stopped or gone. Retry an interrupted stop
-from the durable phase without rewriting COMPLETED or notifying a
-workflow transition again. Park likewise reuses its durable stop
-intent but reacquires any in-memory claim on each attempt.
-When a policy step advances state, persist the exact post-step fence
-with its phase. Resume on that fence, not by accepting an arbitrary
-change relative to the original source capture.
+no new stop; normal terminal cleanup owns it. Park commits its exact
+park and stop intent plus stop-pending phase under the cancel guard,
+and does not enter the detached `parkSessionForProfileSwitch` branch.
+For either policy, release guards needed by synchronous terminal
+callbacks before stopping the exact execution synchronously in the
+worker's generation context. The durable phase keeps takeovers out
+while the guard is released. Retire from the exact stop result or
+verified absence, not from an in-memory claim. Retry without rewriting
+the state or replaying workflow transitions. A committed stop phase
+uses the recorded post-step fence; unrelated state drift cannot
+authorize a stop of another execution or erase a still-live exact stop.
 
 The WIP entry cannot dispatch until its promotion resolves the target
 session, even if the task's WIP flag is already admitted. Use the same
@@ -219,8 +236,9 @@ move and selected-session deletion branches. Keep the reservations,
 not the prompt mutexes, throughout the writes so required hooks do
 not invert lifecycle lock order. New first-turn claimants wait or
 return the retryable conflict. Release all reservations on every exit.
-If protected ownership or an existing
-claim prevents reservation, change nothing; the selected session
-retains its primary and dispatch/settlement authority. Do not retry
-by forcibly moving its queue or deleting it. Never overwrite an
-unrelated successor's task or session state.
+A protected owner, pending source obligation, or unrelated primary
+drift from the expected rollback state is a no-write retryable conflict.
+Check these on every affected session before restoring any snapshot,
+including the `SetSessionPrimary` rollback write. MCP rollback is not
+a user takeover and cannot retire-and-promote. The selected session
+retains its primary and dispatch/settlement authority.

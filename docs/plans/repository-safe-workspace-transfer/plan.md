@@ -430,6 +430,11 @@ Round 80 reviewed `7a2588ab52`: three findings. Retire stale source
 obligations on takeover, commit Complete before stopping its exact
 execution, and join recovery before stopping its dispatch dependencies.
 
+Round 81 reviewed `a43f8de918`: five findings. Classify source state
+without changing activity identity, protect committed stops against
+takeover, run Park stops synchronously, fence worker activation and
+shutdown, and refuse rollback across changed primary ownership.
+
 ## Verification results
 
 The SQLite diagnostic probe used `seedTaskTransferFixture` and the real

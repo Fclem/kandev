@@ -299,6 +299,12 @@ Round 49 reviewed `03072234c8`: two findings. Verify indexed attribute
 blobs before trusting `check-attr`, and retire abandoned synchronous
 checkpoints without losing independent durable waiters.
 
+Round 50 reviewed `b321fe98db`: one finding. Only durable operations
+reuse removal checkpoints; synchronous requests have unique caller
+tokens and cannot close or inherit another request's checkpoint.
+The 50-round cap was reached without three consecutive clean reviews.
+This last amendment has no subsequent Opus verdict.
+
 ## Verification results
 
 The SQLite diagnostic probe used `seedTaskTransferFixture` and the real

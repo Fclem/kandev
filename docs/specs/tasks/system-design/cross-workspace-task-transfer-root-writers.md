@@ -183,16 +183,17 @@ CEO while the attempt owns the fence.
 
 Use `task_worktree_removal_checkpoints`, separate from
 `resource_snapshot`, keyed by cleanup operation ID, worktree ID and
-pinned incarnation. The existing job ID identifies a job-driven
-operation. For non-job cleanup, the row is also the durable removal
-intent: create it at the common audited removal entry point before
-any gated audit or script, with a stable operation ID, owning task and
-placement, requested cleanup policy and originating operation identity.
-Under the owner fence, find an unfinished intent by originating
-operation and worktree incarnation before allocating an ID. A retry of
-that operation reuses the intent. Reserve this relation with root mutations
-for SQLite and PostgreSQL `NOWAIT`. Unfinished removal blocks transfer as
-`cleanup_active`.
+pinned incarnation. For a durable continuation, use the job ID or
+other durable originating operation ID. Only a retry with that exact
+durable identity can look up and reuse its unfinished intent. For a
+synchronous invocation, the operation ID is a fresh server-issued
+caller token. Stamp the token and its backend ownership on the
+checkpoint; a new request never looks up an intent by task,
+environment or operation kind. Create the checkpoint at the common
+audited removal entry point before any gated audit or script, recording
+owning task and placement, caller or durable owner, and cleanup policy.
+Reserve this relation with root mutations for SQLite and PostgreSQL
+`NOWAIT`. Unfinished removal blocks transfer as `cleanup_active`.
 
 Record continuation ownership explicitly. A durable owner can finish
 the originating operation and its inventory effects after restart:
@@ -206,22 +207,29 @@ generation used by CAS. No waiter dispatches while blocked. Do not merge
 authority or overwrite the predecessor's policy or evidence.
 
 A synchronous owner that returns busy or fails does not authorize
-later removal. On busy, close its exact request as `superseded_by_caller`
+later removal. If a distinct request already owns the worktree
+incarnation, return `cleanup_active` or `process_containment_pending`
+according to the existing attempt state. Do not edit that request's
+checkpoint or inherit its script state, audit or discard consent.
+Close only the new request's own checkpoint as `superseded_by_caller`
 before responding, rather than installing a runnable dependency. A
 reset job used as a synchronous fence is not a continuation just because
 it has a job ID. Apply the same rule to synchronous destructive delete,
 handoff and rollback callers unless they explicitly transfer all
 remaining effects to a durable owner and return an accepted outcome.
-Reconciliation must never promote a synchronous checkpoint. If the
-live caller cannot commit its close, hand the exact request to the
-cleanup reconciler with an irrevocable no-more-work handoff. Startup
-and ongoing reconciliation settle an unfinished synchronous checkpoint
-as `superseded_by_caller` after proving its exact caller ended or handed
-off. Stamp that caller's backend ownership on the synchronous row,
-even if it never got admission; do not use a competing attempt's owner.
-Under the owner fence verify no unresolved child remains for this
-request. Close by exact CAS without initiating removal on its behalf,
-then resolve durable waiters below.
+Use the per-invocation reset operation ID as its caller token. Check
+conflict under the reset admission fence before the new claim can run
+branch push or teardown; release only a reset claim owned by that token.
+
+Reconciliation must never promote a synchronous checkpoint. Match the
+exact caller token, backend ownership and checkpoint on busy close,
+irrevocable handoff and reconciler supersession. If the live caller
+cannot commit its close, hand that exact request to the cleanup
+reconciler and stop work. Startup and ongoing reconciliation settle
+it as `superseded_by_caller` only after proving that caller ended or
+handed off, and verifying under the owner fence that the request has no
+unresolved child. Do not use proof for a competing attempt. Close by CAS
+without initiating removal on its behalf, then resolve durable waiters below.
 Only a fresh authorized request may act for the synchronous caller.
 
 Retain the predecessor's terminal disposition until waiters consume it.
@@ -261,12 +269,14 @@ running job. Whole-blob progress writes cannot touch either transition.
 Keep the row until physical removal and inventory finalization or a
 verified terminal disposition.
 
-On retry, a `started` script waits for proof; a `settled` script is
-skipped. Reopen and verify the no-follow path incarnation, adoption
-authority, Git registration and branch identity. Reuse the pre-script
-cleanliness decision; do not report the script's own changes as a new
-pre-script dirty refusal. Preserve ref CAS and existing branch safety
-checks; a changed identity or authority never inherits permission.
+Only a retry of the same durable operation can reuse its script
+checkpoint and pre-script cleanliness decision. Wait for closure if
+`started`; skip a `settled` script, reopen the no-follow path, and verify
+incarnation, adoption authority, Git registration and branch identity.
+Do not treat the script's own changes as a new pre-script dirty refusal.
+A new synchronous request authorizes and audits from scratch after prior
+work settles. Preserve ref CAS and existing branch safety checks; a
+changed identity or authority never inherits permission.
 Ordinary script failure remains best-effort after closure, even when
 proven late. Record a missing result as interrupted, not replayable.
 

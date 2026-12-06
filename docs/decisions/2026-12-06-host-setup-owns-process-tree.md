@@ -10,11 +10,11 @@ The host setup or cleanup shell can exit while descendants continue writing to a
 
 ## Decision
 
-Treat Kandev-managed host repository setup and cleanup, and host executor preparation, as foreground commands on every task. Kandev owns their process session or job and stops its remaining members on normal exit, timeout or cancellation. A service meant to outlive preparation belongs to a separately managed service or dev-script lifecycle. Do not treat independently detached programs or an unrelated process with the same working directory as members of the command tree.
+Treat Kandev-run host Git commands that mutate task roots, including their hooks, host repository setup and cleanup, and host executor preparation as foreground work on every task. Kandev owns their process session or job and stops its remaining members on normal exit, timeout or cancellation. A service meant to outlive the command belongs to a separately managed service or dev-script lifecycle. Do not treat independently detached programs or an unrelated process with the same working directory as members of the command tree.
 
 ## Consequences
 
-Scripts that depended on an in-session background service surviving setup must move that service to its regular lifecycle. Existing preparation budgets and whether a setup failure is fatal do not change. This decision does not change remote executor script lifetimes or the terminal workspace reaper. Failure to prove the owned tree stopped must not be reported as a settled root mutation.
+Scripts and hooks that depended on an in-session background service surviving setup must move that service to its regular lifecycle. Existing preparation budgets and ordinary script failure behavior remain unchanged after the tree is proven closed. Unconfirmed termination is a distinct retryable preparation error: keep the root fenced and delay agent start or worktree removal until reconciliation verifies closure. Containment has a 30-second ceiling within the remaining launch-phase allowance where applicable. Remote scripts and the terminal workspace reaper are unchanged.
 
 ## Alternatives Considered
 

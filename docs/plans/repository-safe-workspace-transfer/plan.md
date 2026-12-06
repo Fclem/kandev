@@ -36,7 +36,7 @@ The task checkout was fast-forwarded from a pre-transfer base to `846befa760` (#
 - **Fence workspace reconstruction, launch, resume and stale repository writes.** Repository environment, credential, and process setup begin only after durable admission. Race normal attachments, the physical worktree upsert and both explicit and passive runtime starts against transfer. The destination session uses the normal credential broker and destination environment resolution; test that stale source scope cannot authorize after commit.
 - **Reuse the UI.** Keep the existing desktop dialog, phone drawer, and step-only compatibility read. Missing/ambiguous registration and active runtime are both retryable on the exact key. Distinguish unsupported context and verified different backing from transient I/O failure. No new public route or feature flag.
 - **Treat background projections and stopped sessions as normal production data.** Rebind evaluated delivery rows and compatible watch/PR/MR state under the same reservation, fence stale producers, and do not carry provider mutation authority. Preserve the stopped host conversation handle, not source execution metadata; next resume loads the token on fresh compute. Retained remote compute is a refusal.
-- **Own host preparation process lifetimes.** Apply the [foreground command contract](../../decisions/2026-12-06-host-setup-owns-process-tree.md) to host setup, cleanup and prepare on all tasks. Keep persistent services on their own lifecycle; the transfer check does not kill pre-existing services.
+- **Own host workspace writer lifetimes.** Apply the [foreground command contract](../../decisions/2026-12-06-host-setup-owns-process-tree.md) to host setup, cleanup, prepare and task-root Git operations with hooks, even without transfer. Keep persistent services on their own lifecycle. Unconfirmed termination blocks start or removal pending reconciliation.
 
 ## ASCII UI preview
 
@@ -269,6 +269,10 @@ fork-CI claims as well as previous-stable fixtures.
 Round 42 reviewed `9ba0c3684d`: one finding. Record the host setup
 process lifetime as an explicit requirement, link the ADR, and require
 release guidance for services formerly started in the background.
+
+Round 43 reviewed `cc121e4a7d`: three findings. Cover mutating Git hooks
+as well as scripts, specify the bounded containment failure outcome, and
+give the host lifetime change a concrete upgrade-documentation location.
 
 ## Verification results
 

@@ -56,10 +56,11 @@ hidden session-launch deadline expires first.
 - Manager shutdown still cancels a shared launch, and one caller leaving does
   not cancel work that another caller still needs.
 - A setup-script failure keeps the runtime-specific behavior documented in
-  [Executors](../../../public/executors.md). This change does not make a non-fatal
-  setup failure fatal.
-  The [host command lifetime rule](../../tasks/requirements/host-setup-process-lifetime.md)
-  also applies on timeout; it does not change these budgets or failure policies.
+  [Executors](../../../public/executors.md) once its process tree is confirmed
+  stopped. The [host command lifetime rule](../../tasks/requirements/host-setup-process-lifetime.md)
+  treats unconfirmed termination as a retryable preparation error instead.
+  Its containment window is at most 30 seconds, within the existing
+  launch-phase allowance and remaining deadline, not the script budget.
 
 Decision: [ADR-2026-08-12-setup-timeout-owns-launch-budget](../../../decisions/2026-08-12-setup-timeout-owns-launch-budget.md).
 
@@ -69,7 +70,8 @@ Decision: [ADR-2026-08-12-setup-timeout-owns-launch-budget](../../../decisions/2
 |---|---|
 | `tasks.preparationTimeout` and `KANDEV_TASK_PREPARATION_TIMEOUT` are absent | Kandev uses 10 minutes. |
 | The value is invalid, zero, or negative | Kandev uses 10 minutes. |
-| A setup script reaches the configured limit | Kandev stops the script and reports the existing runtime-specific setup failure. |
+| A setup script reaches the configured limit and termination is confirmed | Report the existing runtime-specific setup failure. |
+| An owned host command tree is not confirmed stopped within the containment window | Report a retryable preparation error; do not start the agent or proceed with workspace removal until reconciliation proves closure. |
 | A runtime launch phase does not finish within its derived launch limit | The launch fails with a deadline error and releases its activity lease. |
 | The backend stops during launch | Manager cancellation stops the shared launch. |
 

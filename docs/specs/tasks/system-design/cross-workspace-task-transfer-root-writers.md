@@ -79,12 +79,18 @@ an unexpected helper exit (even exit zero), or an incomplete handshake
 enters recovery. Never interpret the helper exit code as workload exit
 or cleanup proof. On Windows terminate and wait on the held Job Object.
 
-Use a bounded, cancellation-independent cleanup context. Clear the
-child record only after the whole tree is proven closed; on timeout
-retain it and the exact attempt, return retryable preparation error and
-let background reconciliation observe the same anchor/job. Do not make
-a new writer or start the agent. The live owner relinquishes write
-authority by CAS to `stopping`; only the cleanup reconciler can settle
+Use a cancellation-independent cleanup context bounded by 30 seconds and,
+for launch preparation, by the remaining launch phase deadline. It runs
+after the command's execution budget, within the existing launch allowance
+when applicable. Clear the child record only after the whole tree is
+proven closed. On timeout, retain the exact child and attempt, return a
+retryable preparation error and let reconciliation observe the same
+anchor/job, including after restart. Do not start the agent, admit a new
+writer, or remove that workspace while closure is unconfirmed. Propagate
+this distinct retryable error through setup, launch and cleanup; do not
+convert it into a nonfatal script warning or a successful removal.
+The live owner relinquishes write authority by CAS to `stopping`;
+only the cleanup reconciler can settle
 that exact attempt in this boot. After a crash require the normal
 backend-owner proof instead.
 
@@ -105,10 +111,11 @@ for positive evidence or require offline attestation. Do not infer
 death from a different host or PID namespace. No SQL lock spans a
 gated command or its cleanup.
 
-Setup, cleanup and prepare commands are foreground work. Background
-descendants in the same session or job are stopped with the command.
-A service intended to outlive setup must use a separate service or dev
-script lifecycle, outside the owned session/job. Stop independently
+Mutating Git commands on task roots and their hooks, setup, cleanup and
+prepare commands are foreground work. Background descendants in the
+same session or job are stopped with the command. A service intended to
+outlive a command must use a separate service or dev-script lifecycle,
+outside the owned session/job. Stop independently
 detached workspace writers before attempting a move; command
 containment does not supervise them.
 

@@ -18,23 +18,31 @@ workspace after preparation or after a workspace move.
 
 ### REQ-TASKS-HOST-SETUP-PROCESS-LIFETIME-001: Foreground host preparation
 
-**Intent:** Bound the lifetime of processes owned by host setup, cleanup and
-prepare commands without treating persistent services as setup work.
+**Intent:** Bound the lifetime of processes owned by host workspace writers
+without treating persistent services as setup work.
 
 #### Acceptance criteria
 
 - **AC-TASKS-HOST-SETUP-PROCESS-LIFETIME-001.1:** For any task, including one
-  that never moves, when a Kandev-managed host repository setup or cleanup
-  command or host executor prepare command exits, times out, or is canceled,
+  that never moves, when a Kandev-managed host Git command that mutates a
+  task root (including its hooks), repository setup or cleanup command, or
+  executor prepare command exits, times out, or is canceled,
   Kandev shall stop the remaining processes in that command's owned session
   or job before treating the operation as settled.
 - **AC-TASKS-HOST-SETUP-PROCESS-LIFETIME-001.2:** Kandev shall not stop
   unrelated processes or services running under a separate dev-script or
   service lifecycle as part of host command settlement. A service that must
   outlive setup uses that separate lifecycle.
+- **AC-TASKS-HOST-SETUP-PROCESS-LIFETIME-001.3:** When Kandev cannot
+  confirm the owned tree stopped within 30 seconds, or before the current
+  launch phase deadline if sooner, it shall return a retryable preparation
+  error. Agent start and worktree removal shall remain blocked until
+  reconciliation, including after restart, verifies the tree has stopped.
+  The containment window does not consume the script budget or extend the
+  launch phase deadline.
 
 ## Out of scope
 
 - Remote executor script lifetimes, timeout configuration, and whether a script
-  error is fatal.
+  error is fatal once its process tree is proven closed.
 - Terminal cleanup of other processes left in deleted task workspaces.

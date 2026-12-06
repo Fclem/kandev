@@ -43,8 +43,9 @@ ordinary atomic queue rows; it cannot start or drain a reserved winner.
 Replace all three index-one checks
 in `wsAddMessage` (dispatch-pending marker, feedback notify and saved
 row recovery). Register the immediately admitted winner's in-flight
-marker under session prompt admission before another request can choose
-to queue, including on takeover. Only that admission can start it directly.
+marker as `(session, brief attempt token)` under session prompt
+admission before another request can choose to queue. Only that
+admission can start the winner directly.
 
 ## Atomic feedback and capacity
 
@@ -120,22 +121,50 @@ normal guarded start with its own content and no automatic brief. It
 must not be queued behind a retired selection.
 
 Generic clear, release, discard, requeue and ack cannot mutate a
-brief-owned row. Guard `ClearDeliveryAttemptForSession`,
-`ReleaseDeliveryReservationForSession`, `DiscardLifecycleReservation`,
-`requeueUndispatchedDelivery`, `finishQueuedTurnStartRestart` and
-`finishQueuedMessageExecution`; route their brief exits through the
-owner settlement above. If settlement write or read-back fails, retain
-the exact outcome for live launch reconciliation with bounded retry
-until commit or stale CAS, without resending. Release the marker only
-on committed settlement or proof a successor owns it.
+brief-owned row. Reject with a typed ownership error at the queue
+store boundary, including `requeuePreservingFIFO`,
+`releaseLifecycleReservationForRetryTx`, `releaseReservedQueueRowTx`,
+`RestoreMessage[ForSession]` and their memory equivalents. Check
+persisted ownership, not caller metadata. Guard callers such as
+`ClearDeliveryAttemptForSession`, `ReleaseDeliveryReservationForSession`,
+`DiscardLifecycleReservation`, `requeueUndispatchedDelivery`,
+`finishQueuedTurnStartRestart` and `finishQueuedMessageExecution`.
+
+The brief invocation of `executeQueuedMessageWithReservation` returns
+typed exit evidence instead of only performing side effects. Route
+replacement and stale-incarnation exits to superseded settlement,
+and report proved no-send for required-execution refusal, reset in
+progress, workflow-entry refusal, handoff superseded or claim error,
+and builtin-intent or CI-protocol preparation failure. These branches
+cannot requeue through `requeueMessageForReservation`. Check the exact
+current owner and recorded acceptance in settlement; a losing invocation
+cannot retire an active successor.
+
+The owner commits settlement and compare-deletes its exact marker
+within one `withSessionPromptAdmission` hold; do the same after exact
+read-back of an ambiguous commit. Never delete a marker by session ID
+alone. If settlement is unavailable, hand the exact outcome to one
+orchestrator-owned per-session settlement retrier, without clearing
+the marker. It runs with capped backoff until committed, stale CAS or
+service shutdown; no resend and no retry-count cutoff. After handoff,
+only that retrier may compare-delete the matching marker. While
+settlement is pending, fresh sends return the retryable session-state
+conflict; idempotent lookups still return their prior receipt.
 
 `reconcileDurablePlanCommentDeliveriesOnStartup` routes brief-owned
 rows from `ListDurableDeliveryEntries` to exact launch recovery before
-generic handling. After proving the old owner cannot send, apply the
-same table: match durable acceptance, distinguish an unattempted row
-from attempted/unknown, and use terminal uncertain for a superseded
-incarnation without acceptance. Do not notify or register a capacity
-wait until a proved-no-send capacity handoff commits.
+generic handling. While an unresolved persisted brief owner has no
+live local admission (including a previous backend boot), use it as
+an owning marker even after readiness. Apply this guard before a
+fresh message, external follow-up, `NotifyQueuedUserPrompt`, and
+`tryQueueAdmissionReadiness` can admit work. Fresh sends receive the
+retryable session-state conflict; do not queue them as followers of
+an orphan. On shutdown unresolved durable reservations transfer to
+startup recovery, not to the FIFO. After proving the old owner cannot
+send, apply the same table using durable evidence and the recorded
+incarnation. After startup settlement notify the ordinary queue owner
+for any unrelated or legacy untagged rows still eligible to run, not
+for the retired brief or blocked followers.
 
 Tag each follower parked solely behind a first-brief dispatch with the
 exact selected message ID and its own saved message ID. Serialize the
@@ -162,9 +191,10 @@ selected message and its unclaimed followers together in one writer
 transaction under that fence: apply the exact blocked-status CAS,
 dequeue those followers, and retain their messages visibly blocked
 with the same reason. Do not remove unrelated capacity or workflow
-queue entries, or touch accepted or superseding deliveries. Resolve
-an uncertain commit by re-reading the exact settlement before
-clearing the in-flight marker. Release the marker only after committed
-settlement; do not invoke the normal queue drain on the blocked path.
-This keeps a later brief takeover from overtaking stale followers.
+entries or touch accepted or superseding deliveries. Resolve
+an uncertain commit by re-reading the exact settlement under the same
+admission hold that compare-deletes the marker. Never invoke the normal
+drain on the blocked path for its settled followers. A later admission
+sees either the old live owner or committed settlement with the old
+marker gone, never the gap between them.
 

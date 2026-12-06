@@ -362,6 +362,10 @@ Round 64 reviewed `d2d27b2530`: two findings. Settle every brief-owner
 exit without wedging the FIFO, and exclude reserved briefs from pending
 queue projections.
 
+Round 65 reviewed `15d2b2a7a3`: four findings. Route every queued
+brief exit through exact settlement, keep a live retrier, guard admission
+before startup recovery, and compare-delete the marker under the same fence.
+
 ## Verification results
 
 The SQLite diagnostic probe used `seedTaskTransferFixture` and the real

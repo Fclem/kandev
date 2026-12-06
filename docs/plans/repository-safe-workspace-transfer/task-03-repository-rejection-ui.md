@@ -37,6 +37,7 @@ system_design:
 5. A start/resume refusal for an inherited workspace with suspended preparation gives localized owner-task guidance, not a timed-wait, reset or restore message. Verify the recoverable launch conflict on Web without showing a task reference the caller cannot reach.
 6. Office run details on desktop and phone show the localized preparation badge and owner-task guidance while the run is parked. The status shows no retry action or internal reference. After the specific block clears, the notice disappears.
 7. When a host command has not stopped, start/resume and Office run details show localized cleanup-pending guidance on desktop and phone, without paths, PIDs, or internal block references. Verify the run notice clears after exact settlement, not on a generic routing release.
+8. The existing reset dialog on desktop and phone presents localized 409 guidance: wait for active cleanup, or contact the operator if process closure cannot be verified. No paths, PIDs, or internal references; do not advise another reset while blocked.
 
 ## ASCII UI preview
 
@@ -64,6 +65,7 @@ run's status does not carry an authorized link to the owning task.
 ## Files likely touched
 
 - Add the `workspace_preparation_required` branch to `RoutingBlockBadge` in `apps/web/app/office/agents/[id]/runs/components/run-header.tsx`. Localize the badge and guidance in the shipped Office locales and regenerate `pseudo`. Use separate desktop `apps/web/e2e/tests/office/workspace-preparation-required.spec.ts` and phone `apps/web/e2e/tests/office/mobile-workspace-preparation-required.spec.ts` specs. Both verify visible guidance without a link or retry control and that a refreshed unblocked run no longer shows the notice. Follow `mobile-session-recovery-required.spec.ts` for phone containment and `assertNoDocumentHorizontalOverflow`.
+- Update `apps/web/hooks/domains/session/use-task-environment.ts` and the existing reset dialog, shipped locales and pseudo-locale. Test both 409 reason mappings at the hook and verify the guidance in the actual desktop and phone reset surfaces using their matching Playwright projects.
 
 - `apps/web/lib/kanban/task-workspace-move-operation.ts` and `task-workspace-move-operation.test.ts`: classify new domain 409s without settling a same-key check unless the backend confirms commit or terminal rejection. `apps/web/components/task/task-workspace-move-form-sections.tsx` maps each reason to `task.json` in shipped locales; regenerate `pseudo`. No layout or menu changes.
 - Update `workspaceMoveErrorRelationUnmapped` and the existing cleanup message in shipped `task.json` locales and regenerate `pseudo`. Exercise same-key recovery after root handoff and unchanged placement after an unverified root refusal.

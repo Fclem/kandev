@@ -225,14 +225,33 @@ Use the per-invocation reset operation ID as its caller token. Under
 the task cleanup barrier, reserve the canonical owner's root attempt
 with the reset claim in the same transaction, checking for competing
 root attempts and unfinished removal checkpoints. Either reservation
-refusing rolls back both. Hold admission before push and through
-teardown and removal; nested writers use that token. Release only this
+refusing rolls back both.
+
+Capture the root epoch with the pre-admission environment and repository
+inventory in one consistent read. Under the claim transaction recheck
+epoch, environment identity and ownership generation before exposing
+either claim. An epoch mismatch is retryable `cleanup_active`. Derive
+the push target, planned children and teardown only from that admitted
+inventory; do not use an earlier unvalidated snapshot.
+Hold admission before push and through teardown and removal; nested
+writers use that token. Release only this
 caller's reset claim. A push whose tree is not confirmed closed returns
 `ProcessContainmentPendingError` before teardown. Retain the reset
 claim and exact root attempt/child for reconciliation, not ordinary
 failure release. Transfer stays `cleanup_active` until settlement.
-Startup must not cancel the prepared reset barrier out from under an
-unsettled root attempt. After proof, settle it without resuming reset.
+Bind the prepared reset job ID and caller token to the root attempt.
+Startup cannot cancel that barrier before the attempt settles. After
+verified closure, atomically settle the exact child/attempt and CAS
+that exact prepared job to failed, without resuming reset. Resolve an
+uncertain commit with fenced read-back of both records; never release
+a successor's claim.
+
+The reset HTTP handler maps typed containment and cleanup conflicts
+to 409 with closed codes `process_containment_pending` and `cleanup_active`.
+Keep these errors typed through launch recovery. In the existing reset
+surface on desktop and phone, explain to wait for cleanup or contact
+the operator if closure cannot be verified. Do not expose paths, PIDs
+or attempt references, or suggest repeating reset while still blocked.
 
 Reconciliation must never promote a synchronous checkpoint. Match the
 exact caller token, backend ownership and checkpoint on busy close,

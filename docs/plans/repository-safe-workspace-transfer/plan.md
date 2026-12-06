@@ -308,6 +308,10 @@ The next review starts the user-authorized extension.
 Round 51 reviewed `83ab0ab1ec`: one finding. Reserve reset's root and
 cleanup claims together, and contain the pre-teardown push.
 
+Round 52 reviewed `a7e56c3035`: three findings. Validate reset's inventory
+epoch, atomically release its cleanup claim after containment, and surface
+safe reset conflicts on desktop and phone.
+
 ## Verification results
 
 The SQLite diagnostic probe used `seedTaskTransferFixture` and the real

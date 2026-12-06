@@ -7,6 +7,7 @@ import (
 
 	agentctl "github.com/kandev/kandev/internal/agent/runtime/agentctl"
 	"github.com/kandev/kandev/internal/agentctl/types/streams"
+	"github.com/kandev/kandev/internal/mcp/profile"
 )
 
 // ErrContextResetFenced means a reset attempt may still have provider-side
@@ -21,9 +22,9 @@ const maxContextResetSetupEvents = 64
 const maxContextResetDiagnosticEvents = 4 * streams.MaxMCPAttachmentEvidenceEvents
 const maxContextResetBindingCandidates = maxContextResetSetupEvents
 
-// Each admitted candidate can retain a full MCP observer batch independently
-// of resolution diagnostics or other candidates.
-const maxContextResetConnectionEvents = streams.MaxMCPAttachmentEvidenceEvents
+// Bound distinct profile servers, not setup frames. Builtin names have their
+// own fixed namespace and cannot be crowded out by profile definitions.
+const maxContextResetProfileServers = 1024
 
 type contextResetSetupBinding struct {
 	sessionID         string
@@ -31,51 +32,57 @@ type contextResetSetupBinding struct {
 	startupGeneration uint64
 }
 
-type contextResetSnapshot struct {
-	before int
-	event  agentctl.AgentEvent
-}
+type contextResetSnapshot = streams.MCPReplayItem[agentctl.AgentEvent]
 
 // At most one Plan and one catalog snapshot, in their original FIFO order.
 // The event type, not payload length, distinguishes an explicit empty update.
 type contextResetMetadata [2]contextResetSnapshot
 
-func (m *contextResetMetadata) keep(event agentctl.AgentEvent, before int) {
-	if m[1].event.Type != event.Type {
+func (m *contextResetMetadata) keep(event agentctl.AgentEvent, order int) {
+	if m[1].Value.Type != event.Type {
 		m[0] = m[1]
 	}
-	m[1] = contextResetSnapshot{before: before, event: event}
+	m[1] = contextResetSnapshot{Order: order, Value: event}
 }
 
 type contextResetBatch struct {
-	events   []agentctl.AgentEvent
-	binding  contextResetSetupBinding
-	metadata *contextResetMetadata
+	events      []contextResetSnapshot
+	connections []contextResetSnapshot
+	binding     contextResetSetupBinding
+	metadata    *contextResetMetadata
 }
 
 func (b *contextResetBatch) replay(sessionID string, emit func(agentctl.AgentEvent)) {
 	var pending []contextResetSnapshot
 	if b.metadata != nil {
 		pending = b.metadata[:]
-		if pending[0].event.Type == "" {
+		if pending[0].Value.Type == "" {
 			pending = pending[1:]
 		}
 	}
-	for index, event := range b.events {
-		for len(pending) > 0 && pending[0].before == index {
-			emit(pending[0].event)
+	events, connections := b.events, b.connections
+	for len(events)+len(connections) > 0 {
+		var next *contextResetSnapshot
+		if len(events) == 0 || (len(connections) > 0 && connections[0].Order < events[0].Order) {
+			next, connections = &connections[0], connections[1:]
+		} else {
+			next, events = &events[0], events[1:]
+		}
+		for len(pending) > 0 && pending[0].Order < next.Order {
+			emit(pending[0].Value)
 			pending = pending[1:]
 		}
+		event := &next.Value
 		if event.OMPSetupAttemptID != "" {
-			if b.binding == contextResetSetupOwner(event) {
-				emit(event)
+			if b.binding == contextResetSetupOwner(*event) {
+				emit(*event)
 			}
-		} else if contextResetEventForSession(event, sessionID) {
-			emit(event)
+		} else if contextResetEventForSession(*event, sessionID) {
+			emit(*event)
 		}
 	}
 	for _, snapshot := range pending {
-		emit(snapshot.event)
+		emit(snapshot.Value)
 	}
 }
 
@@ -90,38 +97,42 @@ func (e *AgentExecution) setContextResetBinding(result agentctl.NewSessionRespon
 		sessionID: result.SessionID, attemptID: result.AttachmentAttemptID, startupGeneration: generation,
 	}
 	e.contextResetBindingAccepted = true
-	e.contextResetConnectionCount = e.contextResetMCPPreambles[e.contextResetBinding]
 	e.contextResetMCPBinding = contextResetSetupBinding{}
 	e.contextResetMu.Unlock()
 }
 
 const contextResetLeasePoll = 10 * time.Millisecond
 
-func waitForContextResetLease(ctx context.Context, try func() bool) error {
+func waitForContextResetLease(ctx context.Context, try func() (bool, error)) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	var ticker *time.Ticker
+	defer func() {
+		if ticker != nil {
+			ticker.Stop()
+		}
+	}()
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if try() {
-			return nil
+		if acquired, err := try(); acquired || err != nil {
+			return err
 		}
-		timer := time.NewTimer(contextResetLeasePoll)
+		if ticker == nil {
+			ticker = time.NewTicker(contextResetLeasePoll)
+		}
 		select {
 		case <-ctx.Done():
-			if !timer.Stop() {
-				<-timer.C
-			}
 			return ctx.Err()
-		case <-timer.C:
+		case <-ticker.C:
 		}
 	}
 }
 
 func (e *AgentExecution) acquireContextResetOperation(ctx context.Context) (func(), error) {
-	if err := waitForContextResetLease(ctx, e.contextResetAdmissionMu.TryRLock); err != nil {
+	if err := waitForContextResetLease(ctx, e.tryContextResetOperation); err != nil {
 		return nil, err
 	}
 	if e.teardownAttempt.Load() != nil {
@@ -132,15 +143,24 @@ func (e *AgentExecution) acquireContextResetOperation(ctx context.Context) (func
 		e.contextResetAdmissionMu.RUnlock()
 		return nil, ErrIdleSuspensionInProgress
 	}
-	if err := e.contextResetAdmissionError(); err != nil {
-		e.contextResetAdmissionMu.RUnlock()
-		return nil, err
-	}
 	return e.contextResetAdmissionMu.RUnlock, nil
 }
 
+func (e *AgentExecution) tryContextResetOperation() (bool, error) {
+	e.contextResetMu.Lock()
+	defer e.contextResetMu.Unlock()
+	if err := e.contextResetAdmissionErrorLocked(); err != nil {
+		return false, err
+	}
+	// TryRLock never waits while holding the intent lock. An operation that
+	// takes the lease here was admitted before a subsequent reset intent.
+	return e.contextResetAdmissionMu.TryRLock(), nil
+}
+
 func (e *AgentExecution) acquireContextResetExclusive(ctx context.Context) (func(), error) {
-	if err := waitForContextResetLease(ctx, e.contextResetAdmissionMu.TryLock); err != nil {
+	if err := waitForContextResetLease(ctx, func() (bool, error) {
+		return e.contextResetAdmissionMu.TryLock(), nil
+	}); err != nil {
 		return nil, err
 	}
 	if e.teardownAttempt.Load() != nil {
@@ -148,6 +168,23 @@ func (e *AgentExecution) acquireContextResetExclusive(ctx context.Context) (func
 		return nil, ErrExecutionTeardownClosing
 	}
 	return e.contextResetAdmissionMu.Unlock, nil
+}
+
+func (e *AgentExecution) reserveContextResetIntent() error {
+	e.contextResetMu.Lock()
+	defer e.contextResetMu.Unlock()
+	if err := e.contextResetAdmissionErrorLocked(); err != nil {
+		return err
+	}
+	e.contextResetIntent = true
+	return nil
+}
+
+func (e *AgentExecution) releaseContextResetIntent() bool {
+	e.contextResetMu.Lock()
+	defer e.contextResetMu.Unlock()
+	e.contextResetIntent = false
+	return !e.contextResetFenced
 }
 
 func (e *AgentExecution) beginContextReset() error {
@@ -167,11 +204,11 @@ func (e *AgentExecution) beginContextReset() error {
 
 func (e *AgentExecution) clearContextResetEventBuffer() {
 	e.contextResetEvents = nil
+	e.contextResetEventOrder = 0
 	e.contextResetSetupEventCount = 0
 	e.contextResetDiagnosticCount = 0
 	e.contextResetExclusionCount = 0
-	e.contextResetConnectionCount = 0
-	e.contextResetMCPPreambles = nil
+	e.contextResetMCPReplay = nil
 	e.contextResetMetadata = nil
 }
 
@@ -185,8 +222,11 @@ func (e *AgentExecution) takeContextResetEvents(finish bool) (contextResetBatch,
 		events: e.contextResetEvents, binding: e.contextResetBinding,
 		metadata: e.contextResetMetadata[e.contextResetBinding],
 	}
+	if mcp := e.contextResetMCPReplay[batch.binding]; mcp != nil {
+		batch.connections = mcp.connections.Drain()
+	}
 	e.clearContextResetEventBuffer()
-	if finish && len(batch.events) == 0 && batch.metadata == nil {
+	if finish && len(batch.events)+len(batch.connections) == 0 && batch.metadata == nil {
 		e.contextResetInFlight = false
 		return contextResetBatch{}, true
 	}
@@ -250,10 +290,14 @@ func (e *AgentExecution) finishContextResetRecovery(success bool, reason string)
 func (e *AgentExecution) contextResetAdmissionError() error {
 	e.contextResetMu.Lock()
 	defer e.contextResetMu.Unlock()
+	return e.contextResetAdmissionErrorLocked()
+}
+
+func (e *AgentExecution) contextResetAdmissionErrorLocked() error {
 	if e.contextResetFenced {
 		return ErrContextResetFenced
 	}
-	if e.contextResetInFlight {
+	if e.contextResetIntent || e.contextResetInFlight {
 		return errContextResetInProgress
 	}
 	return nil
@@ -279,16 +323,21 @@ func (e *AgentExecution) bufferOrDropContextResetEvent(event agentctl.AgentEvent
 	if !e.contextResetInFlight {
 		return false
 	}
+	e.contextResetEventOrder++
 	switch {
 	case isContextResetRetiredWorkProjection(event):
-		e.contextResetEvents = append(e.contextResetEvents, event)
+		e.keepContextResetEvent(event)
 	case event.OMPSetupAttemptID != "":
 		e.bufferOMPResetSetupEvent(event)
 	case isContextResetSetupEvent(event) && e.contextResetSetupEventCount < maxContextResetSetupEvents:
-		e.contextResetEvents = append(e.contextResetEvents, event)
+		e.keepContextResetEvent(event)
 		e.contextResetSetupEventCount++
 	}
 	return true
+}
+
+func (e *AgentExecution) keepContextResetEvent(event agentctl.AgentEvent) {
+	e.contextResetEvents = append(e.contextResetEvents, contextResetSnapshot{Order: e.contextResetEventOrder, Value: event})
 }
 
 func (e *AgentExecution) bufferOMPResetSetupEvent(event agentctl.AgentEvent) {
@@ -296,23 +345,36 @@ func (e *AgentExecution) bufferOMPResetSetupEvent(event agentctl.AgentEvent) {
 	if !e.canBufferOMPResetSetupEvent(event, owner) {
 		return
 	}
-	switch {
-	case event.MCPAttachmentAttempt != nil:
-		if _, duplicate := e.contextResetMCPPreambles[owner]; duplicate || len(e.contextResetMCPPreambles) >= maxContextResetBindingCandidates {
-			return
-		}
-		if e.contextResetMCPPreambles == nil {
-			e.contextResetMCPPreambles = make(map[contextResetSetupBinding]int)
-		}
-		e.contextResetMCPPreambles[owner] = 0
-	case event.Type != streams.EventTypeMCPAttachment:
+	if event.Type != streams.EventTypeMCPAttachment {
 		e.keepContextResetMetadata(owner, event)
 		return
-	case isContextResetConnectionEvidence(event.MCPAttachment):
-		if !e.keepContextResetConnectionEvidence(owner) {
+	}
+	mcp := e.contextResetMCPReplayFor(owner, event.MCPAttachmentAttempt != nil)
+	if mcp == nil {
+		return
+	}
+	if event.MCPAttachmentAttempt != nil {
+		if !mcp.preambled {
+			mcp.preambled = true
+			e.keepContextResetEvent(event)
+		}
+		return
+	}
+	e.bufferContextResetMCPEvidence(mcp, event)
+}
+
+func (e *AgentExecution) bufferContextResetMCPEvidence(mcp *contextResetMCPReplay, event agentctl.AgentEvent) {
+	evidence := event.MCPAttachment
+	fact := contextResetSetupFact(evidence.Kind)
+	switch {
+	case isContextResetConnectionEvidence(evidence):
+		mcp.connections.Keep(e.contextResetEventOrder, evidence, &event)
+		return
+	case fact != 0:
+		if !mcp.keepSetupFact(evidence.ServerName, fact) {
 			return
 		}
-	case event.MCPAttachment.Kind == streams.MCPAttachmentEvidenceFiltered || event.MCPAttachment.Kind == streams.MCPAttachmentEvidenceUnavailable:
+	case evidence.Kind == streams.MCPAttachmentEvidenceFiltered || evidence.Kind == streams.MCPAttachmentEvidenceUnavailable:
 		if e.contextResetExclusionCount >= maxContextResetDiagnosticEvents {
 			return
 		}
@@ -323,7 +385,7 @@ func (e *AgentExecution) bufferOMPResetSetupEvent(event agentctl.AgentEvent) {
 		}
 		e.contextResetDiagnosticCount++
 	}
-	e.contextResetEvents = append(e.contextResetEvents, event)
+	e.keepContextResetEvent(event)
 }
 
 func (e *AgentExecution) canBufferOMPResetSetupEvent(event agentctl.AgentEvent, owner contextResetSetupBinding) bool {
@@ -348,22 +410,59 @@ func (e *AgentExecution) keepContextResetMetadata(owner contextResetSetupBinding
 		metadata = new(contextResetMetadata)
 		e.contextResetMetadata[owner] = metadata
 	}
-	metadata.keep(event, len(e.contextResetEvents))
+	metadata.keep(event, e.contextResetEventOrder)
 }
 
-func (e *AgentExecution) keepContextResetConnectionEvidence(owner contextResetSetupBinding) bool {
-	if e.contextResetBindingAccepted {
-		if e.contextResetConnectionCount >= maxContextResetConnectionEvents {
-			return false
-		}
-		e.contextResetConnectionCount++
-		return true
+type contextResetMCPReplay struct {
+	preambled      bool
+	profileServers int
+	setup          map[string]uint8
+	connections    streams.MCPConnectionReplay[agentctl.AgentEvent]
+}
+
+func (e *AgentExecution) contextResetMCPReplayFor(owner contextResetSetupBinding, preamble bool) *contextResetMCPReplay {
+	if mcp := e.contextResetMCPReplay[owner]; mcp != nil {
+		return mcp
 	}
-	count, preamble := e.contextResetMCPPreambles[owner]
-	if !preamble || count >= maxContextResetConnectionEvents {
+	if !e.contextResetBindingAccepted && (!preamble || len(e.contextResetMCPReplay) >= maxContextResetBindingCandidates) {
+		return nil
+	}
+	mcp := new(contextResetMCPReplay)
+	if e.contextResetMCPReplay == nil {
+		e.contextResetMCPReplay = make(map[contextResetSetupBinding]*contextResetMCPReplay)
+	}
+	e.contextResetMCPReplay[owner] = mcp
+	return mcp
+}
+
+func contextResetSetupFact(kind streams.MCPAttachmentEvidenceKind) uint8 {
+	switch kind {
+	case streams.MCPAttachmentEvidenceConfigured:
+		return 1
+	case streams.MCPAttachmentEvidenceDelivered:
+		return 2
+	case streams.MCPAttachmentEvidenceSessionAccepted:
+		return 4
+	default:
+		return 0
+	}
+}
+
+func (m *contextResetMCPReplay) keepSetupFact(name string, fact uint8) bool {
+	seen := m.setup[name]
+	if name == "" || seen&fact != 0 {
 		return false
 	}
-	e.contextResetMCPPreambles[owner] = count + 1
+	if seen == 0 && profile.BuiltinPackageForRuntimeName(name) == "" {
+		if m.profileServers >= maxContextResetProfileServers {
+			return false
+		}
+		m.profileServers++
+	}
+	if m.setup == nil {
+		m.setup = make(map[string]uint8)
+	}
+	m.setup[name] = seen | fact
 	return true
 }
 
@@ -373,6 +472,8 @@ func isContextResetConnectionEvidence(evidence *streams.MCPAttachmentEvidence) b
 		streams.MCPAttachmentEvidenceToolsListObserved, streams.MCPAttachmentEvidenceToolCallObserved,
 		streams.MCPAttachmentEvidenceConnectionClosed:
 		return true
+	case streams.MCPAttachmentEvidenceSessionAccepted:
+		return evidence.ConnectionID != ""
 	case streams.MCPAttachmentEvidenceExplicitError:
 		return evidence.Source == streams.MCPServerSourceKandev && evidence.ReasonCode == ""
 	default:

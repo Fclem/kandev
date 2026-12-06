@@ -306,19 +306,20 @@ type AgentExecution struct {
 	// session replacement, configuration restoration, and ready publication.
 	contextResetAdmissionMu      sync.RWMutex
 	contextResetMu               sync.Mutex
+	contextResetIntent           bool // reserved while waiting for the exclusive lease and through final publication
 	contextResetInFlight         bool
 	contextResetFenced           bool
 	contextResetFenceReason      string
 	contextResetRecoveryInFlight bool
-	contextResetEvents           []agentctl.AgentEvent
+	contextResetEvents           []contextResetSnapshot
+	contextResetEventOrder       int
 	contextResetSetupEventCount  int
 	contextResetBinding          contextResetSetupBinding
 	contextResetBindingAccepted  bool
 	contextResetMCPBinding       contextResetSetupBinding
-	contextResetMCPPreambles     map[contextResetSetupBinding]int
+	contextResetMCPReplay        map[contextResetSetupBinding]*contextResetMCPReplay
 	contextResetDiagnosticCount  int
 	contextResetExclusionCount   int
-	contextResetConnectionCount  int
 	contextResetMetadata         map[contextResetSetupBinding]*contextResetMetadata
 	// agentctlReady records the successful health check independently of the
 	// agent process and workspace stream lifecycles. Prepared sessions have a

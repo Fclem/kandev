@@ -67,21 +67,16 @@ func (m *Manager) applyPendingSessionMCP(ctx context.Context, sessionID string) 
 }
 
 func (m *Manager) applyPendingSessionMCPOnExecution(ctx context.Context, execution *AgentExecution) (replaced bool, err error) {
-	// A reset hands off pending selection after its final stream drain. Do
-	// not block a reset publisher or change the durable state on this path.
-	err = execution.contextResetAdmissionError()
-	if !errors.Is(err, errContextResetInProgress) {
-		var release func()
-		release, err = execution.acquireContextResetOperation(ctx)
-		if err == nil {
-			defer release()
-			// This is new work, not a callback owned by a captured startup.
-			// Pin the current startup before entering the prompt lifecycle.
-			execution.startupCallbackMu.RLock()
-			defer execution.startupCallbackMu.RUnlock()
-			execution.promptLifecycleMu.Lock()
-			defer execution.promptLifecycleMu.Unlock()
-		}
+	// Reset hands off the pending selection after releasing admission. Do not
+	// block a reset publisher or change durable selection state on refusal.
+	release, err := execution.acquireContextResetOperation(ctx)
+	if err == nil {
+		defer release()
+		// Pin the current startup before entering the prompt lifecycle.
+		execution.startupCallbackMu.RLock()
+		defer execution.startupCallbackMu.RUnlock()
+		execution.promptLifecycleMu.Lock()
+		defer execution.promptLifecycleMu.Unlock()
 	}
 	if current, _ := m.executionStore.GetBySessionID(execution.SessionID); current != execution {
 		return true, nil

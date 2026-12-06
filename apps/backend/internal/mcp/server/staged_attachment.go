@@ -21,7 +21,7 @@ func (s *Server) StageAttachmentAttempt(attempt streams.MCPAttachmentAttempt) {
 	s.attachmentMu.Lock()
 	defer s.attachmentMu.Unlock()
 	s.stagedAttachmentAttempt = attempt
-	s.pendingAttachmentEvidence[attempt.AttemptID] = nil
+	s.pendingAttachmentEvidence[attempt.AttemptID] = new(streams.MCPConnectionReplay[streams.MCPAttachmentEvidence])
 }
 
 // PromoteAttachmentAttempt selects only the staged attempt that was bound.

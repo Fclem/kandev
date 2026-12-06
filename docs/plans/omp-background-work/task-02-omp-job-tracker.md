@@ -4163,3 +4163,57 @@ from five to twenty minutes; no packages, rules, or hook gates were changed.
 
 No SQL, schema, steering, or rendered UI changes. WO04 retains browser and
 live-provider release evidence.
+
+### Round 35: queued reset intent and authoritative MCP replay
+
+- **AC-012.6 / Admission:** Reserve the reset before waiting for the lifecycle
+  and exclusive operation leases. New provider readers refuse or defer; the
+  outgoing reader's stream remains live until exclusive ownership begins.
+  Cancellation clears only its owner’s intent and hands the pending MCP
+  selection back to the unchanged native session. Success hands off after
+  final publication and lease release; uncertain provider outcomes remain
+  fenced.
+- **AC-012.6 / Setup volume:** Keep configured descriptors, delivery, and
+  acceptance facts per exact attempt and server, in producer order, separate
+  from diagnostic and exclusion counts. Builtin names have reserved space;
+  the reset reply still selects the native handle, attempt, and startup
+  generation.
+- **AC-012.6 / Connection replay:** Lifecycle and speculative MCP HTTP share
+  one bounded retention policy. Duplicate activity coalesces within the
+  server's connection segment; use and catalog snapshots use their latest
+  retained position. Connection transitions and catalogs do not spend the
+  activity budget. Replay preserves close-before-reconnect order and does
+  not promote refused stage evidence.
+
+Focused race RED against `94287ebc5eb400b7b3be55d5a05f535df4607e32`:
+
+- `TestReview35QueuedResetClosesNewModeAdmission`: `agent.session.set_mode`
+  reached the public agentctl WebSocket with the old lease held.
+- `TestReview35ResetAcceptedDeliverySurvivesConfiguredPrefix`: the last
+  profile descriptor and accepted builtin binding were missing after both
+  the pre-reply and final-drain production-shaped setup prefixes.
+- `TestReview35ResetAcceptedConnectionCloseSurvivesActivityPrefix`: both
+  drains kept the old connection/catalog and lost the close after duplicate
+  activity. `TestReview35SpeculativeHTTPRetainsCloseReconnectAndCatalog`
+  reproduced the same loss through tagged HTTP initialize, list, call,
+  delete, and reconnect before promotion.
+
+Focused race GREEN (all four packages):
+
+```bash
+cd apps/backend
+pattern='^(TestReview3[45].*|TestRound(30|31|32|33).*|TestContextReset.*|TestFinishContextReset.*'
+pattern+='|TestManager_ResetAgentContext_(ReappliesSessionRuntimeConfig|DelayedProviderSessionIsFenced|FallbackReusesCapturedRuntimeConfig)'
+pattern+='|TestApplyPendingSessionMCP.*|TestMCPIdleUpdateCompletesWithCallbackAndQueuedStartupWriter'
+pattern+='|TestMCPAttachmentObserver.*|TestMCPProtocolCompatibility_.*Evidence.*|TestBuiltinAttachment.*)$'
+go test -trimpath -race -p=5 -count=1 -timeout=90s -run "$pattern" \
+  ./internal/agent/runtime/lifecycle ./internal/agentctl/types/streams \
+  ./internal/mcp/server ./internal/agentctl/server/api
+```
+
+Changed Go files are gofmt-clean. `scripts/lint-go-changed` reported zero
+issues in lifecycle, agentctl streams, and the MCP HTTP server, with only
+the local Go lint deadline extended to twenty minutes.
+
+No SQL, schema, steering, or rendered UI changes. WO04 retains browser and
+live-provider release evidence.

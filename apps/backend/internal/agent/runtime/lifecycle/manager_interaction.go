@@ -1252,10 +1252,17 @@ func (m *Manager) ResetAgentContext(ctx context.Context, executionID string) err
 	if execution.PassthroughProcessID != "" {
 		return m.RestartAgentProcess(ctx, executionID)
 	}
-	if err := execution.contextResetAdmissionError(); err != nil {
+	if err := execution.reserveContextResetIntent(); err != nil {
 		return err
 	}
-	execution.remoteInstanceLifecycleMu.Lock()
+	defer func() {
+		if execution.releaseContextResetIntent() {
+			m.RequestSessionMCPReconfiguration(ctx, execution.SessionID)
+		}
+	}()
+	if err := execution.remoteInstanceLifecycleMu.LockContext(ctx); err != nil {
+		return err
+	}
 	defer execution.remoteInstanceLifecycleMu.Unlock()
 	if current, currentExists := m.executionStore.Get(executionID); !currentExists || current != execution {
 		return fmt.Errorf("execution %q not found: %w", executionID, ErrExecutionNotFound)
@@ -1433,7 +1440,6 @@ func (m *Manager) ResetAgentContext(ctx context.Context, executionID string) err
 	// boot-vs-turn ambiguity bug).
 	m.eventPublisher.PublishAgentEvent(reconcileCtx, events.AgentBootReady, execution)
 	execution.finishContextReset(newSessionID, replay)
-	m.RequestSessionMCPReconfiguration(context.WithoutCancel(reconcileCtx), execution.SessionID)
 	return nil
 }
 
@@ -1933,6 +1939,9 @@ func (m *Manager) RestartAgentProcess(ctx context.Context, executionID string) e
 		return err
 	}
 	execution.finishContextResetRecovery(true, "")
+	if execution.PassthroughProcessID == "" {
+		m.RequestSessionMCPReconfiguration(ctx, execution.SessionID)
+	}
 	return nil
 }
 
@@ -2062,7 +2071,6 @@ func (m *Manager) restartAgentProcess(
 		return fmt.Errorf("failed to mark restarted agent ready: %w", err)
 	}
 	m.eventPublisher.PublishAgentEvent(ctx, events.AgentBootReady, execution)
-	m.RequestSessionMCPReconfiguration(context.WithoutCancel(ctx), execution.SessionID)
 
 	m.logger.Info("agent process restarted with fresh context",
 		zap.String("execution_id", executionID),

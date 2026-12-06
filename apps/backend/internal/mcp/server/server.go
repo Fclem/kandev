@@ -144,7 +144,7 @@ type Server struct {
 	stagedAttachmentAttempt    streams.MCPAttachmentAttempt
 	attachmentAttempts         map[string]streams.MCPAttachmentAttempt
 	attachmentReporter         func(streams.MCPAttachmentEvidence)
-	pendingAttachmentEvidence  map[string][]streams.MCPAttachmentEvidence
+	pendingAttachmentEvidence  map[string]*streams.MCPConnectionReplay[streams.MCPAttachmentEvidence]
 	discardedAttachmentAttempt map[string]struct{}
 	discardedAttachmentOrder   []string
 	validatorMu                sync.RWMutex
@@ -301,7 +301,7 @@ func newServerWithProfile(backend BackendClient, sessionID, taskID string, log *
 		legacyModeCapabilities:     slices.Clone(profileContext.Capabilities),
 		logger:                     log.WithFields(zap.String("component", "mcp-server")),
 		attachmentAttempts:         make(map[string]streams.MCPAttachmentAttempt),
-		pendingAttachmentEvidence:  make(map[string][]streams.MCPAttachmentEvidence),
+		pendingAttachmentEvidence:  make(map[string]*streams.MCPConnectionReplay[streams.MCPAttachmentEvidence]),
 		discardedAttachmentAttempt: make(map[string]struct{}),
 	}
 	for _, option := range options {
@@ -462,7 +462,7 @@ func (s *Server) BeginAttachmentAttempt(attempt streams.MCPAttachmentAttempt) {
 	defer s.attachmentMu.Unlock()
 	s.attachmentAttempt = attempt
 	delete(s.discardedAttachmentAttempt, attempt.AttemptID)
-	s.pendingAttachmentEvidence[attempt.AttemptID] = nil
+	s.pendingAttachmentEvidence[attempt.AttemptID] = new(streams.MCPConnectionReplay[streams.MCPAttachmentEvidence])
 }
 
 // CompleteAttachmentAttempt publishes buffered observations only after the
@@ -482,19 +482,23 @@ func (s *Server) CompleteAttachmentAttempt(attemptID string, publish bool) {
 
 	for {
 		s.attachmentMu.Lock()
-		evidence, pending := s.pendingAttachmentEvidence[attemptID]
-		if !pending || len(evidence) == 0 {
+		pending := s.pendingAttachmentEvidence[attemptID]
+		if pending == nil {
+			s.attachmentMu.Unlock()
+			return
+		}
+		evidence := pending.Drain()
+		if len(evidence) == 0 {
 			delete(s.pendingAttachmentEvidence, attemptID)
 			s.attachmentMu.Unlock()
 			return
 		}
-		s.pendingAttachmentEvidence[attemptID] = nil
 		reporter := s.attachmentReporter
 		s.attachmentMu.Unlock()
 
 		if reporter != nil {
-			for _, observation := range evidence {
-				reporter(observation)
+			for i := range evidence {
+				reporter(evidence[i].Value)
 			}
 		}
 	}
@@ -722,10 +726,8 @@ func (s *Server) publishAttachmentEvidence(
 		s.attachmentMu.Unlock()
 		return
 	}
-	if pending, ok := s.pendingAttachmentEvidence[evidence.AttemptID]; ok {
-		if len(pending) < streams.MaxMCPAttachmentEvidenceEvents {
-			s.pendingAttachmentEvidence[evidence.AttemptID] = append(pending, evidence)
-		}
+	if pending := s.pendingAttachmentEvidence[evidence.AttemptID]; pending != nil {
+		pending.Keep(0, &evidence, &evidence)
 		s.attachmentMu.Unlock()
 		return
 	}

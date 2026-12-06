@@ -503,6 +503,11 @@ Round 98 reviewed `3c5c60bb88`: one finding, after a clean round 97.
 Keep the validated expected state as a revival CAS predicate while
 using the locked row for the matched terminal event.
 
+Round 99 reviewed `3c6efebcf2`: preserve known-unsent entries on
+queued-claim refusal and settle their exact reservations. Current code
+already returns the guarded previous state to the rollback caller;
+carry the locked terminal event and exact authority with it.
+
 ## Verification results
 
 The SQLite diagnostic probe used `seedTaskTransferFixture` and the real

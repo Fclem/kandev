@@ -115,6 +115,23 @@ fallback retirement or rekey. Do not retry the CAS with the state from
 the locked row; the caller's promptability and nonterminal checks apply
 to the expected state.
 
+Give this pre-admission refusal a typed disposition that preserves
+`ErrSessionIdentityMismatch` and distinguishes a state mismatch on the
+same incarnation from a gone or replaced incarnation. In
+`finishQueuedMessageExecution`, settle the exact known-unsent queue
+claim rather than taking the generic drop or uncertain-delivery path.
+For a same-incarnation CANCELLED or FAILED row, apply the terminal
+supersession disposition and retire the exact claim without sending.
+For other state mismatches on the same incarnation, requeue at its
+head, preserve `user_message_recorded`, and resolve any inherited stop
+recheck through the normal worker-exit rule. If the observed state is
+promptable for this entry, request one ordinary guarded drain after
+the requeue commits and the reservation and source guard are released.
+Deduplicate with any pending ready signal; the drain revalidates the
+state, incarnation and admission policy. Never restore work into a
+replacement incarnation. For a proved gone or replaced owner retire
+only the old claim; unreadable ownership is not proof of replacement.
+
 On commit, return primary status, `completed_at` and start-attempt
 identity from the matched row. Use that same terminal event for
 fallback retirement and recheck rekey in the transaction, even if the
@@ -123,6 +140,11 @@ state stayed COMPLETED while the event changed before the lock.
 and the locked event for terminal authority, never the earlier
 `GetTaskSession` event. Pair it with the exact reservation's dispatch
 token and turn ID on `promptClaimRollback` after turn creation.
+Use the validated `previousState` returned by
+`claimSessionRunningForPrompt` in `claimPromptDispatchWithResumeAttempt`'s
+rollback as the current code does. Carry the matched terminal event and
+exact claim identity through that return as well, so callback-time and
+later rollback use the same authority, not the outer session snapshot.
 `acknowledgePromptClaim` passes the authority through the once-only
 after-claim callback to `applyQueuedTurnStartAfterClaim`,
 `newQueuedTurnStartTransitionRequeue` and `requeueQueuedTurnStartEntry`.

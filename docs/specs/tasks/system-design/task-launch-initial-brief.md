@@ -28,11 +28,11 @@ message may take brief ownership. Under the existing task/session
 message admission locks, CAS the exact blocked selection to the new
 message in the same transaction that inserts it. Require no accepted
 delivery or in-flight start for the old selection; if unknown, do not
-take over. The winning selection dispatches the guarded start, rather
-than entering `initialTaskBriefQueued`. The old message stays blocked
-and is never replayed. A legacy sequence without a selection is not
-proof that a brief can be sent again. Continue to route true capacity
-waits through their existing queue.
+take over. The winning selection dispatches a guarded start only
+when admitted for immediate launch. The old message stays blocked and
+is never replayed. A legacy sequence without a selection is not proof
+that a brief can be sent again. True capacity or workflow waits keep
+their ordinary queue owner.
 
 Use the committed `initial_brief_message_id == message.ID` as selection
 identity, never `PromptIndex == 1` or a request-local candidate flag.
@@ -42,26 +42,46 @@ enqueues or notifies again. Keep the early replay receipt kick for
 ordinary atomic queue rows; it cannot start or drain a reserved winner.
 Replace all three index-one checks
 in `wsAddMessage` (dispatch-pending marker, feedback notify and saved
-row recovery). Register the exact winner's in-flight marker under
-session prompt admission before another request can choose to queue,
-including on takeover. Only the winning admission can dispatch.
+row recovery). Register the immediately admitted winner's in-flight
+marker under session prompt admission before another request can choose
+to queue, including on takeover. Only that admission can start it directly.
+
+## Atomic feedback and capacity
 
 Atomic plan-comment and preview-feedback admissions can win either
-selection. Preserve their message + reference + queue transaction.
-Mark the exact winner queue receipt reserved for guarded start in that
-transaction and register its marker under the same admission fence.
-The Web handler owns the guarded start with its scheduling claim and
-claims that exact receipt through the queue claim/`claimEntryID`
-boundary. Neither `NotifyQueuedUserPrompt`, receipt replay nor the
-capacity sweep may dispatch a winner's reserved receipt. On proved
-pre-effect refusal, settle its message blocked and remove that exact
-receipt's queue entry in the same writer transaction as the followers.
-Keep the idempotency receipt. On accepted dispatch settle through
-existing queue acceptance, not by dispatching the receipt again.
-The reservation is durable: loss of the in-process marker does not make
-the row sweepable. Reconcile only the exact receipt on restart using
-durable delivery evidence. Hand off for takeover only on proved
-non-delivery; missing evidence is not permission to resend.
+selection. Preserve their message, reference and queue transaction.
+For an immediate candidate, call `ReserveMessageTurn` like the plain
+start path before the transaction. Only reserve the exact winner entry
+and register its marker if the turn is admitted and `turnStartResult`
+is not queued. Transfer the bounded ticket and scheduling claim to the
+guarded start; release an unused ticket on replay, loss of selection or
+abort. Recheck the admitted session/queue incarnation before starting.
+
+On capacity refusal or workflow wait, commit an ordinary unreserved
+atomic feedback receipt using the existing capacity sweep or workflow
+promotion owner. Preserve the selected brief and prepared reference
+context in that same queued input; do not strip the brief or create
+a second queue row. Do not register an immediate-start marker or mark
+the capacity refusal blocked. If the bounded ticket is lost after
+commit but before any send, return the exact entry to normal queue
+ownership by CAS, retaining order and the receipt. Clear its marker
+after commit, leaving tagged followers queued in their original order
+behind that receipt; notify the queue owner only after release. An
+uncertain send cannot use that release path.
+
+Use the existing durable delivery reservation (`IsReservedInFlight`)
+for an immediate atomic winner, set in its admission transaction. Only
+the handler may use the exact reservation in the queue claim /
+`claimEntryID` path, with the ticket above. All other queue actions
+honor the reservation at the repository boundary: notify/replay and
+capacity sweep do not dispatch it, Send Now returns
+`ErrSendNowReservationConflict`, and merge, reorder and transfer cannot
+take it. On proved pre-effect workspace refusal, atomically block the
+message and remove the reserved queue entry with its tagged followers.
+Keep the idempotency receipt. On acceptance settle via ordinary queue
+acceptance. Startup enumerates reservations with `ListDurableDeliveryEntries`;
+it must reconcile exact delivery evidence before making a row visible
+or permitting takeover. Missing evidence is not permission to resend.
 
 Tag each follower parked solely behind a first-brief dispatch with the
 exact selected message ID and its own saved message ID. Serialize the

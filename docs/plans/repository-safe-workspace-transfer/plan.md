@@ -350,6 +350,10 @@ Round 61 reviewed `f5f775ae0b`: one finding. Give atomic feedback the
 same selected-brief ownership and follower settlement, without routing
 its reserved receipt through the sweep.
 
+Round 62 reviewed `e43b68575c`: two findings. Keep capacity and workflow
+admission for atomic brief winners, and enforce their exact durable
+reservation against Send Now and other queue dispatchers.
+
 ## Verification results
 
 The SQLite diagnostic probe used `seedTaskTransferFixture` and the real

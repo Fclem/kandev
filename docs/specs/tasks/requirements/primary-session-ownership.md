@@ -56,9 +56,10 @@ return to an earlier conversation.
   After a deletion, a nonterminal session awaiting recovery shall remain the
   last fallback. Within a rank, running, then other active, then idle sessions
   win. A terminal resume rollback while a live, unaccepted attempt still
-  owns startup shall not trigger automatic promotion. Recheck after the
-  attempt can no longer accept. Once the provider accepts, ordinary
-  terminal-session promotion applies even before deferred finish.
+  owns startup shall not trigger automatic promotion. Registration of a
+  successor alone shall not cancel the recheck. Recheck after the owning
+  attempt can no longer accept, or hand it to an admitted revival. Once
+  accepted, ordinary terminal-session promotion applies.
 - **AC-TASKS-PRIMARY-SESSION-OWNERSHIP-001.3:** An automatic promotion shall
   never select a terminal session. After a stop, it shall still require an
   active session. After a deletion, it may select any nonterminal session. When

@@ -106,13 +106,23 @@ promote. Revalidate profile inputs before either write.
 
 The quiet `restoreLifecycleClaimForRedispatch` variants also apply
 that terminal CAS, without publishing an intermediate state. Persist
-a stop recheck in the quiet rollback transaction for the restored
-terminal identity and exact redispatch attempt. If same-session
-redrain does not dispatch, run the re-rank before returning. If it
-does dispatch, defer to the exact successor claim: acceptance clears
-the recheck; another terminal rollback re-ranks after that claim
-settles. On restart do not re-rank until the owning dispatch can no
-longer accept. No late restore or redrain may overwrite a newer primary.
+a pending stop recheck in the rollback transaction for the restored
+terminal identity, keyed by session incarnation and requeued entry ID.
+Whichever dispatcher claims that entry owns the recheck with its
+exact dispatch token. Publish that ownership under the queue writer
+fence, before starting the worker. `queueDrainDispatched` only reports
+that a worker was spawned; a skipped drain also does not prove that
+no other owner exists.
+
+Both queued executor paths resolve the exact recheck on every worker
+exit, including refusal or supersession before admission and requeue.
+Once no claim can admit or accept, release its ownership and run the
+guarded stop ranking. Removal, cancel, transfer and Send Now must
+resolve or hand off the same key in their queue mutation transaction;
+do not carry the source's stop ranking to another session. Wake ranking
+after releasing the queue locks; verify exact ownership again under
+the ordered task/queue/session fences. If a durable entry has no
+live claim, reconciliation may rank under these same fences.
 
 Resolve the effective step profile before the initial stop ranking or
 the settlement/retirement re-rank. Under the task lock recheck the
@@ -163,7 +173,16 @@ At deferred finish, remove the attempt from the live registry before
 running the same guarded stop ranking.
 Keep that recheck discoverable by protected workflow recovery after a
 failed write or restart; do not act while the exact attempt can still
-accept. Acceptance or supersession clears the recheck without promoting.
+accept. Registry replacement, cancellation, or queue supersession
+alone never clears a recheck. An admitted revival of the same
+incarnation rekeys any unresolved recheck to the exact admitted
+attempt as `retired`, in the same transaction. Its terminal rollback
+must advance it to `pending` with the new terminal identity. Matching
+provider acceptance consumes the admission's recheck. Without
+admission, a successor's failure leaves the prior pending recheck
+available for ranking once delivery is proved closed. A verified
+change of primary/terminal identity invalidates obsolete ranking;
+unreadable ownership never counts as supersession.
 Provider acceptance elsewhere still ends ordinary suppression even if
 the attempt remains registered. Explicit primary selection keeps its authorization and
 obeys the [protected source fence](task-launch-first-turn-ownership.md).
@@ -181,7 +200,9 @@ Deferred fallback persists with the source end-policy obligation
 (`001.5`), including the exact stopped primary identity for stop fallback.
 Create `primary_stop_rechecks` on SQLite and PostgreSQL. Key by
 `(session_id, queue_incarnation_id, attempt_kind, attempt_id)`, where
-kind distinguishes resume from queued redispatch. Store the owning task,
+kind distinguishes resume from queued redispatch. For queued
+redispatch the key's `attempt_id` is the queue entry ID; store the
+active dispatch token separately and CAS its release or handoff. Store the owning task,
 `retired` or `pending` state, and for pending the terminal state,
 `completed_at` and start-attempt identity. Cascade on session/task
 deletion. Protected workflow recovery enumerates pending records on

@@ -455,6 +455,10 @@ Round 85 reviewed `77b2236bf9`: two findings. Fence lifecycle prompt
 revival against stop promotion and refresh workflow inputs before
 re-ranking.
 
+Round 86 reviewed `ab9ac9c17f`: one finding. Re-rank after a terminal
+rollback in `restoreLifecycleClaimForIdentity` and `restoreLifecycleClaim`,
+or after the unaccepted resume attempt finishes.
+
 ## Verification results
 
 The SQLite diagnostic probe used `seedTaskTransferFixture` and the real

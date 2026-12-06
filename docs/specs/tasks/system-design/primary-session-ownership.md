@@ -94,6 +94,16 @@ or delivery. Both `ClaimPromptableTaskSessionIfActive` variants take
 the session row; retire fallback only with the successful claim that
 revives it.
 
+A terminal rollback of an unaccepted revival re-enters stop ranking.
+`restoreLifecycleClaimForIdentity` and `restoreLifecycleClaim` apply
+the same guarded decision after a successful terminal restore. In the
+restore transaction, under task-then-session locks, rank for the
+restored terminal identity (fresh `completed_at` and start-attempt
+identity): promote an ordinary active candidate, bind fallback to the
+best eligible Park obligation, or leave primary unchanged. Do not copy
+back the old fallback. A stale rollback or successor primary cannot
+promote. Revalidate profile inputs before either write.
+
 Resolve the effective step profile before the initial stop ranking or
 the settlement/retirement re-rank. Under the task lock recheck the
 workflow entry and profile inputs; release and retry when they changed.
@@ -133,12 +143,18 @@ Generic deletion without ranking/admission inputs remains available
 for non-primary rows; it fails closed if the locked row is primary.
 It cannot silently take the removal-with-fallback path.
 
-A FAILED rollback does not promote while the existing registry contains a live,
-unaccepted startup attempt. The lookup reads acceptance under the registry
-lock and releases it before promotion storage work. Provider acceptance
-transfers startup ownership even while the attempt remains registered until
-its deferred finish. Accepted, cancelled and finished attempts do not retain
-this suppression. Explicit primary selection keeps its authorization and
+A FAILED resume rollback does not promote while its unaccepted attempt
+is live. If admission retires fallback, record that fact in
+`primary_stop_rechecks` in the same transaction, keyed by session ID,
+incarnation and exact resume attempt. A terminal rollback advances
+that record to pending with the restored terminal identity.
+At deferred finish, remove the attempt from the live registry before
+running the same guarded stop ranking.
+Keep that recheck discoverable by protected workflow recovery after a
+failed write or restart; do not act while the exact attempt can still
+accept. Acceptance or supersession clears the recheck without promoting.
+Provider acceptance elsewhere still ends ordinary suppression even if
+the attempt remains registered. Explicit primary selection keeps its authorization and
 obeys the [protected source fence](task-launch-first-turn-ownership.md).
 No queue is moved and no unknown prompt outcome is retried (`001.4`).
 

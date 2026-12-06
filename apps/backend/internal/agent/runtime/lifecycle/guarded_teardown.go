@@ -720,6 +720,9 @@ func (m *Manager) deletionStopInventory(ctx context.Context, identity sessionDel
 	if row != nil && (row.TaskID != identity.taskID || row.AgentExecutionID != executionID) {
 		return nil, models.ErrExecutionRotated
 	}
+	if hasRetainedRestart(row) {
+		return nil, ErrExecutionTeardownClosing
+	}
 	return row, nil
 }
 

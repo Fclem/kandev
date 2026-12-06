@@ -4288,3 +4288,78 @@ passed again with `-race`.
 
 Changed Go files are gofmt-clean. No SQL, schema, steering, or rendered UI
 changes. WO04 retains browser and live-provider release evidence.
+
+### Round 37: wire admission, MCP frontier, and exact restart recovery
+
+AC-AGENTS-BACKGROUND-WORK-012.6. Reviewed base:
+`94fbdb41009e502f658b34fd2f2444d24b229b37`.
+
+1. A reset begins lifecycle buffering and invalidates the outgoing catalog only
+   at serialized WebSocket write admission. A proven unsent reset leaves the
+   reader, attachment, and runtime model in place and releases deferred MCP
+   selection. A write/response failure after admission stays uncertain.
+2. A subprocess restart's retained stop has an explicit flush proof. A cap
+   refusal or expired response window keeps the exact reaped child and original
+   deadline, without discarding the reader or granting disposal. Journal
+   capacity and the retained inspection budget still apply after the response
+   deadline; the same journal ACK resolves the claim.
+3. Tagged HTTP and accepted lifecycle reset replay retain an already-published
+   connection's close separately from bounded chatter. The frontier is scoped
+   to the exact attachment owner and finite builtin server namespace.
+4. `ProcessManagerID` alone is not guarded-stop support. A confirmed old helper
+   can use legacy stop; a supporting peer's route refusal, owner mismatch, or
+   unavailable proof cannot.
+5. The backend checkpoints the exact restart intent separately from destructive
+   teardown metadata. Cold recovery restores the admission fence, reads or seals
+   the original attempt, and replays the exact owner's retained journal if an
+   admitted reap is awaiting ACK. It does not send a new stop or dispose.
+
+RED evidence: the real WebSocket peer saw `agent.session.reset` before the
+ordered `agent.session.set_model` barrier; tagged HTTP and the reset final drain
+both lost `DisconnectedAt`; the authenticated old durable descriptor/status
+case was refused at guarded inventory HTTP 404. Before persisted startup
+recovery, the fresh lifecycle manager produced no seal receipt for the held
+request. Round 37 review supplied the cap/deadline/refusal RED reproduction.
+A successful HTTP reply with a different child generation also reproduced an
+incorrectly released restart fence. It is not a guarded refusal.
+
+Separate known race, not rerun: process manager `buildFinalCommand` writes
+`m.cmd`; `/status` reads it through `GetProcessInfo`. A durable stream starts a
+health monitor with an immediate `client.GetStatus` probe; the successful
+restart fixture connects that stream before `client.Start`. Both conflicting
+accesses and this probe wiring exist at merge base
+`8e0d003da845fd868f5698062a85384207164b70`. The new exact guarded branch reads
+teardown inventory and the journal descriptor, not `/status`; retained restart
+still closes the predecessor reader before starting the replacement. No change
+to process status synchronization in this work order.
+
+Focused GREEN: `go test -trimpath -race -p=5 -count=1 -timeout=90s`
+from `apps/backend`, with:
+
+- `./internal/agent/runtime/lifecycle ./internal/agentctl/server/process`:
+  `^(TestReview37.*|TestReview36ResetConnectionPressure|TestReview36CancelAfterExclusiveBeforeProviderDispatch|TestManager_ResetAgentContext_(DelayedProviderSessionIsFenced|CallerDeadlinePrecedesRequestTimeout|FallbackReusesCapturedRuntimeConfig)|TestManager_RestartAgentProcess_(Success|StopErrorIsNonFatal)|TestGuardedRetainedStopReportsStalledAppendWithoutReleasingOwner|TestInspectionTeardownKeepsJournalUntilTerminalACK)$`
+- `./internal/agent/runtime/agentctl ./internal/mcp/server
+  ./internal/agentctl/types/streams ./internal/agentctl/server/api`: matching
+  round-37, prior reset and tagged-HTTP controls, connection-close projection,
+  and foreign-producer/sealed-attempt refusal.
+
+The lifecycle/proc rerun covers cap refusal through the original response
+deadline, releasing capacity without releasing the retirement ACK, positive
+empty flush, and a failed replacement start only after retirement is
+journaled, projected into SQLite, and ACKed. Fresh backend lifecycle managers
+using the same persisted SQLite inventory cover held-before-claim and admitted
+closing recovery; they leave agentctl and its journal in place. The held stop
+case also replays the sealed request against a real successor on the same
+helper. The earlier race invocation was not green: it exposed fixture writes
+after stream attach, an unjoined test ACK gate, and a fallback fixture without
+an admitted reader.
+The rerun uses an immutable pre-attach fixture, a bounded ACK fault, and an
+actual WebSocket rejection for the legacy restart fallback.
+
+The scoped Go formatter reported no changed files needing formatting.
+`scripts/lint-go-changed` reported zero issues with only the local timeout
+extended to twenty minutes.
+
+No SQL or schema change: restart intent uses the existing runtime metadata
+CAS and stopped-row update. No rendered UI, steering, push, or PR. WO04 owns
+browser and live-provider release evidence.

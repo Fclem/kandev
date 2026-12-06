@@ -119,7 +119,7 @@ type review36RestartPeer struct {
 	legacyStops atomic.Int32
 }
 
-func newReview36RestartPeer(t *testing.T, failStart, mismatch bool) *review36RestartPeer {
+func newReview36RestartPeer(t *testing.T, failStart, mismatch bool, wrap ...func(http.Handler) http.Handler) *review36RestartPeer {
 	t.Helper()
 	bin, err := os.Executable()
 	require.NoError(t, err)
@@ -136,7 +136,7 @@ func newReview36RestartPeer(t *testing.T, failStart, mismatch bool) *review36Res
 	f.journal, err = f.process.DeliveryJournal()
 	require.NoError(t, err)
 	router := api.NewServer(cfg, f.process, nil, nil, newTestLogger()).Router()
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	var handler http.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/api/v1/stop":
 			f.legacyStops.Add(1)
@@ -163,7 +163,11 @@ func newReview36RestartPeer(t *testing.T, failStart, mismatch bool) *review36Res
 			}
 		}
 		router.ServeHTTP(w, r)
-	}))
+	})
+	for _, middleware := range wrap {
+		handler = middleware(handler)
+	}
+	server := httptest.NewServer(handler)
 	t.Cleanup(server.Close)
 	f.url = server.URL
 	return f

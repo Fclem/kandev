@@ -440,7 +440,7 @@ func (m *Manager) ensureDurableExecutionSelectionCompatible(
 		}
 		return nil
 	}
-	if legacyDockerCleanupClaimed(row) {
+	if hasRetainedRestart(row) || legacyDockerCleanupClaimed(row) {
 		return ErrExecutionTeardownClosing
 	}
 	attempt, err := loadExecutionTeardown(row)

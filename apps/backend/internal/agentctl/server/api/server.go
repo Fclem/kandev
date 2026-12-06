@@ -468,6 +468,7 @@ type StatusResponse struct {
 	DeliveryHealth process.DeliveryHealth          `json:"delivery_health"`
 	RuntimeStorage *streams.RuntimeStorageSnapshot `json:"runtime_storage,omitempty"`
 	AgentStatus    string                          `json:"agent_status"`
+	GuardedStop    bool                            `json:"guarded_stop,omitempty"`
 	ProcessInfo    map[string]interface{}          `json:"process_info"`
 	Uptime         string                          `json:"uptime,omitempty"`
 }
@@ -476,6 +477,7 @@ func (s *Server) handleStatus(c *gin.Context) {
 	runtimeStorage := s.procMgr.CachedRuntimeStorage()
 	c.JSON(http.StatusOK, StatusResponse{
 		AgentStatus:    string(s.procMgr.Status()),
+		GuardedStop:    true,
 		DeliveryHealth: s.procMgr.DeliveryHealth(),
 		RuntimeStorage: runtimeStorage,
 		ProcessInfo:    s.procMgr.GetProcessInfo(),

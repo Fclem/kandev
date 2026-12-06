@@ -181,23 +181,35 @@ type NewSessionResponse struct {
 
 // createSessionRequest sends a session creation request and parses the response.
 // Used by both NewSession and ResetSession which share the same payload/response format.
-func (c *Client) createSessionRequest(ctx context.Context, action, cwd string, mcpServers []types.McpServer) (NewSessionResponse, error) {
+func (c *Client) createSessionRequest(ctx context.Context, action, cwd string, mcpServers []types.McpServer, admit func() error) (NewSessionResponse, error) {
 	payload := struct {
 		Cwd           string                       `json:"cwd"`
 		McpServers    []types.McpServer            `json:"mcp_servers,omitempty"`
 		MCPResolution []streams.MCPResolutionEntry `json:"mcp_resolution,omitempty"`
 	}{Cwd: cwd, McpServers: mcpServers, MCPResolution: streams.MCPResolutionFromContext(ctx)}
 
-	c.setLastSessionModelState(nil)
-	resp, err := c.sendStreamRequest(ctx, action, payload)
+	resp, err := c.sendStreamRequestWithAdmission(ctx, action, payload, func() error {
+		if admit != nil {
+			if err := admit(); err != nil {
+				return err
+			}
+		}
+		c.setLastSessionModelState(nil)
+		return nil
+	})
 	if err != nil {
-		return NewSessionResponse{}, fmt.Errorf("%s request failed: %w", action, err)
+		err = fmt.Errorf("%s request failed: %w", action, err)
+		var notSent *RequestNotSentError
+		if action == agentSessionResetAction && !errors.As(err, &notSent) {
+			err = &SessionResetUncertainError{Err: err}
+		}
+		return NewSessionResponse{}, err
 	}
 
 	if resp.Type == ws.MessageTypeError {
 		var errPayload ws.ErrorPayload
 		if err := resp.ParsePayload(&errPayload); err != nil {
-			return NewSessionResponse{}, fmt.Errorf("%s failed: unable to parse error", action)
+			return NewSessionResponse{}, unclearSessionCreateReply(action, fmt.Errorf("%s failed: unable to parse error", action))
 		}
 		if authenticationError := sessionOperationAuthenticationError(action, resp, errPayload); authenticationError != nil {
 			return NewSessionResponse{}, authenticationError
@@ -207,7 +219,7 @@ func (c *Client) createSessionRequest(ctx context.Context, action, cwd string, m
 
 	var result NewSessionResponse
 	if err := resp.ParsePayload(&result); err != nil {
-		return NewSessionResponse{}, fmt.Errorf("failed to parse %s response: %w", action, err)
+		return NewSessionResponse{}, unclearSessionCreateReply(action, fmt.Errorf("failed to parse %s response: %w", action, err))
 	}
 	if !result.Success {
 		return NewSessionResponse{}, fmt.Errorf("%s failed: %s", action, result.Error)
@@ -215,6 +227,19 @@ func (c *Client) createSessionRequest(ctx context.Context, action, cwd string, m
 	c.setSessionSetupModelState(result.SessionID, result.ModelState)
 	c.setLastAttachmentAttemptID(result.AttachmentAttemptID)
 	return result, nil
+}
+
+// SessionResetUncertainError leaves open whether the peer replaced the session.
+type SessionResetUncertainError struct{ Err error }
+
+func (e *SessionResetUncertainError) Error() string { return e.Err.Error() }
+func (e *SessionResetUncertainError) Unwrap() error { return e.Err }
+
+func unclearSessionCreateReply(action string, err error) error {
+	if action == agentSessionResetAction {
+		return &SessionResetUncertainError{Err: err}
+	}
+	return err
 }
 
 // NewSession creates a new ACP session via the agent WebSocket stream.
@@ -232,12 +257,18 @@ func (c *Client) ResetSession(ctx context.Context, cwd string, mcpServers []type
 
 // NewSessionWithResult returns the identity from this exact request.
 func (c *Client) NewSessionWithResult(ctx context.Context, cwd string, servers []types.McpServer) (NewSessionResponse, error) {
-	return c.createSessionRequest(ctx, agentSessionNewAction, cwd, servers)
+	return c.createSessionRequest(ctx, agentSessionNewAction, cwd, servers, nil)
 }
 
 // ResetSessionWithResult returns the identity from this exact reset.
 func (c *Client) ResetSessionWithResult(ctx context.Context, cwd string, servers []types.McpServer) (NewSessionResponse, error) {
-	return c.createSessionRequest(ctx, agentSessionResetAction, cwd, servers)
+	return c.ResetSessionWithAdmission(ctx, cwd, servers, nil)
+}
+
+// ResetSessionWithAdmission begins the caller's reset boundary only when the
+// live WebSocket writer admits the request, before any provider reply can arrive.
+func (c *Client) ResetSessionWithAdmission(ctx context.Context, cwd string, servers []types.McpServer, admit func() error) (NewSessionResponse, error) {
+	return c.createSessionRequest(ctx, agentSessionResetAction, cwd, servers, admit)
 }
 
 // LoadSession resumes an existing ACP session via the agent WebSocket stream.

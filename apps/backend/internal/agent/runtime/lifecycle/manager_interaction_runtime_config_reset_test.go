@@ -465,6 +465,7 @@ func TestManager_ResetAgentContext_FallbackReusesCapturedRuntimeConfig(t *testin
 	t.Cleanup(client.Close)
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	t.Cleanup(cancel)
+	require.NoError(t, client.StreamUpdates(ctx, func(agentctl.AgentEvent) {}, nil, nil))
 
 	exec := runtimeConfigResetExecution(client, true)
 	exec.SetModelState(&CachedModelState{CurrentModelID: "mock-smart"})

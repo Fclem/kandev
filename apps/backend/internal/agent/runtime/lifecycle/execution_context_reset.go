@@ -222,13 +222,22 @@ func (e *AgentExecution) takeContextResetEvents(finish bool) (contextResetBatch,
 		events: e.contextResetEvents, binding: e.contextResetBinding,
 		metadata: e.contextResetMetadata[e.contextResetBinding],
 	}
-	if mcp := e.contextResetMCPReplay[batch.binding]; mcp != nil {
+	replays := e.contextResetMCPReplay
+	mcp := replays[batch.binding]
+	if mcp != nil {
 		batch.connections = mcp.connections.Drain()
+		mcp.setup = nil
+		mcp.profileServers = 0
 	}
 	e.clearContextResetEventBuffer()
 	if finish && len(batch.events)+len(batch.connections) == 0 && batch.metadata == nil {
 		e.contextResetInFlight = false
 		return contextResetBatch{}, true
+	}
+	if mcp != nil {
+		clear(replays)
+		replays[batch.binding] = mcp
+		e.contextResetMCPReplay = replays
 	}
 	return batch, false
 }
@@ -294,6 +303,9 @@ func (e *AgentExecution) contextResetAdmissionError() error {
 }
 
 func (e *AgentExecution) contextResetAdmissionErrorLocked() error {
+	if e.restartStop.Load() != nil {
+		return ErrExecutionTeardownClosing
+	}
 	if e.contextResetFenced {
 		return ErrContextResetFenced
 	}

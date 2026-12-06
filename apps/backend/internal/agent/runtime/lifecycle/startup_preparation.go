@@ -18,7 +18,8 @@ func (m *Manager) PrepareStartupRecovery(ctx context.Context) error {
 	detached, detachedErr := m.startupDetachedStandaloneRecords(ctx)
 	remote, remoteErr := m.ListLiveRemoteExecutorsRunning(ctx)
 	plugins, pluginErr := m.ListLivePluginExecutorsRunning(ctx)
-	if err := errors.Join(localErr, detachedErr, remoteErr, pluginErr); err != nil {
+	_, restartErr := m.guardRetainedRestarts(ctx)
+	if err := errors.Join(localErr, detachedErr, remoteErr, pluginErr, restartErr); err != nil {
 		return err
 	}
 	records := append(append([]*models.ExecutorRunning(nil), local...), remote...)
@@ -108,7 +109,8 @@ func (m *Manager) startupDockerTeardownRecords(ctx context.Context) ([]*models.E
 	}
 	var records []*models.ExecutorRunning
 	for _, row := range rows {
-		if row != nil && row.Runtime == executor.NameDocker && !remoteRecoveryOwnerUnsupported(row) && dockerTeardownNeedsRecovery(row) {
+		if row != nil && row.Runtime == executor.NameDocker && !remoteRecoveryOwnerUnsupported(row) &&
+			(dockerTeardownNeedsRecovery(row) || hasRetainedRestart(row)) {
 			records = append(records, row)
 		}
 	}

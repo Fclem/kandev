@@ -1309,19 +1309,14 @@ func (m *Manager) ResetAgentContext(ctx context.Context, executionID string) err
 	// execution lifecycle lock indefinitely.
 	mcpStartupGeneration := execution.startupAttemptSnapshot()
 	resetCtx, cancelReset := context.WithTimeout(ctx, resetAgentContextRequestTimeout)
-	if err := resetCtx.Err(); err != nil {
-		cancelReset()
-		releaseClient()
-		return err
-	}
-	if err := execution.beginContextReset(); err != nil {
-		cancelReset()
-		releaseClient()
-		return err
-	}
-	// Only the new session's catalog can qualify configuration restoration.
-	execution.SetModelState(nil)
-	resetResult, err := client.ResetSessionWithResult(resetCtx, execution.WorkspacePath, mcpServers)
+	resetResult, err := client.ResetSessionWithAdmission(resetCtx, execution.WorkspacePath, mcpServers, func() error {
+		if err := execution.beginContextReset(); err != nil {
+			return err
+		}
+		// Only the new session's catalog can qualify configuration restoration.
+		execution.SetModelState(nil)
+		return nil
+	})
 	newSessionID := resetResult.SessionID
 	resetErr := resetCtx.Err()
 	cancelReset()
@@ -1332,13 +1327,12 @@ func (m *Manager) ResetAgentContext(ctx context.Context, executionID string) err
 	// has committed the replacement. Only an unsuccessful RPC can turn the
 	// request deadline into an uncertain reset that needs fencing.
 	if err != nil {
-		if resetErr != nil {
-			resetFailure := fmt.Errorf("agent session reset request ended with %w", resetErr)
-			if err != nil {
-				resetFailure = fmt.Errorf("%w: %v", resetFailure, err)
-			}
-			execution.failContextReset(true, resetFailure.Error())
-			return resetFailure
+		if errors.As(err, new(*agentctlclient.RequestNotSentError)) {
+			return err
+		}
+		if resetErr != nil || errors.As(err, new(*agentctlclient.SessionResetUncertainError)) {
+			execution.failContextReset(true, err.Error())
+			return err
 		}
 		execution.failContextReset(false, err.Error())
 		m.logger.Info("session reset not supported, falling back to process restart",
@@ -1572,6 +1566,13 @@ func (m *Manager) StopAgentWithReason(ctx context.Context, executionID string, r
 	}
 	if pendingRecovery != nil && pendingRecovery.record.SessionID != execution.SessionID {
 		return fmt.Errorf("execution %q no longer owns the pending remote recovery", executionID)
+	}
+	if execution.restartStop.Load() != nil {
+		if reason == StopReasonBackendShutdown {
+			releaseAdoptedPeerTransport(execution)
+			return m.detachAgentExecution(executionID, execution, stopWatch)
+		}
+		return ErrExecutionTeardownClosing
 	}
 	if attempt := execution.teardownAttempt.Load(); attempt != nil {
 		if attempt.IdleSuspension != nil || (scopedDeletion && retainsStoppedRuntime(execution, attempt)) {

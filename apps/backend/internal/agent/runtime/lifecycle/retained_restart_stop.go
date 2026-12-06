@@ -19,78 +19,156 @@ func (m *Manager) stopAgentProcessForRestart(ctx context.Context, execution *Age
 	callCtx, cancel := context.WithTimeout(ctx, types.TeardownDrainBudget)
 	defer cancel()
 
-	attempt := execution.restartStop
+	attempt := execution.restartStop.Load()
 	fresh := attempt == nil
 	if fresh {
 		var err error
-		attempt, err = captureRestartStop(callCtx, execution, client)
+		attempt, err = m.captureRestartStop(callCtx, execution, client)
 		if err != nil {
 			return err
 		}
-		if err := callCtx.Err(); err != nil {
+		if attempt == nil {
+			return m.stopLegacyChildForRestart(callCtx, execution, client)
+		}
+		if err := m.persistRetainedRestart(callCtx, execution, attempt); err != nil {
 			return err
 		}
-		execution.restartStop = attempt
 	}
-	if attempt == nil {
-		if err := client.Stop(callCtx); err != nil {
-			m.logger.Warn("failed to stop legacy agent subprocess during restart",
-				zap.String("execution_id", execution.ID), zap.Error(err))
-		}
-		return nil
-	}
-
-	result, err := m.resolveExecutionTeardown(callCtx, client, attempt, fresh)
-	if (fresh && errors.Is(err, agentctl.ErrTeardownTargetMismatch)) || result.State == types.TeardownSealed {
-		// Neither an identity refusal nor a seal admits a stop.
-		execution.restartStop = nil
-		return errors.Join(ErrExecutionTeardownClosing, err)
-	}
-	if err == nil {
-		err = verifyRestartReap(callCtx, execution, client, result)
-	}
-	if err != nil {
-		// Keep the exact request so a retry reads or seals it rather than
-		// starting a new stop while the old request could still take effect.
-		execution.failContextReset(true, err.Error())
-		return errors.Join(ErrExecutionTeardownClosing, err)
-	}
-	execution.restartStop = nil
-	return nil
+	return m.finishRetainedRestartStop(callCtx, execution, client, attempt, fresh)
 }
 
-func captureRestartStop(ctx context.Context, execution *AgentExecution, client *agentctl.Client) (*executionTeardownAttempt, error) {
+func (m *Manager) finishRetainedRestartStop(ctx context.Context, execution *AgentExecution, client *agentctl.Client, attempt *retainedRestartStop, fresh bool) error {
+	var result types.TeardownResult
+	var err error
+	if fresh {
+		result, err = client.StopGuarded(ctx, attempt.Request)
+	} else {
+		result, err = readOrSealRestartStop(ctx, client, attempt)
+	}
+	if (fresh && restartStopRefusedBeforeClaim(err)) || result.State == types.TeardownSealed {
+		return errors.Join(ErrExecutionTeardownClosing, err, m.persistRetainedRestart(ctx, execution, nil))
+	}
+	if err != nil {
+		return errors.Join(ErrExecutionTeardownClosing, err)
+	}
+	if !attempt.Admitted {
+		admitted := *attempt
+		admitted.Admitted = true
+		if err := m.persistRetainedRestart(ctx, execution, &admitted); err != nil {
+			return errors.Join(ErrExecutionTeardownClosing, err)
+		}
+	}
+	if err := verifyRestartReap(ctx, execution, client, result); err != nil {
+		return errors.Join(ErrExecutionTeardownClosing, err)
+	}
+	return m.persistRetainedRestart(ctx, execution, nil)
+}
+
+func restartStopRefusedBeforeClaim(err error) bool {
+	// A mismatched success body is uncertain. Only the server's explicit
+	// conflict proves that its guarded handler refused the request.
+	var response *agentctl.TeardownHTTPError
+	return errors.Is(err, agentctl.ErrTeardownTargetMismatch) &&
+		errors.As(err, &response) && response.Status == http.StatusConflict
+}
+
+func (m *Manager) captureRestartStop(ctx context.Context, execution *AgentExecution, client *agentctl.Client) (*retainedRestartStop, error) {
 	producers := [...]string{execution.inspectionProducerSnapshot(), execution.metadataString(metadataAgentctlProducerID), client.ProcessManagerID()}
 	generation := client.ProcessGeneration()
 	inventory, err := client.GetTeardownInventory(ctx)
 	if err != nil {
-		if producers == [3]string{} && restartLegacyPeer(ctx, client, err) {
+		if restartLegacyPeer(ctx, execution, client, producers, err) {
 			return nil, nil
 		}
 		return nil, fmt.Errorf("authenticate retained restart target: %w", err)
 	}
-	for _, expected := range producers {
-		if expected != "" && expected != inventory.ProducerID {
-			return nil, errTeardownPeerChanged
-		}
+	if !matchesRestartProducer(producers, inventory.ProducerID) {
+		return nil, errTeardownPeerChanged
 	}
 	if generation != 0 && inventory.ChildGeneration != generation {
 		return nil, agentctl.ErrTeardownTargetMismatch
 	}
-	return &executionTeardownAttempt{Request: types.TeardownRequest{
-		ProducerID: inventory.ProducerID, ChildGeneration: inventory.ChildGeneration,
-		AttemptID: uuid.NewString(), Intent: types.TeardownRetained,
-	}}, nil
+	incarnation, err := m.restartQueueIncarnation(ctx, execution)
+	if err != nil {
+		return nil, err
+	}
+	deadline, _ := ctx.Deadline()
+	attempt := &retainedRestartStop{
+		Request: types.TeardownRequest{
+			ProducerID: inventory.ProducerID, ChildGeneration: inventory.ChildGeneration,
+			AttemptID: uuid.NewString(), Intent: types.TeardownRetained, RestartSubprocess: true,
+		},
+		IncarnationID: incarnation, Deadline: deadline,
+		NativeSessionID: execution.ACPSessionID,
+	}
+	if execution.DeliveryMode == DurableDeliveryV1 {
+		attempt.StreamID, attempt.HarnessGeneration = execution.DeliveryStreamID, execution.DeliveryHarnessGeneration
+	}
+	return attempt, nil
 }
 
-func restartLegacyPeer(ctx context.Context, client *agentctl.Client, inventoryErr error) bool {
+func readOrSealRestartStop(ctx context.Context, client *agentctl.Client, pending *retainedRestartStop) (types.TeardownResult, error) {
+	request := pending.Request
+	inventory, err := client.GetTeardownInventory(ctx)
+	if err != nil {
+		return types.TeardownResult{}, err
+	}
+	if inventory.ProducerID != request.ProducerID || inventory.ChildGeneration != request.ChildGeneration {
+		return types.TeardownResult{}, errTeardownPeerChanged
+	}
+	for _, result := range inventory.TeardownAttempts {
+		if result.AttemptID != request.AttemptID {
+			continue
+		}
+		if result.TeardownRequest != request || (pending.Admitted && result.State == types.TeardownSealed) {
+			return types.TeardownResult{}, errTeardownPeerChanged
+		}
+		return result, nil
+	}
+	if pending.Admitted {
+		return types.TeardownResult{}, errors.New("retained restart lost the admitted attempt receipt")
+	}
+	return client.SealGuardedStop(ctx, request)
+}
+
+func (m *Manager) stopLegacyChildForRestart(ctx context.Context, execution *AgentExecution, client *agentctl.Client) error {
+	if err := client.Stop(ctx); err != nil {
+		m.logger.Warn("failed to stop legacy agent subprocess during restart",
+			zap.String("execution_id", execution.ID), zap.Error(err))
+	}
+	return nil
+}
+
+func matchesRestartProducer(expected [3]string, actual string) bool {
+	for _, producer := range expected {
+		if producer != "" && producer != actual {
+			return false
+		}
+	}
+	return true
+}
+
+func restartLegacyPeer(ctx context.Context, execution *AgentExecution, client *agentctl.Client, producers [3]string, inventoryErr error) bool {
 	var response *agentctl.TeardownHTTPError
 	if !errors.As(inventoryErr, &response) || response.Status != http.StatusNotFound {
 		return false
 	}
-	// An unavailable guarded route alone does not identify a live older helper.
+	// A supporting peer never falls back, even if a proxy hides its route.
 	status, err := client.GetStatus(ctx)
-	return err == nil && status.AgentStatus != ""
+	if err != nil || status.GuardedStop || status.AgentStatus == "" {
+		return false
+	}
+	if producers == [3]string{} && execution.DeliveryMode != DurableDeliveryV1 {
+		return true // Pre-delivery helpers have no producer identity.
+	}
+	descriptor, err := client.ProbeDeliveryStatus(ctx, execution.DeliveryStreamID)
+	if err != nil || descriptor.ProcessManagerID == "" || !matchesRestartProducer(producers, descriptor.ProcessManagerID) {
+		return false
+	}
+	if descriptor.Durable || execution.DeliveryMode == DurableDeliveryV1 {
+		return validateAuthenticatedDeliveryDescriptor(execution, descriptor) == nil && validateRecoveredStream(descriptor) == nil
+	}
+	return descriptor.SessionID == execution.SessionID && descriptor.IncarnationID == execution.DeliveryIncarnationID
 }
 
 func verifyRestartReap(ctx context.Context, execution *AgentExecution, client *agentctl.Client, result types.TeardownResult) error {
@@ -100,12 +178,15 @@ func verifyRestartReap(ctx context.Context, execution *AgentExecution, client *a
 	if result.CleanupError != "" {
 		return fmt.Errorf("retained restart cleanup: %s", result.CleanupError)
 	}
+	if !result.FlushComplete {
+		return errors.New("retained restart has no acknowledged flush proof")
+	}
 	if result.FlushTarget == 0 {
 		return nil
 	}
 	// Retained state alone can follow a disconnect or a drain deadline, neither
 	// of which acknowledges the flush. Read back the exact journal's watermark.
-	status, err := client.GetDeliveryStatus(ctx, result.StreamID)
+	status, err := client.ProbeDeliveryStatus(ctx, result.StreamID)
 	if err != nil {
 		return err
 	}

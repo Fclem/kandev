@@ -639,7 +639,8 @@ func guardStandaloneRecoveryCandidates(
 	teardownCandidate := func(candidate *agentctl.InstanceInfo) bool {
 		_, instanceGuarded := detachedInstances[candidate.ID]
 		_, producerGuarded := detachedProducers[candidate.ProducerID]
-		return instanceGuarded || producerGuarded || HasPersistedExecutionTeardown(records[candidate.SessionID])
+		row := records[candidate.SessionID]
+		return instanceGuarded || producerGuarded || HasPersistedExecutionTeardown(row) || hasRetainedRestart(row)
 	}
 	for sessionID, candidate := range correlation.Winners {
 		if teardownCandidate(candidate) || checkRetainedTeardownCandidate(candidate) != nil {
@@ -651,7 +652,7 @@ func guardStandaloneRecoveryCandidates(
 	correlation.ToStop = slices.DeleteFunc(correlation.ToStop, teardownCandidate)
 	var exact map[string]*agentctl.InstanceInfo
 	for _, candidate := range instances {
-		if candidate == nil || !matchesPersistedStandaloneTeardown(records[candidate.SessionID], candidate) {
+		if candidate == nil || !matchesStandaloneRecoveryClaim(records[candidate.SessionID], candidate) {
 			continue
 		}
 		if exact == nil {
@@ -668,6 +669,17 @@ func guardStandaloneRecoveryCandidates(
 			correlation.Winners[sessionID] = candidate
 		}
 	}
+}
+
+func matchesStandaloneRecoveryClaim(row *models.ExecutorRunning, candidate *agentctl.InstanceInfo) bool {
+	if hasRetainedRestart(row) {
+		attempt, err := loadRetainedRestart(row.Metadata)
+		return err == nil && row.AgentExecutionID == candidate.ID && row.TaskID == candidate.TaskID &&
+			row.Runtime == executor.NameStandalone && candidate.Port > 0 && candidate.GuardedDispose &&
+			candidate.ProducerID == attempt.Request.ProducerID && candidate.ChildGeneration == attempt.Request.ChildGeneration &&
+			candidate.QueueIncarnationID == attempt.IncarnationID
+	}
+	return matchesPersistedStandaloneTeardown(row, candidate)
 }
 
 func detachedStandaloneOwnerIDs(records map[string]*models.ExecutorRunning) (map[string]struct{}, map[string]struct{}) {
@@ -736,7 +748,7 @@ func (r *StandaloneExecutor) classifyNonWinningOutcomes(
 		if _, isWinner := winners[rec.SessionID]; isWinner {
 			continue
 		}
-		if HasPersistedExecutionTeardown(rec) {
+		if HasPersistedExecutionTeardown(rec) || hasRetainedRestart(rec) {
 			outcomes[rec.SessionID] = RecoveryOutcomeUnknown
 			continue
 		}
@@ -1032,7 +1044,7 @@ func (r *StandaloneExecutor) buildRecoveredInstancesWithLease(
 		var deliveryStatus *agentctl.DeliveryStatus
 		var legacyEvidence bool
 		var deliveryErr error
-		if !HasPersistedExecutionTeardown(record) {
+		if !HasPersistedExecutionTeardown(record) && !hasRetainedRestart(record) {
 			deliveryStatus, legacyEvidence, deliveryErr = r.discoverDeliveryStatus(ctx, client)
 		}
 

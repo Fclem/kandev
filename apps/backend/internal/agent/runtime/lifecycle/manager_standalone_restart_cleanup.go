@@ -357,6 +357,9 @@ func (m *Manager) stopPersistedStandaloneRecord(
 	force bool,
 	stopWatch *stopWaitWatch,
 ) error {
+	if hasRetainedRestart(row) {
+		return ErrExecutionTeardownClosing
+	}
 	if err := m.checkSessionDeletionAdmission(ctx, row.SessionID, row.AgentExecutionID, true); err != nil {
 		return err
 	}

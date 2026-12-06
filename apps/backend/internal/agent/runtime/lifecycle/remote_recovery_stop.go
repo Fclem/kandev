@@ -23,6 +23,9 @@ func (m *Manager) stopPendingRemoteRecovery(
 	if reason == StopReasonBackendShutdown || reason == StopReasonRecoverableAgentFailure {
 		return false, nil
 	}
+	if hasRetainedRestart(entry.record) {
+		return false, ErrExecutionTeardownClosing
+	}
 	if entry.stopRuntimeCompleted {
 		return m.settlePendingRemoteStop(ctx, entry, reason, force, stopWatch)
 	}

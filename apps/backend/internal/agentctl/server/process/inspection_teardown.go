@@ -5,6 +5,7 @@ import (
 	"errors"
 	"time"
 
+	"github.com/kandev/kandev/internal/agentctl/journal"
 	"github.com/kandev/kandev/internal/agentctl/types"
 	"go.uber.org/zap"
 )
@@ -138,6 +139,73 @@ func (m *Manager) drainInspection(
 	target := m.inspectionFlushTarget(ctx)
 	onFlushed(target)
 	m.waitForInspectionACK(ctx, target)
+}
+
+// A restart's original deadline bounds the request, not the proof. Only this
+// reaped child's slots may continue under retained (capped) admission.
+func (m *Manager) drainRestartInspection(source *inspectionSourceEntry, attempt *guardedStop) {
+	ctx := m.lifetimeContext()
+	state := &m.inspection
+	for ctx.Err() == nil {
+		changed := state.watchProgress()
+		if target, proven := m.restartInspectionCheckpoint(ctx, source, attempt); proven {
+			attempt.publishFlushTarget(target)
+			if target.sequence == 0 || m.awaitRestartInspectionACK(ctx, target) {
+				attempt.mu.Lock()
+				attempt.result.FlushComplete = true
+				attempt.mu.Unlock()
+			}
+			return
+		}
+		select {
+		case <-ctx.Done():
+		case <-changed:
+		}
+	}
+	// Terminal teardown canceled the continuation, not the ACK.
+	attempt.publishFlushTarget(inspectionCheckpoint{})
+}
+
+func (m *Manager) restartInspectionCheckpoint(ctx context.Context, source *inspectionSourceEntry, attempt *guardedStop) (inspectionCheckpoint, bool) {
+	attempt.setRestartDrainIO(true)
+	defer attempt.setRestartDrainIO(false)
+	m.inspection.passMu.Lock()
+	defer m.inspection.passMu.Unlock()
+	if source != nil && !m.flushInspectionSlots(ctx, false, source) {
+		return inspectionCheckpoint{}, false
+	}
+	store, _, configured, _ := m.deliveryWriteState()
+	if !configured {
+		return inspectionCheckpoint{}, true
+	}
+	if store == nil {
+		return inspectionCheckpoint{}, false
+	}
+	stream, err := store.GetStream(ctx, m.DeliveryStreamID())
+	switch {
+	case errors.Is(err, journal.ErrStreamNotFound):
+		return inspectionCheckpoint{}, true
+	case err != nil:
+		return inspectionCheckpoint{}, false
+	case stream.Acknowledged == stream.HighWater:
+		return inspectionCheckpoint{}, true
+	default:
+		return inspectionCheckpoint{streamID: stream.StreamID, sequence: stream.HighWater}, true
+	}
+}
+
+func (m *Manager) awaitRestartInspectionACK(ctx context.Context, target inspectionCheckpoint) bool {
+	for {
+		changed := m.inspection.watchProgress()
+		if m.inspectionAcknowledged(target) {
+			return true
+		}
+		select {
+		case <-changed:
+		case <-ctx.Done():
+			return false
+		}
+	}
 }
 
 func (m *Manager) freezeInspectionProducer() {

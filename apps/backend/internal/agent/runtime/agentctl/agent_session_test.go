@@ -14,6 +14,7 @@ import (
 	"github.com/kandev/kandev/internal/agentctl/types/streams"
 	protocol "github.com/kandev/kandev/pkg/codexappserver"
 	ws "github.com/kandev/kandev/pkg/websocket"
+	"github.com/stretchr/testify/require"
 )
 
 func TestForkSessionUsesNativeControlAction(t *testing.T) {
@@ -316,6 +317,59 @@ func TestResetSession_ContextCancellationRemovesPendingRequestBeforeLateResponse
 	}
 
 	release()
+}
+
+func TestReview37ResetCanceledBeforeWireWrite(t *testing.T) {
+	var mu sync.Mutex
+	var actions []string
+	client, peer := newTestClientWithStream(t, func(msg ws.Message) *ws.Message {
+		mu.Lock()
+		actions = append(actions, msg.Action)
+		mu.Unlock()
+		return okResponse(map[string]any{"success": true, "session_id": "native-A"})(msg)
+	})
+	t.Cleanup(func() { client.Close(); peer.Close() })
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	resetCtx, cancelReset := context.WithCancel(ctx)
+	defer cancelReset()
+	client.setLastSessionModelState(&streams.SessionModelState{CurrentModelID: "model-A"})
+
+	client.streamWriteMu.Lock()
+	unlock := sync.OnceFunc(client.streamWriteMu.Unlock)
+	defer unlock()
+	done := make(chan error, 1)
+	go func() {
+		_, err := client.ResetSession(resetCtx, "/workspace", nil)
+		done <- err
+	}()
+	require.Eventually(t, func() bool {
+		client.pendingMu.Lock()
+		defer client.pendingMu.Unlock()
+		return len(client.pendingRequests) == 1 && len(client.pendingRequestConns) == 1
+	}, time.Second, time.Millisecond)
+	cancelReset()
+	unlock()
+	var err error
+	select {
+	case err = <-done:
+	case <-ctx.Done():
+		t.Fatal("canceled reset did not return")
+	}
+
+	// Peer acknowledgment on this same connection orders the absence check.
+	require.NoError(t, client.SetModel(ctx, "model-A"))
+	mu.Lock()
+	seen := append([]string(nil), actions...)
+	mu.Unlock()
+	require.Equal(t, []string{"agent.session.set_model"}, seen)
+	require.ErrorIs(t, err, context.Canceled)
+	require.ErrorAs(t, err, new(*RequestNotSentError))
+	require.Equal(t, "model-A", client.GetLastSessionModelState().CurrentModelID)
+	client.pendingMu.Lock()
+	defer client.pendingMu.Unlock()
+	require.Empty(t, client.pendingRequests)
+	require.Empty(t, client.pendingRequestConns)
 }
 
 // SetMode / SetModel / SetConfigOption / Authenticate share one shape: send a

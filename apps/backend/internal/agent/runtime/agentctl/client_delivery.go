@@ -172,6 +172,17 @@ func (c *Client) LastDeliverySubmissionID() string {
 // agentctl instance. A legacy instance is a successful response with Durable
 // false, not a storage error.
 func (c *Client) GetDeliveryStatus(ctx context.Context, streamID string) (*DeliveryStatus, error) {
+	result, err := c.ProbeDeliveryStatus(ctx, streamID)
+	if err != nil {
+		return nil, err
+	}
+	c.setDeliveryStatus(result)
+	return result, nil
+}
+
+// ProbeDeliveryStatus reads the current endpoint without replacing the client's
+// last authenticated identity before the caller can qualify the result.
+func (c *Client) ProbeDeliveryStatus(ctx context.Context, streamID string) (*DeliveryStatus, error) {
 	path := "/api/v1/agent/delivery"
 	if streamID != "" {
 		path += "?" + url.Values{"stream_id": []string{streamID}}.Encode()
@@ -180,7 +191,6 @@ func (c *Client) GetDeliveryStatus(ctx context.Context, streamID string) (*Deliv
 	if err := c.doDeliveryRequest(ctx, http.MethodGet, path, nil, &result); err != nil {
 		return nil, err
 	}
-	c.setDeliveryStatus(&result)
 	return &result, nil
 }
 

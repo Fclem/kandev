@@ -16,7 +16,7 @@ func (m *Manager) settleRemoteRecoveryAbsence(
 	rowPresent bool,
 	outcome RecoveryCandidateOutcome,
 ) (bool, error) {
-	if !remoteRecoveryAbsenceEligible(entry, outcome) {
+	if hasRetainedRestart(attemptRecord) || !remoteRecoveryAbsenceEligible(entry, outcome) {
 		return false, nil
 	}
 	if remoteRecoveryAbsenceNeedsStoppedAgentProof(entry.snapshot, outcome) {

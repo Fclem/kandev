@@ -45,6 +45,10 @@ func (c *Client) registerPendingRequest(reqID string, respCh chan *ws.Message, c
 // It creates a ws.Message with a UUID, registers a pending response channel,
 // writes the message to the stream, and blocks until a response arrives or context is cancelled.
 func (c *Client) sendStreamRequest(ctx context.Context, action string, payload interface{}) (*ws.Message, error) {
+	return c.sendStreamRequestWithAdmission(ctx, action, payload, nil)
+}
+
+func (c *Client) sendStreamRequestWithAdmission(ctx context.Context, action string, payload any, admit func() error) (*ws.Message, error) {
 	c.mu.RLock()
 	conn := c.agentStreamConn
 	c.mu.RUnlock()
@@ -90,18 +94,7 @@ func (c *Client) sendStreamRequest(ctx context.Context, action string, payload i
 		return nil, &RequestNotSentError{Err: fmt.Errorf("failed to marshal request: %w", err)}
 	}
 
-	c.streamWriteMu.Lock()
-	// Honor a caller deadline for the write itself, not just the response wait:
-	// a stalled conn.WriteMessage (full send buffer to a half-open peer) would
-	// otherwise block uninterruptibly and, for a steer, pin the lifecycle lock the
-	// caller holds across this RPC. streamWriteMu serializes writers, so setting
-	// and clearing the shared deadline here cannot race a concurrent write.
-	if deadline, ok := ctx.Deadline(); ok {
-		_ = conn.SetWriteDeadline(deadline)
-	}
-	writeErr := conn.WriteMessage(websocket.TextMessage, data)
-	_ = conn.SetWriteDeadline(time.Time{}) // clear so later writers are unbounded
-	c.streamWriteMu.Unlock()
+	writeErr := c.writeStreamRequest(ctx, conn, data, admit)
 	if writeErr != nil {
 		tracing.TraceWSResponse(span, "", writeErr)
 		return nil, fmt.Errorf("failed to write request to stream: %w", writeErr)
@@ -121,6 +114,32 @@ func (c *Client) sendStreamRequest(ctx context.Context, action string, payload i
 		tracing.TraceWSResponse(span, "", ctx.Err())
 		return nil, ctx.Err()
 	}
+}
+
+func (c *Client) writeStreamRequest(ctx context.Context, conn *websocket.Conn, data []byte, admit func() error) error {
+	c.streamWriteMu.Lock()
+	defer c.streamWriteMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return &RequestNotSentError{Err: err}
+	}
+	c.mu.RLock()
+	active := c.agentStreamConn == conn
+	c.mu.RUnlock()
+	if !active {
+		return &RequestNotSentError{Err: ErrAgentStreamNotConnected}
+	}
+	if admit != nil {
+		if err := admit(); err != nil {
+			return &RequestNotSentError{Err: err}
+		}
+	}
+	// A stalled write is bounded by the caller's deadline. Deadline
+	// changes are serialized with all other writes on this stream.
+	if deadline, ok := ctx.Deadline(); ok {
+		_ = conn.SetWriteDeadline(deadline)
+		defer func() { _ = conn.SetWriteDeadline(time.Time{}) }()
+	}
+	return conn.WriteMessage(websocket.TextMessage, data)
 }
 
 // resolvePendingRequest matches a response message to a pending request by ID.

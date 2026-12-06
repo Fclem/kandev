@@ -310,6 +310,7 @@ type StatusResponse struct {
 	} `json:"delivery_health"`
 	RuntimeStorage *streams.RuntimeStorageSnapshot `json:"runtime_storage,omitempty"`
 	AgentStatus    string                          `json:"agent_status"`
+	GuardedStop    bool                            `json:"guarded_stop,omitempty"`
 	ProcessInfo    map[string]interface{}          `json:"process_info"`
 }
 

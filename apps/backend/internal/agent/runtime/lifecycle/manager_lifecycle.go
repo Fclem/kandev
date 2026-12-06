@@ -120,7 +120,9 @@ func (m *Manager) Start(ctx context.Context) error {
 	startup.BeginStep(ctx, startup.StepSessionsRecovery)
 	standaloneRecords, listErr := m.ListLiveStandaloneExecutorsRunning(ctx)
 	detachedStandalone, detachedErr := m.startupDetachedStandaloneRecords(ctx)
-	listErr = errors.Join(listErr, detachedErr)
+	restarts, restartErr := m.guardRetainedRestarts(ctx)
+	standaloneRecords = includeRestartingStandalone(standaloneRecords, restarts)
+	listErr = errors.Join(listErr, detachedErr, restartErr)
 	pluginRecords, pluginListErr := m.ListLivePluginExecutorsRunning(ctx)
 	remoteRecords, remoteListErr := m.ListLiveRemoteExecutorsRunning(ctx)
 	dockerRecords, dockerListErr := m.startupDockerTeardownRecords(ctx)
@@ -328,6 +330,10 @@ func (m *Manager) Start(ctx context.Context) error {
 					progress.advance(ctx, ri.SessionID)
 					continue
 				}
+			}
+			if m.finishStartupRetainedRestart(recoveryCtx, ri) {
+				progress.advance(ctx, ri.SessionID)
+				continue
 			}
 			if recoveryCtx.Err() != nil {
 				// AC-EXECUTORS-SURVIVAL-003.7: the deadline elapsed before this
@@ -874,6 +880,11 @@ type recoveryStopper interface {
 // bulk release until stopUnreconstructableRecoveredInstance resolves it
 // (Release on success, RetainAsUnstoppable on failure).
 func (m *Manager) dispatchUnreconstructableStop(wg *sync.WaitGroup, ri *ExecutorInstance) {
+	if ri.Metadata[retainedRestartMetadataKey] != nil {
+		m.discardRemoteRecoveryInstance(ri)
+		m.recoveryGuard.Release(ri.SessionID)
+		return
+	}
 	m.recoveryGuard.MarkStopInFlight(ri.SessionID)
 	wg.Add(1)
 	go func() {
@@ -1145,7 +1156,7 @@ func (m *Manager) cleanupStaleExecutionWithCheckpoint(
 	}
 	execution.remoteInstanceLifecycleMu.Lock()
 	defer execution.remoteInstanceLifecycleMu.Unlock()
-	if execution.teardownAttempt.Load() != nil {
+	if execution.teardownAttempt.Load() != nil || execution.restartStop.Load() != nil {
 		return ErrExecutionTeardownClosing
 	}
 	sessionID := execution.SessionID

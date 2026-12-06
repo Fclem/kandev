@@ -185,6 +185,17 @@ func (r *RemoteDockerExecutor) attachRemoteDockerControl(ctx context.Context, re
 	if info.GuardedDispose != (info.ProducerID != "") {
 		return nil, nil, RecoveryOutcomeUnknown
 	}
+	if hasRetainedRestart(record) {
+		if !matchesRestartRecoveryInventory(record, info) {
+			return nil, nil, RecoveryOutcomeUnknown
+		}
+		host, port, err := session.endpoints.Resolve(ctx, containerID, info.Port, "")
+		if err != nil {
+			return nil, nil, RecoveryOutcomeUnknown
+		}
+		peer := newRemoteDockerRecoveryClient(r, req, host, port, token, info.ScopedMCPRoutes)
+		return buildRemoteDockerRecoveredInstance(r, req, containerID, info, token, peer), peer, ""
+	}
 	client, info, token, outcome := r.authenticateRemoteDockerInstance(ctx, session.endpoints, control, req, record, info, token)
 	if outcome != "" {
 		return nil, nil, outcome

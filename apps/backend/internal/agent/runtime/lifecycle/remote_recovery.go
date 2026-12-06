@@ -858,6 +858,9 @@ func (m *Manager) requestPendingRemoteRecoveryStop(executionID, reason string, f
 		if entry == nil || entry.record == nil || entry.record.AgentExecutionID != executionID {
 			continue
 		}
+		if hasRetainedRestart(entry.record) {
+			return entry, nil
+		}
 		entry.stopRequested = true
 		entry.stopReason = reason
 		entry.stopForce = force

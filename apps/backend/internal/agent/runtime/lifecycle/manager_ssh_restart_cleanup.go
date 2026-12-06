@@ -57,6 +57,9 @@ func (m *Manager) stopPersistedSSHRecord(
 	force bool,
 	stopWatch *stopWaitWatch,
 ) (bool, error) {
+	if hasRetainedRestart(row) {
+		return true, ErrExecutionTeardownClosing
+	}
 	if err := m.checkSessionDeletionAdmission(ctx, row.SessionID, row.AgentExecutionID, true); err != nil {
 		return true, err
 	}

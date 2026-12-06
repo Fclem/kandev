@@ -191,6 +191,15 @@ func buildRunningFromExecution(execution *AgentExecution, prior *models.Executor
 	} else {
 		delete(running.Metadata, executionTeardownMetadataKey)
 	}
+	delete(running.Metadata, retainedRestartMetadataKey)
+	if attempt := execution.restartStop.Load(); attempt != nil {
+		if running.Metadata == nil {
+			running.Metadata = make(map[string]interface{})
+		}
+		running.Metadata[retainedRestartMetadataKey] = attempt
+	} else if hasRetainedRestart(prior) && prior.AgentExecutionID == execution.ID {
+		running.Metadata[retainedRestartMetadataKey] = prior.Metadata[retainedRestartMetadataKey]
+	}
 	return running
 }
 

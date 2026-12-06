@@ -14,6 +14,12 @@ import (
 func (r *DockerExecutor) RecoverInstances(ctx context.Context, records []*models.ExecutorRunning) ([]*ExecutorInstance, error) {
 	var instances []*ExecutorInstance
 	for _, record := range records {
+		if hasRetainedRestart(record) && record.Runtime == executor.NameDocker {
+			if instance := r.recoverDockerRestart(ctx, record); instance != nil {
+				instances = append(instances, instance)
+			}
+			continue
+		}
 		if !HasPersistedExecutionTeardown(record) || record.Runtime != executor.NameDocker {
 			continue
 		}
@@ -22,6 +28,42 @@ func (r *DockerExecutor) RecoverInstances(ctx context.Context, records []*models
 		}
 	}
 	return instances, nil
+}
+
+func (r *DockerExecutor) recoverDockerRestart(ctx context.Context, row *models.ExecutorRunning) *ExecutorInstance {
+	req, containerID, ok := remoteDockerRecoveryRequest(row)
+	if !ok {
+		return nil
+	}
+	engine, _, err := r.ensureClient()
+	if err != nil || verifyLiveRemoteDockerContainer(ctx, engine, containerID) != "" {
+		return nil
+	}
+	var ip string
+	if r.endpoints == nil {
+		ip, err = engine.GetContainerIP(ctx, containerID)
+		if err != nil {
+			return nil
+		}
+	}
+	host, controlPort, err := r.resolveEndpoint(ctx, engine, containerID, AgentCtlPort, ip)
+	if err != nil {
+		return nil
+	}
+	control := agentctl.NewControlClient(host, controlPort, r.logger, agentctl.WithControlAuthToken(req.AuthToken))
+	defer control.Close()
+	info, token, err := recoverRemoteDockerControlInstance(ctx, control, req, row)
+	if err != nil || !matchesRestartRecoveryInventory(row, info) {
+		return nil
+	}
+	host, port, err := r.resolveEndpoint(ctx, engine, containerID, info.Port, ip)
+	if err != nil {
+		return nil
+	}
+	peer := agentctl.NewClient(host, port, r.logger, agentctl.WithExecutionID(info.ID),
+		agentctl.WithSessionID(row.SessionID), agentctl.WithAuthToken(token))
+	return &ExecutorInstance{InstanceID: row.AgentExecutionID, TaskID: row.TaskID, SessionID: row.SessionID,
+		RuntimeName: r.Name(), ContainerID: row.ContainerID, Metadata: row.Metadata, Client: peer}
 }
 
 func (r *DockerExecutor) recoverDockerTeardown(ctx context.Context, record *models.ExecutorRunning) *ExecutorInstance {

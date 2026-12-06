@@ -377,7 +377,7 @@ func (m *Manager) cachedWorkspaceExecution(ctx context.Context, sessionID, taskE
 	if current, present := m.executionStore.GetBySessionID(sessionID); !present || current != execution {
 		return nil, nil
 	}
-	if execution.teardownAttempt.Load() != nil {
+	if execution.teardownAttempt.Load() != nil || execution.restartStop.Load() != nil {
 		return nil, ErrExecutionTeardownClosing
 	}
 	if taskEnvironmentID != "" {

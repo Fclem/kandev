@@ -36,6 +36,7 @@ type guardedStop struct {
 	mu             sync.Mutex
 	result         types.TeardownResult
 	retainedBusyAt time.Time
+	restartDrainIO bool
 }
 
 // GuardedStop admits exactly one producer/generation-qualified stop. The
@@ -51,7 +52,15 @@ func (m *Manager) GuardedStop(ctx context.Context, request types.TeardownRequest
 	}
 	waitCtx, cancel := context.WithDeadline(ctx, attempt.deadline)
 	defer cancel()
+	if request.RestartSubprocess {
+		select {
+		case <-attempt.done:
+		case <-waitCtx.Done():
+		}
+		return attempt.snapshot(), nil
+	}
 	select {
+	case <-attempt.done:
 	case <-attempt.flushed:
 	case <-waitCtx.Done():
 	}
@@ -113,7 +122,7 @@ func (m *Manager) reclaimGuardedStop(
 	if existing.snapshot().State == types.TeardownSealed {
 		return existing, ErrTeardownSealed
 	}
-	if existing.completedWithoutReap() && m.unverifiedReapRetryAdmissible(existing) {
+	if !request.RestartSubprocess && existing.completedWithoutReap() && m.unverifiedReapRetryAdmissible(existing) {
 		// The exact attempt completed without a verified native reap. A
 		// retry under the same producer and child claim reaps again instead
 		// of repeating a completion that can never become terminal; the
@@ -180,6 +189,9 @@ func validGuardedStop(request types.TeardownRequest) bool {
 	if request.AttemptID == "" || len(request.AttemptID) > 128 || request.ProducerID == "" {
 		return false
 	}
+	if request.RestartSubprocess && request.Intent != types.TeardownRetained {
+		return false
+	}
 	switch request.Intent {
 	case types.TeardownTerminal, types.TeardownDrainOnly, types.TeardownRetained:
 		return true
@@ -221,7 +233,11 @@ func (m *Manager) runGuardedStop(parent context.Context, attempt *guardedStop) {
 		// still owns the delivery drain and must not release the journal
 		// or admit a successor while that writer is in flight.
 		m.wg.Wait()
-		m.drainInspection(ctx, terminal, source, ready)
+		if attempt.request.RestartSubprocess {
+			m.drainRestartInspection(source, attempt)
+		} else {
+			m.drainInspection(ctx, terminal, source, ready)
+		}
 		// The append arbiter may still be owned after the bounded slot pass.
 		release := m.acquireForegroundAppend()
 		release()
@@ -268,6 +284,12 @@ func (a *guardedStop) publishFlushTarget(target inspectionCheckpoint) {
 	close(a.flushed)
 }
 
+func (a *guardedStop) setRestartDrainIO(active bool) {
+	a.mu.Lock()
+	a.restartDrainIO = active
+	a.mu.Unlock()
+}
+
 func (a *guardedStop) snapshot() types.TeardownResult {
 	return a.snapshotAt(time.Now())
 }
@@ -276,10 +298,14 @@ func (a *guardedStop) snapshotAt(now time.Time) types.TeardownResult {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	result := a.result
+	if a.request.RestartSubprocess {
+		result.Deadline = a.deadline
+	}
 	if result.State != types.TeardownRunning {
 		return result
 	}
-	if !a.retainedBusyAt.IsZero() && !now.Before(a.retainedBusyAt) {
+	if !a.retainedBusyAt.IsZero() && !now.Before(a.retainedBusyAt) &&
+		(!a.request.RestartSubprocess || a.restartDrainIO) {
 		result.State = types.TeardownRetainedState
 		result.JournalIOStalled = true
 		return result

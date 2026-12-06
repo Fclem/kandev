@@ -23,6 +23,9 @@ type TeardownRequest struct {
 	ProducerID      string         `json:"producer_id"`
 	ChildGeneration uint64         `json:"child_generation,omitempty"`
 	Intent          TeardownIntent `json:"intent"`
+	// RestartSubprocess keeps the exact child claim until the retained reader
+	// has acknowledged the flush. It never grants instance disposal.
+	RestartSubprocess bool `json:"restart_subprocess,omitempty"`
 }
 
 type TeardownState string
@@ -50,6 +53,7 @@ type TeardownResult struct {
 	CleanupError     string        `json:"cleanup_error,omitempty"`
 	StreamID         string        `json:"stream_id,omitempty"`
 	FlushTarget      uint64        `json:"flush_target,omitempty"`
+	FlushComplete    bool          `json:"flush_complete,omitempty"`
 	Deadline         time.Time     `json:"deadline,omitempty"`
 	JournalIOStalled bool          `json:"journal_io_stalled,omitempty"`
 }

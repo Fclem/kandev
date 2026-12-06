@@ -3733,3 +3733,77 @@ Changed-file `gofmt -l` was empty. Documentation catalog validation and the
 specification linter (including its 36 tests) passed. No SQL, schema, or
 migration change; PostgreSQL and SQL guard not triggered. No broad suite,
 browser, live provider, or steering validation in this round.
+
+### Round 28: retired handles, exact reply receipts, and card routing
+
+Visibility only. The restore claim checks the target handle under the native
+transition lease, independently of the current handle. Invalidation retains
+the exact unobserved prompt fence before releasing the gate. A valid late
+reply on its own does not authorize restoration. Public resume of a different
+bound handle is refused before resetting MCP or starting attachment; public
+load can still bind a genuinely foreign handle.
+
+OMP enables SDK strict responses. The SDK consumes the first parseable reply
+for an ID before joining its notification watermark, even when strict envelope
+validation or subsequent typed decoding rejects the reply. Ingress therefore
+records the first candidate once, including equivalent numeric IDs. A
+duplicate cannot establish foreground, completion, cancellation, restore, or
+load replay proof. A valid first reply after the prompt waiter left can still
+recover foreground attribution, but not restore authority.
+
+Tool notifications carry the accepted binding through both FIFOs. A
+non-current binding cannot reach card normalization. On a rebound handle an
+ambiguous ordinary result cannot touch a successor card, and a retained task
+call identifies an unseen job alias without modifying the retired workload.
+
+RED on `5d1a15d9c7de0db705ee2da2a5c80acb2a7359ba`, using the actual SDK
+and adapter on two pipes:
+
+- `TestReview28PublicRestoreRetiredHandleNeedsItsOwnBoundary`: both WebSocket
+  paths wrote to the peer, cancelled a pending MCP request, and emitted an
+  attachment attempt. `TestReview28ReturningToHandleWithOpenPromptCannotBindRetiredLaunch`
+  bound the retired A prompt's late launch into rebound A.
+- `TestReview28DuplicateReplyCannotLendWatermark`: the wrong-version first
+  reply completed the prompt or acknowledged Cancel and allowed restore. A
+  wrong-version numeric alias had the same failure. With an invalid typed
+  result or missing stop reason, a valid duplicate falsely qualified the
+  successor's foreground answer, despite the first call returning an error.
+- `TestReview28RetiredHandleCannotConsumeSuccessorCard`: A's ordinary terminal
+  emitted against B's raw call ID; B's actual terminal lost its payload.
+  `TestReview28ReboundRetiredTaskRekeyStaysOffForeground` emitted an unknown
+  retired alias as foreground tool activity.
+
+The reply RED was repeated with the adapter FIFO and the SDK FIFO both full
+at the duplicate, overlaying only base sources in cache-drive scratch. The
+updated `TestReviewRound25MalformedLoadReplyDoesNotQualifyReplay` also failed
+on the base: a valid duplicate result or error unblocked replay UI and let a
+prompt reach the peer. The old expectation that a valid duplicate could
+qualify a consumed malformed load no longer applies. The round-23 and
+round-24 controls still cover a valid first reply after a local load timeout.
+
+GREEN from `apps/backend`:
+
+```bash
+pattern='^(TestReview28.*|TestReviewRound(23|24|25|27).*|TestOMP.*|TestRefusedRestoreClaimLeavesMCPRequestIntact)$'
+go test -trimpath -race -p=5 -count=1 -timeout=90s -run "$pattern" \
+  ./internal/agentctl/server/adapter/transport/acp ./internal/agentctl/server/api \
+  ./internal/agent/runtime/lifecycle
+```
+
+After extracting live-frame routing, the focused ACP race rerun passed:
+
+```bash
+pattern='^(TestReview28.*|TestReviewRound25MalformedLoadReplyDoesNotQualifyReplay|TestReviewRound27ReboundNativeHandleTracksFreshJobs|TestOMP(JobCardRouting|TaskRekeyUsesInvocationAggregateIncludingTombstone))$'
+go test -trimpath -race -p=5 -count=1 -timeout=90s -run "$pattern" \
+  ./internal/agentctl/server/adapter/transport/acp
+```
+
+Changed-file `gofmt -l` reported no differences.
+
+The selection covers a qualified A→B→A unique job, genuinely foreign load,
+same-handle late and abandoned replies, ordinary success and remote error,
+acknowledged cancellation, the genuine current B card and task rekey, and
+the unchanged replay paths. The lifecycle selection includes the existing
+journal/SQLite projection controls. No SQL, schema, or migration change;
+PostgreSQL and SQL guard not triggered. No broad suite, browser, live
+provider, or steering validation in this round.

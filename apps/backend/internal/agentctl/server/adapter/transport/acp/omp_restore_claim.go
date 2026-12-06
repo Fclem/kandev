@@ -9,17 +9,29 @@ import (
 var errRestoreAfterUnobservedPrompt = errors.New(
 	"same-handle restore refused: the previous prompt's response was not observed; replace the transport")
 
+var errOMPForeignResume = errors.New("cannot resume a different native session")
+
 type ompRestoreClaimKey struct{}
 
 type ompRestoreClaim struct {
 	adapter   *Adapter
 	sessionID string
+	foreign   bool
 	held      atomic.Bool
 }
 
 // ClaimNativeRestore holds the session transition from handle classification
 // through binding. Only a restore of the current handle takes the prompt gate.
 func (a *Adapter) ClaimNativeRestore(ctx context.Context, sessionID string) (context.Context, func(), error) {
+	return a.claimNativeRestore(ctx, sessionID, false)
+}
+
+// ClaimNativeResume permits MCP reconfiguration of the bound handle, not replacement.
+func (a *Adapter) ClaimNativeResume(ctx context.Context, sessionID string) (context.Context, func(), error) {
+	return a.claimNativeRestore(ctx, sessionID, true)
+}
+
+func (a *Adapter) claimNativeRestore(ctx context.Context, sessionID string, resumeOnly bool) (context.Context, func(), error) {
 	if a.omp == nil {
 		return ctx, func() {}, nil
 	}
@@ -27,19 +39,19 @@ func (a *Adapter) ClaimNativeRestore(ctx context.Context, sessionID string) (con
 		return nil, nil, err
 	}
 	a.mu.RLock()
-	sameHandle := a.sessionID != "" && a.sessionID == sessionID
+	current := a.sessionID
 	a.mu.RUnlock()
+	sameHandle := current != "" && current == sessionID
+	foreign := current != "" && !sameHandle
 	if err := a.restoreContextError(ctx); err != nil {
 		a.sessionTransitionMu.Unlock()
 		return nil, nil, err
 	}
-	if sameHandle {
-		if err := a.claimOMPRestorePrompt(ctx, sessionID); err != nil {
-			a.sessionTransitionMu.Unlock()
-			return nil, nil, err
-		}
+	if err := a.claimOMPRestoreTarget(ctx, sessionID, sameHandle, foreign && resumeOnly); err != nil {
+		a.sessionTransitionMu.Unlock()
+		return nil, nil, err
 	}
-	claim := &ompRestoreClaim{adapter: a, sessionID: sessionID}
+	claim := &ompRestoreClaim{adapter: a, sessionID: sessionID, foreign: foreign}
 	claim.held.Store(true)
 	release := func() {
 		if claim.held.Swap(false) {
@@ -50,6 +62,19 @@ func (a *Adapter) ClaimNativeRestore(ctx context.Context, sessionID string) (con
 		}
 	}
 	return context.WithValue(ctx, ompRestoreClaimKey{}, claim), release, nil
+}
+
+func (a *Adapter) claimOMPRestoreTarget(ctx context.Context, sessionID string, sameHandle, foreignResume bool) error {
+	if sameHandle {
+		return a.claimOMPRestorePrompt(ctx, sessionID)
+	}
+	if a.omp.unobservedRestoreTarget(sessionID) {
+		return errRestoreAfterUnobservedPrompt
+	}
+	if foreignResume {
+		return errOMPForeignResume
+	}
+	return nil
 }
 
 func (a *Adapter) claimOMPRestorePrompt(ctx context.Context, sessionID string) error {
@@ -71,16 +96,20 @@ func (a *Adapter) checkOMPRestoreBoundary(ctx context.Context, sessionID string)
 	if err := a.restoreContextError(ctx); err != nil {
 		return err
 	}
-	a.omp.claim.Lock()
-	_, uncertain := a.omp.uncertainRestores[sessionID]
-	a.omp.claim.Unlock()
-	if uncertain {
+	if a.omp.unobservedRestoreTarget(sessionID) {
 		return errRestoreAfterUnobservedPrompt
 	}
 	if err := a.waitOMPCancelAdmission(ctx, nil); err != nil {
 		return err
 	}
 	return a.restoreContextError(ctx)
+}
+
+func (s *ompAdapterState) unobservedRestoreTarget(sessionID string) bool {
+	s.claim.Lock()
+	defer s.claim.Unlock()
+	_, uncertain := s.uncertainRestores[sessionID]
+	return uncertain || s.promptOwnsSessionLocked(sessionID)
 }
 
 func (a *Adapter) restoreContextError(ctx context.Context) error {
@@ -90,7 +119,7 @@ func (a *Adapter) restoreContextError(ctx context.Context) error {
 	return context.Cause(a.lifetimeCtx)
 }
 
-func (a *Adapter) lockRestoreTransition(ctx context.Context, sessionID string) (func(), error) {
+func (a *Adapter) lockRestoreTransition(ctx context.Context, sessionID string, resumeOnly bool) (func(), error) {
 	if a.omp == nil {
 		if err := a.lockSessionTransition(ctx); err != nil {
 			return nil, err
@@ -99,8 +128,11 @@ func (a *Adapter) lockRestoreTransition(ctx context.Context, sessionID string) (
 	}
 	lease, _ := ctx.Value(ompRestoreClaimKey{}).(*ompRestoreClaim)
 	if lease != nil && lease.adapter == a && lease.sessionID == sessionID && lease.held.Load() {
+		if resumeOnly && lease.foreign {
+			return nil, errOMPForeignResume
+		}
 		return func() {}, a.restoreContextError(ctx)
 	}
-	_, release, err := a.ClaimNativeRestore(ctx, sessionID)
+	_, release, err := a.claimNativeRestore(ctx, sessionID, resumeOnly)
 	return release, err
 }

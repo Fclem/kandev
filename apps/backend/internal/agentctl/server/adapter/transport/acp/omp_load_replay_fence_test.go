@@ -102,7 +102,7 @@ func TestOMPTimedOutLoadReplayStaysFencedAfterLaterLoadSucceeds(t *testing.T) {
 	close(fake.release)
 	<-fake.replayed
 	waitForHeldReplayUpdates(t, a, conn)
-	a.ompPromptClosed(true, false)
+	a.ompPromptClosed(0, true, false)
 	a.clearPromptTurn(turn)
 	if offers := a.InspectionOffers(); len(offers) != 0 {
 		t.Fatalf("offers = %+v, want none for the timed-out load's replay", offers)
@@ -123,7 +123,7 @@ func TestOMPLiveFramesAfterSuccessfulLoadAreTracked(t *testing.T) {
 	_ = fake.conn.SessionUpdate(t.Context(), ompToolUpdate("call-l", acpsdk.ToolCallStatusCompleted,
 		ompAsyncOutput("running", "bg_2", "bash", "", nil)))
 	waitForHeldReplayUpdates(t, a, conn)
-	a.ompPromptClosed(true, false)
+	a.ompPromptClosed(0, true, false)
 	a.clearPromptTurn(turn)
 	if offers := a.InspectionOffers(); len(offers) != 1 {
 		t.Fatalf("offers = %+v, want the live job tracked", offers)
@@ -173,7 +173,7 @@ func TestOMPForeignLoadAndItsFailureDoNotSwallowCurrentTerminals(t *testing.T) {
 	sendTerminal("after")
 	<-fake.replayed
 	waitForHeldReplayUpdates(t, a, conn)
-	a.ompPromptClosed(true, false)
+	a.ompPromptClosed(0, true, false)
 	a.clearPromptTurn(turn)
 
 	offers := a.InspectionOffers()

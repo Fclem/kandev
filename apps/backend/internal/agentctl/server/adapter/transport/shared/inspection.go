@@ -35,4 +35,5 @@ type InspectionSource interface {
 // effects. Pass the claimed context to load/resume and release after it returns.
 type NativeRestoreClaimer interface {
 	ClaimNativeRestore(ctx context.Context, sessionID string) (claimed context.Context, release func(), err error)
+	ClaimNativeResume(ctx context.Context, sessionID string) (claimed context.Context, release func(), err error)
 }

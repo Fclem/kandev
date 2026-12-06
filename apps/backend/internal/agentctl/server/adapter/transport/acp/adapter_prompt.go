@@ -120,6 +120,7 @@ func (a *Adapter) sendPrompt(
 	conn := a.acpConn
 	sessionID := a.sessionID
 	closed := a.closed
+	nativeGeneration := a.nativeGeneration
 	// A pinned prompt that no longer matches the active session (or a closed
 	// adapter) is dropped. Wakeup-pinned prompts are synthetic turns — they
 	// must not consume pendingContext reserved for the next user prompt (e.g.
@@ -222,7 +223,7 @@ func (a *Adapter) sendPrompt(
 	monitorReaderPrompt := a.beginClaudeMonitorPrompt(sessionID)
 	defer a.endClaudeMonitorPrompt(sessionID, monitorReaderPrompt)
 	if turn.ompDispatch != nil {
-		if err := a.commitOMPPromptDispatch(turn, sessionID, pendingContext); err != nil {
+		if err := a.commitOMPPromptDispatch(turn, sessionID, pendingContext, nativeGeneration); err != nil {
 			promptSpan.RecordError(err)
 			promptSpan.End()
 			a.clearPromptTraceCtx(turn)

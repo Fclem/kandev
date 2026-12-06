@@ -535,7 +535,7 @@ func newOMPPromptWireWithWriter(t *testing.T, wrapWriter func(io.Writer) io.Writ
 	capacity := acpNotifQueueCapacity(a.cfg.NotificationQueueCapacity)
 	sdkClient, reader := a.ompWireIngress(client, clientIn, capacity)
 	a.acpConn = acpsdk.NewClientSideConnection(sdkClient, a.ompPromptWriter(writer), reader,
-		acpsdk.WithMaxQueuedNotifications(capacity))
+		acpsdk.WithMaxQueuedNotifications(capacity), acpsdk.WithStrictResponses())
 	in := make(chan ompWireRequest, 8)
 	go func() {
 		defer close(in)

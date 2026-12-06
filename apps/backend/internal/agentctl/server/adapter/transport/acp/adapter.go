@@ -708,6 +708,9 @@ func (a *Adapter) Initialize(ctx context.Context) error {
 	connectionOptions := []acp.ConnectionOption{
 		acp.WithMaxQueuedNotifications(notifQueueCap),
 	}
+	if a.omp != nil {
+		connectionOptions = append(connectionOptions, acp.WithStrictResponses())
+	}
 	if a.copilotNativeSessionEvents {
 		connectionOptions = append(connectionOptions,
 			acp.WithAllowedExtensionNotifications(copilotSessionEventMethod))

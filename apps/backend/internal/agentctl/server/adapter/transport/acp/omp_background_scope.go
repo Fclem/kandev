@@ -125,7 +125,7 @@ func (t *ompJobTracker) expireLocked(token uint64) bool {
 // new revision, stamped with the committed replacement session: terminal
 // bindings re-emit their outcome, all others are unknown. The slots exist
 // before this returns. Nonterminal bindings stay until the process is reaped.
-func (t *ompJobTracker) retireScope(oldNativeSessionID, committedNativeSessionID string) {
+func (t *ompJobTracker) retireScope(oldNativeSessionID, committedNativeSessionID string) *ompScope {
 	t.mu.Lock()
 	wake := false
 	if old := t.scopes[oldNativeSessionID]; old != nil && !old.retired && oldNativeSessionID != committedNativeSessionID {
@@ -138,9 +138,10 @@ func (t *ompJobTracker) retireScope(oldNativeSessionID, committedNativeSessionID
 		}
 	}
 	t.current = committedNativeSessionID
-	t.scopeLocked(committedNativeSessionID)
+	current := t.scopeLocked(committedNativeSessionID)
 	t.mu.Unlock()
 	t.signal(wake)
+	return current
 }
 
 func (t *ompJobTracker) retirementLocked(b *ompBinding, open streams.RunState, nativeSessionID string) streams.WorkloadRunObservation {

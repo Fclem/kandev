@@ -21,9 +21,9 @@ func TestReviewRound25MalformedLoadReplyDoesNotQualifyReplay(t *testing.T) {
 	}{
 		{name: "typed-invalid-result", badKey: "result", badReply: map[string]any{"models": false}},
 		{name: "incomplete-error", badKey: "error", badReply: map[string]any{"code": -32603}},
-		{name: "later-typed-result", badKey: "result", badReply: map[string]any{"models": false},
+		{name: "duplicate-typed-result", badKey: "result", badReply: map[string]any{"models": false},
 			goodKey: "result", goodReply: sdk.LoadSessionResponse{LegacyModels: &sdk.LegacyModels{CurrentModelId: "model"}}},
-		{name: "later-valid-error", badKey: "error", badReply: map[string]any{"code": -32603},
+		{name: "duplicate-valid-error", badKey: "error", badReply: map[string]any{"code": -32603},
 			goodKey: "error", goodReply: &sdk.RequestError{Code: -32603, Message: "load did not finish"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -41,18 +41,29 @@ func TestReviewRound25MalformedLoadReplyDoesNotQualifyReplay(t *testing.T) {
 				sendRound23Text(t, wire, "history")
 				wire.launch(t, "replayed-bash")
 				if tc.goodReply != nil {
+					// The SDK consumed the invalid first response. A
+					// duplicate cannot make the second installer unique.
 					require.NoError(t, wire.out.Encode(map[string]any{"jsonrpc": "2.0", "id": firstID, tc.goodKey: tc.goodReply}))
-					sendRound24ReplayUI(t, wire, "native-1", "restoring")
+					sendRound24ReplayUI(t, wire, "native-1", "still-ambiguous")
 				}
 				wire.replyResult(t, secondID, sdk.LoadSessionResponse{})
 				require.NoError(t, awaitOMPWireResult(t, second))
 				events := drainEvents(a)
-				assertRound24ReplayUI(t, events, tc.goodReply != nil)
+				assertRound24ReplayUI(t, events, false)
 				for _, event := range events {
 					require.NotEqual(t, streams.EventTypeMessageChunk, event.Type)
 					require.NotEqual(t, "replayed-bash", event.ToolCallID)
 				}
 				require.Empty(t, a.InspectionOffers())
+				prompt := startOMPPrompt(a, 1)
+				synctest.Wait()
+				select {
+				case req := <-wire.in:
+					wire.reply(t, req.ID)
+					t.Error("unqualified replay let a live prompt reach the peer")
+				default:
+				}
+				require.ErrorIs(t, awaitOMPWireResult(t, prompt), errOMPLoadReplayPending)
 			})
 		})
 	}

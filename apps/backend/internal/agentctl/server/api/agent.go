@@ -1272,7 +1272,7 @@ func (s *Server) handleWSLoadSession(ctx context.Context, msg *ws.Message) *ws.M
 		return resp
 	}
 
-	ctx, release, claimErr := claimNativeRestore(ctx, adapter, req.SessionID)
+	ctx, release, claimErr := claimNativeRestore(ctx, adapter, req.SessionID, false)
 	if claimErr != nil {
 		resp, _ := ws.NewError(msg.ID, msg.Action, ws.ErrorCodeConflict, claimErr.Error(), nil)
 		return resp
@@ -1366,7 +1366,7 @@ func (s *Server) handleWSResumeSession(ctx context.Context, msg *ws.Message) *ws
 		resp, _ := ws.NewError(msg.ID, msg.Action, ws.ErrorCodeBadRequest, "agent does not support session resume", nil)
 		return resp
 	}
-	ctx, release, claimErr := claimNativeRestore(ctx, adapter, req.SessionID)
+	ctx, release, claimErr := claimNativeRestore(ctx, adapter, req.SessionID, true)
 	if claimErr != nil {
 		resp, _ := ws.NewError(msg.ID, msg.Action, ws.ErrorCodeConflict, claimErr.Error(), nil)
 		return resp
@@ -1413,10 +1413,13 @@ func (s *Server) handleWSResumeSession(ctx context.Context, msg *ws.Message) *ws
 // claimNativeRestore takes the adapter's restore claim before any restore side
 // effect, so a refused restore leaves pending MCP requests and attachment
 // state untouched.
-func claimNativeRestore(ctx context.Context, agent adapter.AgentAdapter, sessionID string) (context.Context, func(), error) {
+func claimNativeRestore(ctx context.Context, agent adapter.AgentAdapter, sessionID string, resumeOnly bool) (context.Context, func(), error) {
 	claimer, ok := agent.(adapter.NativeRestoreClaimer)
 	if !ok {
 		return ctx, func() {}, nil
+	}
+	if resumeOnly {
+		return claimer.ClaimNativeResume(ctx, sessionID)
 	}
 	return claimer.ClaimNativeRestore(ctx, sessionID)
 }

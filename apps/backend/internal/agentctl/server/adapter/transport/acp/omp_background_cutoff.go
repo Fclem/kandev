@@ -10,10 +10,14 @@ func (a *Adapter) ompReduceQueued(item notifWork) bool {
 	}
 	s.claim.Lock()
 	defer s.claim.Unlock()
-	for !item.ompEvidence.reduced {
+	evidence := item.ompEvidence
+	for !evidence.reduced {
 		a.ompReduceNextLocked()
 	}
-	return item.ompEvidence.jobOnly
+	// A receipt can wait in either FIFO while a different binding installs.
+	// Never let an old tool frame reach the raw-ID keyed card normalizer.
+	isTool := item.notif.Update.ToolCall != nil || item.notif.Update.ToolCallUpdate != nil
+	return evidence.jobOnly || (isTool && (evidence.toolScope == nil || evidence.toolScope != s.scope))
 }
 
 func (a *Adapter) ompReduceNextLocked() {

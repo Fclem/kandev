@@ -659,7 +659,7 @@ func mapToHTTPHeaders(headers map[string]string) []acp.HttpHeader {
 //
 //nolint:funlen // pre-existing length preserved from adapter.go file split
 func (a *Adapter) LoadSession(ctx context.Context, sessionID string, mcpServers []types.McpServer) error {
-	release, err := a.lockRestoreTransition(ctx, sessionID)
+	release, err := a.lockRestoreTransition(ctx, sessionID, false)
 	if err != nil {
 		return err
 	}
@@ -901,7 +901,7 @@ func (a *Adapter) sessionBindingShutdown() error {
 // sessionCapabilities.resume.
 func (a *Adapter) ResumeSession(ctx context.Context, sessionID string, mcpServers []types.McpServer) error {
 	if a.omp != nil {
-		release, err := a.lockRestoreTransition(ctx, sessionID)
+		release, err := a.lockRestoreTransition(ctx, sessionID, true)
 		if err != nil {
 			return err
 		}

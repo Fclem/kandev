@@ -37,17 +37,25 @@ func (t *ompJobTracker) observeLocked(f ompFrame) (ompRouting, bool) {
 		}
 		return ompRouteOrdinary, false
 	}
+	return t.observeLiveFrameLocked(scope, f)
+}
+
+func (t *ompJobTracker) observeLiveFrameLocked(scope *ompScope, f ompFrame) (ompRouting, bool) {
 	if f.toolCall {
 		t.startInvocationLocked(scope, f)
 		return ompRouteOrdinary, false
 	}
 	inv := scope.currentInvocation(f.callID)
-	if inv == nil {
+	if inv == nil && !scope.possiblyOwned[f.callID] {
 		// Retain the ID for a possible future rebind, not as a live start.
 		scope.invocations[f.callID] = nil
 	}
 	async, ok := readOMPAsync(f.rawOutput)
 	if !ok {
+		if scope.previous != nil && scope.possiblyOwned[f.callID] {
+			// A rebound handle may still receive ordinary results from the old binding.
+			return ompRouteJobOnly, false
+		}
 		// An ordinary terminal result still closes the invocation's card; it
 		// is not workload evidence.
 		t.recordOrdinaryCardTerminalLocked(inv, f)
@@ -146,6 +154,20 @@ func (s *ompScope) matchesRetiredJob(async ompAsync, callID string) bool {
 	}
 	for prior := s.previous; prior != nil; prior = prior.previous {
 		if prior.match(async, callID) != nil {
+			return true
+		}
+		// A possibly-owned call ID has no qualified current invocation.
+		// The retired aggregate can still identify a new task alias.
+		if async.Type == ompTypeTask && prior.hasTaskCall(callID) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *ompScope) hasTaskCall(callID string) bool {
+	for _, b := range s.bindings {
+		if b.triple.typ == ompTypeTask && b.triple.callID == callID {
 			return true
 		}
 	}

@@ -25,14 +25,18 @@ type ompAdapterState struct {
 	claim           sync.Mutex
 	host            shared.InspectionHost
 	intakeClosed    bool
+	scope           *ompScope
 	promptSessionID string
 	promptRef       ompLaunchRef
 	promptWireID    uint64
+	promptReplySeen bool
 	promptReplied   bool
 	launchQualified bool
 	promptToolTail  *ompEvidence
 	ambiguousText   bool
 	provenText      bool
+	// A zero value keeps attribution fenced when a reply was already consumed
+	// but invalid, so no later duplicate can claim this request's boundary.
 	foregroundFence map[string]uint64
 	loadRequests    map[uint64]string
 	replays         map[string]int
@@ -56,6 +60,7 @@ type ompAdapterState struct {
 // foreground receipt and any sweep deferred to it.
 type ompEvidence struct {
 	item            notifWork
+	toolScope       *ompScope
 	launch          ompLaunchRef
 	replayLoad      *ompLoadInstall
 	reduced         bool
@@ -130,6 +135,9 @@ func (s *ompAdapterState) admit(n acp.SessionNotification) *ompEvidence {
 		evidence.replayLoad = s.uniqueReplayInstallLocked(sessionID)
 	}
 	if n.Update.ToolCall != nil || n.Update.ToolCallUpdate != nil {
+		if s.scope != nil && s.scope.nativeSessionID == sessionID {
+			evidence.toolScope = s.scope
+		}
 		s.admitToolEvidenceLocked(evidence)
 	}
 	return evidence
@@ -169,7 +177,8 @@ func (s *ompAdapterState) capturePromptLocked(sessionID string) ompIngressPrompt
 		return owner
 	}
 	ownsSession := s.promptOwnsSessionLocked(sessionID)
-	owner.uncertain = s.foregroundFence[sessionID] != 0 || (ownsSession && s.promptReplied)
+	_, fenced := s.foregroundFence[sessionID]
+	owner.uncertain = fenced || (ownsSession && s.promptReplied)
 	if ownsSession && !owner.uncertain {
 		owner.ref = s.promptRef
 		owner.wireID = s.promptWireID
@@ -233,7 +242,7 @@ func (a *Adapter) ompPromptOpened(sessionID string, ref ompLaunchRef, id uint64)
 	defer a.omp.claim.Unlock()
 	a.ompReducePendingLocked()
 	a.omp.promptSessionID, a.omp.promptRef = sessionID, ref
-	a.omp.promptWireID, a.omp.promptReplied = id, false
+	a.omp.promptWireID, a.omp.promptReplySeen, a.omp.promptReplied = id, false, false
 	a.omp.ambiguousText, a.omp.provenText = false, false
 	a.omp.launchQualified = a.omp.tracker.promptOpened()
 }
@@ -241,12 +250,20 @@ func (a *Adapter) ompPromptOpened(sessionID string, ref ompLaunchRef, id uint64)
 // ompPromptClosed reduces the admitted prefix without waiting for forwarding.
 // The tracker keeps its own launch fence through the successor's response,
 // even if the exact predecessor reply has already established foreground origin.
-func (a *Adapter) ompPromptClosed(responseObserved, cancelAbandoned bool) (bool, *ompEvidence) {
+func (a *Adapter) ompPromptClosed(wireID uint64, responseObserved, cancelAbandoned bool) (bool, *ompEvidence, bool) {
 	if a.omp == nil {
-		return false, nil
+		return false, nil, false
 	}
 	a.omp.claim.Lock()
 	defer a.omp.claim.Unlock()
+	if a.omp.promptWireID != wireID || a.omp.promptSessionID == "" {
+		return false, nil, false
+	}
+	unproven, tail := a.ompPromptClosedLocked(responseObserved, cancelAbandoned)
+	return unproven, tail, true
+}
+
+func (a *Adapter) ompPromptClosedLocked(responseObserved, cancelAbandoned bool) (bool, *ompEvidence) {
 	a.ompReducePendingLocked()
 	s := a.omp
 	lostAnswer := s.ambiguousText && !s.provenText
@@ -257,9 +274,12 @@ func (a *Adapter) ompPromptClosed(responseObserved, cancelAbandoned bool) (bool,
 			s.foregroundFence = make(map[string]uint64)
 		}
 		s.foregroundFence[s.promptSessionID] = s.promptWireID
+		if s.promptReplySeen {
+			s.foregroundFence[s.promptSessionID] = 0
+		}
 	}
 	s.noteRestoreBoundaryLocked(responseObserved)
-	s.promptWireID, s.promptReplied = 0, false
+	s.promptWireID, s.promptReplySeen, s.promptReplied = 0, false, false
 	s.promptSessionID, s.promptRef = "", ompLaunchRef{}
 	if cancelAbandoned {
 		a.omp.tracker.cancelUnacknowledged()
@@ -295,10 +315,13 @@ func (a *Adapter) ompBindScope(previousSessionID, sessionID string) {
 	defer a.omp.claim.Unlock()
 	a.ompReducePendingLocked()
 	if previousSessionID != "" && previousSessionID != sessionID {
-		a.omp.tracker.retireScope(previousSessionID, sessionID)
+		if a.omp.promptOwnsSessionLocked(previousSessionID) {
+			a.ompPromptClosedLocked(false, false)
+		}
+		a.omp.scope = a.omp.tracker.retireScope(previousSessionID, sessionID)
 		return
 	}
-	a.omp.tracker.setCurrentScope(sessionID)
+	a.omp.scope = a.omp.tracker.setCurrentScope(sessionID)
 }
 
 type ompLoadInstall struct {
@@ -374,27 +397,38 @@ func (s *ompAdapterState) observeWireResponse(frame ompWireHeader) {
 		s.observeLoadReplyLocked(frame, id, handle)
 		return
 	}
-	if id == s.promptWireID && frame.isPromptResponse() {
-		s.promptReplied = true
-		delete(s.foregroundFence, s.promptSessionID)
+	// The SDK consumes the first parseable response envelope for this ID,
+	// even when strict validation or the typed result decoder rejects it.
+	if id == s.promptWireID {
+		if !s.promptReplySeen {
+			s.promptReplySeen = true
+			s.promptReplied = frame.isPromptResponse()
+			if s.promptReplied {
+				delete(s.foregroundFence, s.promptSessionID)
+			}
+		}
 		return
 	}
 	for handle, predecessor := range s.foregroundFence {
-		if id == predecessor && frame.isPromptResponse() {
-			delete(s.foregroundFence, handle)
+		if id == predecessor {
+			if frame.isPromptResponse() {
+				delete(s.foregroundFence, handle)
+			} else {
+				s.foregroundFence[handle] = 0
+			}
 			return
 		}
 	}
 }
 
 func (s *ompAdapterState) observeLoadReplyLocked(frame ompWireHeader, id uint64, handle string) {
+	delete(s.loadRequests, id)
 	if !frame.decodeResponse(&acp.LoadSessionResponse{}) {
 		if load := s.installingLoad; load != nil && load.wireID == id {
 			s.installingLoad = nil
 		}
 		return
 	}
-	delete(s.loadRequests, id)
 	if s.replays[handle] <= 1 {
 		delete(s.replays, handle)
 	} else {

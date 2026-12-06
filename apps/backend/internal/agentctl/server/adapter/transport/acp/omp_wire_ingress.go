@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"strconv"
+	"strings"
 
 	"github.com/coder/acp-go-sdk"
 	acpclient "github.com/kandev/kandev/internal/agentctl/server/acp"
@@ -77,11 +78,11 @@ func (s *ompWireSession) UnmarshalJSON(data []byte) error {
 // Match the SDK's typed result decoder and strict remote-error envelope.
 // The tap also sees replies after the SDK has dropped the local waiter.
 func (h ompWireHeader) decodeResponse(result any) bool {
+	if h.JSONRPC != ompJSONRPCVersion || (h.Result == nil) == (h.Error == nil) {
+		return false
+	}
 	if h.Error == nil {
 		return json.Unmarshal(h.Result, result) == nil
-	}
-	if h.Result != nil {
-		return false
 	}
 	var remote struct {
 		Code    *int    `json:"code"`
@@ -99,12 +100,53 @@ func (h ompWireHeader) requestID() uint64 {
 	if h.ID == nil {
 		return 0
 	}
-	// The SDK issues positive integer IDs; OMP echoes them as integers.
-	id, err := strconv.ParseUint(string(*h.ID), 10, 64)
-	if err != nil {
+	raw := string(*h.ID)
+	if id, err := strconv.ParseUint(raw, 10, 64); err == nil {
+		return id
+	}
+	return ompNumericReplyAlias(raw)
+}
+
+// The SDK matches exact numeric aliases (2.0 and 2e0 can consume request 2).
+// Apply its bounds before reducing a numeric alias to our positive integer ID.
+func ompNumericReplyAlias(raw string) uint64 {
+	const sdkIDLimit = 4096
+	if raw == "" || raw[0] < '0' || raw[0] > '9' {
 		return 0
 	}
-	return id
+	exponent := 0
+	if at := strings.IndexAny(raw, "eE"); at >= 0 {
+		var err error
+		exponent, err = strconv.Atoi(raw[at+1:])
+		if err != nil || exponent < -sdkIDLimit || exponent > sdkIDLimit {
+			return 0
+		}
+		raw = raw[:at]
+	}
+	whole, fraction, _ := strings.Cut(raw, ".")
+	exponent -= len(fraction)
+	whole = strings.TrimLeft(whole, "0")
+	if whole == "" {
+		fraction = strings.TrimLeft(fraction, "0")
+	}
+	if len(whole)+len(fraction) > sdkIDLimit {
+		return 0
+	}
+	tail := strings.TrimRight(fraction, "0")
+	exponent += len(fraction) - len(tail)
+	if tail == "" {
+		head := strings.TrimRight(whole, "0")
+		exponent += len(whole) - len(head)
+		whole = head
+	}
+	digits := len(whole) + len(tail)
+	if digits == 0 || exponent < 0 || exponent > 20-digits {
+		return 0
+	}
+	if id, err := strconv.ParseUint(whole+tail+strings.Repeat("0", exponent), 10, 64); err == nil {
+		return id
+	}
+	return 0
 }
 
 func (w *ompWireIngress) Read(dst []byte) (int, error) {
@@ -168,7 +210,7 @@ func (w *ompWireIngress) observeLine(line []byte) error {
 			update.evidence = s.admit(frame.Params.notif)
 		}
 		w.updates <- update
-	case frame.Method == "" && frame.JSONRPC == ompJSONRPCVersion && frame.ID != nil:
+	case frame.Method == "" && frame.ID != nil:
 		s.observeWireResponse(frame.ompWireHeader)
 	}
 	return nil

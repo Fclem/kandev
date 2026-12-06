@@ -23,6 +23,10 @@ func (a *refusingRestoreAdapter) ClaimNativeRestore(context.Context, string) (co
 	return nil, nil, errors.New("previous prompt response not observed")
 }
 
+func (a *refusingRestoreAdapter) ClaimNativeResume(ctx context.Context, sessionID string) (context.Context, func(), error) {
+	return a.ClaimNativeRestore(ctx, sessionID)
+}
+
 func (a *refusingRestoreAdapter) LoadSession(context.Context, string, []types.McpServer) error {
 	a.restores.Add(1)
 	return nil

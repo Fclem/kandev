@@ -27,21 +27,22 @@ var errOMPUnobservedPromptResponse = errors.New("OMP prompt response did not est
 // The prompt gate owns dispatch; promptTurnMu arbitrates its write against
 // cancellation. Closing ready publishes the decision to the FIFO start marker.
 type ompPromptDispatch struct {
-	ctx            context.Context
-	ready          chan struct{}
-	sessionID      string
-	submissionID   string
-	counterEpoch   string
-	pendingContext string
-	committed      bool
-	refused        bool
-	written        bool
-	wireID         uint64
-	replyJoined    bool // Written before rpcDone closes.
-	cancelWire     chan struct{}
-	cancelError    error
-	writeError     error
-	outputUnproven bool
+	ctx              context.Context
+	ready            chan struct{}
+	sessionID        string
+	nativeGeneration uint64
+	submissionID     string
+	counterEpoch     string
+	pendingContext   string
+	committed        bool
+	refused          bool
+	written          bool
+	wireID           uint64
+	replyJoined      bool // Written before rpcDone closes.
+	cancelWire       chan struct{}
+	cancelError      error
+	writeError       error
+	outputUnproven   bool
 }
 
 func (a *Adapter) admitOMPPromptStart(turn *promptTurnState, sessionID string) error {
@@ -100,7 +101,7 @@ func (a *Adapter) waitOMPCancelAdmission(ctx context.Context, abort <-chan struc
 	}
 }
 
-func (a *Adapter) commitOMPPromptDispatch(turn *promptTurnState, sessionID, pendingContext string) error {
+func (a *Adapter) commitOMPPromptDispatch(turn *promptTurnState, sessionID, pendingContext string, nativeGeneration uint64) error {
 	a.promptTurnMu.Lock()
 	defer a.promptTurnMu.Unlock()
 	dispatch := turn.ompDispatch
@@ -114,6 +115,7 @@ func (a *Adapter) commitOMPPromptDispatch(turn *promptTurnState, sessionID, pend
 		return err
 	}
 	dispatch.sessionID, dispatch.committed = sessionID, true
+	dispatch.nativeGeneration = nativeGeneration
 	dispatch.pendingContext = pendingContext
 	return nil
 }
@@ -234,15 +236,33 @@ func (a *Adapter) startOMPPromptWrite(id uint64) error {
 		a.promptTurnMu.Unlock()
 		return errOMPLoadReplayPending
 	}
+	if !a.openOMPPromptWrite(turn, id) {
+		dispatch.writeError = errPromptAbandonedAfterCancel
+		dispatch.refuseWrite()
+		a.promptTurnMu.Unlock()
+		return errPromptAbandonedAfterCancel
+	}
 	dispatch.written, dispatch.wireID = true, id
 	a.promptTurnMu.Unlock()
 	a.consumeOMPPendingContext(dispatch)
 	a.recordPromptDispatchTime(dispatch.sessionID)
+	close(dispatch.ready)
+	return nil
+}
+
+// Hold the accepted native identity through opening the reader's prompt window.
+// The binding barrier either retires this exact wire request or precedes it.
+func (a *Adapter) openOMPPromptWrite(turn *promptTurnState, id uint64) bool {
+	dispatch := turn.ompDispatch
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	if a.closed || a.sessionID != dispatch.sessionID || a.nativeGeneration != dispatch.nativeGeneration {
+		return false
+	}
 	a.ompPromptOpened(dispatch.sessionID, ompLaunchRef{
 		SubmissionID: dispatch.submissionID, Generation: turn.promptGeneration, Epoch: dispatch.counterEpoch,
 	}, id)
-	close(dispatch.ready)
-	return nil
+	return true
 }
 
 func (a *Adapter) consumeOMPPendingContext(dispatch *ompPromptDispatch) {
@@ -391,7 +411,10 @@ func (a *Adapter) settleOMPPromptRPC(turn *promptTurnState, sessionID string, re
 		return true, rpcErr
 	}
 	observed := waitErr == nil && dispatch.replyJoined
-	unproven, tail := a.ompPromptClosed(observed, !observed)
+	unproven, tail, owns := a.ompPromptClosed(dispatch.wireID, observed, !observed)
+	if !owns {
+		return true, nil
+	}
 	dispatch.outputUnproven = unproven
 	if dispatch.cancelWire == nil {
 		return false, waitErr

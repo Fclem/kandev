@@ -145,6 +145,9 @@ func (a *Adapter) invalidatePromptTurnOwnership(turn *promptTurnState) {
 	a.promptTurn = nil
 	if turn.ompDispatch != nil {
 		turn.ompDispatch.refuseWrite()
+		if turn.ompDispatch.written {
+			a.ompPromptClosed(turn.ompDispatch.wireID, false, false)
+		}
 	}
 	releaseGate := turn.gateOwned
 	if dispatch := turn.ompDispatch; dispatch != nil && (turn.finishing || dispatch.committed && !dispatch.written) {

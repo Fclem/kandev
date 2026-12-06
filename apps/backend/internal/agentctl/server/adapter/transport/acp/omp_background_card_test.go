@@ -58,7 +58,7 @@ func TestOMPFirstLoadReplayKeepsReplayedCallIDAmbiguous(t *testing.T) {
 	running := ompToolUpdate("reused", acp.ToolCallStatusCompleted, ompAsyncOutput("running", "bg_1", "bash", "", nil))
 	running.SessionId = "native-2"
 	a.enqueueACPUpdate(running)
-	a.ompPromptClosed(true, false)
+	a.ompPromptClosed(0, true, false)
 	a.clearPromptTurn(turn)
 	if got := a.InspectionOffers(); len(got) != 0 {
 		t.Fatalf("a replayed raw call ID was bound as a new launch: %+v", got)

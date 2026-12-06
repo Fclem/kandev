@@ -283,11 +283,11 @@ func (t *ompJobTracker) signal(wake bool) {
 }
 
 // setCurrentScope installs the native session that live frames belong to.
-func (t *ompJobTracker) setCurrentScope(nativeSessionID string) {
+func (t *ompJobTracker) setCurrentScope(nativeSessionID string) *ompScope {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.current = nativeSessionID
-	t.scopeLocked(nativeSessionID)
+	return t.scopeLocked(nativeSessionID)
 }
 
 func (t *ompJobTracker) scopeLocked(nativeSessionID string) *ompScope {

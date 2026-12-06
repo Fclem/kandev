@@ -69,7 +69,7 @@ func TestOMPAdapterTracksLiveJobAndKeepsJobFramesOffTerminalCard(t *testing.T) {
 	a.enqueueACPUpdate(ompToolUpdate("call-a", acp.ToolCallStatusCompleted, ompAsyncOutput("running", "bg_1", "bash", "Backgrounded", nil)))
 	a.enqueueACPUpdate(ompToolUpdate("call-a", acp.ToolCallStatusInProgress, ompAsyncOutput("running", "bg_1", "bash", "", nil)))
 	a.enqueueACPUpdate(ompToolUpdate("call-a", acp.ToolCallStatusCompleted, ompAsyncOutput("completed", "bg_1", "bash", "BGDONE", nil)))
-	a.ompPromptClosed(true, false)
+	a.ompPromptClosed(0, true, false)
 	a.clearPromptTurn(turn)
 
 	offers := a.InspectionOffers()
@@ -107,7 +107,7 @@ func TestOMPAdapterLoadReplayFramesStayUntracked(t *testing.T) {
 	turn := openOMPPrompt(a, 1)
 	a.enqueueACPUpdate(ompToolCall("call-r", map[string]any{"command": "new", "async": true}))
 	a.enqueueACPUpdate(ompToolUpdate("call-r", acp.ToolCallStatusCompleted, ompAsyncOutput("running", "bg_2", "bash", "", nil)))
-	a.ompPromptClosed(true, false)
+	a.ompPromptClosed(0, true, false)
 	a.clearPromptTurn(turn)
 	if offers := a.InspectionOffers(); len(offers) != 0 {
 		t.Fatalf("offers = %+v, want none for a raw call ID seen in replay", offers)
@@ -116,13 +116,13 @@ func TestOMPAdapterLoadReplayFramesStayUntracked(t *testing.T) {
 
 func observeTestOMPLoadResponse(a *Adapter) {
 	raw := json.RawMessage("1")
-	a.omp.observeWireResponse(ompWireHeader{ID: &raw, Result: json.RawMessage("{}")})
+	a.omp.observeWireResponse(ompWireHeader{JSONRPC: "2.0", ID: &raw, Result: json.RawMessage("{}")})
 }
 
 func TestOMPAdapterRestoreClaim(t *testing.T) {
 	a := newOMPTestAdapter(t, true)
 	turn := openOMPPrompt(a, 1)
-	a.ompPromptClosed(false, true) // cancel never acknowledged
+	a.ompPromptClosed(0, false, true) // cancel never acknowledged
 	a.clearPromptTurn(turn)
 
 	if _, _, err := a.ClaimNativeRestore(context.Background(), "native-1"); !errors.Is(err, errRestoreAfterUnobservedPrompt) {
@@ -135,7 +135,7 @@ func TestOMPAdapterRestoreClaim(t *testing.T) {
 	release()
 
 	turn = openOMPPrompt(a, 2)
-	a.ompPromptClosed(true, false)
+	a.ompPromptClosed(0, true, false)
 	a.clearPromptTurn(turn)
 	_, release, err = a.ClaimNativeRestore(context.Background(), "native-1")
 	if err != nil {
@@ -166,7 +166,7 @@ func TestOMPAdapterDisabledKeepsTodayBehavior(t *testing.T) {
 	a.enqueueACPUpdate(ompToolCall("call-a", map[string]any{"command": "sleep 3", "async": true}))
 	a.enqueueACPUpdate(ompToolUpdate("call-a", acp.ToolCallStatusCompleted, ompAsyncOutput("running", "bg_1", "bash", "", nil)))
 	a.enqueueACPUpdate(ompToolUpdate("call-a", acp.ToolCallStatusInProgress, ompAsyncOutput("running", "bg_1", "bash", "", nil)))
-	a.ompPromptClosed(false, true)
+	a.ompPromptClosed(0, false, true)
 	a.syncNotifQueue()
 	a.clearPromptTurn(turn)
 	if a.InspectionOffers() != nil || a.InspectionWake() != nil {
@@ -187,7 +187,7 @@ func TestOMPAdapterNativeReplacementRetiresScope(t *testing.T) {
 	turn := openOMPPrompt(a, 1)
 	a.enqueueACPUpdate(ompToolCall("call-a", map[string]any{"command": "sleep 3", "async": true}))
 	a.enqueueACPUpdate(ompToolUpdate("call-a", acp.ToolCallStatusCompleted, ompAsyncOutput("running", "bg_1", "bash", "", nil)))
-	a.ompPromptClosed(true, false)
+	a.ompPromptClosed(0, true, false)
 	a.clearPromptTurn(turn)
 	running := a.InspectionOffers()
 	a.InspectionCommitted(running[0].WorkID, running[0].Revision)

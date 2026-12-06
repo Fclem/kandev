@@ -475,6 +475,10 @@ Round 90 reviewed `6d79672bd9`: one finding. Only turn-start requeue
 creates a restore recheck, and quiet and non-quiet restores both
 settle it.
 
+Round 91 reviewed `b4b1e8939c`: one finding. Resolve the turn-start
+marker even when rollback loses or is skipped, then wake the actual
+recipient without ranking from a superseded claim.
+
 ## Verification results
 
 The SQLite diagnostic probe used `seedTaskTransferFixture` and the real

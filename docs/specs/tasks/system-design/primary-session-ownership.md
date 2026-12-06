@@ -125,11 +125,22 @@ queue dispositions recorded before restore or creates a second rank.
 This covers failed or unapplied transitions, `processed=false` requeue
 and cross-session switches, not only same-session redrain.
 
-Recovery recognizes either committed restore as settled, so a
-non-quiet restore never leaves the entry blocked. A verified successor
-may void the superseded restore without changing the successor.
-Otherwise retry a still-owned, proved unsent restore; unreadable proof
-does not authorize ranking or retirement.
+Every `rollbackPromptClaim` exit resolves the exact marker, including
+a skipped restore and a lost state CAS. Under the ordered writer
+fences recheck the original dispatch/turn and incarnation. If verified
+superseded (including the source parked or completed by the switch,
+or an unapplied transition's completion-owned handoff), void only its
+`awaiting_restore` record without ranking or restoring source state.
+The superseding transition owns its own state and primary effects.
+After commit, wake the ordinary drain for the entry's current recorded
+recipient, not the old source. A removed entry needs no wake.
+
+On guard relock failure, unreadable ownership or ambiguous commit,
+leave the marker and schedule exact same-boot protected recovery.
+Recovery distinguishes either committed restore, a verified superseded
+claim, and a still-owned proved unsent restore to retry. Unknown proof
+never authorizes ranking or retirement. A retry or restart must wake
+the current recipient after resolving the marker.
 
 Whichever dispatcher claims that entry owns the recheck with its
 exact dispatch token. Publish that ownership under the queue writer

@@ -188,25 +188,49 @@ When turn-start selects a replacement, rebind the same attempt under
 the existing session replacement fences before admitting its launch;
 do not overwrite the replacement's competing ownership. A nested
 start carrying the marker validates it rather than taking another one.
-A Web message seeing that marker is ordinary untagged queued work:
-no brief selection, no follower tag and no second launch. Compare-delete only the
-owned marker on every exit (start, deferral or failure) under the fence,
-then notify the ordinary queue owner. A still-CREATED eligible session
-uses the existing bounded queue-start admission, not a drain that
-assumes a running agent. A stale release cannot clear a successor marker.
+
+Do not accept a follower while this start still owns the first turn.
+Under the same fence, refuse a fresh Web message (including atomic
+feedback) or external follow-up with the retryable session-state
+conflict, before any message, prompt index, queue row or receipt is
+written. Existing receipt replay is unchanged. This avoids having to
+reorder a saved user message ahead of or behind a description prompt.
+
+On workflow or ceiling deferral, publish the existing deferred owner
+before compare-deleting the live marker: the exact `queueInitialCreatePrompt`
+passthrough entry or `start_created` ceiling record, bound to the session
+incarnation. Admission checks that durable owner after the marker is
+gone, including after restart; its own replay is not a fresh claimant.
+An ambiguous handoff requires exact read-back, not an assumption that
+the slot is vacant. Keep the guard until the first turn is accepted or
+the successor definitively ends without a send. An uncertain send
+cannot establish eligibility to send a second brief.
+
+If the direct start exits before send, leaves the session CREATED and
+has no deferred owner, compare-delete its marker under admission.
+The next fresh message can select the brief under the normal rules:
+the refusal itself did not consume the prompt sequence. Release only
+the exact owned marker; do not notify a description-less capacity start
+for a refused message or clear a successor marker. Once the first turn
+is accepted, fresh messages resume ordinary FIFO admission.
 
 If the brief won first, the background direct start observes the same
 pre-effect refusal. `launchAutoStartTask` treats a brief-owner conflict
 as yielding to the admitted start, without writing `auto_start_error`;
 keep the safe diagnostics for other typed auto-start refusals.
 
-At activation, give `reconcileDurablePlanCommentDeliveriesOnStartup`
-one bounded inline `ListDurableDeliveryEntries` attempt. If it fails,
-hand listing to one service-owned worker on `recoveryLifecycleContext()`
-with capped backoff. Do not retry inline or hold up readiness or
-activation. Register the worker before releasing the start callback;
-`Stop` cancels and joins it and the settlement retriers. The persisted
-admission guard covers the gap before listing succeeds.
+Bind startup callbacks and brief workers to the service generation
+that scheduled them. Under the same generation guard used by `Stop`,
+skip the callback if stopped, replaced or lacking a recovery lifecycle
+context; enroll the inline attempt before releasing that guard. Give
+`reconcileDurablePlanCommentDeliveriesOnStartup` one bounded, context-aware
+inline `ListDurableDeliveryEntries` attempt. On failure register a single
+retry worker on the captured `recoveryLifecycleContext()` only if that
+generation still owns recovery. Retry with capped backoff off the
+activation path. `Stop` prevents new registration, cancels and joins
+the listing and settlement workers with the existing bounded shutdown
+join policy. Listing must honor cancellation. Persisted admission
+checks cover the gap before listing succeeds.
 
 On success route each exact brief claim to the same per-session retrier
 before generic handling. It resolves identity and delivery evidence

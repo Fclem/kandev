@@ -374,6 +374,10 @@ Round 67 reviewed `01fe4c6ffe`: two findings. Keep startup brief retries
 off the activation path, and publish direct-start ownership before
 releasing session admission.
 
+Round 68 reviewed `543d9d731b`: two findings. Refuse fresh messages
+while a direct or deferred owner holds the first turn, without burning
+the brief slot; fence recovery activation and retries against Stop.
+
 ## Verification results
 
 The SQLite diagnostic probe used `seedTaskTransferFixture` and the real

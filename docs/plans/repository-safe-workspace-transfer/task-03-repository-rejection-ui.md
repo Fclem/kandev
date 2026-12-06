@@ -58,7 +58,7 @@ run's status does not carry an authorized link to the owning task.
 
 ## Files likely touched
 
-- Add the `workspace_preparation_required` branch to `RoutingBlockBadge` in `apps/web/app/office/agents/[id]/runs/components/run-header.tsx`. Localize the badge and guidance in the shipped Office locales and regenerate `pseudo`. Exercise desktop and phone in `apps/web/e2e/tests/office/workspace-preparation-required.spec.ts` using the run-detail pattern in `mobile-session-recovery-required.spec.ts`; verify the notice disappears when a refreshed run no longer has the block.
+- Add the `workspace_preparation_required` branch to `RoutingBlockBadge` in `apps/web/app/office/agents/[id]/runs/components/run-header.tsx`. Localize the badge and guidance in the shipped Office locales and regenerate `pseudo`. Use separate desktop `apps/web/e2e/tests/office/workspace-preparation-required.spec.ts` and phone `apps/web/e2e/tests/office/mobile-workspace-preparation-required.spec.ts` specs. Both verify visible guidance without a link or retry control and that a refreshed unblocked run no longer shows the notice. Follow `mobile-session-recovery-required.spec.ts` for phone containment and `assertNoDocumentHorizontalOverflow`.
 
 - `apps/web/lib/kanban/task-workspace-move-operation.ts` and `task-workspace-move-operation.test.ts`: classify new domain 409s without settling a same-key check unless the backend confirms commit or terminal rejection. `apps/web/components/task/task-workspace-move-form-sections.tsx` maps each reason to `task.json` in shipped locales; regenerate `pseudo`. No layout or menu changes.
 - Update `workspaceMoveErrorRelationUnmapped` and the existing cleanup message in shipped `task.json` locales and regenerate `pseudo`. Exercise same-key recovery after root handoff and unchanged placement after an unverified root refusal.
@@ -83,8 +83,8 @@ Bootstrap dependencies once for a fresh worktree: `cd apps && pnpm install --fro
 (cd apps/web && pnpm run test lib/kanban/task-workspace-move-operation.test.ts)
 (cd apps/web && pnpm e2e:run --host --retries=0 tests/kanban/task-workspace-move.spec.ts)
 (cd apps/web && pnpm e2e:run --host --no-build --project mobile-chrome --retries=0 tests/kanban/mobile-task-workspace-move.spec.ts)
-(cd apps/web && pnpm e2e:run --host --no-build --retries=0 tests/office/workspace-preparation-required.spec.ts)
-(cd apps/web && pnpm e2e:run --host --no-build --project mobile-chrome --retries=0 tests/office/workspace-preparation-required.spec.ts)
+(cd apps/web && pnpm e2e:run --host --no-build --project chromium --retries=0 tests/office/workspace-preparation-required.spec.ts)
+(cd apps/web && pnpm e2e:run --host --no-build --project mobile-chrome --retries=0 tests/office/mobile-workspace-preparation-required.spec.ts)
 ```
 
 Reuse `--no-build` for the phone command only after a successful fresh desktop build of the same tree. Record actual rendered evidence, cleanup and results here and in the plan.

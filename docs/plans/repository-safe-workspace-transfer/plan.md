@@ -245,6 +245,9 @@ Round 32 reviewed `6e33dbdc47`: one finding. Show a localized Office
 run notice on desktop and phone so a preparation park tells the
 operator to finish setup on the owning task.
 
+Round 33 reviewed `e3e7d31381`: one finding. Split the Office browser
+specs so each Playwright project discovers its own test file.
+
 ## Verification results
 
 The SQLite diagnostic probe used `seedTaskTransferFixture` and the real

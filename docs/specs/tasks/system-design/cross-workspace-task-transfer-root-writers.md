@@ -48,13 +48,24 @@ to the exact paths the command may read: for index paths pipe
 working-tree attribute view as the command. Do not select an alternate
 attribute tree (`--source`, `GIT_ATTR_SOURCE` or `attr.tree`); if the
 requested view uses one, the permit-free proof is unavailable.
-Account for index fallback when reading attributes: apply the promisor
-guard below before `check-attr` can read an attribute blob. An
-attributed clean/process or required driver, an incomplete path set,
-or an unproved lookup requires a permit. Route those cases through
-the gated path for cleanup, registration-failure compensation, archive
-manifests and relocation, outside SQL. Do not disable filters to alter
-the cleanliness result. Adoption's commit-time proof and transfer
+Before trusting `check-attr`, prove the relevant attribute sources
+are available. Enumerate stages and skip-worktree state with
+`ls-files -t --stage --sparse -z`, keeping sparse directories visible.
+On Git versions without `--sparse`, omit it only for a proven ordinary
+index. A sparse directory hiding relevant sources makes the proof
+unavailable. For each
+relevant indexed `.gitattributes` whose worktree file is absent,
+unusable as an attribute source, or skip-worktree, verify the indexed
+blob exists with `git cat-file --batch-check` under the permit-free
+profile. Apply the promisor guard below before object or attribute
+reads. Without lazy fetch, Git can report `unspecified` for a missing
+attribute blob rather than returning an error; never treat that result
+as proof a driver is inert. An applicable clean/process or required
+driver, incomplete path set or unproved lookup requires a permit.
+Route those cases through the gated path for cleanup,
+registration-failure compensation, archive manifests and relocation,
+outside SQL. Do not disable filters to alter the cleanliness result.
+Adoption's commit-time proof and transfer
 preflight have no permit path; refuse an unprovable read.
 Task-delete preflight and admission use the same permit-free proof:
 `InspectDirtyWorktrees` returns a recoverable `CleanupInspectionError`
@@ -201,10 +212,17 @@ reset job used as a synchronous fence is not a continuation just because
 it has a job ID. Apply the same rule to synchronous destructive delete,
 handoff and rollback callers unless they explicitly transfer all
 remaining effects to a durable owner and return an accepted outcome.
-Reconciliation must never promote a synchronous checkpoint, even if a
-failed write or crash left it unclosed. A reported failure or busy
-outcome is proof of supersession, not an unavailable authority check.
-Only a fresh authorized request may perform the removal later.
+Reconciliation must never promote a synchronous checkpoint. If the
+live caller cannot commit its close, hand the exact request to the
+cleanup reconciler with an irrevocable no-more-work handoff. Startup
+and ongoing reconciliation settle an unfinished synchronous checkpoint
+as `superseded_by_caller` after proving its exact caller ended or handed
+off. Stamp that caller's backend ownership on the synchronous row,
+even if it never got admission; do not use a competing attempt's owner.
+Under the owner fence verify no unresolved child remains for this
+request. Close by exact CAS without initiating removal on its behalf,
+then resolve durable waiters below.
+Only a fresh authorized request may act for the synchronous caller.
 
 Retain the predecessor's terminal disposition until waiters consume it.
 On settlement and at startup, resolve the exact dependency under the owner
@@ -256,10 +274,10 @@ Propagate `ProcessContainmentPendingError` through best-effort cleanup.
 For a durable owner, park on the exact child without spending normal
 retries. On settlement the next claim resumes the audit if no script
 started, or continues removal without replay if the script settled.
-For a synchronous owner that exited, retain process evidence and the
-root fence until closure is verified, then settle the superseded
-checkpoint without admitting any further removal; reconcile only
-effects already proved, never perform deferred destructive work.
+For an exited synchronous owner, keep process evidence and the root
+fence until closure is verified. Record terminal supersession without
+removing on its behalf, and reconcile only effects already proved.
+Then resolve independently authorized durable waiters as above.
 
 ## Restart proof
 

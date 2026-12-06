@@ -295,6 +295,10 @@ Round 48 reviewed `5f0f4fe4f2`: two findings. Check whether configured
 filters apply to inspected paths, and distinguish durable removal
 continuations from synchronous callers that already returned busy.
 
+Round 49 reviewed `03072234c8`: two findings. Verify indexed attribute
+blobs before trusting `check-attr`, and retire abandoned synchronous
+checkpoints without losing independent durable waiters.
+
 ## Verification results
 
 The SQLite diagnostic probe used `seedTaskTransferFixture` and the real

@@ -499,6 +499,10 @@ Round 96 reviewed `a6067e4f04`: one finding. Return the pre-revival
 identity from the locked writer transaction, so an intervening resume
 and rollback cannot bind the queued claim to a stale terminal event.
 
+Round 98 reviewed `3c5c60bb88`: one finding, after a clean round 97.
+Keep the validated expected state as a revival CAS predicate while
+using the locked row for the matched terminal event.
+
 ## Verification results
 
 The SQLite diagnostic probe used `seedTaskTransferFixture` and the real

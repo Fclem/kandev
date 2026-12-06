@@ -108,16 +108,21 @@ Only a turn-start requeue of an admitted prompt claim that revived a
 terminal primary can create a stop recheck. The queued revival writer
 in `sqlite/session.go` reads the pre-update session under the task
 barrier and session row lock (`FOR UPDATE` on PostgreSQL, the writer
-transaction on SQLite). Use this row for admission checks, the RUNNING
-CAS, fallback retirement and any recheck rekey in that transaction.
-Return the locked pre-image on commit: state, primary status,
-`completed_at`, start-attempt identity and queue incarnation. Never
-derive authority from the earlier `GetTaskSession` result. A refused
-revival returns no authority.
+transaction on SQLite). Keep the caller's validated expected state and
+task, session and queue incarnation as CAS predicates. A mismatch
+returns `ErrSessionIdentityMismatch`: no RUNNING write, authority,
+fallback retirement or rekey. Do not retry the CAS with the state from
+the locked row; the caller's promptability and nonterminal checks apply
+to the expected state.
 
-`claimSessionRunningForPrompt` takes the rollback state and terminal
-identity from that pre-image. After turn creation, pair it with the
-exact reservation's dispatch token and turn ID on `promptClaimRollback`.
+On commit, return primary status, `completed_at` and start-attempt
+identity from the matched row. Use that same terminal event for
+fallback retirement and recheck rekey in the transaction, even if the
+state stayed COMPLETED while the event changed before the lock.
+`claimSessionRunningForPrompt` uses the validated state for rollback
+and the locked event for terminal authority, never the earlier
+`GetTaskSession` event. Pair it with the exact reservation's dispatch
+token and turn ID on `promptClaimRollback` after turn creation.
 `acknowledgePromptClaim` passes the authority through the once-only
 after-claim callback to `applyQueuedTurnStartAfterClaim`,
 `newQueuedTurnStartTransitionRequeue` and `requeueQueuedTurnStartEntry`.

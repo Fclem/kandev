@@ -189,35 +189,51 @@ the existing session replacement fences before admitting its launch;
 do not overwrite the replacement's competing ownership. A nested
 start carrying the marker validates it rather than taking another one.
 
-Do not accept a follower while this start still owns the first turn.
-Under the same fence, refuse a fresh Web message (including atomic
-feedback) or external follow-up with the retryable session-state
-conflict, before any message, prompt index, queue row or receipt is
-written. Existing receipt replay is unchanged. This avoids having to
-reorder a saved user message ahead of or behind a description prompt.
+After receipt replay and task/session validation, `wsAddMessage` checks
+first-turn ownership under session prompt admission **before** claiming
+attachments, mutating task state or running `ProcessOnTurnStart`.
+For a live direct start, refuse fresh plain messages and atomic feedback
+with the retryable session-state conflict. External follow-up refuses
+before its offer or queue write; keep its existing session-state rules.
+A refusal writes no message, prompt index, queue row or receipt.
+
+When fresh Web admission could claim a CREATED session's first turn,
+register its exact request-scoped claim in the same hold before running
+the pre-insert hooks. An overlapping claim must yield without replacing
+it. A direct CREATED start yields to that claim just as it yields to an
+admitted brief; receipt replay does not install a claim. Do not hold the prompt
+lock through workflow hooks. If the hooks replace the session, rebind
+the claim under the session replacement fences before publishing the
+replacement for launch. Verify the exact claim at insertion, publish
+any selected brief marker before releasing it, and compare-delete it
+on all other exits. An unrelated direct start cannot take ownership
+between the probe and insertion.
 
 On workflow or ceiling deferral, publish the existing deferred owner
 before compare-deleting the live marker: the exact `queueInitialCreatePrompt`
-passthrough entry or `start_created` ceiling record, bound to the session
-incarnation. Admission checks that durable owner after the marker is
-gone, including after restart; its own replay is not a fresh claimant.
-An ambiguous handoff requires exact read-back, not an assumption that
-the slot is vacant. Keep the guard until the first turn is accepted or
-the successor definitively ends without a send. An uncertain send
-cannot establish eligibility to send a second brief.
+passthrough entry or `start_created` ceiling record for that session
+incarnation. Resolve ambiguous handoff by exact read-back. The durable
+owner reserves the first turn, **not** exclusive message admission.
+On the deferred path, accept Web messages and feedback as ordinary
+untagged FIFO work with no bundled brief or immediate startup. Defer
+their turn-start hooks to the ordinary queued dispatch; admission must
+not clear the predecessor's passthrough state or mark those hooks done.
+For WIP, append behind the passthrough entry and let workflow promotion
+dispatch it. For ceiling deferral, the CREATED queue-start and capacity
+sweep yield to the exact unresolved `start_created` owner, including
+after restart. Its replay starts the description before follower drain.
 
-If the direct start exits before send, leaves the session CREATED and
-has no deferred owner, compare-delete its marker under admission.
-The next fresh message can select the brief under the normal rules:
-the refusal itself did not consume the prompt sequence. Release only
-the exact owned marker; do not notify a description-less capacity start
-for a refused message or clear a successor marker. Once the first turn
-is accepted, fresh messages resume ordinary FIFO admission.
+If the live direct start exits proved no-send, leaves the session CREATED
+and has no deferred owner, compare-delete its marker: the refused
+request did not consume the sequence, so the next fresh message can
+select the brief. If a durable predecessor has already admitted
+followers and later ends without send, release those rows to ordinary
+queue ownership without changing their saved content. Uncertain send
+does not authorize an automatic replacement brief.
 
-If the brief won first, the background direct start observes the same
-pre-effect refusal. `launchAutoStartTask` treats a brief-owner conflict
-as yielding to the admitted start, without writing `auto_start_error`;
-keep the safe diagnostics for other typed auto-start refusals.
+`launchAutoStartTask` treats a direct-start conflict with the pending
+Web admission claim or selected brief as yielding, without writing
+`auto_start_error`. Keep safe diagnostics for other typed refusals.
 
 Bind startup callbacks and brief workers to the service generation
 that scheduled them. Under the same generation guard used by `Stop`,

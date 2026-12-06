@@ -378,6 +378,10 @@ Round 68 reviewed `543d9d731b`: two findings. Refuse fresh messages
 while a direct or deferred owner holds the first turn, without burning
 the brief slot; fence recovery activation and retries against Stop.
 
+Round 69 reviewed `ecb89dbc77`: two findings. Probe first-turn ownership
+before message side effects and keep ordinary FIFO available behind a
+durable workflow or ceiling deferral.
+
 ## Verification results
 
 The SQLite diagnostic probe used `seedTaskTransferFixture` and the real

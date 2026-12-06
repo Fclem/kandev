@@ -57,9 +57,13 @@ scheduling write, replacement preparation/promotion or source end
 policy. Reserve the exact switch under session admission so an
 independent first-turn claimant cannot appear between preflight and
 cutover. A staged destination is not yet a launch owner.
-Take session admissions in ID order, then task ceiling admission,
-then the repository writer transaction. Do not hold SQL fences across
-attachment preparation or the source end policy.
+Hold logical switch reservations across attachment staging, not
+session admission mutexes. Use the existing compensation preparation
+with neither admission held; cutover acquires both admissions once
+in session-ID order, then task ceiling admission, then the writer
+transaction. The cutover callback uses admitted transaction helpers,
+not public transfer wrappers that re-acquire the two gates. Do not
+rely on nested single-session tokens to cover both admissions.
 
 For the protected WIP cutover, use one repository transaction for the
 queue transfer, ownership/follower rewrite, destination nonterminal
@@ -77,8 +81,13 @@ attachments. On an unknown commit outcome, read back the exact
 promotion/entry route and owner before compensating or choosing a
 fresh destination. Committed-route replay resumes its exact destination,
 including its own rebound queue; it is not an unrelated occupied
-candidate. Persist the exact source end-policy obligation in the same
-cutover transaction, keyed by route operation and source incarnation.
+candidate. Persist the exact source end-policy obligation in
+`workflow_source_end_obligations` in the same cutover transaction.
+Key it by route operation, actual source session ID and source
+incarnation; record task and Park/Complete policy. Do not store it in
+the single current-route slot or derive the source from that slot.
+Terminalized recommits can share an operation and produce a second
+obligation for a different source. Later routes cannot overwrite either.
 
 Propagate two distinct protected switch outcomes through the shared
 helpers and `prepareWorkflowStepSession`:
@@ -90,12 +99,23 @@ helpers and `prepareWorkflowStepSession`:
   Defer the protected switch's SCHEDULING projection until cutover.
 - **Committed, source end policy pending:** return the destination as
   success and continue `on_enter` there. A Park/Complete failure leaves
-  the durable obligation pending, not a switch error. Lifecycle
-  reconciliation, including committed-route replay for the profile
-  path as well as `SessionTarget`, retries that exact source obligation
-  in the same boot and after restart, idempotently and without replaying
-  completed hooks. CAS completion for the matching route and source;
-  never change a successor's state or move the first turn back.
+  the durable obligation pending, not a switch error. Never move the
+  first turn back or replay completed hooks.
+
+Feed pending obligations into startup lifecycle recovery. The
+orchestrator owns a protected workflow recovery worker for the live
+service generation: wake it after cutover, retry with capped backoff
+in the same boot, and cancel and join it on `Service.Stop`. Startup
+and committed-route replay for both profile and `SessionTarget`
+routes hand off to that worker, not to another end-policy invocation.
+Before each attempt take source lifecycle admission and revalidate
+the exact incarnation is non-primary and not owned by a later route.
+Reuse the exact teardown claim on retry. CAS completion against the
+obligation key and source, not equality with the current route. If the
+source is gone, replaced or a successor, retire the obligation without
+writing session state. Read failures leave it pending. Exclude pending
+sources from workflow reuse, preview selection and explicit targets;
+recheck inside publication so a stale candidate cannot race cleanup.
 
 The WIP entry cannot dispatch until its promotion resolves the target
 session, even if the task's WIP flag is already admitted. Use the same
@@ -115,6 +135,20 @@ still be the same step operation's committed primary destination
 incarnation. This case does not require the terminal source to be
 CREATED. Keep the prior route and first turn intact until the atomic
 cutover recommits the route to the replacement.
+
+The protected `workflowReplacementRoute` read distinguishes a store
+error from verified absence or mismatch. Never let a nil route select
+the legacy split path. On a read error retain the exact predecessor
+and its promotion token. The protected workflow recovery worker
+scans terminal protected WIP owners as well as end-policy obligations,
+so both same-boot and startup recovery retry the route read. Before
+replacement, repeat the route/primary check in the cutover transaction.
+On verified absence or mismatch the operation is superseded: settle
+the exact predecessor from acceptance/no-send/uncertain evidence
+without moving it or selecting a replacement. A proved unsent head
+retires and blocks its bound followers, without reselection on that
+terminal incarnation. Unreadable settlement evidence goes to exact
+settlement retry, not to the send path.
 
 Taking a protected WIP prompt in `takeAndMergeHandoffMessage` claims
 that entry alone. `requeueAutoStartStepMessage` may return the exact

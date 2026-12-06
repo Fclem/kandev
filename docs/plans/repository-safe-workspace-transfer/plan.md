@@ -422,6 +422,10 @@ Round 78 reviewed `4ead61c935`: three findings. Cover terminalized
 promotion destinations, preserve route and dispatch across source
 teardown failure, and exercise rollback on a pre-captured reused session.
 
+Round 79 reviewed `df5a9785eb`: three findings. Persist source end
+obligations outside the route slot, distinguish unavailable route proof
+from supersession, and stage attachments without nested admission locks.
+
 ## Verification results
 
 The SQLite diagnostic probe used `seedTaskTransferFixture` and the real

@@ -104,10 +104,24 @@ best eligible Park obligation, or leave primary unchanged. Do not copy
 back the old fallback. A stale rollback or successor primary cannot
 promote. Revalidate profile inputs before either write.
 
-The quiet `restoreLifecycleClaimForRedispatch` variants also apply
-that terminal CAS, without publishing an intermediate state. Persist
-a pending stop recheck in the rollback transaction for the restored
-terminal identity, keyed by session incarnation and requeued entry ID.
+In the `RequeuePreservingFIFOForSession` writer transaction, insert the
+quiet redispatch recheck as `awaiting_restore` with the original
+dispatch/turn claim and prior terminal identity. Key it by session
+incarnation and the **committed** entry ID returned by that transaction,
+including the coalesce-replacement target. Do not expose a requeued
+entry without this record. The queue mutation paths can record removal
+or a successor handoff while restore is pending; a successor cannot
+admit that entry until the original claim's quiet rollback settles.
+
+`restoreLifecycleClaimForRedispatch` advances this exact recheck to
+`pending` with the restored terminal identity in its quiet state CAS,
+under task-then-session locks. The CAS must still own the original
+dispatch/turn claim, not merely see RUNNING. Preserve queue dispositions
+recorded before the restore. If the restore lost to a verified successor,
+void the original record without touching that successor. On failure
+or restart reconcile the exact claim and retry a still-owned, proved
+unsent restore; unreadable proof does not authorize either ranking
+or retirement.
 Whichever dispatcher claims that entry owns the recheck with its
 exact dispatch token. Publish that ownership under the queue writer
 fence, before starting the worker. `queueDrainDispatched` only reports
@@ -121,8 +135,9 @@ guarded stop ranking. Removal, cancel, transfer and Send Now must
 resolve or hand off the same key in their queue mutation transaction;
 do not carry the source's stop ranking to another session. Wake ranking
 after releasing the queue locks; verify exact ownership again under
-the ordered task/queue/session fences. If a durable entry has no
-live claim, reconciliation may rank under these same fences.
+the ordered task/queue/session fences. A restored recheck whose entry
+is present or absent, with no live claim or recorded handoff, is
+rankable under these fences. Entry absence alone is never stale.
 
 Resolve the effective step profile before the initial stop ranking or
 the settlement/retirement re-rank. Under the task lock recheck the
@@ -202,11 +217,11 @@ Create `primary_stop_rechecks` on SQLite and PostgreSQL. Key by
 `(session_id, queue_incarnation_id, attempt_kind, attempt_id)`, where
 kind distinguishes resume from queued redispatch. For queued
 redispatch the key's `attempt_id` is the queue entry ID; store the
-active dispatch token separately and CAS its release or handoff. Store the owning task,
-`retired` or `pending` state, and for pending the terminal state,
-`completed_at` and start-attempt identity. Cascade on session/task
-deletion. Protected workflow recovery enumerates pending records on
-startup and after transient failure, and retires stale records by
+active dispatch token separately and CAS its release or handoff. Store
+the owning task, state (`retired`, `awaiting_restore` or `pending`), and
+the exact restore/terminal identity for its phase. Cascade on session/task
+deletion. Protected workflow recovery enumerates incomplete restores
+and pending rankings on startup and transient failure. Only retire on
 exact key. A retired record never authorizes ranking on its own.
 No uniqueness repair for existing duplicate primary rows; the next
 promotion of their task demotes both.

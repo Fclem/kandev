@@ -467,6 +467,10 @@ Round 88 reviewed `5a4aa22806`: two findings. Tie redispatch rechecks
 to the queued entry's actual owner and preserve resume rechecks across
 unadmitted supersession.
 
+Round 89 reviewed `45b0f48781`: one finding. Publish the quiet recheck
+with the actual requeued or coalesced entry, before any competing
+queue mutation can observe it.
+
 ## Verification results
 
 The SQLite diagnostic probe used `seedTaskTransferFixture` and the real

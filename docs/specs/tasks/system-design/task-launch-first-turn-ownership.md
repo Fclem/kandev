@@ -126,11 +126,14 @@ relaunch while the old attempt can send or its outcome is uncertain.
 
 Before each attempt take source lifecycle admission and revalidate
 incarnation, execution/start-attempt identity and non-primary ownership.
-Before any policy phase commits, retire on a changed identity or later
-owner without touching the session. With the same identity, a live
-state change (including boot-ready) still allows the policy; a terminal
-state retires either policy without a stop. A verified idle-reaper park
-of the same execution satisfies Park; Complete may still proceed.
+Before any policy phase commits, retire on a replacement identity or
+later owner without touching the session. With the same identity, a
+live state change (including boot-ready) still allows the policy; a
+terminal state retires either policy without a stop. A verified
+idle-reaper release of the recorded execution, with no successor,
+satisfies only the runtime-stop half even if its running row is gone.
+Park must still commit its marker and WAITING_FOR_INPUT projection;
+Complete still commits its terminal state.
 Read failures leave the obligation pending. Acquire a fresh teardown
 claim for the exact recorded execution on each attempt. CAS completion
 against the obligation and source, not the current route.
@@ -153,14 +156,36 @@ when no worker is active. Return the retryable conflict until the
 worker proves that exact execution stopped or gone. Then re-admit the
 new operation; it must never reuse the old execution.
 
+When removing the primary, resolve fallback eligibility under
+`lockPrimaryTaskTx` in the deletion transaction. Promote an ordinary
+eligible fallback there, or retire-and-promote an eligible pre-phase
+source as above. If only stop-pending candidates remain, use the
+existing ranking to record deferred primary fallback on the selected
+exact obligation. After proving the recorded stop or absence, retire
+the obligation and conditionally promote the source in one transaction
+under the same task lock. Recheck that the task still has no primary
+and that the source remains an eligible automatic candidate. If the
+source became ineligible, re-evaluate remaining candidates; never
+overwrite a newly selected primary. The intent survives restart and
+does not depend on re-running the deletion handler.
+
 Complete must report an outcome. Commit the terminal session-state
 CAS before any stop, recording the exact execution as stop-pending
 in the obligation transaction. If the CAS/read/admission fails,
 leave the obligation pending and do not call `StopAgent`. A source
 already terminal without this operation's stop-pending record needs
-no new stop; normal terminal cleanup owns it. Park commits its exact
-park and stop intent plus stop-pending phase under the cancel guard,
-and does not enter the detached `parkSessionForProfileSwitch` branch.
+no new stop; normal terminal cleanup owns it.
+
+Park uses one repository transaction under the cancel guard: commit
+`workflow_parking`, the exact stamped execution stop intent, the
+WAITING_FOR_INPUT CAS and the obligation's stop-pending phase together.
+If the exact execution is already gone, write the marker and state
+and retire without creating a stop intent. No pre-phase failure
+may leave a tombstone that suppresses that execution's later events.
+Pre-phase takeover or retirement compare-clears only an unconsumed
+intent and parking marker stamped with this obligation and execution,
+never a committed stop intent or a successor's marker.
+Do not enter the detached `parkSessionForProfileSwitch` branch.
 For either policy, release guards needed by synchronous terminal
 callbacks before stopping the exact execution synchronously in the
 worker's generation context. The durable phase keeps takeovers out
@@ -242,3 +267,12 @@ Check these on every affected session before restoring any snapshot,
 including the `SetSessionPrimary` rollback write. MCP rollback is not
 a user takeover and cannot retire-and-promote. The selected session
 retains its primary and dispatch/settlement authority.
+
+Do not call the unconditional `SetSessionPrimary` from snapshot
+rollback. The first snapshot write transaction takes `lockPrimaryTaskTx`
+and compares the current primary identity with the expected rollback
+primary, including incarnation. Check the source obligations and
+snapshot CAS predicates there, then restore the session snapshots and
+primary in that same transaction. On mismatch roll it all back and
+skip the rest of rollback. A primary change after this commit is a
+successor write, never overwritten by a later rollback stage.

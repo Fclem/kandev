@@ -435,6 +435,11 @@ without changing activity identity, protect committed stops against
 takeover, run Park stops synchronously, fence worker activation and
 shutdown, and refuse rollback across changed primary ownership.
 
+Round 82 reviewed `f420fd3c79`: four findings. Persist primary
+fallback across an exact stop, commit Park and its stop intent
+atomically, retain Park's projection after idle release, and CAS the
+primary with rollback snapshots.
+
 ## Verification results
 
 The SQLite diagnostic probe used `seedTaskTransferFixture` and the real

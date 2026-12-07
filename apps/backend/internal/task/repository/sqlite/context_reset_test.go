@@ -28,6 +28,92 @@ func TestReview41RowlessIdleContextResetCAS(t *testing.T) {
 	})
 }
 
+func TestReview42IdleResetPreservesExactGenerationAuthority(t *testing.T) {
+	t.Run("SQLite", func(t *testing.T) { testIdleResetGenerationAuthority(t, newRepoForSessionTests(t)) })
+	t.Run("Postgres", func(t *testing.T) {
+		db := testutil.OpenIsolatedPostgres(t, testutil.PostgresDSNFromEnv(t))
+		repo, err := NewWithDB(db, db, nil)
+		require.NoError(t, err)
+		testIdleResetGenerationAuthority(t, repo)
+	})
+}
+
+func testIdleResetGenerationAuthority(t *testing.T, repo *Repository) {
+	t.Helper()
+	ctx := t.Context()
+	const oldExecution, newExecution, oldNative = "old-execution", "new-execution", "old-native"
+	session := &models.TaskSession{ID: "generation-reset-session", TaskID: "generation-reset-task", QueueIncarnationID: "generation-reset-incarnation"}
+	require.NoError(t, repo.CreateTask(ctx, &models.Task{ID: session.TaskID, Title: "Reset generation"}))
+	require.NoError(t, repo.CreateTaskSession(ctx, session))
+	require.NoError(t, repo.CreateHarnessSessionGeneration(ctx, &models.HarnessSessionGeneration{
+		SessionID: session.ID, IncarnationID: session.QueueIncarnationID, Generation: 1, NativeSessionID: oldNative, CreationReason: "native_started",
+	}))
+	row := &models.ExecutorRunning{SessionID: session.ID, TaskID: session.TaskID, AgentExecutionID: oldExecution,
+		Status: models.ExecutorRunningStatusStopped, ResumeToken: oldNative}
+	require.NoError(t, repo.UpsertExecutorRunning(ctx, row))
+	observed, err := repo.GetTaskSession(ctx, session.ID)
+	require.NoError(t, err)
+	row, err = repo.GetExecutorRunningBySessionID(ctx, session.ID)
+	require.NoError(t, err)
+	require.NoError(t, repo.ResetIdleContextIfCurrent(ctx, observed, row))
+	require.ErrorIs(t, repo.UpdateResumeToken(ctx, session.ID, oldExecution, oldNative, "late-cursor"), models.ErrExecutionRotated)
+	assertIdleResetSuccessorCommit(t, repo, session, oldExecution, newExecution)
+	assertIdleResetLaunchCannotReplaceRotatedRow(t, repo, session)
+}
+
+func assertIdleResetSuccessorCommit(t *testing.T, repo *Repository, session *models.TaskSession, oldExecution, newExecution string) {
+	t.Helper()
+	ctx := t.Context()
+	row := &models.ExecutorRunning{SessionID: session.ID, TaskID: session.TaskID, AgentExecutionID: newExecution,
+		Status: models.ExecutorRunningStatusRunning, ResumeToken: "new-native"}
+	require.NoError(t, repo.UpsertExecutorRunning(ctx, row))
+	successor := &models.HarnessSessionGeneration{SessionID: session.ID, IncarnationID: session.QueueIncarnationID,
+		Generation: 2, PredecessorGeneration: 1, NativeSessionID: row.ResumeToken, CreationReason: "context_continued"}
+	committed, err := repo.CommitHarnessSessionGenerationForExecution(ctx, successor, 1, session.TaskID, newExecution)
+	require.NoError(t, err)
+	require.False(t, committed, "an unrelated continuation cannot settle the lazy reset")
+	successor.CreationReason = nativeReplacementCreationReason
+	committed, err = repo.CommitHarnessSessionGenerationForExecution(ctx, successor, 1, session.TaskID, oldExecution)
+	require.NoError(t, err)
+	require.False(t, committed, "retired runtime cannot commit the replacement")
+	committed, err = repo.CommitHarnessSessionGenerationForExecution(ctx, successor, 1, session.TaskID, newExecution)
+	require.NoError(t, err)
+	require.True(t, committed)
+	committed, err = repo.CommitHarnessSessionGenerationForExecution(ctx, successor, 1, session.TaskID, newExecution)
+	require.NoError(t, err)
+	require.False(t, committed, "retry cannot append a duplicate generation")
+	var native string
+	require.NoError(t, repo.db.GetContext(ctx, &native, repo.db.Rebind(`
+		SELECT native_session_id FROM harness_session_generations
+		WHERE session_id = ? AND incarnation_id = ? AND generation = ?`), session.ID, session.QueueIncarnationID, 1))
+	require.Equal(t, "old-native", native)
+}
+
+func assertIdleResetLaunchCannotReplaceRotatedRow(t *testing.T, repo *Repository, session *models.TaskSession) {
+	t.Helper()
+	ctx := t.Context()
+	observed, err := repo.GetTaskSession(ctx, session.ID)
+	require.NoError(t, err)
+	require.NoError(t, repo.DeleteExecutorRunningBySessionID(ctx, session.ID))
+	require.NoError(t, repo.ResetIdleContextIfCurrent(ctx, observed, nil))
+	reset, err := repo.GetTaskSession(ctx, session.ID)
+	require.NoError(t, err)
+	intent, ok := models.LoadIdleContextResetIntent(reset.Metadata)
+	require.True(t, ok)
+	launch := models.WithIdleContextResetLaunch(ctx, intent, nil)
+	require.NoError(t, repo.UpsertExecutorRunning(ctx, &models.ExecutorRunning{
+		SessionID: session.ID, TaskID: session.TaskID, AgentExecutionID: "different-owner",
+		Status: models.ExecutorRunningStatusStopped, ResumeToken: "different-native",
+	}))
+	candidate := &models.ExecutorRunning{SessionID: session.ID, TaskID: session.TaskID,
+		AgentExecutionID: "late-candidate", Status: models.ExecutorRunningStatusStarting}
+	require.ErrorIs(t, repo.UpsertExecutorRunning(launch, candidate), models.ErrExecutionRotated)
+	current, err := repo.GetExecutorRunningBySessionID(ctx, session.ID)
+	require.NoError(t, err)
+	require.Equal(t, "different-owner", current.AgentExecutionID)
+	require.Equal(t, "different-native", current.ResumeToken)
+}
+
 func testRowlessIdleContextResetCAS(t *testing.T, repo *Repository) {
 	t.Helper()
 	ctx := t.Context()

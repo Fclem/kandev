@@ -129,6 +129,12 @@ func buildRunningFromExecution(execution *AgentExecution, prior *models.Executor
 		Metadata:           FilterPersistentMetadata(metadata),
 		LastSeenAt:         lastSeenAt,
 	}
+	if intent := metadata[models.SessionMetaKeyIdleContextReset]; intent != nil {
+		if running.Metadata == nil {
+			running.Metadata = make(map[string]any)
+		}
+		running.Metadata[models.SessionMetaKeyIdleContextReset] = intent
+	}
 	if execution.TaskEnvironmentID != "" {
 		if running.Metadata == nil {
 			running.Metadata = make(map[string]interface{})
@@ -166,6 +172,9 @@ func buildRunningFromExecution(execution *AgentExecution, prior *models.Executor
 			running.Metadata = make(map[string]interface{})
 		}
 		for k, v := range prior.Metadata {
+			if k == models.SessionMetaKeyIdleContextReset && prior.AgentExecutionID != execution.ID {
+				continue
+			}
 			if (execution.RuntimeName == agentruntime.RuntimeDocker || execution.RuntimeName == agentruntime.RuntimeRemoteDocker) &&
 				(k == metadataAgentctlProducerID || k == MetadataKeyRemoteDockerAgentctlInstanceID) {
 				continue

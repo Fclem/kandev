@@ -65,6 +65,10 @@ func (s *Service) focusTaskSessionAdmitted(
 		return result, nil
 	}
 	running, err := s.repo.GetExecutorRunningBySessionID(ctx, sessionID)
+	if current.Metadata[models.SessionMetaKeyIdleContextReset] != nil {
+		result.resumeSuspended = s.idleResetCanResume(ctx, current, running, err)
+		return result, nil
+	}
 	if err != nil || running == nil {
 		return result, nil
 	}

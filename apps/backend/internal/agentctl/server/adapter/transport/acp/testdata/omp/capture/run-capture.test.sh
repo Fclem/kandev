@@ -16,6 +16,11 @@ cp -r "$src" "$fixtures/capture"
 cp "$src/../bash-complete.steps.json" "$fixtures/"
 touch "$root/key.env"
 export PATH="$root/bin:$PATH" EXPORT_LOG="$root/docker.log" CAPTURE_TEST_ROOT="$root"
+export OMP_CAPTURE_DOCKER_ROOT="$root/daemon"
+mkdir -p "$OMP_CAPTURE_DOCKER_ROOT"/{data,exec,tmp}
+python3 -c 'import socket, sys; socket.socket(socket.AF_UNIX).bind(sys.argv[1])' "$OMP_CAPTURE_DOCKER_ROOT/docker.sock"
+export DOCKER_HOST=tcp://must-not-use:2375 DOCKER_CONTEXT=shared BUILDX_BUILDER=foreign BUILDKIT_HOST=tcp://foreign
+export FIRST_IMAGE=sha256:$(printf '%064x' 1) SECOND_IMAGE=sha256:$(printf '%064x' 2)
 
 cat >"$root/bin/omp" <<'EOF'
 #!/bin/bash
@@ -27,28 +32,50 @@ exit 0
 EOF
 cat >"$root/bin/docker" <<'EOF'
 #!/bin/bash
+[[ $1 == --config && $2 == "$CAPTURE_TEST_ROOT/raw/".omp-capture-*/docker &&
+   $3 == --host && $4 == "unix://$OMP_CAPTURE_DOCKER_ROOT/docker.sock" &&
+   ${DOCKER_CONFIG:-} == "$2" && ${BUILDX_CONFIG:-} == "$2/buildx" &&
+   ! ${DOCKER_HOST:-}${DOCKER_CONTEXT:-}${BUILDX_BUILDER:-}${BUILDKIT_HOST:-} ]] || exit 96
+shift 4
+if [[ $1 == buildx && $2 == build ]]; then
+  [[ $3 == --builder && $4 == default && $5 == --load && $6 == --quiet && $7 == --iidfile ]] || exit 95
+  shift
+fi
 printf '%s\n' "$*" >>"$EXPORT_LOG"
 case "$1" in
+  info)
+    printf '{"DockerRootDir":"%s","Driver":"%s","Labels":["%s"]}\n' \
+      "${SERVER_DATA_ROOT:-$OMP_CAPTURE_DOCKER_ROOT/data}" "${SERVER_DRIVER:-overlay2}" \
+      "${SERVER_LABEL:-com.kandev.omp-capture=isolated-overlay2-v1}"
+    ;;
+  buildx)
+    [[ $* == 'buildx inspect default' ]] || exit 94
+    printf 'Driver: %s\nEndpoint: %s\n' "${BUILDER_DRIVER:-docker}" "${BUILDER_ENDPOINT:-default}"
+    ;;
+  image)
+    [[ $2 == inspect && ( $5 == "$FIRST_IMAGE" || $5 == "$SECOND_IMAGE" ) ]] || exit 93
+    echo "$5"
+    ;;
   build)
     overlay="${@: -1}/overlay.yml"
     if grep -q '"round19_overlay": "second"' "$overlay"; then
-      image=sha256:second
+      image=$SECOND_IMAGE
     else
-      image=sha256:first
+      image=$FIRST_IMAGE
     fi
     printf '%s\n' "$image" >"$CAPTURE_TEST_ROOT/tag"
-    if [[ ${INTERLEAVE_FIXTURE:-} && $image == sha256:first ]]; then
+    if [[ ${INTERLEAVE_FIXTURE:-} && $image == "$FIRST_IMAGE" ]]; then
       # The second invocation replaces the tag before the first can create.
       INTERLEAVE_FIXTURE= bash "$INTERLEAVE_FIXTURE" eval-failed "$CAPTURE_TEST_ROOT/key.env" "$CAPTURE_TEST_ROOT/raw" \
         >"$CAPTURE_TEST_ROOT/second.log" 2>&1 || exit $?
     fi
-    echo "$image"
+    printf '%s\n' "$image" >"$7"
     ;;
   create)
     for arg; do
       case "$arg" in
-        KANDEV_CAPTURE_STEPS=*eval-failed.steps.json) expected=sha256:second ;;
-        KANDEV_CAPTURE_STEPS=*bash-complete.steps.json) expected=sha256:first ;;
+        KANDEV_CAPTURE_STEPS=*eval-failed.steps.json) expected=$SECOND_IMAGE ;;
+        KANDEV_CAPTURE_STEPS=*bash-complete.steps.json) expected=$FIRST_IMAGE ;;
         sha256:*) selected=$arg ;;
         kandev-omp-capture:local) selected=$(cat "$CAPTURE_TEST_ROOT/tag") ;;
       esac
@@ -57,7 +84,7 @@ case "$1" in
       echo "selected $selected for fixture built as $expected" >&2
       exit 98
     fi
-    if [[ $expected == sha256:second ]]; then
+    if [[ $expected == "$SECOND_IMAGE" ]]; then
       echo second-container
     else
       echo test-container
@@ -100,6 +127,23 @@ msg=$(bash "$fixtures/capture/run-capture.sh" bash-complete "$root/key.env" "$fi
 status=0
 msg=$(bash "$fixtures/capture/run-capture.sh" ../bash-complete "$root/key.env" "$out" 2>&1) || status=$?
 [[ $status != 0 && ! -s $EXPORT_LOG ]] || fail 'path traversal in the fixture name reached Docker'
+status=0
+msg=$(env -u OMP_CAPTURE_DOCKER_ROOT bash "$fixtures/capture/run-capture.sh" bash-complete "$root/key.env" "$out" 2>&1) || status=$?
+[[ $status != 0 && ! -s $EXPORT_LOG ]] || fail 'implicit default daemon was allowed'
+for invalid in SERVER_DATA_ROOT=/var/lib/docker SERVER_DRIVER=overlayfs SERVER_LABEL=shared \
+    BUILDER_DRIVER=docker-container BUILDER_ENDPOINT=shared; do
+  : >"$EXPORT_LOG"
+  status=0
+  msg=$(env "$invalid" bash "$fixtures/capture/run-capture.sh" bash-complete "$root/key.env" "$out" 2>&1) || status=$?
+  [[ $status != 0 && $msg == *'capture Docker:'* ]] || fail "unverified storage or builder allowed: $invalid"
+  if grep -Eq '^(build |create |start |cp |rm )' "$EXPORT_LOG"; then fail "unverified endpoint was mutated: $invalid"; fi
+done
+: >"$EXPORT_LOG"
+ln -s /dev/shm "$OMP_CAPTURE_DOCKER_ROOT/data/overlay2"
+status=0
+msg=$(bash "$fixtures/capture/run-capture.sh" bash-complete "$root/key.env" "$out" 2>&1) || status=$?
+[[ $status != 0 && $msg == *'/dev/sdd'* && ! -s $EXPORT_LOG ]] || fail 'unverified snapshot storage reached Docker'
+rm "$OMP_CAPTURE_DOCKER_ROOT/data/overlay2"
 printf 'previous capture\n' >"$artifact"
 run 17 0
 [[ $status == 17 && $msg != *recorded* && $(cat "$artifact") == 'previous capture' ]] || fail 'failed export replaced or reported the previous capture'

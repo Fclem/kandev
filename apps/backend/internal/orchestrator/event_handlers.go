@@ -61,7 +61,7 @@ func (s *Service) handleACPSessionCreated(ctx context.Context, data watcher.ACPS
 	}
 	if data.DeliveryHarnessGeneration > 0 {
 		session, err := s.repo.GetTaskSession(ctx, data.SessionID)
-		if err != nil || !harnessEventMatchesSession(data, session) {
+		if err != nil || !harnessEventMatchesSession(data, session) || !idleResetAllowsSessionCreated(session, data) {
 			return
 		}
 	}
@@ -76,6 +76,17 @@ func (s *Service) handleACPSessionCreated(ctx context.Context, data watcher.ACPS
 		tokenAccepted = s.storeResumeTokenFromAgentEvent(ctx, data.TaskID, data.SessionID, data.AgentExecutionID, data.ACPSessionID, "", data.AttemptID)
 	}
 	s.persistInitialHarnessGeneration(ctx, data, tokenAccepted)
+}
+
+func idleResetAllowsSessionCreated(session *models.TaskSession, data watcher.ACPSessionEventData) bool {
+	if session.Metadata[models.SessionMetaKeyIdleContextReset] == nil {
+		return true
+	}
+	intent, ok := models.LoadIdleContextResetIntent(session.Metadata)
+	return ok && intent.IncarnationID == harnessIncarnationID(data, session) &&
+		uint64(intent.Predecessor)+1 == data.DeliveryHarnessGeneration &&
+		data.DeliveryReplacesNativeConversation == (intent.Predecessor > 0) &&
+		intent.AllowsSuccessor(data.AgentExecutionID, data.ACPSessionID)
 }
 
 // persistInitialHarnessGeneration records the first native conversation for a

@@ -4549,3 +4549,87 @@ conformance passed on both engines with `go test -trimpath -race -p=5
 Changed Go files were formatted. No blanket suites or Playwright run:
 the change is at the reset ownership boundary, with unchanged browser
 controls; WO04 still owns browser and real-provider release evidence.
+
+### Round 42: standalone receipts, lazy successors, and capture isolation
+
+Reviewed base: `830e9648e31ec1c6ac5318e3efcba0f4e58cb0e1`.
+
+AC-AGENTS-BACKGROUND-WORK-012.6:
+
+- A stopped standalone runtime authorizes idle reset only with an exact,
+  completed guarded control-disposal receipt. The incumbent token is cleared
+  under the runtime-row and session-revision CAS without altering the receipt.
+  Docker keeps its existing target and producer checks.
+- Manual and on-enter reset save a fresh-start intent tied to the session
+  incarnation and the committed predecessor generation. Focus and status
+  honor the same ownership checks. Candidate runtime registration compares
+  the launch's observed stopped row or exact absence. The existing
+  execution-owned successor CAS accepts the adjacent generation and consumes
+  the intent in the same transaction. The old generation remains history.
+- WO01: Capture requires a verified cache-backed isolated Engine and its
+  built-in Docker builder. A private config and explicit socket pin all calls,
+  including cleanup. The immutable image and atomic raw export are retained.
+
+RED on the reviewed base (production files supplied by a Go overlay,
+regressions from the working tree): `TestReview42ResetAfterStandaloneGuardedSuspension`
+reconciled real guarded control receipts but both reset entries refused the
+exact disposal. `TestReview42LazyResetLaunchesSuccessorGeneration` found no
+rowless focus launch, stale token acceptance on the stopped row, and no
+adjacent delivery identity. Both ran with `go test -trimpath -race -p=5
+-gcflags='github.com/kandev/kandev/internal/orchestrator=-l' -count=1
+-timeout=90s ./internal/orchestrator`. Independently, the SQLite
+`TestReview42IdleResetPreservesExactGenerationAuthority` first reproduced a
+late token write and then a late launch overwriting a rotated row. The
+capture stub reproduced an implicit default-daemon build and export.
+
+WO01 GREEN: `bash -n` on both capture scripts and `bash run-capture.test.sh`
+passed. The stub rejects unspecified/default routing, a wrong or unlabelled
+data root, containerd snapshots, off-cache snapshot storage, and a nonlocal
+builder. The pinned invocation verifies every Docker operation, including
+cleanup, with atomic export and interleaved immutable-image checks. No live
+Docker or provider calls.
+
+SQL GREEN: `go test -v -trimpath -race -p=5 -count=1 -timeout=90s
+./internal/task/repository/sqlite -run
+'^Test(Review(39|41).*IdleContextResetCAS|Review42IdleResetPreservesExactGenerationAuthority|FreshStartGeneration.*)$'`
+passed. The reset CAS cases ran on SQLite and PostgreSQL 18.6, including a
+late registration racing a row insertion and repeated successor commit.
+`go run -trimpath -p=5 ./cmd/sqlguard ./internal` passed. No schema changes.
+`go test -trimpath -race -p=5 -count=1 -timeout=150s -v
+./internal/persistence/storeconformance
+-run '^TestStoreConformance$/(sqlite3|pgx)/^task$'` passed on both engines.
+
+Runtime GREEN: `go test -trimpath -race -p=5
+-gcflags='github.com/kandev/kandev/internal/orchestrator=-l' -count=1
+-timeout=90s` passed in `./internal/orchestrator`,
+`./internal/orchestrator/executor`, `./internal/orchestrator/handlers`, and
+`./internal/agent/runtime/lifecycle`, selecting:
+
+```text
+^(TestReview(39|41|42).*|TestProcessOnEnter.*Reset.*|TestResetAgentContext_.*|TestFocusTaskSession.*|TestFreshStart.*Generation|TestApplyDeliveryIdentityFreshStart.*|TestRestartedIdleSuspensionUsesPersistedDisposal|TestTrackedStandaloneDisposalSurvivesHelperAndBackendRestart)$
+```
+
+The public reset fixtures reconcile guarded standalone disposal over the
+control API, then test both entry points with an exact, pending, malformed,
+or rotated claim. Focus launches from both reset entries with rowless and
+stopped inventory; stale native events cannot refill the token. The matching
+event commits generation 2 after generation 1 and a restart reuses it
+without another replacement. A reopened SQLite store also proves retained
+runtime adoption rejects a token without the committed successor and
+rejects the old native identity after the commit.
+
+`node --test scripts/validate-public-docs.test.mjs` (63 tests) and
+`node scripts/validate-public-docs.mjs` (56 pages) passed.
+
+Repository checks: `make fmt` completed; its unrelated SDK metadata
+formatting was restored. Web, harness, specification, and architecture lint
+passed. The first `make typecheck` ran out of heap in web `tsc`. The same
+five workspace packages then passed `tsc -p <config> --noEmit` on Node
+24.19.0 with an 8 GiB heap and per-package `--tsBuildInfoFile` on `/dev/sdd`.
+The web project used the repository config with only its normal generated
+changelog and release notes mapped to the cache drive.
+
+Blanket `make test` was not run: the web pretest writes generated files into
+this off-cache checkout. The focused backend and offline capture checks do
+not require those outputs. No Playwright or live provider release claim;
+WO04 still owns that evidence.

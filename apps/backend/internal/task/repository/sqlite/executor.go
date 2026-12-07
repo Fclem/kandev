@@ -256,6 +256,9 @@ func (r *Repository) UpsertExecutorRunning(ctx context.Context, running *models.
 	if _, err := lockTaskSessionRow(ctx, tx, running.SessionID); err != nil {
 		return err
 	}
+	if err := r.checkIdleResetLaunchTx(ctx, tx, running); err != nil {
+		return err
+	}
 	var environmentID sql.NullString
 	if queryErr := tx.QueryRowContext(ctx, r.db.Rebind(`SELECT COALESCE(task_environment_id, '') FROM task_sessions WHERE id = ?`), running.SessionID).Scan(&environmentID); queryErr != nil && queryErr != sql.ErrNoRows {
 		return queryErr
@@ -750,23 +753,17 @@ func (r *Repository) updateResumeToken(
 	if err := r.retainQuickChatHistoryTx(ctx, tx, sessionID); err != nil {
 		return err
 	}
-	var (
-		result sql.Result
-	)
-	if expectedExecID == "" {
-		result, err = tx.ExecContext(ctx, r.db.Rebind(`
-			UPDATE executors_running
-			   SET resume_token = ?, last_message_uuid = ?, updated_at = ?
-			WHERE session_id = ?
-		`), resumeToken, lastMessageUUID, now, sessionID)
-	} else {
-		result, err = tx.ExecContext(ctx, r.db.Rebind(`
-			UPDATE executors_running
-			   SET resume_token = ?, last_message_uuid = ?, updated_at = ?
-			 WHERE session_id = ?
-			   AND agent_execution_id = ?
-		`), resumeToken, lastMessageUUID, now, sessionID, expectedExecID)
+	query := `UPDATE executors_running SET resume_token = ?, last_message_uuid = ?, updated_at = ? WHERE session_id = ?`
+	args := []any{resumeToken, lastMessageUUID, now, sessionID}
+	if expectedExecID != "" {
+		query += ` AND agent_execution_id = ?`
+		args = append(args, expectedExecID)
 	}
+	if resumeToken != "" {
+		query += idleResetResumeTokenPredicate(tx.DriverName())
+		args = append(args, resumeToken)
+	}
+	result, err := tx.ExecContext(ctx, tx.Rebind(query), args...)
 	if err != nil {
 		return err
 	}

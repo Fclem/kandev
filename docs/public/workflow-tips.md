@@ -161,6 +161,10 @@ On a phone, it opens a drawer that stays open while you read.
 
 ### Recover from a context reset failure
 
+If the session has no running agent, a successful reset takes effect on its
+next launch. That launch starts a new provider conversation, while earlier
+messages remain visible in Kandev. Reset does not launch an agent on its own.
+
 When **Reset agent context** starts a fresh ACP session, Kandev restores the
 selected model, permission mode, and provider options before the next automatic
 prompt. If the provider rejects a setting, reset fails, or the request times

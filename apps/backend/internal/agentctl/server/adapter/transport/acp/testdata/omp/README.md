@@ -16,28 +16,46 @@ OMP 19.0.0 shapes and say so. `steering-during-wait` belongs to work order 03.
 
 ## Recording
 
-Use an isolated Linux Docker daemon and builder. Verify its image layers,
-build cache, and container writable storage are on `/dev/sdd` (including
-containerd storage if enabled). Checking the client output path does not
-verify Docker's storage. Do not use the shared/default daemon.
+Use a dedicated local Linux Engine in an isolated OS/network namespace or VM.
+Do not point the runner at a shared daemon, a forwarded socket, or a daemon
+using an external containerd. Provision the capture Engine with its own Unix
+socket, PID file, data root, exec root, and temporary directory. Use the
+classic `overlay2` store with `features.containerd-snapshotter: false` in an
+explicit daemon config. The daemon must manage its own containerd; configure
+no containerd endpoint. The built-in BuildKit builder uses this same Engine.
 
-From this directory, use an `omp-capture` context configured in a dedicated,
-cache-backed Docker client directory. The checked paths below must already
-exist; create the private output directory once.
+For example, provision in the isolated Linux environment, using its local
+`dockerd` and a system-installed Docker Buildx plugin. Create the private
+directories on the verified mount before starting the daemon:
 
 ```bash
-(
-  set -e
-  cache_root="$HOME/.cache"
-  export DOCKER_CONFIG="$cache_root/omp-docker"
-  export BUILDX_CONFIG="$DOCKER_CONFIG/buildx"
-  for dir in "$cache_root" "$DOCKER_CONFIG" "$BUILDX_CONFIG"; do
-    [[ $(findmnt -rn -o SOURCE --target "$dir") =~ ^/dev/sdd[0-9]*(\[.*\])?$ ]]
-  done
-  mkdir -p -m 700 -- "$cache_root/omp-captures"
-  DOCKER_CONTEXT=omp-capture capture/run-capture.sh bash-complete \
-    "$cache_root/omp-capture-key.env" "$cache_root/omp-captures"
-)
+set -e
+cache=/mnt/clem-cache
+[[ $(findmnt -rn -o SOURCE --target "$cache") == /dev/sdd ]]
+root="$cache/omp-capture-docker"
+mkdir -p -m 700 -- "$root"/{data,exec,tmp}
+printf '%s\n' '{"features":{"containerd-snapshotter":false}}' >"$root/daemon.json"
+for dir in "$root" "$root"/{data,exec,tmp}; do
+  [[ $(findmnt -rn -o SOURCE --target "$dir") == /dev/sdd ]]
+done
+DOCKER_TMPDIR="$root/tmp" dockerd --config-file "$root/daemon.json" \
+  --host "unix://$root/docker.sock" --pidfile "$root/docker.pid" \
+  --data-root "$root/data" --exec-root "$root/exec" \
+  --storage-driver overlay2 --label com.kandev.omp-capture=isolated-overlay2-v1
+```
+
+Apply the label only to the isolated configuration above. The operator running
+the capture needs access to the socket and enough directory access to verify
+the Engine's storage paths. From this fixture directory, in that same isolated
+environment:
+
+```bash
+set -e
+cache=/mnt/clem-cache
+[[ $(findmnt -rn -o SOURCE --target "$cache") == /dev/sdd ]]
+mkdir -p -m 700 -- "$cache/omp-captures"
+OMP_CAPTURE_DOCKER_ROOT="$cache/omp-capture-docker" \
+  capture/run-capture.sh bash-complete "$cache/omp-capture-key.env" "$cache/omp-captures"
 ```
 
 The script builds `acpdbg` for linux, stages `omp` 19.0.0, the extension,

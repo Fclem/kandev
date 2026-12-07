@@ -498,11 +498,12 @@ var persistentMetadataPrefixes = []string{
 // the second session would try to attach to the first session's agentctl
 // process and end up sharing its ACP session and instance port.
 var sessionScopedMetadataKeys = map[string]bool{
-	MetadataKeyResourceCircuitIdentity:   true,
-	"kandev.builtin_mcp_binding":         true,
-	idleActivityMetadataKey:              true,
-	metadataKeySSHPassthroughState:       true,
-	deliveryPromptTurnBindingMetadataKey: true,
+	models.SessionMetaKeyIdleContextReset: true,
+	MetadataKeyResourceCircuitIdentity:    true,
+	"kandev.builtin_mcp_binding":          true,
+	idleActivityMetadataKey:               true,
+	metadataKeySSHPassthroughState:        true,
+	deliveryPromptTurnBindingMetadataKey:  true,
 	// Project MCP ownership belongs to the execution that materialized the
 	// workspace file. It survives same-session recovery but must not be copied
 	// into a sibling session's launch request.

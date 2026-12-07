@@ -21,6 +21,9 @@ func (s *Service) lookupResetExecution(ctx context.Context, session *models.Task
 	if executionID != "" && (row == nil || row.TaskID != session.TaskID || row.AgentExecutionID != executionID) {
 		return "", models.ErrExecutionRotated
 	}
+	if executionID != "" && session.Metadata[models.SessionMetaKeyIdleContextReset] != nil {
+		return "", fmt.Errorf("fresh context launch has not committed: %w", models.ErrExecutionRotated)
+	}
 	if executionID == "" && row != nil {
 		err = agentruntime.CheckIdleContextReset(row, session.QueueIncarnationID)
 	}
@@ -82,4 +85,10 @@ func (s *Service) resetIdleContext(ctx context.Context, session *models.TaskSess
 	}
 	guard.generation++
 	return nil
+}
+
+func (s *Service) idleResetCanResume(ctx context.Context, session *models.TaskSession, row *models.ExecutorRunning, lookupErr error) bool {
+	return s.executor != nil && idleTaskSessionState(session.State) &&
+		(lookupErr == nil || errors.Is(lookupErr, models.ErrExecutorRunningNotFound)) &&
+		s.executor.CheckIdleResetResume(ctx, session, row) == nil
 }

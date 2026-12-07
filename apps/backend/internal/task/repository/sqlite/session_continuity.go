@@ -12,7 +12,10 @@ import (
 	"github.com/kandev/kandev/internal/task/models"
 )
 
-const nativeReplacementCreationReason = "native_replaced"
+const (
+	nativeStartCreationReason       = "native_started"
+	nativeReplacementCreationReason = "native_replaced"
+)
 
 const sessionContinuitySchema = `
 		CREATE TABLE IF NOT EXISTS harness_session_generations (
@@ -234,6 +237,9 @@ func (r *Repository) commitHarnessSessionGeneration(
 	}
 	if current != expectedGeneration {
 		return false, nil
+	}
+	if allowed, err := r.retireIdleContextResetTx(ctx, tx, generation, expectedGeneration, executionID); err != nil || !allowed {
+		return false, err
 	}
 	if err := insertGenerationTx(ctx, tx, r.db.Rebind, generation); err != nil {
 		return false, err

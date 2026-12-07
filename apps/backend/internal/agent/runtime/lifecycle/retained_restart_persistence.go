@@ -8,6 +8,7 @@ import (
 	"maps"
 	"time"
 
+	"github.com/kandev/kandev/internal/agent/executor"
 	"github.com/kandev/kandev/internal/agentctl/types"
 	"github.com/kandev/kandev/internal/task/models"
 )
@@ -48,11 +49,23 @@ func CheckIdleContextReset(row *models.ExecutorRunning, incarnationID string) er
 	if !attempt.Confirmed || !attempt.Disposed || row.IdleSuspensionState != models.ExecutorIdleSuspensionSuspended {
 		return ErrExecutionTeardownClosing
 	}
-	if !matchesIdleTeardown(row, attempt) || !dockerTeardownClaimMatchesRow(row, attempt) ||
-		dockerTeardownIncarnation(attempt) != incarnationID {
+	if !matchesIdleTeardown(row, attempt) || !matchesIdleDisposalOwner(row, attempt, incarnationID) {
 		return models.ErrExecutionRotated
 	}
 	return nil
+}
+
+func matchesIdleDisposalOwner(row *models.ExecutorRunning, attempt *executionTeardownAttempt, incarnationID string) bool {
+	switch row.Runtime {
+	case executor.NameDocker, executor.NameRemoteDocker:
+		return dockerTeardownClaimMatchesRow(row, attempt) && dockerTeardownIncarnation(attempt) == incarnationID
+	case executor.NameStandalone:
+		return attempt.ControlDisposal && attempt.PendingDockerOwner == nil && attempt.Request.Intent == types.TeardownTerminal &&
+			incarnationID != "" && attempt.ControlIncarnationID == incarnationID &&
+			getMetadataString(row.Metadata, metadataAgentctlProducerID) == attempt.Request.ProducerID
+	default:
+		return false
+	}
 }
 
 func loadRetainedRestart(metadata map[string]any) (*retainedRestartStop, error) {

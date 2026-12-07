@@ -68,6 +68,8 @@ type CoordinatorTaskStopResult struct {
 // error-recovery state (WAITING_FOR_INPUT with a non-empty ErrorMessage).
 const resumeReasonErrorRecovery = "error_recovery"
 
+const resumeReasonFreshStart = "agent_not_running_fresh_start"
+
 // resumeReasonFailedSessionResumable is the resume reason returned when a
 // FAILED session is auto-resumed because its runtime is Resumable. Distinct
 // from "agent_not_running" so log filtering can isolate FAILED auto-resumes.
@@ -4147,6 +4149,7 @@ func resumeRequiresExecutorRecord(
 		session.State != models.TaskSessionStateCancelled &&
 		session.State != models.TaskSessionStateFailed &&
 		!models.HasInterruptedRecoveryPending(session.Metadata) &&
+		session.Metadata[models.SessionMetaKeyIdleContextReset] == nil &&
 		options.RequiredNativeConversationID == "" &&
 		options.RecoveryAction == "" &&
 		!allowCompletedResume
@@ -4200,8 +4203,7 @@ func (s *Service) idleSuspensionResumeShortcut(
 			return execution, nil
 		}
 	}
-	if running == nil || running.IdleSuspensionState != models.ExecutorIdleSuspensionSuspended ||
-		!idleTaskSessionState(session.State) || !running.Resumable || strings.TrimSpace(running.ResumeToken) == "" {
+	if !s.canResumeIdleSuspension(ctx, session, running) {
 		return nil, ErrIdleSuspensionProvenanceRequired
 	}
 	task, err := s.repo.GetTask(ctx, taskID)
@@ -4214,6 +4216,14 @@ func (s *Service) idleSuspensionResumeShortcut(
 		return nil, s.admitClaimedIdleFocusResume(ctx, taskID, sessionID, reason)
 	}
 	return nil, nil
+}
+
+func (s *Service) canResumeIdleSuspension(ctx context.Context, session *models.TaskSession, running *models.ExecutorRunning) bool {
+	if session.Metadata[models.SessionMetaKeyIdleContextReset] != nil {
+		return s.idleResetCanResume(ctx, session, running, nil)
+	}
+	return running != nil && running.IdleSuspensionState == models.ExecutorIdleSuspensionSuspended &&
+		idleTaskSessionState(session.State) && running.Resumable && strings.TrimSpace(running.ResumeToken) != ""
 }
 
 func (s *Service) captureBranchRecoveryBeforeResume(
@@ -5265,6 +5275,9 @@ func (s *Service) GetTaskSessionStatus(ctx context.Context, taskID, sessionID st
 		resp.NeedsResume = false
 		return resp, nil
 	}
+	if session.Metadata[models.SessionMetaKeyIdleContextReset] != nil {
+		return s.idleContextResetStatus(ctx, session, running, runErr, resp), nil
+	}
 	if running != nil && running.IdleSuspensionState == models.ExecutorIdleSuspensionSuspended &&
 		idleTaskSessionState(session.State) {
 		resp.IsIdleSuspended = true
@@ -5337,6 +5350,17 @@ func (s *Service) GetTaskSessionStatus(ctx context.Context, taskID, sessionID st
 
 	// 4. No resume token — check if session can be started fresh.
 	return evaluateFreshStartResume(session, running, runErr, resp), nil
+}
+
+func (s *Service) idleContextResetStatus(ctx context.Context, session *models.TaskSession, running *models.ExecutorRunning, runErr error, resp dto.TaskSessionStatusResponse) dto.TaskSessionStatusResponse {
+	resp.IsIdleSuspended = running != nil && running.IdleSuspensionState == models.ExecutorIdleSuspensionSuspended
+	resp.IsResumable = s.idleResetCanResume(ctx, session, running, runErr)
+	resp.NeedsResume = resp.IsResumable && !isErrorRecoveryState(session)
+	if resp.NeedsResume {
+		resp.ResumeReason = resumeReasonFreshStart
+	}
+	resp.ACPSessionID = ""
+	return resp
 }
 
 const (
@@ -5445,7 +5469,7 @@ func evaluateFreshStartResume(session *models.TaskSession, running *models.Execu
 		resp.IsAgentRunning = false
 		resp.IsResumable = true
 		resp.NeedsResume = true
-		resp.ResumeReason = "agent_not_running_fresh_start"
+		resp.ResumeReason = resumeReasonFreshStart
 		return resp
 	}
 	if running == nil &&

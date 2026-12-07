@@ -1379,7 +1379,7 @@ func (e *Executor) resumeSession(
 	if err != nil {
 		return nil, err
 	}
-	req, _, execCfg, existingEnv, _, err := e.buildResumeRequestAtCredentialBoundaryWithOptions(
+	req, _, execCfg, existingEnv, existingRunning, err := e.buildResumeRequestAtCredentialBoundaryWithOptions(
 		preflight.ctx, task, session, startAgent, beforeCredentialLease, options,
 	)
 	if err != nil {
@@ -1438,6 +1438,9 @@ func (e *Executor) resumeSession(
 	launchCtx := ctx
 	if recoveryAdmission != nil {
 		launchCtx = worktree.WithRecoveryAdmission(ctx, recoveryAdmission)
+	}
+	if intent, ok := req.Metadata[models.SessionMetaKeyIdleContextReset].(models.IdleContextResetIntent); ok {
+		launchCtx = models.WithIdleContextResetLaunch(launchCtx, intent, existingRunning)
 	}
 	cleanupCtx := resumeOwnedCleanupContext(launchCtx)
 	defer func() { _ = releaseSelectedWorktreeRecovery(cleanupCtx, &recoveryAdmission) }()
@@ -2056,6 +2059,9 @@ func (e *Executor) refreshResumeSessionState(
 			State:     fresh.State,
 		}
 	}
+	if err := refreshIdleResetIntent(session, fresh); err != nil {
+		return err
+	}
 	session.State = fresh.State
 	return nil
 }
@@ -2112,6 +2118,12 @@ func (e *Executor) buildResumeRequestAtCredentialBoundaryWithOptions(
 		return nil, "", executorConfig{}, nil, nil,
 			fmt.Errorf("load runtime inventory for session %q: %w", session.ID, runningErr)
 	}
+	idleReset, hasIdleReset := models.LoadIdleContextResetIntent(session.Metadata)
+	if startAgent && hasIdleReset {
+		if err := checkIdleResetRuntime(session, existingRunning, idleReset); err != nil {
+			return nil, "", executorConfig{}, nil, existingRunning, err
+		}
+	}
 	recordedKubernetes := existingRunning != nil && existingRunning.Runtime == agentruntime.RuntimeKubernetes
 	if recordedKubernetes {
 		applyAuthoritativeKubernetesRunningMetadata(metadata, existingRunning.Metadata)
@@ -2155,6 +2167,9 @@ func (e *Executor) buildResumeRequestAtCredentialBoundaryWithOptions(
 	}
 
 	existingRunning = e.applyRunningRecordToResumeRequest(req, task, session, startAgent, existingRunning)
+	if startAgent && hasIdleReset {
+		bindIdleResetRuntime(req, idleReset)
+	}
 	if err := e.applyResumeWorkspaceFolders(ctx, task.ID, req); err != nil {
 		return nil, "", execConfig, existingEnv, existingRunning, err
 	}
@@ -2282,6 +2297,7 @@ func newResumeLaunchRequest(
 			metadata[key] = value
 		}
 	}
+	delete(metadata, models.SessionMetaKeyIdleContextReset)
 	if session.ExecutorProfileID != "" {
 		metadata["executor_profile_id"] = session.ExecutorProfileID
 	}

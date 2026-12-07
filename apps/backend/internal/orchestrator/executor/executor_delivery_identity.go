@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 
+	runtimeapi "github.com/kandev/kandev/internal/agent/runtime"
 	"github.com/kandev/kandev/internal/task/models"
 )
 
@@ -34,6 +35,9 @@ func (e *Executor) applyDeliveryIdentity(
 	}
 	current, generation, err := e.loadDeliveryGeneration(ctx, session.ID, incarnationID)
 	if err != nil {
+		return err
+	}
+	if err := applyIdleResetDeliveryIdentity(req, session, incarnationID, current); err != nil {
 		return err
 	}
 	if current != nil {
@@ -72,6 +76,97 @@ func (e *Executor) applyDeliveryIdentity(
 	req.DeliveryIncarnationID = incarnationID
 	req.DeliveryHarnessGeneration = uint64(generation)
 	req.DeliveryStreamID = fmt.Sprintf("%s:g%d", incarnationID, generation)
+	return nil
+}
+
+func applyIdleResetDeliveryIdentity(req *LaunchAgentRequest, session *models.TaskSession, incarnation string, current *models.HarnessSessionGeneration) error {
+	if !req.StartAgent || session.Metadata[models.SessionMetaKeyIdleContextReset] == nil {
+		return nil
+	}
+	intent, ok := models.LoadIdleContextResetIntent(session.Metadata)
+	if !ok || !intent.MatchesGeneration(incarnation, current) {
+		return models.ErrExecutionRotated
+	}
+	if req.ForceContextContinuation || req.RequiredNativeConversationID != "" || req.InterruptedSubmissionID != "" {
+		return errors.New("context reset requires a fresh native conversation")
+	}
+	req.ReplaceNativeConversation = current != nil
+	req.ResumePassthrough = false
+	req.ACPSessionID = ""
+	return nil
+}
+
+// CheckIdleResetResume is shared by passive status and focus admission. The
+// executor validates the same intent again when it builds the actual launch.
+func (e *Executor) CheckIdleResetResume(ctx context.Context, session *models.TaskSession, running *models.ExecutorRunning) error {
+	incarnation := session.QueueIncarnationID
+	if incarnation == "" {
+		incarnation = session.ID
+	}
+	current, _, err := e.loadDeliveryGeneration(ctx, session.ID, incarnation)
+	if err != nil {
+		return err
+	}
+	intent, valid := models.LoadIdleContextResetIntent(session.Metadata)
+	if !valid || !intent.MatchesGeneration(incarnation, current) {
+		return models.ErrExecutionRotated
+	}
+	return checkIdleResetRuntime(session, running, intent)
+}
+
+func checkIdleResetRuntime(session *models.TaskSession, running *models.ExecutorRunning, intent models.IdleContextResetIntent) error {
+	if running == nil {
+		return nil
+	}
+	if running.TaskID != session.TaskID {
+		return models.ErrExecutionRotated
+	}
+	if running.AgentExecutionID == intent.RetiredExecutionID {
+		if running.ResumeToken != "" {
+			return models.ErrExecutionRotated
+		}
+	} else if candidate, launched := models.LoadIdleContextResetIntent(running.Metadata); !launched || candidate != intent {
+		return models.ErrExecutionRotated
+	}
+	return runtimeapi.CheckIdleContextReset(running, session.QueueIncarnationID)
+}
+
+func bindIdleResetRuntime(req *LaunchAgentRequest, intent models.IdleContextResetIntent) {
+	if req.Metadata == nil {
+		req.Metadata = make(map[string]any)
+	}
+	req.Metadata[models.SessionMetaKeyIdleContextReset] = intent
+	// Resume request assembly may have found a token on a failed candidate.
+	// Until the generation commits, every retry still starts fresh.
+	req.ACPSessionID = ""
+	if req.RecoveryAction != RecoveryActionFreshStart {
+		req.TaskDescription = ""
+	}
+}
+
+func refreshIdleResetIntent(session, fresh *models.TaskSession) error {
+	key := models.SessionMetaKeyIdleContextReset
+	intent := fresh.Metadata[key]
+	if intent == nil {
+		if session.Metadata[key] != nil {
+			return models.ErrExecutionRotated
+		}
+		return nil
+	}
+	if session.QueueIncarnationID != fresh.QueueIncarnationID {
+		return models.ErrExecutionRotated
+	}
+	if session.Metadata[key] != nil {
+		previous, known := models.LoadIdleContextResetIntent(session.Metadata)
+		current, valid := models.LoadIdleContextResetIntent(fresh.Metadata)
+		if !known || !valid || previous != current {
+			return models.ErrExecutionRotated
+		}
+	}
+	if session.Metadata == nil {
+		session.Metadata = make(map[string]any)
+	}
+	session.Metadata[key] = intent
 	return nil
 }
 

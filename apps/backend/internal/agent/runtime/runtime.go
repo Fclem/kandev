@@ -106,8 +106,8 @@ var (
 
 // CheckIdleContextReset reports whether an untracked runtime row can be
 // considered for an exact, durable idle context reset.
-func CheckIdleContextReset(row *models.ExecutorRunning) error {
-	return lifecycle.CheckIdleContextReset(row)
+func CheckIdleContextReset(row *models.ExecutorRunning, incarnationID string) error {
+	return lifecycle.CheckIdleContextReset(row, incarnationID)
 }
 
 // SessionExecutionControl is the runtime seam for looking up an execution by

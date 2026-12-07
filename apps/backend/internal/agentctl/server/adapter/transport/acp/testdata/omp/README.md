@@ -16,16 +16,42 @@ OMP 19.0.0 shapes and say so. `steering-during-wait` belongs to work order 03.
 
 ## Recording
 
+Use an isolated Linux Docker daemon and builder. Verify its image layers,
+build cache, and container writable storage are on `/dev/sdd` (including
+containerd storage if enabled). Checking the client output path does not
+verify Docker's storage. Do not use the shared/default daemon.
+
+From this directory, use an `omp-capture` context configured in a dedicated,
+cache-backed Docker client directory. The checked paths below must already
+exist; create the private output directory once.
+
 ```bash
-capture/run-capture.sh bash-complete /path/to/capture-key.env
+(
+  set -e
+  cache_root="$HOME/.cache"
+  export DOCKER_CONFIG="$cache_root/omp-docker"
+  export BUILDX_CONFIG="$DOCKER_CONFIG/buildx"
+  for dir in "$cache_root" "$DOCKER_CONFIG" "$BUILDX_CONFIG"; do
+    [[ $(findmnt -rn -o SOURCE --target "$dir") =~ ^/dev/sdd[0-9]*(\[.*\])?$ ]]
+  done
+  mkdir -p -m 700 -- "$cache_root/omp-captures"
+  DOCKER_CONTEXT=omp-capture capture/run-capture.sh bash-complete \
+    "$cache_root/omp-capture-key.env" "$cache_root/omp-captures"
+)
 ```
 
 The script builds `acpdbg` for linux, stages `omp` 19.0.0, the extension,
-the isolated agent settings, and every steps file into a throwaway build
-context under `$TMPDIR`, and runs one capture in a container with no host
-mounts. The JSONL is copied out as `<fixture>.jsonl.unreviewed`. Review it for
-secrets and host paths before renaming it. For `task-batch`, also strip
-`details.kandevCaptureReturn` and add a header note that it was stripped.
+the isolated agent settings, and every steps file into a private build
+context inside the verified output directory, independent of inherited
+`TMPDIR`. It runs one capture in a container with no host mounts. It
+atomically publishes `<fixture>.jsonl.unreviewed` outside the checkout
+after a complete export. A failed capture can still leave a complete
+diagnostic export and returns a nonzero exit status.
+
+Review the artifact for secrets and host paths on the cache drive. For
+`task-batch`, also strip `details.kandevCaptureReturn` and add a header note
+that it was stripped. Copy only the reviewed, sanitized fixture into this
+directory as `<fixture>.jsonl`.
 
 Before the first recorded fixture, run the dry runs that work order 01
 requires, inside the same image:

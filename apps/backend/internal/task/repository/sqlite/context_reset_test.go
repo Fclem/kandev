@@ -18,6 +18,63 @@ func TestReview39IdleContextResetCAS(t *testing.T) {
 	})
 }
 
+func TestReview41RowlessIdleContextResetCAS(t *testing.T) {
+	t.Run("SQLite", func(t *testing.T) { testRowlessIdleContextResetCAS(t, newRepoForSessionTests(t)) })
+	t.Run("Postgres", func(t *testing.T) {
+		db := testutil.OpenIsolatedPostgres(t, testutil.PostgresDSNFromEnv(t))
+		repo, err := NewWithDB(db, db, nil)
+		require.NoError(t, err)
+		testRowlessIdleContextResetCAS(t, repo)
+	})
+}
+
+func testRowlessIdleContextResetCAS(t *testing.T, repo *Repository) {
+	t.Helper()
+	ctx := t.Context()
+	const id = "rowless-session"
+	session := &models.TaskSession{ID: id, TaskID: "rowless-task", State: models.TaskSessionStateWaitingForInput,
+		QueueIncarnationID: "incarnation", DownstreamACPSessionID: "old-route",
+		Metadata: map[string]any{
+			"acp_session_id": "old-native", "acp": map[string]any{"session_id": "old-mirror", "title": "keep"},
+			models.SessionMetaKeyContextWindow: map[string]any{"used": 95},
+		},
+	}
+	require.NoError(t, repo.CreateTask(ctx, &models.Task{ID: session.TaskID, Title: "Reset task"}))
+	require.NoError(t, repo.CreateTaskSession(ctx, session))
+	observed, err := repo.GetTaskSession(ctx, id)
+	require.NoError(t, err)
+	require.NoError(t, repo.UpsertExecutorRunning(ctx, &models.ExecutorRunning{
+		SessionID: id, TaskID: session.TaskID, AgentExecutionID: "successor", Status: models.ExecutorRunningStatusStopped,
+		ResumeToken: "successor-native",
+	}))
+	require.ErrorIs(t, repo.ResetIdleContextIfCurrent(ctx, observed, nil), models.ErrExecutionRotated)
+	row, err := repo.GetExecutorRunningBySessionID(ctx, id)
+	require.NoError(t, err)
+	require.Equal(t, "successor-native", row.ResumeToken)
+	require.NoError(t, repo.DeleteExecutorRunningBySessionID(ctx, id))
+
+	require.NoError(t, repo.SetSessionMetadataKey(ctx, id, models.SessionMetaKeyAgentStartAttemptID, "new-attempt"))
+	require.ErrorIs(t, repo.ResetIdleContextIfCurrent(ctx, observed, nil), models.ErrExecutionRotated)
+	latest, err := repo.GetTaskSession(ctx, id)
+	require.NoError(t, err)
+	require.Equal(t, session.DownstreamACPSessionID, latest.DownstreamACPSessionID)
+	require.Equal(t, session.Metadata["acp"], latest.Metadata["acp"])
+	retired := *latest
+	retired.QueueIncarnationID = "retired-incarnation"
+	require.ErrorIs(t, repo.ResetIdleContextIfCurrent(ctx, &retired, nil), models.ErrExecutionRotated)
+
+	require.NoError(t, repo.ResetIdleContextIfCurrent(ctx, latest, nil))
+	current, err := repo.GetTaskSession(ctx, id)
+	require.NoError(t, err)
+	require.Empty(t, current.DownstreamACPSessionID)
+	require.Empty(t, current.Metadata["acp_session_id"])
+	require.Equal(t, map[string]any{"title": "keep"}, current.Metadata["acp"])
+	require.Nil(t, current.Metadata[models.SessionMetaKeyContextWindow])
+	require.Equal(t, "new-attempt", current.Metadata[models.SessionMetaKeyAgentStartAttemptID])
+	_, err = repo.GetExecutorRunningBySessionID(ctx, id)
+	require.ErrorIs(t, err, models.ErrExecutorRunningNotFound)
+}
+
 func testIdleContextResetCAS(t *testing.T, repo *Repository) {
 	t.Helper()
 	ctx := t.Context()

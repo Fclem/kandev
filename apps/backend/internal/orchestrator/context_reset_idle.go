@@ -4,18 +4,25 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 
 	agentruntime "github.com/kandev/kandev/internal/agent/runtime"
 	"github.com/kandev/kandev/internal/task/models"
 )
 
-func (s *Service) lookupResetExecution(ctx context.Context, sessionID string, row *models.ExecutorRunning) (string, error) {
-	executionID, err := s.agentManager.GetExecutionIDForSession(ctx, sessionID)
+func (s *Service) lookupResetExecution(ctx context.Context, session *models.TaskSession, row *models.ExecutorRunning) (string, error) {
+	executionID, err := s.agentManager.GetExecutionIDForSession(ctx, session.ID)
 	if errors.Is(err, agentruntime.ErrNoExecutionForSession) {
 		executionID, err = "", nil
 	}
-	if err == nil && executionID == "" && row != nil {
-		err = agentruntime.CheckIdleContextReset(row)
+	if err != nil {
+		return "", err
+	}
+	if executionID != "" && (row == nil || row.TaskID != session.TaskID || row.AgentExecutionID != executionID) {
+		return "", models.ErrExecutionRotated
+	}
+	if executionID == "" && row != nil {
+		err = agentruntime.CheckIdleContextReset(row, session.QueueIncarnationID)
 	}
 	return executionID, err
 }
@@ -27,10 +34,8 @@ func (s *Service) resolveWorkflowResetExecution(ctx context.Context, session *mo
 	if err != nil && !errors.Is(err, models.ErrExecutorRunningNotFound) {
 		return "", err
 	}
-	executionID, err := s.lookupResetExecution(ctx, session.ID, row)
-	if err != nil || executionID != "" || row == nil {
-		return executionID, err
-	}
+	// Read the session revision before runtime lookup; a write during lookup
+	// must not become the authorized reset target.
 	current, err := s.repo.GetTaskSession(ctx, session.ID)
 	if err != nil {
 		return "", err
@@ -38,17 +43,28 @@ func (s *Service) resolveWorkflowResetExecution(ctx context.Context, session *mo
 	if current.TaskID != session.TaskID || current.QueueIncarnationID != session.QueueIncarnationID {
 		return "", models.ErrExecutionRotated
 	}
+	executionID, err := s.lookupResetExecution(ctx, current, row)
+	if err != nil || executionID != "" {
+		return executionID, err
+	}
 	if err := s.resetIdleContext(ctx, current, row); err != nil {
 		return "", err
 	}
 	clearInMemoryContextWindow(session)
+	session.DownstreamACPSessionID = ""
+	session.Metadata["acp_session_id"] = ""
+	if acp, ok := session.Metadata["acp"].(map[string]any); ok {
+		acp = maps.Clone(acp)
+		delete(acp, "session_id")
+		session.Metadata["acp"] = acp
+	}
 	return "", nil
 }
 
 // The caller holds the session lifecycle and cancel admission guards. The
 // repository CAS also excludes concurrent writers outside those guards.
 func (s *Service) resetIdleContext(ctx context.Context, session *models.TaskSession, row *models.ExecutorRunning) error {
-	if row == nil || row.TaskID != session.TaskID {
+	if row != nil && row.TaskID != session.TaskID {
 		return models.ErrExecutionRotated
 	}
 	active, err := s.hasActiveResetTurn(ctx, session.ID)

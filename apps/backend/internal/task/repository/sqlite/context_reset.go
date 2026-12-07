@@ -7,14 +7,15 @@ import (
 	"time"
 
 	"github.com/jmoiron/sqlx"
+	"github.com/kandev/kandev/internal/db/dialect"
 	"github.com/kandev/kandev/internal/task/models"
 )
 
 // ResetIdleContextIfCurrent clears an untracked conversation only for the
-// observed stopped row and session incarnation. The session version also
-// qualifies the launch attempt; neither write can follow a rotated owner.
+// observed stopped row (nil means exact absence) and session revision.
+// The session incarnation and revision also qualify the launch attempt.
 func (r *Repository) ResetIdleContextIfCurrent(ctx context.Context, session *models.TaskSession, running *models.ExecutorRunning) error {
-	if session == nil || running == nil || session.ID != running.SessionID || session.TaskID != running.TaskID {
+	if session == nil || (running != nil && (session.ID != running.SessionID || session.TaskID != running.TaskID)) {
 		return models.ErrExecutionRotated
 	}
 	tx, err := r.db.BeginTxx(ctx, nil)
@@ -25,10 +26,28 @@ func (r *Repository) ResetIdleContextIfCurrent(ctx context.Context, session *mod
 	if err := r.lockIdleResetOwnerTx(ctx, tx, session); err != nil {
 		return err
 	}
-	if err := r.retainQuickChatHistoryTx(ctx, tx, session.ID); err != nil {
+	now := time.Now().UTC()
+	if err := r.clearIdleResetRuntimeTx(ctx, tx, session.ID, running, now); err != nil {
 		return err
 	}
-	now := time.Now().UTC()
+	if err := clearIdleResetMetadataTx(ctx, tx, session.ID, now); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (r *Repository) clearIdleResetRuntimeTx(ctx context.Context, tx *sqlx.Tx, sessionID string, running *models.ExecutorRunning, now time.Time) error {
+	if running == nil {
+		// The session row and writer locks also serialize runtime insertion.
+		exists, err := r.executorRunningRowExistsTx(ctx, tx, sessionID)
+		if err == nil && exists {
+			return models.ErrExecutionRotated
+		}
+		return err
+	}
+	if err := r.retainQuickChatHistoryTx(ctx, tx, sessionID); err != nil {
+		return err
+	}
 	query := `UPDATE executors_running SET resume_token = '', last_message_uuid = '', updated_at = ?` +
 		executorMetadataCheckpointPredicate + ` AND status = ?`
 	args := append([]any{now}, executorMetadataCheckpointArgs(running)...)
@@ -43,10 +62,7 @@ func (r *Repository) ResetIdleContextIfCurrent(ctx context.Context, session *mod
 	if rows != 1 {
 		return models.ErrExecutionRotated
 	}
-	if err := r.clearIdleResetMetadataTx(ctx, tx, session.ID, now); err != nil {
-		return err
-	}
-	return tx.Commit()
+	return nil
 }
 
 func (r *Repository) lockIdleResetOwnerTx(ctx context.Context, tx *sqlx.Tx, session *models.TaskSession) error {
@@ -75,15 +91,16 @@ func (r *Repository) lockIdleResetOwnerTx(ctx context.Context, tx *sqlx.Tx, sess
 	return err
 }
 
-func (r *Repository) clearIdleResetMetadataTx(ctx context.Context, tx *sqlx.Tx, sessionID string, now time.Time) error {
-	driver := tx.DriverName()
-	query := tx.Rebind(metadataKeyUpdateQuery("task_sessions", driver))
-	for _, field := range [...]struct{ key, json string }{
-		{"acp_session_id", `""`}, {models.SessionMetaKeyContextWindow, jsonNull},
-	} {
-		if _, err := tx.ExecContext(ctx, query, metadataKeyUpdateArgs(driver, field.key, field.json, now, sessionID)...); err != nil {
-			return err
-		}
+func clearIdleResetMetadataTx(ctx context.Context, tx *sqlx.Tx, sessionID string, now time.Time) error {
+	contextKey := jsonPath(models.SessionMetaKeyContextWindow)
+	metadata := `json_remove(json_set(` + sqliteMetadataObject + `, '$.acp_session_id', '', ?, json('null')), '$.acp.session_id')`
+	if dialect.IsPostgres(tx.DriverName()) {
+		contextKey = models.SessionMetaKeyContextWindow
+		metadata = `(CASE WHEN jsonb_typeof((` + postgresMetadataObject + `)->'acp') = 'object'
+			THEN (` + postgresMetadataObject + `) #- '{acp,session_id}' ELSE ` + postgresMetadataObject + ` END
+			|| jsonb_build_object('acp_session_id', ''::text, ?::text, NULL::text))::text`
 	}
-	return nil
+	query := `UPDATE task_sessions SET updated_at = ?, downstream_acp_session_id = '', metadata = ` + metadata + ` WHERE id = ?`
+	_, err := tx.ExecContext(ctx, tx.Rebind(query), now, contextKey, sessionID)
+	return err
 }

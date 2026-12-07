@@ -7421,6 +7421,10 @@ func (s *Service) resetAgentContextUnderLifecycleLock(
 	if executionID == "" {
 		var err error
 		executionID, err = s.resolveWorkflowResetExecution(ctx, session)
+		if errors.Is(err, models.ErrExecutionRotated) {
+			// A refused ownership CAS cannot settle failure on the successor.
+			return "", err
+		}
 		if err != nil {
 			return settleFailure("", err)
 		}

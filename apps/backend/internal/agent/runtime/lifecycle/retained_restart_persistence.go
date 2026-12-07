@@ -29,14 +29,28 @@ func hasRetainedRestart(row *models.ExecutorRunning) bool {
 	return row != nil && row.Metadata[retainedRestartMetadataKey] != nil
 }
 
-// CheckIdleContextReset requires proof that an untracked runtime is no longer
-// running and has no saved restart or teardown authority.
-func CheckIdleContextReset(row *models.ExecutorRunning) error {
+// CheckIdleContextReset requires proof that an untracked runtime is stopped
+// and no saved operation can still act on it.
+func CheckIdleContextReset(row *models.ExecutorRunning, incarnationID string) error {
 	if row == nil {
 		return models.ErrExecutionRotated
 	}
-	if hasRetainedRestart(row) || HasPersistedExecutionTeardown(row) || row.Status != models.ExecutorRunningStatusStopped {
+	if hasRetainedRestart(row) || row.Status != models.ExecutorRunningStatusStopped {
 		return ErrExecutionTeardownClosing
+	}
+	attempt, err := loadExecutionTeardown(row)
+	if err != nil {
+		return errors.Join(ErrExecutionTeardownClosing, err)
+	}
+	if attempt == nil {
+		return nil
+	}
+	if !attempt.Confirmed || !attempt.Disposed || row.IdleSuspensionState != models.ExecutorIdleSuspensionSuspended {
+		return ErrExecutionTeardownClosing
+	}
+	if !matchesIdleTeardown(row, attempt) || !dockerTeardownClaimMatchesRow(row, attempt) ||
+		dockerTeardownIncarnation(attempt) != incarnationID {
+		return models.ErrExecutionRotated
 	}
 	return nil
 }

@@ -4497,3 +4497,55 @@ runtime facade; the facade route changed no persistence behavior.
 Focused Go formatting was clean. No broad suites, steering, push,
 or PR. The tests exercise the real public reset handler and the lifecycle
 manager; WO04 still owns browser and live-provider release evidence.
+
+### Round 41: disposed idle owners, rowless resets, and capture storage
+
+Reviewed base: `b37c79a997c0aa717dee5e7036ef7523ecb0e8f5`.
+
+AC-AGENTS-BACKGROUND-WORK-012.6:
+
+- The lifecycle manager reconciles an admitted Docker idle stop against exact
+  Engine absence and persists the disposal receipt through idle suspension.
+  Manual and on-enter reset can clear the stopped row's conversation under the
+  existing row CAS, without consuming the receipt. Open, unreadable, and
+  rotated receipts cannot authorize reset.
+- A rowless reset compares both exact absence and the observed session
+  incarnation and revision under the runtime insertion locks. It retires the
+  previous context-window generation, clears the legacy and nested ACP resume
+  IDs and the downstream route ID, and preserves unrelated metadata. A stale
+  reset neither reports success nor settles a reset error on its successor.
+- WO01: Raw exports, build context, and Go scratch stay on the verified cache
+  drive outside the checkout. The capture runner publishes by same-filesystem
+  replacement and retains the exact per-build image ID. The fixture README
+  requires cache-backed storage for the isolated Docker daemon and builder.
+
+Focused RED (`go test -trimpath -race -p=5 -count=1 -timeout=90s`, selecting
+`^TestReview41` in `./internal/orchestrator` and
+`./internal/task/repository/sqlite`): the real disposal receipt was rejected
+by both reset entry points; manual rowless reset rejected absence, and
+on-enter reported success with the previous context window still stored.
+Both on-enter successor interleavings reported success. SQLite and PostgreSQL
+rejected an exact rowless reset. The capture stub also reproduced acceptance
+of an off-cache destination and output to a disposable checkout.
+
+WO01 GREEN: `bash -n` on both capture scripts and `run-capture.test.sh`
+passed. The stub matrix proves off-cache and checkout refusal before Docker,
+private atomic replacement, preservation on export or rename failure,
+propagation of a nonzero capture exit status, and immutable image selection
+under interleaved builds. No Docker daemon or provider was invoked.
+
+WO02 GREEN: in `apps/backend`, `go test -v -trimpath -race -p=5 -count=1
+-timeout=90s` passed in `./internal/orchestrator`,
+`./internal/orchestrator/handlers`, `./internal/agent/runtime/lifecycle`,
+and `./internal/task/repository/sqlite`, selecting
+`^(TestReview(39|41).*|TestProcessOnEnter.*Reset.*|TestResetAgentContext_.*|TestRestartedIdleSuspensionUsesPersistedDisposal)$`.
+Observed both reset entry points and actual lazy-launch request selection.
+The rowless and stopped-row CAS regressions ran on SQLite and PostgreSQL
+18.6. `go run -trimpath -p=5 ./cmd/sqlguard ./internal` passed. Task-store
+conformance passed on both engines with `go test -trimpath -race -p=5
+-count=1 -timeout=150s -v ./internal/persistence/storeconformance
+-run '^TestStoreConformance$/(sqlite3|pgx)/^task$'`. No schema changes.
+
+Changed Go files were formatted. No blanket suites or Playwright run:
+the change is at the reset ownership boundary, with unchanged browser
+controls; WO04 still owns browser and real-provider release evidence.

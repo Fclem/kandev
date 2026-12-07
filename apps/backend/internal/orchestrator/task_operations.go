@@ -12561,10 +12561,10 @@ func (s *Service) beginManualContextReset(ctx context.Context, sessionID string)
 		return nil, "", fmt.Errorf("session not found: %w", err)
 	}
 	row, err := s.repo.GetExecutorRunningBySessionID(ctx, sessionID)
-	if err != nil {
+	if err != nil && !errors.Is(err, models.ErrExecutorRunningNotFound) {
 		return nil, "", fmt.Errorf("read context reset owner: %w", err)
 	}
-	executionID, err := s.lookupResetExecution(ctx, sessionID, row)
+	executionID, err := s.lookupResetExecution(ctx, session, row)
 	if err != nil {
 		return nil, "", err
 	}
@@ -12577,9 +12577,6 @@ func (s *Service) beginManualContextReset(ctx context.Context, sessionID string)
 		}
 		s.createContextResetMessage(ctx, session.TaskID, sessionID)
 		return session, "", nil
-	}
-	if row.TaskID != session.TaskID || row.AgentExecutionID != executionID {
-		return nil, "", models.ErrExecutionRotated
 	}
 	// Publish STARTING before yielding the guard so deletion cannot claim the
 	// session between validation and reset admission.

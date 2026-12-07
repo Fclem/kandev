@@ -1,6 +1,7 @@
 package lifecycle
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -12,12 +13,13 @@ import (
 	agentctl "github.com/kandev/kandev/internal/agent/runtime/agentctl"
 	"github.com/kandev/kandev/internal/agentctl/types"
 	"github.com/kandev/kandev/internal/task/models"
+	tasksqlite "github.com/kandev/kandev/internal/task/repository/sqlite"
 	"github.com/stretchr/testify/require"
 )
 
 // @covers AC-AGENTS-BACKGROUND-WORK-012.6
 func TestReview38KubernetesStartupRetriesSavedReap(t *testing.T) {
-	for _, mode := range []string{"exact", "rotated", "canceled"} {
+	for _, mode := range []string{"exact", "rotated", "pod-rotated", "canceled", "metadata", "cas", "local-cas"} {
 		t.Run(mode, func(t *testing.T) { testKubernetesStartupRestart(t, mode) })
 	}
 }
@@ -36,7 +38,9 @@ func testKubernetesStartupRestart(t *testing.T, mode string) {
 	manager, _ := newRuntimeSelectionManager(t, fixture.executor)
 	manager.remoteStatusPollInterval = 30 * time.Millisecond
 	repo, _ := runOwnerTestRepository(t)
-	manager.SetExecutorRunningWriter(repo)
+	writer := &restartReapCASRace{Repository: repo}
+	writer.update.Store(mode == "cas" || mode == "local-cas")
+	manager.SetExecutorRunningWriter(writer)
 	manager.SetSecretStore(newInMemorySecretStore())
 	require.NoError(t, repo.CreateTask(t.Context(), &models.Task{ID: row.TaskID, Title: "Kubernetes restart"}))
 	require.NoError(t, repo.CreateTaskSession(t.Context(), &models.TaskSession{
@@ -49,10 +53,8 @@ func testKubernetesStartupRestart(t *testing.T, mode string) {
 	require.NoError(t, repo.UpsertExecutorRunning(t.Context(), row))
 
 	peer := newReview38KubernetesPeer(t, fixture, attempt)
-	require.NoError(t, manager.PrepareStartupRecovery(t.Context()))
-	require.NoError(t, manager.Start(t.Context()))
+	startKubernetesRestartRecovery(t, manager, row, peer, mode == "local-cas")
 	t.Cleanup(func() { manager.closeStopCh(); manager.wg.Wait() })
-	require.Positive(t, peer.controlReads.Load(), "startup must attempt exact discovery before scheduling retry")
 	require.ErrorIs(t, manager.RecoveryGuard().CheckLaunchAllowed(row.SessionID), ErrSessionRecoveryGuarded)
 	select {
 	case <-peer.readStarted:
@@ -63,6 +65,11 @@ func testKubernetesStartupRestart(t *testing.T, mode string) {
 	case "rotated":
 		row.AgentExecutionID = "replacement-execution"
 		require.NoError(t, repo.UpsertExecutorRunning(t.Context(), row))
+	case "pod-rotated":
+		row.Metadata[MetadataKeyKubernetesPodUID] = "replacement-pod-uid"
+		require.NoError(t, repo.UpsertExecutorRunning(t.Context(), row))
+	case "metadata":
+		require.NoError(t, repo.UpdateResumeToken(t.Context(), row.SessionID, row.AgentExecutionID, "new-native", "new-message"))
 	case "canceled":
 		manager.closeStopCh()
 		manager.wg.Wait()
@@ -73,12 +80,21 @@ func testKubernetesStartupRestart(t *testing.T, mode string) {
 		}
 	}
 	close(peer.reply)
+	requireKubernetesRestartDisposition(t, manager, repo, row, mode)
+	require.Zero(t, peer.destructive.Load())
+	require.Empty(t, fixture.recoveryExecs.requests)
+	require.Empty(t, fixture.resources.deletedPods)
+	require.Empty(t, fixture.resources.deletedPVCs)
+}
+
+func requireKubernetesRestartDisposition(t *testing.T, manager *Manager, repo *tasksqlite.Repository, row *models.ExecutorRunning, mode string) {
+	t.Helper()
 	switch mode {
-	case "exact":
+	case "exact", "metadata", "cas", "local-cas":
 		require.Eventually(t, func() bool {
 			return manager.RecoveryGuard().CheckLaunchAllowed(row.SessionID) == nil
 		}, 3*time.Second, 10*time.Millisecond)
-	case "rotated":
+	case "rotated", "pod-rotated":
 		require.Eventually(t, func() bool {
 			return manager.pendingRemoteRecoveryForSession(row.SessionID) == nil
 		}, 3*time.Second, 10*time.Millisecond)
@@ -86,17 +102,47 @@ func testKubernetesStartupRestart(t *testing.T, mode string) {
 	current, err := repo.GetExecutorRunningBySessionID(t.Context(), row.SessionID)
 	require.NoError(t, err)
 	require.Equal(t, row.AgentExecutionID, current.AgentExecutionID)
-	if mode == "exact" {
+	require.Equal(t, row.Metadata[MetadataKeyKubernetesPodUID], current.Metadata[MetadataKeyKubernetesPodUID])
+	switch mode {
+	case "exact", "metadata", "cas", "local-cas":
 		require.Equal(t, models.ExecutorRunningStatusStopped, current.Status)
 		require.False(t, hasRetainedRestart(current))
-	} else {
+	default:
 		require.Equal(t, row.Status, current.Status)
 		require.True(t, hasRetainedRestart(current))
 	}
-	require.Zero(t, peer.destructive.Load())
-	require.Empty(t, fixture.recoveryExecs.requests)
-	require.Empty(t, fixture.resources.deletedPods)
-	require.Empty(t, fixture.resources.deletedPVCs)
+	if mode == "metadata" || mode == "cas" || mode == "local-cas" {
+		require.Equal(t, "new-native", current.ResumeToken)
+		require.Equal(t, "new-message", current.LastMessageUUID)
+	}
+}
+
+func startKubernetesRestartRecovery(t *testing.T, manager *Manager, row *models.ExecutorRunning, peer *review38KubernetesPeer, local bool) {
+	t.Helper()
+	if local {
+		// The local waiter uses the same exact receipt path without a remote retry entry.
+		peer.controlReads.Store(1)
+		manager.recoveryGuard.RetainAsRemotePending(row.SessionID)
+		manager.armRetainedRestartRecovery(row)
+		return
+	}
+	require.NoError(t, manager.PrepareStartupRecovery(t.Context()))
+	require.NoError(t, manager.Start(t.Context()))
+	require.Positive(t, peer.controlReads.Load(), "startup must attempt exact discovery before scheduling retry")
+}
+
+type restartReapCASRace struct {
+	*tasksqlite.Repository
+	update atomic.Bool
+}
+
+func (r *restartReapCASRace) CompleteDockerTeardownForIncarnationIfCurrent(ctx context.Context, row *models.ExecutorRunning, incarnation string) error {
+	if r.update.Swap(false) {
+		if err := r.UpdateResumeToken(ctx, row.SessionID, row.AgentExecutionID, "new-native", "new-message"); err != nil {
+			return err
+		}
+	}
+	return r.Repository.CompleteDockerTeardownForIncarnationIfCurrent(ctx, row, incarnation)
 }
 
 type review38KubernetesPeer struct {

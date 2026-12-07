@@ -532,6 +532,7 @@ type sessionExecutorStore interface {
 	DeleteExecutorRunningBySessionID(ctx context.Context, sessionID string) error
 	HasExecutorRunningRow(ctx context.Context, sessionID string) (bool, error)
 	UpdateResumeToken(ctx context.Context, sessionID, expectedExecID, resumeToken, lastMessageUUID string) error
+	ResetIdleContextIfCurrent(ctx context.Context, session *models.TaskSession, running *models.ExecutorRunning) error
 	UpdateExecutorRunningStatus(ctx context.Context, sessionID, status string) error
 	// RepairExecutorRunningDead repairs a row in place (status=stopped, local_pid
 	// cleared, last_seen re-stamped) while preserving resume_token/worktree — used

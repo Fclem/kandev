@@ -12512,12 +12512,8 @@ func (s *Service) createContextResetMessage(ctx context.Context, taskID, session
 	if s.messageCreator == nil {
 		return
 	}
-	if err := s.messageCreator.CreateSessionMessage(
-		ctx, taskID,
-		contextResetMessage,
-		sessionID, string(v1.MessageTypeStatus),
-		s.getActiveTurnID(sessionID),
-		nil, false,
+	if err := s.messageCreator.CreateLifecycleSessionMessage(
+		ctx, taskID, contextResetMessage, sessionID, string(v1.MessageTypeStatus), nil,
 	); err != nil {
 		s.logger.Warn("failed to create context reset message",
 			zap.String("session_id", sessionID), zap.Error(err))
@@ -12530,11 +12526,16 @@ func (s *Service) ResetAgentContext(ctx context.Context, sessionID string) error
 	if err := s.authorizeSession(ctx, sessionID); err != nil {
 		return err
 	}
-	session, err := s.beginManualContextReset(ctx, sessionID)
+	release := s.acquireSessionLifecycleLock(sessionID)
+	defer release()
+	session, executionID, err := s.beginManualContextReset(ctx, sessionID)
 	if err != nil {
 		return err
 	}
-	if _, err := s.resetAgentContextWithError(ctx, session.TaskID, session, "user_request"); err != nil {
+	if executionID == "" {
+		return nil
+	}
+	if _, err := s.resetAgentContextUnderLifecycleLock(ctx, session.TaskID, session, "user_request", executionID); err != nil {
 		if errors.Is(err, ErrSessionDeletionInProgress) {
 			return err
 		}
@@ -12549,21 +12550,36 @@ func (s *Service) ResetAgentContext(ctx context.Context, sessionID string) error
 	return nil
 }
 
-func (s *Service) beginManualContextReset(ctx context.Context, sessionID string) (*models.TaskSession, error) {
+func (s *Service) beginManualContextReset(ctx context.Context, sessionID string) (*models.TaskSession, string, error) {
 	guard := s.lockCancelInFlightGuard(sessionID)
 	defer guard.release()
 	if s.isSessionDeletionInProgress(sessionID) {
-		return nil, ErrSessionDeletionInProgress
+		return nil, "", ErrSessionDeletionInProgress
 	}
 	session, err := s.repo.GetTaskSession(ctx, sessionID)
 	if err != nil {
-		return nil, fmt.Errorf("session not found: %w", err)
+		return nil, "", fmt.Errorf("session not found: %w", err)
+	}
+	row, err := s.repo.GetExecutorRunningBySessionID(ctx, sessionID)
+	if err != nil {
+		return nil, "", fmt.Errorf("read context reset owner: %w", err)
+	}
+	executionID, err := s.lookupResetExecution(ctx, sessionID, row)
+	if err != nil {
+		return nil, "", err
 	}
 	if session.State != models.TaskSessionStateWaitingForInput {
-		return nil, fmt.Errorf("agent must be idle to reset context, current state: %s", session.State)
+		return nil, "", fmt.Errorf("agent must be idle to reset context, current state: %s", session.State)
 	}
-	if hasRunning, hasErr := s.repo.HasExecutorRunningRow(ctx, sessionID); hasErr != nil || !hasRunning {
-		return nil, fmt.Errorf("no active agent execution for session %s", sessionID)
+	if executionID == "" {
+		if err := s.resetIdleContext(ctx, session, row); err != nil {
+			return nil, "", err
+		}
+		s.createContextResetMessage(ctx, session.TaskID, sessionID)
+		return session, "", nil
+	}
+	if row.TaskID != session.TaskID || row.AgentExecutionID != executionID {
+		return nil, "", models.ErrExecutionRotated
 	}
 	// Publish STARTING before yielding the guard so deletion cannot claim the
 	// session between validation and reset admission.
@@ -12571,9 +12587,9 @@ func (s *Service) beginManualContextReset(ctx context.Context, sessionID string)
 		ctx, session.TaskID, sessionID, models.TaskSessionStateStarting, "", false, nil, session,
 	)
 	if !changed {
-		return nil, models.ErrExecutionRotated
+		return nil, "", models.ErrExecutionRotated
 	}
-	return starting, nil
+	return starting, executionID, nil
 }
 
 // GetQueuedTasks returns tasks in the queue

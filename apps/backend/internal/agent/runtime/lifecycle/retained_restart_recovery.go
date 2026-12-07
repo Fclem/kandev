@@ -110,7 +110,10 @@ func (m *Manager) recoverRetainedRestart(ctx context.Context, expected *models.E
 		return err
 	}
 	checkOwner := func() error {
-		_, _, err := m.readRetainedRestartOwner(ctx, expected, saved)
+		current, stored, err := m.readRetainedRestartOwner(ctx, expected, attempt)
+		if err == nil {
+			row, attempt = current, stored
+		}
 		return err
 	}
 	result, err := readOrSealRestartStop(ctx, instance.Client, attempt, checkOwner)
@@ -118,23 +121,41 @@ func (m *Manager) recoverRetainedRestart(ctx context.Context, expected *models.E
 		return err
 	}
 	if result.State == types.TeardownSealed {
-		return m.checkpointRetainedRestart(ctx, row, attempt, nil, false)
+		return m.checkpointRecoveredRestart(ctx, row, attempt, nil, false)
 	}
 	if !attempt.Admitted {
 		admitted := *attempt
 		admitted.Admitted = true
-		if err := m.checkpointRetainedRestart(ctx, row, attempt, &admitted, false); err != nil {
+		if err := m.checkpointRecoveredRestart(ctx, row, attempt, &admitted, false); err != nil {
 			return err
 		}
-		row, attempt, err = m.readRetainedRestartOwner(ctx, expected, saved)
-		if err != nil {
+		if err := checkOwner(); err != nil {
 			return err
 		}
 	}
 	if err := m.reconcileRetainedRestartReap(ctx, instance, attempt, result, checkOwner); err != nil {
 		return err
 	}
-	return m.checkpointRetainedRestart(ctx, row, attempt, nil, true)
+	if err := checkOwner(); err != nil {
+		return err
+	}
+	return m.checkpointRecoveredRestart(ctx, row, attempt, nil, true)
+}
+
+// The row revision also tracks unrelated writes, including resume evidence.
+// Only a displaced exact claim is terminal for the retry owner.
+func (m *Manager) checkpointRecoveredRestart(ctx context.Context, row *models.ExecutorRunning, prior, next *retainedRestartStop, stopped bool) error {
+	if next == nil && !stopped && prior.Admitted {
+		return errTeardownPeerChanged
+	}
+	err := m.checkpointRetainedRestart(ctx, row, prior, next, stopped)
+	if !errors.Is(err, models.ErrExecutionRotated) {
+		return err
+	}
+	if _, _, ownerErr := m.readRetainedRestartOwner(ctx, row, prior); ownerErr != nil {
+		return ownerErr
+	}
+	return ErrExecutionTeardownClosing
 }
 
 func (m *Manager) reconcileRetainedRestartReap(ctx context.Context, instance *ExecutorInstance, attempt *retainedRestartStop, result types.TeardownResult, checkOwner func() error) error {
@@ -159,9 +180,21 @@ func matchesRestartRecoveryInstance(row *models.ExecutorRunning, instance *Execu
 }
 
 func matchesRetainedRestartRow(expected, current *models.ExecutorRunning) bool {
-	return sameRemoteRecoveryRecordOwner(expected, current) && expected.ContainerID == current.ContainerID &&
-		(expected.ID == "" || expected.ID == current.ID) &&
-		(expected.ExecutorID == "" || expected.ExecutorID == current.ExecutorID)
+	if !sameRemoteRecoveryRecordOwner(expected, current) || expected.ContainerID != current.ContainerID ||
+		(expected.ID != "" && expected.ID != current.ID) ||
+		(expected.ExecutorID != "" && expected.ExecutorID != current.ExecutorID) {
+		return false
+	}
+	if expected.ID != "" && expected.Runtime == agentruntime.RuntimeKubernetes {
+		// The cold recovery connection targets the recorded Pod, not the
+		// generic ContainerID field copied into its recovered instance.
+		for _, key := range [...]string{MetadataKeyKubernetesNamespace, MetadataKeyKubernetesPodName, MetadataKeyKubernetesPodUID} {
+			if getMetadataString(expected.Metadata, key) != getMetadataString(current.Metadata, key) {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func (m *Manager) readRetainedRestartOwner(ctx context.Context, expected *models.ExecutorRunning, saved *retainedRestartStop) (*models.ExecutorRunning, *retainedRestartStop, error) {
@@ -176,8 +209,11 @@ func (m *Manager) readRetainedRestartOwner(ctx context.Context, expected *models
 		return nil, nil, models.ErrExecutionRotated
 	}
 	stored, err := loadRetainedRestart(row.Metadata)
-	if err != nil || !sameRetainedRestart(saved, stored) || (saved.Admitted && !stored.Admitted) || HasPersistedExecutionTeardown(row) {
-		return nil, nil, errors.Join(models.ErrExecutionRotated, err)
+	if err != nil {
+		return nil, nil, errors.Join(ErrExecutionTeardownClosing, err)
+	}
+	if !sameRetainedRestart(saved, stored) || (saved.Admitted && !stored.Admitted) || HasPersistedExecutionTeardown(row) {
+		return nil, nil, models.ErrExecutionRotated
 	}
 	if err := m.checkRestartQueueOwner(ctx, row, stored); err != nil {
 		return nil, nil, err
@@ -193,6 +229,9 @@ func (m *Manager) checkRestartQueueOwner(ctx context.Context, row *models.Execut
 		return ErrExecutionTeardownClosing
 	}
 	session, err := reader.GetTaskSession(ctx, row.SessionID)
+	if errors.Is(err, models.ErrTaskSessionNotFound) {
+		return models.ErrExecutionRotated
+	}
 	if err != nil {
 		return err
 	}

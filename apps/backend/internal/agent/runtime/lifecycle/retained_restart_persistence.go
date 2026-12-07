@@ -29,6 +29,18 @@ func hasRetainedRestart(row *models.ExecutorRunning) bool {
 	return row != nil && row.Metadata[retainedRestartMetadataKey] != nil
 }
 
+// CheckIdleContextReset requires proof that an untracked runtime is no longer
+// running and has no saved restart or teardown authority.
+func CheckIdleContextReset(row *models.ExecutorRunning) error {
+	if row == nil {
+		return models.ErrExecutionRotated
+	}
+	if hasRetainedRestart(row) || HasPersistedExecutionTeardown(row) || row.Status != models.ExecutorRunningStatusStopped {
+		return ErrExecutionTeardownClosing
+	}
+	return nil
+}
+
 func loadRetainedRestart(metadata map[string]any) (*retainedRestartStop, error) {
 	entry := metadata[retainedRestartMetadataKey]
 	if entry == nil {
@@ -113,7 +125,8 @@ func (m *Manager) checkpointRetainedRestart(ctx context.Context, row *models.Exe
 	if err != nil {
 		return err
 	}
-	if !sameRetainedRestart(stored, prior) || (stored != nil && stored.Admitted && next != nil && !next.Admitted) {
+	if !sameRetainedRestart(stored, prior) ||
+		(stored != nil && (stored.Admitted != prior.Admitted || (stored.Admitted && next != nil && !next.Admitted))) {
 		return models.ErrExecutionRotated
 	}
 	if HasPersistedExecutionTeardown(row) {

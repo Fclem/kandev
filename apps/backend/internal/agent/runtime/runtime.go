@@ -92,6 +92,8 @@ type CursorMCPRetryResult = lifecycle.CursorMCPRetryResult
 // ErrNoExecutionForSession reports that a session has no live execution.
 var (
 	ErrNoExecutionForSession              = lifecycle.ErrNoExecutionForSession
+	ErrExecutionTeardownClosing           = lifecycle.ErrExecutionTeardownClosing
+	ErrContextResetNotAdmitted            = lifecycle.ErrContextResetNotAdmitted
 	ErrCursorMCPAuthenticationUnsupported = lifecycle.ErrCursorMCPAuthenticationUnsupported
 	ErrCursorMCPRecoverySessionBusy       = lifecycle.ErrCursorMCPRecoverySessionBusy
 	ErrCursorMCPRecoveryUnavailable       = lifecycle.ErrCursorMCPRecoveryUnavailable
@@ -101,6 +103,12 @@ var (
 	ErrDeliveryRecordEvidenceConflict     = lifecycle.ErrDeliveryRecordEvidenceConflict
 	ErrDeliveryRecordEvidenceUnsupported  = lifecycle.ErrDeliveryRecordEvidenceUnsupported
 )
+
+// CheckIdleContextReset reports whether an untracked runtime row can be
+// considered for an exact, durable idle context reset.
+func CheckIdleContextReset(row *models.ExecutorRunning) error {
+	return lifecycle.CheckIdleContextReset(row)
+}
 
 // SessionExecutionControl is the runtime seam for looking up an execution by
 // session and applying a provider-supported session mode.

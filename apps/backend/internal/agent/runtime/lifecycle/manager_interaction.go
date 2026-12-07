@@ -1313,14 +1313,7 @@ func (m *Manager) ResetAgentContext(ctx context.Context, executionID string) err
 	// execution lifecycle lock indefinitely.
 	mcpStartupGeneration := execution.startupAttemptSnapshot()
 	resetCtx, cancelReset := context.WithTimeout(ctx, resetAgentContextRequestTimeout)
-	resetResult, err := client.ResetSessionWithAdmission(resetCtx, execution.WorkspacePath, mcpServers, func() error {
-		if err := execution.beginContextReset(); err != nil {
-			return err
-		}
-		// Only the new session's catalog can qualify configuration restoration.
-		execution.SetModelState(nil)
-		return nil
-	})
+	resetResult, err := client.ResetSessionWithAdmission(resetCtx, execution.WorkspacePath, mcpServers, execution.beginContextReset)
 	newSessionID := resetResult.SessionID
 	resetErr := resetCtx.Err()
 	cancelReset()
@@ -1335,6 +1328,7 @@ func (m *Manager) ResetAgentContext(ctx context.Context, executionID string) err
 			return err
 		}
 		if resetErr != nil || errors.As(err, new(*agentctlclient.SessionResetUncertainError)) {
+			execution.SetModelState(nil)
 			execution.failContextReset(true, err.Error())
 			return err
 		}
@@ -1342,12 +1336,18 @@ func (m *Manager) ResetAgentContext(ctx context.Context, executionID string) err
 		m.logger.Info("session reset not supported, falling back to process restart",
 			zap.String("execution_id", executionID), zap.Error(err))
 		if restartErr := m.restartAgentProcess(ctx, executionID, &runtimeConfig); restartErr != nil {
+			if errors.Is(restartErr, ErrContextResetNotAdmitted) {
+				return restartErr
+			}
 			execution.rememberContextResetFallback(runtimeConfig)
 			execution.failContextReset(true, restartErr.Error())
 			return restartErr
 		}
 		return nil
 	}
+	// The outgoing catalog remains authoritative until the provider accepts a
+	// replacement. Setup from the admitted request is still buffered here.
+	execution.SetModelState(nil)
 	if captured {
 		execution.withStartupAttempt(mcpStartupGeneration, func(string) {
 			m.recordAcceptedMCPSetupOperation(ctx, execution, setup, revision, resetResult.AttachmentAttemptID)
@@ -1903,7 +1903,7 @@ func (m *Manager) continueContextResetFallback(ctx context.Context, execution *A
 		return ErrContextResetFenced
 	}
 	if err := m.restartAgentProcess(ctx, execution.ID, &fallback.config); err != nil {
-		execution.finishContextResetRecovery(false, err.Error())
+		execution.finishContextResetRecovery(errors.Is(err, ErrContextResetNotAdmitted), err.Error())
 		return err
 	}
 	execution.finishContextResetRecovery(true, "")

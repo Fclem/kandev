@@ -14,7 +14,7 @@ type failResumeTokenUpdateRepo struct {
 	err error
 }
 
-func (r *failResumeTokenUpdateRepo) UpdateResumeToken(context.Context, string, string, string, string) error {
+func (r *failResumeTokenUpdateRepo) ResetIdleContextIfCurrent(context.Context, *models.TaskSession, *models.ExecutorRunning) error {
 	return r.err
 }
 

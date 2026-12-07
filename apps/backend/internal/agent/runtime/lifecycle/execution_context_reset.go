@@ -16,6 +16,10 @@ import (
 // explicit process restart succeeds.
 var ErrContextResetFenced = errors.New("agent context reset requires explicit recovery")
 
+// ErrContextResetNotAdmitted means the outgoing child was not stopped and
+// the caller may retry the reset without an uncertain prior restart.
+var ErrContextResetNotAdmitted = errors.New("agent context reset was not admitted")
+
 var errContextResetInProgress = errors.New("agent context reset is in progress")
 
 const maxContextResetSetupEvents = 64
@@ -284,6 +288,8 @@ func (e *AgentExecution) failContextReset(fence bool, reason string) {
 	if fence {
 		e.contextResetFenced = true
 		e.contextResetFenceReason = reason
+	} else {
+		e.contextResetBindingAccepted = e.contextResetBinding.sessionID != ""
 	}
 }
 
@@ -301,14 +307,14 @@ func (e *AgentExecution) beginContextResetRecovery() {
 	e.contextResetMu.Unlock()
 }
 
-func (e *AgentExecution) finishContextResetRecovery(success bool, reason string) {
+func (e *AgentExecution) finishContextResetRecovery(ready bool, reason string) {
 	e.contextResetMu.Lock()
 	defer e.contextResetMu.Unlock()
 	e.contextResetRecoveryInFlight = false
-	if success || e.restartStop.Load() == nil {
+	if ready || e.restartStop.Load() == nil {
 		e.contextResetFallback = nil
 	}
-	if success {
+	if ready {
 		e.contextResetFenced = false
 		e.contextResetFenceReason = ""
 		return

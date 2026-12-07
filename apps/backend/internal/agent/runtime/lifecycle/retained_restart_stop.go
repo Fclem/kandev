@@ -52,7 +52,15 @@ func (m *Manager) finishRetainedRestartStop(ctx context.Context, execution *Agen
 			result, err = readOrSealRestartStop(ctx, client, attempt, checkOwner)
 		}
 	}
-	if (fresh && restartStopRefusedBeforeClaim(err)) || result.State == types.TeardownSealed {
+	if result.State == types.TeardownSealed && err == nil {
+		if retireErr := m.persistRetainedRestart(ctx, execution, nil); retireErr != nil {
+			return errors.Join(ErrExecutionTeardownClosing, retireErr)
+		}
+		return ErrContextResetNotAdmitted
+	}
+	if fresh && restartStopRefusedBeforeClaim(err) {
+		// The attempted target was not stopped, but a conflict does not
+		// establish that the outgoing child still owns this connection.
 		return errors.Join(ErrExecutionTeardownClosing, err, m.persistRetainedRestart(ctx, execution, nil))
 	}
 	if err != nil {
@@ -96,7 +104,7 @@ func (m *Manager) captureRestartStop(ctx context.Context, execution *AgentExecut
 		return nil, agentctl.ErrTeardownTargetMismatch
 	}
 	if !inventory.RestartSubprocess {
-		return nil, errors.New("agentctl does not advertise retained subprocess restart")
+		return nil, fmt.Errorf("%w: agentctl does not advertise retained subprocess restart", ErrContextResetNotAdmitted)
 	}
 	incarnation, err := m.restartQueueIncarnation(ctx, execution)
 	if err != nil {

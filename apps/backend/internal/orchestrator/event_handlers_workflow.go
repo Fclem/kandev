@@ -7350,13 +7350,19 @@ func (s *Service) resetAgentContext(ctx context.Context, taskID string, session 
 type workflowResetFailureHandler func(executionID string, err error)
 
 // resetAgentContextWithError performs a workflow context reset and retains the
-// execution identity for callers that need to report a failed reset. The
-// boolean wrapper above keeps manual and callback callers focused on the
-// existing success contract.
-//
-//nolint:funlen // Reset settlement must keep provider, persistence, and guard stages together.
+// failure settlement identity for the caller.
 func (s *Service) resetAgentContextWithError(
 	ctx context.Context, taskID string, session *models.TaskSession, stepName string,
+	failureHandlers ...workflowResetFailureHandler,
+) (string, error) {
+	release := s.acquireSessionLifecycleLock(session.ID)
+	defer release()
+	return s.resetAgentContextUnderLifecycleLock(ctx, taskID, session, stepName, "", failureHandlers...)
+}
+
+//nolint:funlen // Reset settlement must keep provider, persistence, and guard stages together.
+func (s *Service) resetAgentContextUnderLifecycleLock(
+	ctx context.Context, taskID string, session *models.TaskSession, stepName, executionID string,
 	failureHandlers ...workflowResetFailureHandler,
 ) (string, error) {
 	// Observation effects authorized before the reset apply after it ends,
@@ -7386,8 +7392,6 @@ func (s *Service) resetAgentContextWithError(
 		return "", nil
 	}
 
-	releaseLifecycleLock := s.acquireSessionLifecycleLock(sessionID)
-	defer releaseLifecycleLock()
 	resetGuard := s.lockCancelInFlightGuard(sessionID)
 	if s.isSessionDeletionInProgress(sessionID) {
 		resetGuard.release()
@@ -7414,30 +7418,15 @@ func (s *Service) resetAgentContextWithError(
 		return settleFailure(session.AgentExecutionID, fmt.Errorf("quiesce active turn: %w", err))
 	}
 
-	executionID, err := s.agentManager.GetExecutionIDForSession(ctx, sessionID)
-	if err != nil || executionID == "" {
-		// No in-memory execution exists yet — most commonly a lazily-resumed
-		// session whose process has not been relaunched since the last run.
-		// The resume path (applyRunningRecordToResumeRequest) reads the ACP
-		// resume token straight from the executors_running row, bypassing any
-		// in-memory execution lookup entirely, so leaving that token in place
-		// here would let the next lazy launch reconnect to the pre-reset
-		// conversation and silently skip the reset. Clear the same persisted
-		// state the live-execution path clears below so the reset survives
-		// until the agent's first turn regardless of when the process starts.
-		s.logger.Debug("no live agent execution for context reset, clearing persisted resume state",
-			zap.String("session_id", sessionID),
-			zap.String("step_name", stepName))
-		if err := s.clearResumeToken(ctx, sessionID); err != nil {
-			s.logger.Error("failed to clear lazy resume token before context reset",
-				zap.String("task_id", taskID),
-				zap.String("session_id", sessionID),
-				zap.String("step_name", stepName),
-				zap.Error(err))
-			return settleFailure("", fmt.Errorf("clear lazy resume token: %w", err))
+	if executionID == "" {
+		var err error
+		executionID, err = s.resolveWorkflowResetExecution(ctx, session)
+		if err != nil {
+			return settleFailure("", err)
 		}
-		s.clearPersistedResetState(ctx, sessionID, session)
-		return "", nil
+		if executionID == "" {
+			return "", nil
+		}
 	}
 
 	s.logger.Info("resetting agent context for workflow step",
@@ -7462,20 +7451,9 @@ func (s *Service) resetAgentContextWithError(
 			zap.String("session_id", sessionID),
 			zap.String("step_name", stepName),
 			zap.Error(resetErr))
-		reconciled, reconcileErr := s.reconcileFailedContextReset(ctx, taskID, session, executionID, previousACPSessionID)
-		if reconcileErr != nil {
-			s.logger.Error("failed to reconcile partial context reset",
-				zap.String("task_id", taskID),
-				zap.String("session_id", sessionID),
-				zap.String("agent_execution_id", executionID),
-				zap.Error(reconcileErr))
-			if liveACPSessionID := s.currentACPSessionID(sessionID); liveACPSessionID != "" && liveACPSessionID != previousACPSessionID {
-				keepResetBlocked = true
-			}
-			resetErr = errors.Join(resetErr, fmt.Errorf("reconcile partial context reset: %w", reconcileErr))
-		} else if reconciled {
-			keepResetBlocked = false
-		}
+		keepResetBlocked, resetErr = s.settleFailedProviderContextReset(
+			ctx, taskID, session, executionID, previousACPSessionID, resetErr, keepResetBlocked,
+		)
 		return settleFailure(executionID, fmt.Errorf("provider context reset: %w", resetErr))
 	}
 
@@ -7496,6 +7474,25 @@ func (s *Service) resetAgentContextWithError(
 	// after the provider reset succeeds. The token is handled explicitly above.
 	s.clearPersistedResetState(ctx, sessionID, session)
 	return executionID, nil
+}
+
+func (s *Service) settleFailedProviderContextReset(
+	ctx context.Context, taskID string, session *models.TaskSession, executionID, previousACPSessionID string,
+	resetErr error, keepResetBlocked bool,
+) (bool, error) {
+	reconciled, reconcileErr := s.reconcileFailedContextReset(ctx, taskID, session, executionID, previousACPSessionID)
+	if reconcileErr == nil {
+		return keepResetBlocked && !reconciled, resetErr
+	}
+	s.logger.Error("failed to reconcile partial context reset",
+		zap.String("task_id", taskID),
+		zap.String("session_id", session.ID),
+		zap.String("agent_execution_id", executionID),
+		zap.Error(reconcileErr))
+	if liveACPSessionID := s.currentACPSessionID(session.ID); liveACPSessionID != "" && liveACPSessionID != previousACPSessionID {
+		keepResetBlocked = true
+	}
+	return keepResetBlocked, errors.Join(resetErr, fmt.Errorf("reconcile partial context reset: %w", reconcileErr))
 }
 
 // persistWorkflowResetFailure settles the visible failure while the caller's

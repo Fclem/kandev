@@ -7,6 +7,7 @@ import (
 	"errors"
 	"strings"
 
+	agentruntime "github.com/kandev/kandev/internal/agent/runtime"
 	"github.com/kandev/kandev/internal/agent/runtime/routingerr"
 	"github.com/kandev/kandev/internal/common/logger"
 	"github.com/kandev/kandev/internal/orchestrator"
@@ -19,6 +20,8 @@ import (
 	ws "github.com/kandev/kandev/pkg/websocket"
 	"go.uber.org/zap"
 )
+
+const wsErrorDetailKind = "kind"
 
 // Handlers contains WebSocket handlers for the orchestrator API
 type Handlers struct {
@@ -294,6 +297,18 @@ func (h *Handlers) wsResetContext(ctx context.Context, msg *ws.Message) (*ws.Mes
 	}
 
 	if err := h.service.ResetAgentContext(ctx, req.SessionID); err != nil {
+		for _, conflict := range [...]struct {
+			err  error
+			kind string
+		}{
+			{agentruntime.ErrExecutionTeardownClosing, "execution_teardown_closing"},
+			{agentruntime.ErrContextResetNotAdmitted, "context_reset_not_admitted"},
+			{models.ErrExecutionRotated, "execution_rotated"},
+		} {
+			if errors.Is(err, conflict.err) {
+				return ws.NewError(msg.ID, msg.Action, ws.ErrorCodeConflict, conflict.err.Error(), map[string]any{wsErrorDetailKind: conflict.kind})
+			}
+		}
 		h.logger.Error("failed to reset agent context",
 			zap.String("session_id", req.SessionID),
 			zap.Error(err))
@@ -385,7 +400,7 @@ func recoveryInspectionConflictResponse(msg *ws.Message, err error) (*ws.Message
 		return nil, nil
 	}
 	return ws.NewError(msg.ID, msg.Action, ws.ErrorCodeConflict, contention.Error(), map[string]interface{}{
-		"kind": "recovery_inspection_busy",
+		wsErrorDetailKind: "recovery_inspection_busy",
 	})
 }
 
@@ -429,7 +444,7 @@ func restoreRequiredRecoveryResponse(msg *ws.Message, err error, sessionID strin
 		return nil, nil
 	}
 	details := map[string]interface{}{
-		"kind":            "session_restore_required",
+		wsErrorDetailKind: "session_restore_required",
 		"recovery_action": "continue_from_history",
 		"reason":          reason,
 		"session_id":      sessionID,
@@ -468,7 +483,7 @@ func taskArchivedConflictResponse(msg *ws.Message, err error) (*ws.Message, erro
 		msg.Action,
 		ws.ErrorCodeConflict,
 		"Task is archived. Unarchive it before recovering this session.",
-		map[string]interface{}{"kind": "task_archived"},
+		map[string]interface{}{wsErrorDetailKind: "task_archived"},
 	)
 }
 
@@ -480,9 +495,9 @@ func sessionRecoveryFailureResponse(msg *ws.Message, err error, sessionID string
 		return nil, nil
 	}
 	details := map[string]interface{}{
-		"kind":       "session_recovery_failed",
-		"session_id": sessionID,
-		"causes":     causes,
+		wsErrorDetailKind: "session_recovery_failed",
+		"session_id":      sessionID,
+		"causes":          causes,
 	}
 	if identity, found := orchestrator.RecoveryFailureIdentity(err); found && identity.ErrorStamp != "" {
 		details["error_stamp"] = identity.ErrorStamp

@@ -4429,3 +4429,71 @@ The earlier `-tags fts5` race invocation expired before test results; the
 focused WO02 race checks above completed. No SQL or schema changes. The
 backend tests exercise the affected Reset and startup boundaries; WO04 still
 owns rendered/browser and live-provider release evidence. No steering.
+
+### Round 39: exact reset disposition and idle reset admission
+
+Reviewed base: `b4f96c6c6e1406fb77e2ddfcb518e3c212d2f7f5`.
+
+AC-AGENTS-BACKGROUND-WORK-012.6:
+
+1. Cold restart reconciliation refreshes the exact persisted claim before
+   checkpointing it. On a version CAS miss the same claim stays retryable;
+   a rotated row, incarnation, attempt, or Pod cannot inherit the old reap.
+   Cold recovery still never dispatches a stop or disposal.
+2. A real, exact seal and a verified guarded-only peer are non-admission,
+   not a completed reset. The original conversation, catalog, and prompt
+   admission remain available after the retryable refusal. An unknown
+   receipt stays fenced, and an admitted attempt still requires its ACK.
+3. Manual and workflow idle resets distinguish an unresolved durable
+   restart from a stopped row. A lazy reset commits its resume token,
+   last-message cursor, and context metadata against the observed runtime
+   revision and session incarnation/revision, under launch and deletion
+   admission. A refused WebSocket reset writes no success marker.
+
+Focused RED with `go test -trimpath -race`: the Kubernetes restart test's
+`metadata`, `cas`, and `local-cas` cases left their recovery guards installed
+after a real `UpdateResumeToken`. `TestReview39PublicResetRefusalRestoresOutgoingAgent`
+observed a fenced outgoing execution after both a 503 followed by a seal and
+a guarded-only capability refusal. `TestReview39WSResetDeclinesHeldColdRestart`
+observed a token clear while the receipt read was held;
+`TestReview39WSResetCannotClearDisplacedIdleOwner` observed a success marker
+after removal and a lost successor token after rotation.
+
+Focused GREEN: `go test -trimpath -race -p=5 -count=1 -timeout=90s`
+in `apps/backend`:
+
+- `./internal/agent/runtime/lifecycle ./internal/orchestrator
+  ./internal/orchestrator/handlers`, selecting `TestReview39.*`, the
+  round 37 backend restart and mismatched-success controls, the round 38
+  Kubernetes startup, public reset ACK, ambiguous reply, and guarded-only
+  controls, plus the context reset, workflow reset failure, and session
+  deletion admission controls. The new Kubernetes same-execution Pod
+  rotation control kept the replacement row unchanged.
+- `./internal/agent/runtime/agentctl`, selecting
+  `TestReview38ResetRequiresExplicitMatchingReply`. This package's wire
+  decoder did not change.
+- `./internal/task/repository/sqlite -run '^TestReview39IdleContextResetCAS$'`
+  passed on SQLite and PostgreSQL 18.6. A version bump, launch-attempt
+  change, or incarnation mismatch refused both token and context writes.
+  The current stopped row cleared both without affecting other metadata.
+
+`go run -trimpath -p=5 ./cmd/sqlguard ./internal` passed. No schema changes.
+Task-store conformance passed for `sqlite3/task` and `pgx/task`:
+`go test -trimpath -race -p=5 -count=1 -timeout=150s -v
+./internal/persistence/storeconformance -run '^TestStoreConformance$/(sqlite3|pgx)/^task$'`.
+
+The successful manual idle reset emits its divider as a completed
+lifecycle message; it does not open a new prompt turn.
+
+The focused lifecycle, orchestrator, and handler race tests passed again
+after the lint-driven extraction of failed reset settlement and sealed
+claim validation. No storage code changed after the database checks.
+
+`scripts/lint-go-changed` completed with zero issues on the changed Go
+packages. The local wrapper extends only the Go lint deadline. The
+architecture hook required the idle admission check to go through the
+runtime facade; the facade route changed no persistence behavior.
+
+Focused Go formatting was clean. No broad suites, steering, push,
+or PR. The tests exercise the real public reset handler and the lifecycle
+manager; WO04 still owns browser and live-provider release evidence.

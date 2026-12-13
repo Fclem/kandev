@@ -200,7 +200,13 @@ func (t *ompJobTracker) observeBoundLocked(b *ompBinding, inv *ompInvocation, as
 	if b.ambiguous || b.retired {
 		return routing, false
 	}
-	b.jobIDs[async.JobID] = true
+	if !b.jobIDs[async.JobID] {
+		b.jobIDs[async.JobID] = true
+		triple := ompTriple{typ: async.Type, callID: f.callID, jobID: async.JobID}
+		if held, ok := t.takeHeldLocked(b.scope, triple); ok {
+			return routing, t.settleLocked(b, held.terminal)
+		}
+	}
 	if async.terminal() {
 		return routing, t.settleLocked(b, readOMPTerminal(async, f))
 	}
@@ -218,21 +224,38 @@ func (t *ompJobTracker) observeUnboundLocked(scope *ompScope, inv *ompInvocation
 	}
 	triple := ompTriple{typ: async.Type, callID: f.callID, jobID: async.JobID}
 	terminal := async.terminal()
-	inlineResult := false
+	inLaunchPrompt := t.launchPromptOpenLocked(inv)
+	mayForward := !inv.cardTerminal
 	if terminal {
 		prior := t.holdTerminalLocked(scope, triple, async, f)
-		// With no registered job, OMP's mixed task reports failure both
-		// before its inline child runs and when it returns that result.
-		inlineResult = async.Type == ompTypeTask && async.State == ompStateFailed && prior == streams.RunStateFailed
+		// In a zero-registration mixed task only the return has inline
+		// results; known detached work goes through the bound path.
+		if inLaunchPrompt && !inv.inlineResultForwarded && async.Type == ompTypeTask &&
+			async.State == ompStateFailed && ompHasInlineTaskResult(f.rawOutput) {
+			mayForward = mayForward || prior == streams.RunStateFailed
+			inv.inlineResultForwarded = mayForward
+		}
 	}
 	routing := ompRouteJobOnly
-	if t.launchPromptOpenLocked(inv) && (!inv.cardTerminal || inlineResult) {
+	if inLaunchPrompt && mayForward {
 		routing = t.forwardLocked(inv, f)
 	}
 	if terminal {
 		return routing, false
 	}
 	return routing, t.bindLocked(scope, inv, triple, f)
+}
+
+func ompHasInlineTaskResult(raw any) bool {
+	details, _ := ompDetails(raw)
+	results, _ := details["results"].([]any)
+	for _, entry := range results {
+		result, _ := entry.(map[string]any)
+		if id, _ := result["id"].(string); id != "" {
+			return true
+		}
+	}
+	return false
 }
 
 // taskAggregate finds the task binding of the current invocation, including

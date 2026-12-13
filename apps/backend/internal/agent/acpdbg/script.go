@@ -103,9 +103,10 @@ type ScriptStep struct {
 	ExpectStopReason string `json:"expect_stop_reason,omitempty"`
 
 	// file actions
-	File      string `json:"file,omitempty"`
-	Content   string `json:"content,omitempty"`
-	CaptureAs string `json:"capture_as,omitempty"`
+	File          string  `json:"file,omitempty"`
+	Content       string  `json:"content,omitempty"`
+	CaptureAs     string  `json:"capture_as,omitempty"`
+	ExpectContent *string `json:"expect_content,omitempty"`
 
 	// assert_frame_contains
 	Frame string `json:"frame,omitempty"`
@@ -341,6 +342,14 @@ func (s ScriptStep) validateFileAction(scope *scriptScope) error {
 	}
 	if s.Action == actionReadFile && s.CaptureAs == "" {
 		return errors.New("read_file requires capture_as")
+	}
+	if s.ExpectContent != nil {
+		if s.Action != actionAwaitFile {
+			return errors.New("expect_content requires await_file")
+		}
+		if err := requireCaptureRefs(*s.ExpectContent, scope.captures); err != nil {
+			return err
+		}
 	}
 	if s.Action == actionWriteFile && s.CaptureAs != "" {
 		return errors.New("write_file cannot capture")

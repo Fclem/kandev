@@ -423,9 +423,10 @@ stamping, and any new card-mutation path.
        binding or row forms, B's origin is untouched, and the frames follow
        today's tool path. The same holds when A appeared only in replay, with
        no live start, and when replay repeats an already-bound triple.
-     - A zero-registration mixed batch, in both wire orders OMP produces
-       (`async.failed` before the inline child and again with its result):
-       the blocking child's result reaches the card, and no row is created.
+     - A zero-registration mixed batch sends `async.failed` before the inline
+       child and again with its result. Only the frame with a structured
+       inline result reaches an already closed card; no row is created.
+       Duplicate or indistinguishable failure frames stay off the card.
    - Cancel A, then start B, then the first `running` for A's job arrives
      during B: the row's origin is A's turn, or unset, never B's. With A's
      cancel response withheld, A's first `tool_call` delivered after B
@@ -4663,3 +4664,25 @@ Base: `5577ce27e17d30f4fa61f9a2301c2c0117780cb9`.
   temporary private index in the linked checkout's Git directory, which
   resolves off clem-cache. A session `TMPDIR` override does not relocate it.
   The standalone round-44 patch excludes every round-43 draft.
+
+### Round 46: task alias settlement and closed-card routing
+
+Base: `b614f056c689d8959c4b26f00a9f81c5bffff878`.
+
+- AC-012.4: `TestReview46RegisteredTaskAliasConsumesEarlierTerminal`
+  failed when registered running evidence left the aggregate unsettled.
+  It now settles the one aggregate from the exact held terminal; a
+  conflicting live terminal, load replay and reap preserve the outcome.
+  `TestReview46UnqualifiedTaskAliasCannotConsumeEarlierTerminal` covers
+  raw-ID reuse and native-scope retirement through reap.
+- AC-012.3: `TestReview46DuplicateFailedDetachedTaskDoesNotForwardAfterClose`
+  and `TestReview46ZeroRegistrationMixedTaskForwardsItsInlineResult` caught
+  foreground duplicates on the real ACP path. The detached job's first
+  outcome is independent of routing. The mixed batch's structured inline
+  result forwards once without creating a workload.
+- GREEN from `apps/backend`: `go test -trimpath -race -v -count=1 -run
+  '^(TestReview46.*|TestRound4[45]OMPTerminal.*|TestOMPAdapterTracksLiveJobAndKeepsJobFramesOffTerminalCard|TestOMPJobCardRouting|TestReview28ReboundRetiredTaskRekeyStaysOffForeground)$'
+  ./internal/agentctl/server/adapter/transport/acp`.
+- No process restart recovery, browser, or provider execution was exercised.
+  These regressions target ingress ordering, workload settlement and
+  in-process scope/reap fences. Round 43 remains open.

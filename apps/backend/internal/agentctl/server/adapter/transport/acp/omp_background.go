@@ -155,12 +155,13 @@ type ompTriple struct {
 
 // ompInvocation is one `tool_call` on a raw call ID.
 type ompInvocation struct {
-	callID       string
-	live         bool
-	promptToken  uint64
-	launch       ompLaunchRef
-	cardTerminal bool
-	title        string
+	callID                string
+	live                  bool
+	promptToken           uint64
+	launch                ompLaunchRef
+	cardTerminal          bool
+	inlineResultForwarded bool
+	title                 string
 	// launchTitles is set only for a plausible launch.
 	launchTitles *ompLaunchTitles
 }

@@ -254,3 +254,13 @@ already consumed frames. `TestScriptFramePrefixIncludesRoutedReplyBeforeLaterNot
 failed with the split drains, then passed with the full `acpdbg` race suites:
 `go test -trimpath -race ./cmd/acpdbg ./internal/agent/acpdbg -count=1`.
 Real OMP capture and the isolated-container dry runs remain blocked as above.
+
+### Round 46: mixed task capture identity
+
+`TestReview46MixedCaptureRejectsAnotherCallTerminal` runs the committed
+`task-mixed` steps over fake stdio ACP. RED accepted a terminal from another
+call. GREEN rejected it before releasing the return gate and accepted the
+same-call sequence. The committed steps, missing-entry, file-action and
+script-validation controls also passed under `go test -trimpath -race
+-v -count=1` in `./internal/agent/acpdbg`. No provider capture or reviewed
+JSONL was produced; the capture-only return marker is removed at review.

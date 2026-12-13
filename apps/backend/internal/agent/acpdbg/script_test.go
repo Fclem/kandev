@@ -307,6 +307,39 @@ func firstGuardedAwaitFile(t *testing.T, script *Script) (string, string) {
 	return "", ""
 }
 
+func TestReview46MixedCaptureRejectsAnotherCallTerminal(t *testing.T) {
+	script, err := LoadScript(filepath.Join("..", "..", "agentctl", "server", "adapter", "transport",
+		"acp", "testdata", "omp", "task-mixed.steps.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name       string
+		returnCall string
+		wantError  bool
+	}{
+		{name: "same call", returnCall: "task-terminal"},
+		{name: "another call", returnCall: "task-other", wantError: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, jsonl, err := runParsedScriptAgainstHelper(t, scriptHelper{scenario: "mixed-return", call: tc.returnCall}, script)
+			if !tc.wantError {
+				if err != nil || !strings.Contains(jsonl, `"kandevCaptureReturn":true`) {
+					t.Fatalf("same call did not complete through the gated result: %v", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), `task-return`) ||
+				!strings.Contains(err.Error(), tc.returnCall) || !strings.Contains(err.Error(), `task-terminal`) {
+				t.Fatalf("RunScript error = %v, want explicit mismatch of terminal and return call IDs", err)
+			}
+			if strings.Contains(jsonl, `"kandevCaptureReturn":true`) {
+				t.Fatal("released the return gate for a different call")
+			}
+		})
+	}
+}
+
 func TestParseScriptRejectsUnsafeSteps(t *testing.T) {
 	cases := map[string]string{
 		"capture in prompt": `{"steps": [
@@ -504,7 +537,7 @@ func (a *fakeScriptAgent) handle(request map[string]any) {
 			"agentInfo":       map[string]any{"name": "omp", "version": "19.0.0"},
 		})
 	case "session/new":
-		if a.scenario == "inline-return-without-entry" {
+		if a.scenario == "inline-return-without-entry" || a.scenario == "mixed-return" {
 			// The capture extension records the effective approval mode at
 			// session start.
 			a.writeFile("approval-mode.always-ask", "{}")
@@ -557,11 +590,38 @@ func (a *fakeScriptAgent) prompt(id any) {
 		a.writeFile(a.file, `{"toolCallId":"toolu_task"}`)
 		a.text("Inline child returned.")
 		a.pendingPrompt = id
+	case "mixed-return":
+		a.mixedReturnPrompt(id)
 	case "late-text":
 		a.lateTextPrompt(id)
 	case "overlap":
 		a.overlapPrompt(id)
 	}
+}
+
+func (a *fakeScriptAgent) mixedReturnPrompt(id any) {
+	const terminalCall = "task-terminal"
+	for _, call := range []string{terminalCall, a.call} {
+		a.update(map[string]any{"sessionUpdate": "tool_call", "toolCallId": call, "status": "pending", "title": "task"})
+		if terminalCall == a.call {
+			break
+		}
+	}
+	a.writeFile("inline-entry", "entered\n")
+	a.update(map[string]any{
+		"sessionUpdate": "tool_call_update", "toolCallId": terminalCall, "status": "completed",
+		"rawOutput": map[string]any{"details": map[string]any{
+			"async": map[string]any{"state": "completed", "jobId": "bg_1", "type": "task"},
+		}},
+	})
+	a.waitForFile("inline-gate")
+	a.writeFile("task-return", a.call)
+	a.waitForFile("task-return-gate")
+	a.update(map[string]any{
+		"sessionUpdate": "tool_call_update", "toolCallId": a.call, "status": "completed",
+		"rawOutput": map[string]any{"details": map[string]any{"kandevCaptureReturn": true}},
+	})
+	a.respond(id, map[string]any{"stopReason": "end_turn"})
 }
 
 func (a *fakeScriptAgent) bashPrompt(id any) {

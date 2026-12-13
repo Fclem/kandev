@@ -79,9 +79,9 @@ after a complete export. A failed capture can still leave a complete
 diagnostic export and returns a nonzero exit status.
 
 Review the artifact for secrets and host paths on the cache drive. For
-`task-batch`, also strip `details.kandevCaptureReturn` and add a header note
-that it was stripped. Copy only the reviewed, sanitized fixture into this
-directory as `<fixture>.jsonl`.
+`task-batch` and `task-mixed`, also strip `details.kandevCaptureReturn` and
+add a header note that it was stripped. Copy only the reviewed, sanitized
+fixture into this directory as `<fixture>.jsonl`.
 
 Before the first recorded fixture, run the dry runs that work order 01
 requires, inside the same image:

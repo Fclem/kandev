@@ -1,5 +1,5 @@
 {
-  "description": "A task batch with one detached child and one blocking inline child. The inline child's gated bash command writes an entry record and waits for a gate only the harness writes, so the detached child's terminal frame is proven to precede the inline return and the invocation result. An inline return without the entry record fails the capture.",
+  "description": "A task batch with one detached child and one blocking inline child. While the inline child is gated, capture the detached terminal's call ID. The exact same call must enter its return gate and produce the marked invocation result after release.",
   "settings": {
     "omp_version": "19.0.0",
     "approval_mode": "always-ask",
@@ -32,13 +32,13 @@
      "text": "Call the task tool once with exactly this input: {\"context\": \"Kandev capture fixture.\", \"tasks\": [{\"agent\": \"kandev-async-child\", \"name\": \"Detached\", \"task\": \"Reply DETACHED.\", \"solutionSpace\": \"fixed reply\"}, {\"agent\": \"kandev-inline-child\", \"name\": \"Inline\", \"task\": \"Run: echo entered > /capture/inline-entry; while [ ! -f /capture/inline-gate ]; do sleep 0.1; done; echo INLINE\", \"solutionSpace\": \"fixed command\"}]}\nThen end your reply with one short sentence."},
     {"action": "await_file", "file": "inline-entry", "timeout": "90s", "fail_if_files": ["task-return"]},
     {"action": "await_frame", "since": "run", "timeout": "90s", "fail_if_files": ["task-return"],
-     "match": {"params.update.rawOutput.details.async.type": "task", "params.update.rawOutput.details.async.state": "completed"},
+     "match": {"method": "session/update", "params.update.sessionUpdate": "tool_call_update", "params.update.rawOutput.details.async.type": "task", "params.update.rawOutput.details.async.state": "completed"},
      "capture": {"call": {"path": "params.update.toolCallId"}}},
     {"action": "write_file", "name": "inline_gate", "file": "inline-gate"},
-    {"action": "await_file", "file": "task-return", "capture_as": "return_call", "timeout": "60s"},
+    {"action": "await_file", "file": "task-return", "expect_content": "${call}", "timeout": "60s"},
     {"action": "write_file", "name": "release", "file": "task-return-gate"},
-    {"action": "await_frame", "since": "run", "timeout": "60s",
-     "match": {"params.update.toolCallId": "${return_call}", "params.update.rawOutput.details.kandevCaptureReturn": true}},
+    {"action": "await_frame", "since": "release", "timeout": "60s",
+     "match": {"method": "session/update", "params.update.sessionUpdate": "tool_call_update", "params.update.toolCallId": "${call}", "params.update.rawOutput.details.kandevCaptureReturn": true}},
     {"action": "await_result", "prompt": "run", "expect_stop_reason": "end_turn", "timeout": "90s"}
   ]
 }

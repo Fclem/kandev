@@ -428,14 +428,25 @@ func (s *scriptRun) stepFile(ctx context.Context, step ScriptStep) error {
 			return err
 		}
 	}
-	if step.CaptureAs == "" {
+	if step.CaptureAs == "" && step.ExpectContent == nil {
 		return nil
 	}
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return err
 	}
-	s.captures[step.CaptureAs] = strings.TrimSpace(string(data))
+	if step.ExpectContent != nil {
+		want, err := substituteCaptures(*step.ExpectContent, s.captures)
+		if err != nil {
+			return err
+		}
+		if string(data) != want {
+			return fmt.Errorf("%s contents = %q, want %q", step.File, data, want)
+		}
+	}
+	if step.CaptureAs != "" {
+		s.captures[step.CaptureAs] = strings.TrimSpace(string(data))
+	}
 	return nil
 }
 

@@ -136,7 +136,7 @@ only), `permissions`, and `invalid_if_files`. Actions:
 | `cancel` | | Sends the `session/cancel` notification. |
 | `await_frame` | `match`, `since`, `capture`, `save`, `timeout` | Waits for a notification whose JSON paths equal the given values. It scans every frame recorded since the named `since` step started, buffered frames included. |
 | `await_result` | `prompt`, `expect_stop_reason` | Waits for a named prompt's response. |
-| `await_file` / `write_file` / `read_file` | `file`, `content`, `capture_as` | Wait for, create, or read a file in `--scratch`. Paths cannot leave it. |
+| `await_file` / `write_file` / `read_file` | `file`, `content`, `capture_as`, `expect_content` | Wait for, create, or read a file in `--scratch`. Paths cannot leave it. `await_file` can require exact file contents with `expect_content`, which accepts `${name}` captures. |
 | `assert_reply_contains` | `prompt`, `contains` | Checks the named prompt's assistant text. |
 | `assert_frame_contains` | `frame`, `path`, `contains` | Checks the string at one exact path of a saved frame. An object or array value fails. |
 | `await_text_contains` | `prompt`, `since`, `contains` | Accumulates the prompt's text deltas from the `since` step on, so a value split across chunks matches. |

@@ -204,7 +204,9 @@ invocation, not to one job ID:
   On a uniquely owned live invocation, the tracker holds that terminal as
   pending evidence for its triple. When the matching `running` launch
   arrives, it creates the binding and settles it at once with the held
-  terminal. The wire does not mark an invocation's own result apart from
+  terminal. If a task already has an open aggregate, adopting a qualified
+  alias instead consumes that alias's exact held terminal before refreshing
+  or applying a later outcome. The wire does not mark its own result apart from
   progress (`acp-event-mapper.ts` emits both as the same
   `tool_call_update`), so no update clears held evidence. It is dropped,
   with no row, when the raw call ID becomes ambiguous or the scope ends.
@@ -342,12 +344,14 @@ Routing for frames whose triple is bound:
   and B creates no binding. Ambiguity does not block A's per-binding grace to
   `unknown`, scope retirement, or reap.
 - An unbound frame on the current invocation follows the ordinary tool path
-  while the prompt that started the invocation is open, even after the card
-  is terminal. OMP's zero-registration mixed batch sends `async.failed`
-  before its inline child runs and again with the final result
-  (`task/index.ts`), so the card keeps that result. Inside the starting
-  prompt, forwarding cannot be mistaken for a later prompt's progress. After
-  that prompt closes, such a frame is dropped from the tool path.
+  inside its launch prompt until the card closes. A zero-registration
+  mixed batch can report `async.failed` both before its inline child runs
+  and when it returns. After an earlier failure for the exact triple, only a
+  failure frame with a structured inline child result in `details.results`
+  can reach the closed card, once per invocation. Text changes and repeated
+  failure states alone do not prove an inline result. If OMP supplies no
+  distinguishable inline result, the card stays closed. This routing never
+  replaces the workload's first terminal outcome.
 - Frames with no valid `details.async` keep their ordinary handling.
 
 The design adds no card mutation path and no new card promise.

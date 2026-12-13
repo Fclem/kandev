@@ -91,6 +91,8 @@ export default function kandevCapture(pi: ExtensionAPI) {
 	let awaitingFirstRequest = false;
 	const idleRecorded = new Set<string>();
 	const deliveries = new Map<string, Set<string>>();
+	let gatedTaskCallId: string | undefined;
+	let taskReturnRecorded = false;
 
 	pi.on("session_start", async (_event, ctx) => {
 		const mode = lookup("tools.approvalMode")?.get(pi.pi.settings);
@@ -116,12 +118,22 @@ export default function kandevCapture(pi: ExtensionAPI) {
 		if (GUARDED_TOOLS.has(event.toolName) && !matches(guard.allow, event.toolName, input)) {
 			return { block: true, reason: `capture guard: ${event.toolName} input is not the fixture's input` };
 		}
+		if (event.toolName === "task" && guard.task_return_gate) {
+			if (gatedTaskCallId !== undefined || !event.toolCallId ||
+				canonical(input) !== canonical(guard.task_return_gate.tool_call_input)) {
+				return { block: true, reason: "capture guard: expected only one gated task invocation" };
+			}
+			gatedTaskCallId = event.toolCallId;
+		}
 	});
 
 	pi.on("tool_result", async event => {
-		const gate = guard.task_return_gate;
-		if (!gate || event.toolName !== "task" || canonical(event.input) !== canonical(gate.tool_call_input)) return;
-		fs.writeFileSync(path.join(dir, "task-return"), event.toolCallId);
+		if (event.toolName !== "task" || gatedTaskCallId === undefined ||
+			event.toolCallId !== gatedTaskCallId || taskReturnRecorded) return;
+		taskReturnRecorded = true;
+		const file = path.join(dir, "task-return");
+		fs.writeFileSync(`${file}.pending`, gatedTaskCallId);
+		fs.renameSync(`${file}.pending`, file);
 		const deadline = Date.now() + GATE_LIMIT_MS;
 		while (!fs.existsSync(path.join(dir, "task-return-gate"))) {
 			if (Date.now() > deadline) {

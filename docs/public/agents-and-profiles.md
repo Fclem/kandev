@@ -116,6 +116,11 @@ has stopped, a previously recorded job without a recoverable outcome moves
 to History as **Ended**, not **Completed**. A job that was never recorded does
 not appear.
 
+OMP task batches can mix detached and inline children. After the launch card
+closes, Kandev does not forward detached job updates to it. An inline result
+can still appear in its original turn if no detached child registered and
+OMP reports the inline result separately from job progress.
+
 #### OpenCode terminal outcomes
 
 Kandev can supply a small integration plugin to supported OpenCode v2 task

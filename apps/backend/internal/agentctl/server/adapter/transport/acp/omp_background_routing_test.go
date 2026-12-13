@@ -27,7 +27,7 @@ func TestOMPJobCardRouting(t *testing.T) {
 	})
 
 	t.Run("zero-registration mixed batch keeps its inline result and creates no row", func(t *testing.T) {
-		for _, order := range [][]string{{"failed", "failed"}, {"failed", "result"}} {
+		for _, order := range [][]string{{"failed", "failed"}, {"failed", "text-only"}, {"failed", "result"}} {
 			h := newOMPHarness(t)
 			h.openPrompt()
 			h.toolCall("call-t", map[string]any{"tasks": []any{map[string]any{"agent": "inline"}}})
@@ -36,11 +36,18 @@ func TestOMPJobCardRouting(t *testing.T) {
 				t.Fatalf("order %v: first async.failed must reach the card", order)
 			}
 			last := failed
-			if order[1] == "result" {
-				last = ompAsyncOutput("failed", "inline", "task", "inline child result", nil)
+			want := ompRouteJobOnly
+			switch order[1] {
+			case "text-only":
+				last = ompAsyncOutput("failed", "inline", "task", "different text is not proof of an inline result", nil)
+			case "result":
+				last = ompAsyncOutput("failed", "inline", "task", "inline child result", map[string]any{
+					"results": []any{map[string]any{"id": "inline"}},
+				})
+				want = ompRouteOrdinary
 			}
-			if got := h.update("call-t", ompStatusError, last); got != ompRouteOrdinary {
-				t.Fatalf("order %v: the inline result must reach the card inside its prompt", order)
+			if got := h.update("call-t", ompStatusError, last); got != want {
+				t.Fatalf("order %v: routing = %v, want %v", order, got, want)
 			}
 			h.closePrompt()
 			if len(h.emitted) != 0 {

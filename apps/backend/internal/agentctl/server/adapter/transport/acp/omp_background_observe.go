@@ -213,22 +213,23 @@ func (t *ompJobTracker) observeUnboundLocked(scope *ompScope, inv *ompInvocation
 		// running evidence to identify this job. Never credit the new prompt.
 		return ompRouteJobOnly, false
 	}
-	owned := scope.owns(inv, f.callID)
-	routing := ompRouteOrdinary
-	switch {
-	case !owned:
-	// Unbound terminal frames can still carry a mixed task's inline result.
-	case t.launchPromptOpenLocked(inv) && (!inv.cardTerminal || async.terminal()):
-		routing = t.forwardLocked(inv, f)
-	default:
-		routing = ompRouteJobOnly
-	}
-	if !owned {
-		return routing, false
+	if !scope.owns(inv, f.callID) {
+		return ompRouteOrdinary, false
 	}
 	triple := ompTriple{typ: async.Type, callID: f.callID, jobID: async.JobID}
-	if async.terminal() {
-		t.holdTerminalLocked(scope, triple, readOMPTerminal(async, f))
+	terminal := async.terminal()
+	inlineResult := false
+	if terminal {
+		prior := t.holdTerminalLocked(scope, triple, async, f)
+		// With no registered job, OMP's mixed task reports failure both
+		// before its inline child runs and when it returns that result.
+		inlineResult = async.Type == ompTypeTask && async.State == ompStateFailed && prior == streams.RunStateFailed
+	}
+	routing := ompRouteJobOnly
+	if t.launchPromptOpenLocked(inv) && (!inv.cardTerminal || inlineResult) {
+		routing = t.forwardLocked(inv, f)
+	}
+	if terminal {
 		return routing, false
 	}
 	return routing, t.bindLocked(scope, inv, triple, f)
@@ -319,22 +320,20 @@ func ompRunState(state string) streams.RunState {
 	}
 }
 
-// holdTerminalLocked keeps a terminal that arrived before its launch. The
-// connection-wide cap discards the oldest; no terminal is ever synthesized
-// for it.
-func (t *ompJobTracker) holdTerminalLocked(scope *ompScope, triple ompTriple, result ompTerminal) {
-	entry := ompHeld{scope: scope, triple: triple, terminal: result}
-	for i, held := range t.held {
+// holdTerminalLocked keeps the first terminal for an unbound triple and
+// returns its state on a repeat. The connection-wide cap discards the oldest.
+func (t *ompJobTracker) holdTerminalLocked(scope *ompScope, triple ompTriple, async ompAsync, f ompFrame) streams.RunState {
+	for _, held := range t.held {
 		if held.scope == scope && held.triple == triple {
-			t.held[i] = entry
-			return
+			return held.terminal.state
 		}
 	}
 	if len(t.held) >= ompHeldTerminalCap {
 		t.held[0] = ompHeld{}
 		t.held = t.held[1:]
 	}
-	t.held = append(t.held, entry)
+	t.held = append(t.held, ompHeld{scope: scope, triple: triple, terminal: readOMPTerminal(async, f)})
+	return ""
 }
 
 func (t *ompJobTracker) takeHeldLocked(scope *ompScope, triple ompTriple) (ompHeld, bool) {

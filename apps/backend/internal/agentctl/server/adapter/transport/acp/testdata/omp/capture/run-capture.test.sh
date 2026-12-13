@@ -3,8 +3,9 @@ set -euo pipefail
 
 src=$(cd "$(dirname "$0")" && pwd)
 scratch=$(cd -P -- "$HOME/.cache/tmp" && pwd)
-source_device=$(findmnt -rn -o SOURCE --target "$scratch")
-[[ $source_device =~ ^/dev/sdd[0-9]*(\[.*\])?$ ]] || { echo "test scratch is not on /dev/sdd" >&2; exit 1; }
+cache_uuid=bdea9e5b-2aad-465b-bc28-9341cd97c078
+scratch_uuid=$(findmnt -rn -o UUID --target "$scratch")
+[[ $scratch_uuid == "$cache_uuid" ]] || { echo "test scratch is not on clem-cache ($cache_uuid)" >&2; exit 1; }
 root=$(mktemp -d "$scratch/omp-capture-test.XXXXXX")
 trap 'rm -rf "$root"' EXIT
 export TMPDIR=/dev/shm/omp-capture-test-do-not-create
@@ -116,10 +117,43 @@ run() {
 
 fail() { printf '%s\n%s\n' "$1" "$msg" >&2; exit 1; }
 artifact="$out/bash-complete.jsonl.unreviewed"
+
+findmnt() {
+  if [[ $# == 5 && $1 == -rn && $2 == -o && $4 == --target ]]; then
+    case "$3" in
+      SOURCE) if [[ -n ${CAPTURE_TEST_SOURCE:-} ]]; then printf '%s\n' "$CAPTURE_TEST_SOURCE"; return; fi ;;
+      UUID) if [[ $5 == "${CAPTURE_TEST_BAD_PATH:-}" ]]; then printf '%s\n' "$CAPTURE_TEST_BAD_UUID"; return; fi ;;
+    esac
+  fi
+  command findmnt "$@"
+}
+mktemp() {
+  if [[ -n ${CAPTURE_TEST_BAD_PATH:-} ]]; then printf 'mktemp\n' >>"$EXPORT_LOG"; fi
+  command mktemp "$@"
+}
+export -f findmnt mktemp
+
+ln -s "$out" "$root/output-link"
+printf 'previous capture\n' >"$artifact"
+for path in "$out" "$OMP_CAPTURE_DOCKER_ROOT/data"; do
+  for uuid in 00000000-0000-0000-0000-000000000001 ''; do
+    : >"$EXPORT_LOG"
+    status=0
+    msg=$(CAPTURE_TEST_SOURCE=/dev/sdd CAPTURE_TEST_BAD_PATH="$path" CAPTURE_TEST_BAD_UUID="$uuid" \
+      bash "$fixtures/capture/run-capture.sh" bash-complete "$root/key.env" "$root/output-link" 2>&1) || status=$?
+    [[ $status == 2 && $msg == *"$cache_uuid"* && $msg == *"$path"* && ! -s $EXPORT_LOG &&
+      $(cat "$artifact") == 'previous capture' ]] || fail 'wrong or blank filesystem UUID did not fail before mutation'
+  done
+done
+CAPTURE_TEST_SOURCE=/dev/sdz run 0 0
+[[ $status == 0 && $msg == *recorded* && $(cat "$artifact") == 'new capture' ]] ||
+  fail 'renumbered device with the capture filesystem UUID was rejected'
+rm "$artifact"
+
 status=0
 : >"$EXPORT_LOG"
 msg=$(bash "$fixtures/capture/run-capture.sh" bash-complete "$root/key.env" /dev/shm 2>&1) || status=$?
-[[ $status != 0 && $msg == *'/dev/sdd'* && ! -s $EXPORT_LOG ]] || fail 'off-cache destination did not fail before Docker'
+[[ $status != 0 && $msg == *"$cache_uuid"* && ! -s $EXPORT_LOG ]] || fail 'off-cache destination did not fail before Docker'
 status=0
 msg=$(bash "$fixtures/capture/run-capture.sh" bash-complete "$root/key.env" "$fixtures" 2>&1) || status=$?
 [[ $status != 0 && $msg == *'outside the checkout'* && ! -s $EXPORT_LOG ]] || fail 'cache-backed checkout accepted raw output'
@@ -142,7 +176,8 @@ done
 ln -s /dev/shm "$OMP_CAPTURE_DOCKER_ROOT/data/overlay2"
 status=0
 msg=$(bash "$fixtures/capture/run-capture.sh" bash-complete "$root/key.env" "$out" 2>&1) || status=$?
-[[ $status != 0 && $msg == *'/dev/sdd'* && ! -s $EXPORT_LOG ]] || fail 'unverified snapshot storage reached Docker'
+[[ $status != 0 && $msg == *'capture Docker:'* && $msg == *"$OMP_CAPTURE_DOCKER_ROOT/data/overlay2"* &&
+  ! -s $EXPORT_LOG ]] || fail 'unverified snapshot storage reached Docker'
 rm "$OMP_CAPTURE_DOCKER_ROOT/data/overlay2"
 printf 'previous capture\n' >"$artifact"
 run 17 0

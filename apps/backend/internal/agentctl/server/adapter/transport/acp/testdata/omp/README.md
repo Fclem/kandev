@@ -26,18 +26,26 @@ no containerd endpoint. The built-in BuildKit builder uses this same Engine.
 
 For example, provision in the isolated Linux environment, using its local
 `dockerd` and a system-installed Docker Buildx plugin. Create the private
-directories on the verified mount before starting the daemon:
+directories on clem-cache (filesystem UUID
+`bdea9e5b-2aad-465b-bc28-9341cd97c078`) before starting the daemon.
+Check the UUID, not the kernel device name. Resolve each destination
+and check its deepest existing ancestor before creating files or directories:
 
 ```bash
 set -e
 cache=/mnt/clem-cache
-[[ $(findmnt -rn -o SOURCE --target "$cache") == /dev/sdd ]]
-root="$cache/omp-capture-docker"
+root=$(realpath -m -- "$cache/omp-capture-docker")
+require_capture_cache() {
+  local path uuid
+  path=$(realpath -m -- "$1")
+  while [[ ! -e $path ]]; do path=$(dirname -- "$path"); done
+  uuid=$(findmnt -rn -o UUID --target "$path")
+  [[ $uuid == bdea9e5b-2aad-465b-bc28-9341cd97c078 ]]
+}
+require_capture_cache "$root"
+for dir in "$root"/{data,exec,tmp,daemon.json}; do require_capture_cache "$dir"; done
 mkdir -p -m 700 -- "$root"/{data,exec,tmp}
 printf '%s\n' '{"features":{"containerd-snapshotter":false}}' >"$root/daemon.json"
-for dir in "$root" "$root"/{data,exec,tmp}; do
-  [[ $(findmnt -rn -o SOURCE --target "$dir") == /dev/sdd ]]
-done
 DOCKER_TMPDIR="$root/tmp" dockerd --config-file "$root/daemon.json" \
   --host "unix://$root/docker.sock" --pidfile "$root/docker.pid" \
   --data-root "$root/data" --exec-root "$root/exec" \
@@ -52,10 +60,14 @@ environment:
 ```bash
 set -e
 cache=/mnt/clem-cache
-[[ $(findmnt -rn -o SOURCE --target "$cache") == /dev/sdd ]]
-mkdir -p -m 700 -- "$cache/omp-captures"
+output=$(realpath -m -- "$cache/omp-captures")
+path=$output
+while [[ ! -e $path ]]; do path=$(dirname -- "$path"); done
+uuid=$(findmnt -rn -o UUID --target "$path")
+[[ $uuid == bdea9e5b-2aad-465b-bc28-9341cd97c078 ]]
+mkdir -p -m 700 -- "$output"
 OMP_CAPTURE_DOCKER_ROOT="$cache/omp-capture-docker" \
-  capture/run-capture.sh bash-complete "$cache/omp-capture-key.env" "$cache/omp-captures"
+  capture/run-capture.sh bash-complete "$cache/omp-capture-key.env" "$output"
 ```
 
 The script builds `acpdbg` for linux, stages `omp` 19.0.0, the extension,

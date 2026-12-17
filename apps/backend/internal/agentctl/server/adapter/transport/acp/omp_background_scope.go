@@ -173,6 +173,12 @@ func (t *ompJobTracker) dropScopeHeldLocked(scope *ompScope) {
 	}
 	clear(t.held[len(kept):])
 	t.held = kept
+	for key := range t.lostFirst {
+		if key.scope == scope {
+			delete(t.lostFirst, key)
+		}
+	}
+	scope.lostFirstOverflow = false
 }
 
 // freeze stops the tracker at subprocess end or teardown: no frame is
@@ -183,6 +189,7 @@ func (t *ompJobTracker) freeze() {
 	t.frozen = true
 	t.stopTimerLocked()
 	t.held = nil
+	t.lostFirst = nil
 }
 
 // reap places the final projection of every binding of every scope of this
@@ -194,6 +201,7 @@ func (t *ompJobTracker) reap() {
 	t.frozen = true
 	t.stopTimerLocked()
 	t.held = nil
+	t.lostFirst = nil
 	wake := false
 	for _, scope := range t.scopeOrder {
 		for _, b := range scope.bindings {

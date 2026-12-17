@@ -4701,3 +4701,31 @@ Base: `b614f056c689d8959c4b26f00a9f81c5bffff878`.
   settlement, raw-ID reuse and native-scope retirement remain covered.
 - No process restart, live provider, or browser coverage in this round.
   Round 43 stays open; round 47 has not been integrated or reviewed.
+
+### Round 48: retired alias routing and held-terminal overflow
+
+Base: `226cbef030c6ebba29c66384aa887ab3ee6c4613`.
+
+- AC-012.3: `TestReview48QualifiedLateAliasRemainsJobOnlyAfterCallReuse`
+  reproduced one stale foreground event in the second real ACP prompt.
+  A qualified registered alias now survives raw-ID reuse as routing identity
+  only. The original completed/17 observation is unchanged until reap
+  reprojects that same outcome.
+- AC-012.4: `TestReview48OverflowDoesNotReholdConflictingTerminal` reproduced
+  premature failure when running arrived after a conflicting pre-bind
+  terminal replaced the evicted first result. Exact markers are bounded;
+  saturation discards unproven pre-bind terminals in the affected scope.
+  Both cases reconcile to running, then unknown at grace without post-bind
+  evidence, and settle when a real post-bind result arrives.
+  `TestReview48OverflowDoesNotSettleTaskOnAliasAdoption` proves the same
+  boundary for a registered task alias.
+- RED: `go test -trimpath -race -v -count=1 -timeout=40s -run '^TestReview48' ./internal/agentctl/server/adapter/transport/acp`
+  failed on the stale foreground event and the premature settlements.
+- GREEN from `apps/backend`: `go test -trimpath -race -v -count=1 -timeout=40s -run
+  '^(TestReview4[678].*|TestRound4[45]OMPTerminal.*|TestOMPJobScopeFencing|TestOMPJobCardRouting|TestOMPTaskRekeyUsesInvocationAggregateIncludingTombstone|TestOMPAdapterTracksLiveJobAndKeepsJobFramesOffTerminalCard|TestReview28ReboundRetiredTaskRekeyStaysOffForeground)$'
+  ./internal/agentctl/server/adapter/transport/acp` passed, including
+  retained first-terminal, replay, raw-ID reuse and scope-retirement controls.
+  `gofmt -l` reported no differences on the four changed Go files.
+- The change owns ingress routing and in-memory evidence only. No process
+  restart, live provider, browser, or blanket verification was run. Round 43
+  remains open; this is not integration or approval of WO02.

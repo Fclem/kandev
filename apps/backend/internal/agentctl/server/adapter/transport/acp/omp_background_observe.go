@@ -71,7 +71,7 @@ func (t *ompJobTracker) observeLiveFrameLocked(scope *ompScope, f ompFrame) (omp
 		return ompRouteJobOnly, false
 	}
 	if b := scope.taskAggregate(inv, async); b != nil {
-		// An unfamiliar ID can only rekey the aggregate while the call
+		// An unfamiliar ID can only join the aggregate while the call
 		// is unambiguous. Exact matches above need no alias inference.
 		if !scope.owns(inv, f.callID) {
 			return ompRouteJobOnly, false
@@ -202,15 +202,24 @@ func (t *ompJobTracker) observeBoundLocked(b *ompBinding, inv *ompInvocation, as
 	if b.inv == inv && !inv.cardTerminal && t.launchPromptOpenLocked(inv) {
 		routing = t.forwardLocked(inv, f)
 	}
-	if b.ambiguous || b.retired {
+	if b.ambiguous {
 		return routing, false
 	}
 	if !b.jobIDs[async.JobID] {
+		// A qualified alias of a retired aggregate is routing evidence only.
 		b.jobIDs[async.JobID] = true
 		triple := ompTriple{typ: async.Type, callID: f.callID, jobID: async.JobID}
-		if held, ok := t.takeHeldLocked(b.scope, triple); ok {
+		lost := t.lostFirstTerminalLocked(ompHeldKey{scope: b.scope, triple: triple})
+		if held, ok := t.takeHeldLocked(b.scope, triple); ok && !b.retired {
 			return routing, t.settleLocked(b, held.terminal)
 		}
+		if lost && async.terminal() {
+			// This frame adopted the alias; it is not post-bind evidence.
+			return routing, false
+		}
+	}
+	if b.retired {
+		return routing, false
 	}
 	if async.terminal() {
 		return routing, t.settleLocked(b, readOMPTerminal(async, f))
@@ -349,24 +358,50 @@ func ompRunState(state string) streams.RunState {
 }
 
 // holdTerminalLocked keeps the first terminal for an unbound triple and
-// returns its state on a repeat. The connection-wide cap discards the oldest.
+// returns its state on a repeat. Overflow discards only the oldest payload.
 func (t *ompJobTracker) holdTerminalLocked(scope *ompScope, triple ompTriple, async ompAsync, f ompFrame) streams.RunState {
+	key := ompHeldKey{scope: scope, triple: triple}
 	for _, held := range t.held {
-		if held.scope == scope && held.triple == triple {
+		if held.ompHeldKey == key {
 			return held.terminal.state
 		}
 	}
+	if t.lostFirstTerminalLocked(key) {
+		return ""
+	}
 	if len(t.held) >= ompHeldTerminalCap {
+		t.markLostFirstTerminalLocked(t.held[0].ompHeldKey)
 		t.held[0] = ompHeld{}
 		t.held = t.held[1:]
 	}
-	t.held = append(t.held, ompHeld{scope: scope, triple: triple, terminal: readOMPTerminal(async, f)})
+	t.held = append(t.held, ompHeld{ompHeldKey: key, terminal: readOMPTerminal(async, f)})
 	return ""
 }
 
+func (t *ompJobTracker) lostFirstTerminalLocked(key ompHeldKey) bool {
+	_, lost := t.lostFirst[key]
+	return lost || key.scope.lostFirstOverflow
+}
+
+func (t *ompJobTracker) markLostFirstTerminalLocked(key ompHeldKey) {
+	if key.scope.lostFirstOverflow {
+		return
+	}
+	if len(t.lostFirst) >= ompHeldTerminalCap {
+		key.scope.lostFirstOverflow = true
+		return
+	}
+	if t.lostFirst == nil {
+		t.lostFirst = make(map[ompHeldKey]struct{})
+	}
+	t.lostFirst[key] = struct{}{}
+}
+
 func (t *ompJobTracker) takeHeldLocked(scope *ompScope, triple ompTriple) (ompHeld, bool) {
+	key := ompHeldKey{scope: scope, triple: triple}
+	delete(t.lostFirst, key)
 	for i, held := range t.held {
-		if held.scope == scope && held.triple == triple {
+		if held.ompHeldKey == key {
 			t.held = slices.Delete(t.held, i, i+1)
 			return held, true
 		}
@@ -383,4 +418,9 @@ func (t *ompJobTracker) dropHeldLocked(scope *ompScope, callID string) {
 	}
 	clear(t.held[len(kept):])
 	t.held = kept
+	for key := range t.lostFirst {
+		if key.scope == scope && key.triple.callID == callID {
+			delete(t.lostFirst, key)
+		}
+	}
 }

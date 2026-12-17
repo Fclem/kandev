@@ -208,11 +208,18 @@ type ompScope struct {
 	possiblyOwned   map[string]bool
 	bindings        []*ompBinding
 	byTriple        map[ompTriple]*ompBinding
+	// Once exact lost-first tracking saturates, no new pre-bind terminal
+	// can be proven first in this scope. Exact held and bound evidence still wins.
+	lostFirstOverflow bool
+}
+
+type ompHeldKey struct {
+	scope  *ompScope
+	triple ompTriple
 }
 
 type ompHeld struct {
-	scope    *ompScope
-	triple   ompTriple
+	ompHeldKey
 	terminal ompTerminal
 }
 
@@ -251,6 +258,7 @@ type ompJobTracker struct {
 	replayStaged map[string]map[string]bool
 	current      string
 	held         []ompHeld
+	lostFirst    map[ompHeldKey]struct{}
 
 	promptOpen   bool
 	promptToken  uint64

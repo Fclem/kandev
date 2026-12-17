@@ -178,7 +178,6 @@ func (t *ompJobTracker) dropScopeHeldLocked(scope *ompScope) {
 			delete(t.lostFirst, key)
 		}
 	}
-	scope.lostFirstOverflow = false
 }
 
 // freeze stops the tracker at subprocess end or teardown: no frame is

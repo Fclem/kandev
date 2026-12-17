@@ -209,7 +209,7 @@ func (t *ompJobTracker) observeBoundLocked(b *ompBinding, inv *ompInvocation, as
 		// A qualified alias of a retired aggregate is routing evidence only.
 		b.jobIDs[async.JobID] = true
 		triple := ompTriple{typ: async.Type, callID: f.callID, jobID: async.JobID}
-		lost := t.lostFirstTerminalLocked(ompHeldKey{scope: b.scope, triple: triple})
+		lost := t.lostFirstTerminalLocked(inv, ompHeldKey{scope: b.scope, triple: triple})
 		if held, ok := t.takeHeldLocked(b.scope, triple); ok && !b.retired {
 			return routing, t.settleLocked(b, held.terminal)
 		}
@@ -241,7 +241,7 @@ func (t *ompJobTracker) observeUnboundLocked(scope *ompScope, inv *ompInvocation
 	inLaunchPrompt := t.launchPromptOpenLocked(inv)
 	mayForward := !inv.cardTerminal
 	if terminal {
-		prior := t.holdTerminalLocked(scope, triple, async, f)
+		prior := t.holdTerminalLocked(inv, ompHeldKey{scope: scope, triple: triple}, async, f)
 		// In a zero-registration mixed task only the return has inline
 		// results; known detached work goes through the bound path.
 		if inLaunchPrompt && !inv.inlineResultForwarded && async.Type == ompTypeTask &&
@@ -359,14 +359,13 @@ func ompRunState(state string) streams.RunState {
 
 // holdTerminalLocked keeps the first terminal for an unbound triple and
 // returns its state on a repeat. Overflow discards only the oldest payload.
-func (t *ompJobTracker) holdTerminalLocked(scope *ompScope, triple ompTriple, async ompAsync, f ompFrame) streams.RunState {
-	key := ompHeldKey{scope: scope, triple: triple}
+func (t *ompJobTracker) holdTerminalLocked(inv *ompInvocation, key ompHeldKey, async ompAsync, f ompFrame) streams.RunState {
 	for _, held := range t.held {
 		if held.ompHeldKey == key {
 			return held.terminal.state
 		}
 	}
-	if t.lostFirstTerminalLocked(key) {
+	if t.lostFirstTerminalLocked(inv, key) {
 		return ""
 	}
 	if len(t.held) >= ompHeldTerminalCap {
@@ -378,17 +377,19 @@ func (t *ompJobTracker) holdTerminalLocked(scope *ompScope, triple ompTriple, as
 	return ""
 }
 
-func (t *ompJobTracker) lostFirstTerminalLocked(key ompHeldKey) bool {
+func (t *ompJobTracker) lostFirstTerminalLocked(inv *ompInvocation, key ompHeldKey) bool {
 	_, lost := t.lostFirst[key]
-	return lost || key.scope.lostFirstOverflow
+	return lost || inv.lostFirstUncertain
 }
 
 func (t *ompJobTracker) markLostFirstTerminalLocked(key ompHeldKey) {
-	if key.scope.lostFirstOverflow {
+	// Only the unambiguous current invocation can have held evidence.
+	inv := key.scope.currentInvocation(key.triple.callID)
+	if inv.lostFirstUncertain {
 		return
 	}
 	if len(t.lostFirst) >= ompHeldTerminalCap {
-		key.scope.lostFirstOverflow = true
+		inv.lostFirstUncertain = true
 		return
 	}
 	if t.lostFirst == nil {

@@ -164,6 +164,8 @@ type ompInvocation struct {
 	title                 string
 	// launchTitles is set only for a plausible launch.
 	launchTitles *ompLaunchTitles
+	// Set when a held terminal was evicted without room for an exact marker.
+	lostFirstUncertain bool
 }
 
 // ompLaunchTitles holds the structured title inputs of a plausible launch,
@@ -208,9 +210,6 @@ type ompScope struct {
 	possiblyOwned   map[string]bool
 	bindings        []*ompBinding
 	byTriple        map[ompTriple]*ompBinding
-	// Once exact lost-first tracking saturates, no new pre-bind terminal
-	// can be proven first in this scope. Exact held and bound evidence still wins.
-	lostFirstOverflow bool
 }
 
 type ompHeldKey struct {

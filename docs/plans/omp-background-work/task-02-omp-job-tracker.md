@@ -4729,3 +4729,23 @@ Base: `226cbef030c6ebba29c66384aa887ab3ee6c4613`.
 - The change owns ingress routing and in-memory evidence only. No process
   restart, live provider, browser, or blanket verification was run. Round 43
   remains open; this is not integration or approval of WO02.
+
+### Round 49: invocation-local lost terminal evidence
+
+Base: `47b642584b0bec4b46d4c7d7eac59ca8c9cce3e1`.
+
+- AC-012.4: keep bounded exact lost-terminal markers. If a marker cannot
+  be stored, flag only the invocation whose first terminal was evicted.
+  Exact held evidence still wins; a conflicting terminal on alias adoption
+  cannot replace an evicted first outcome. Only later, bound evidence settles it.
+- RED: focused ACP `go test -trimpath -race -v -count=1 -timeout=40s -run
+  '^TestReview49'` passed the 512-input control and failed at 513 and on
+  fresh terminal-first retention.
+- GREEN: same test flags with
+  `^(TestReview4[6789].*|TestRound4[45]OMPTerminal.*|TestOMPJobScopeFencing|TestOMPJobCardRouting|TestOMPTaskRekeyUsesInvocationAggregateIncludingTombstone|TestOMPAdapterTracksLiveJobAndKeepsJobFramesOffTerminalCard|TestOMPAdapterLoadReplayFramesStayUntracked|TestOMPAdapterNativeReplacementRetiresScope|TestReview28ReboundRetiredTaskRekeyStaysOffForeground)$`
+  passed. The fresh task settles with the original WorkID and exit 23 in
+  both 512- and 513-input cases. First-terminal retention, exact and saturated
+  alias adoption, late-alias routing, replay, and scope fencing passed.
+  `gofmt -l` reported no differences on the five changed Go files.
+- In-memory observation evidence only. No live capture, restart, browser,
+  or broad checks. Round 43 remains open; WO02 is not integrated or approved.

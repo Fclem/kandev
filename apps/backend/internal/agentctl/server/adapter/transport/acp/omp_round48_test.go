@@ -90,21 +90,26 @@ func TestReview48OverflowDoesNotReholdConflictingTerminal(t *testing.T) {
 
 // @covers AC-AGENTS-BACKGROUND-WORK-012.4
 func TestReview48OverflowDoesNotSettleTaskOnAliasAdoption(t *testing.T) {
-	h := newOMPHarness(t)
-	h.openPrompt()
-	h.toolCall(round46TaskCall, nil)
-	h.update(round46TaskCall, ompStatusDone, ompAsyncOutput("completed", round46Registered, "task", "", map[string]any{"exitCode": float64(17)}))
-	review48HoldOtherTerminals(h, 0, ompHeldTerminalCap)
-	h.update(round46TaskCall, ompStatusDone, ompAsyncOutput("running", round46Provisional, "task", "", nil))
-	h.update(round46TaskCall, ompStatusError, ompAsyncOutput("failed", round46Registered, "task", "", map[string]any{"exitCode": float64(91)}))
-	requireOMPStates(t, h.emitted, streams.RunStateRunning)
+	for name, earlier := range map[string]int{"exact lost evidence": 0, "lost evidence saturated": ompHeldTerminalCap} {
+		t.Run(name, func(t *testing.T) {
+			h := newOMPHarness(t)
+			h.openPrompt()
+			review48HoldOtherTerminals(h, 0, earlier)
+			h.toolCall(round46TaskCall, nil)
+			h.update(round46TaskCall, ompStatusDone, ompAsyncOutput("completed", round46Registered, "task", "", map[string]any{"exitCode": float64(17)}))
+			review48HoldOtherTerminals(h, earlier, ompHeldTerminalCap)
+			h.update(round46TaskCall, ompStatusDone, ompAsyncOutput("running", round46Provisional, "task", "", nil))
+			h.update(round46TaskCall, ompStatusError, ompAsyncOutput("failed", round46Registered, "task", "", map[string]any{"exitCode": float64(91)}))
+			requireOMPStates(t, h.emitted, streams.RunStateRunning)
 
-	h.update(round46TaskCall, ompStatusDone, ompAsyncOutput("completed", round46Registered, "task", "", map[string]any{"exitCode": float64(23)}))
-	requireOMPStates(t, h.emitted, streams.RunStateRunning, streams.RunStateCompleted)
-	settled := h.emitted[1]
-	require.Equal(t, h.emitted[0].WorkID, settled.WorkID)
-	require.NotNil(t, settled.ExitCode)
-	require.Equal(t, 23, *settled.ExitCode)
+			h.update(round46TaskCall, ompStatusDone, ompAsyncOutput("completed", round46Registered, "task", "", map[string]any{"exitCode": float64(23)}))
+			requireOMPStates(t, h.emitted, streams.RunStateRunning, streams.RunStateCompleted)
+			settled := h.emitted[1]
+			require.Equal(t, h.emitted[0].WorkID, settled.WorkID)
+			require.NotNil(t, settled.ExitCode)
+			require.Equal(t, 23, *settled.ExitCode)
+		})
+	}
 }
 
 func review48HoldOtherTerminals(h *ompHarness, start, count int) {

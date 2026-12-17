@@ -1,5 +1,5 @@
 {
-  "description": "A task batch with one detached child and one blocking inline child. While the inline child is gated, capture the detached terminal's call ID. The exact same call must enter its return gate and produce the marked invocation result after release.",
+  "description": "A task batch with one detached child and one blocking inline child. While the inline child is gated, capture the detached terminal's call ID. The exact same call must enter its return gate and produce the marked invocation result with the sole inline child's structured ID after release.",
   "settings": {
     "omp_version": "19.0.0",
     "approval_mode": "always-ask",
@@ -38,7 +38,8 @@
     {"action": "await_file", "file": "task-return", "expect_content": "${call}", "timeout": "60s"},
     {"action": "write_file", "name": "release", "file": "task-return-gate"},
     {"action": "await_frame", "since": "release", "timeout": "60s",
-     "match": {"method": "session/update", "params.update.sessionUpdate": "tool_call_update", "params.update.toolCallId": "${call}", "params.update.rawOutput.details.kandevCaptureReturn": true}},
+     "match": {"method": "session/update", "params.update.sessionUpdate": "tool_call_update", "params.update.toolCallId": "${call}", "params.update.rawOutput.details.kandevCaptureReturn": true},
+     "capture": {"inlineIDPrefix": {"path": "params.update.rawOutput.details.results[0].id", "regex": "^([\\s\\S])"}}},
     {"action": "await_result", "prompt": "run", "expect_stop_reason": "end_turn", "timeout": "90s"}
   ]
 }

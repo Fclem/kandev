@@ -4686,3 +4686,18 @@ Base: `b614f056c689d8959c4b26f00a9f81c5bffff878`.
 - No process restart recovery, browser, or provider execution was exercised.
   These regressions target ingress ordering, workload settlement and
   in-process scope/reap fences. Round 43 remains open.
+
+### Round 47: same-handle replay fences new task aliases
+
+- AC-012.4/.6: `TestReview47LoadReplayFencesUnqualifiedNewTaskAlias`
+  drives a same-handle `session/load` over ACP. RED changed the running
+  provisional job to completed/17 by consuming the held result under an
+  unqualified registered alias. GREEN rejects that alias's running and
+  terminal evidence without dropping the existing binding's exact
+  provisional failure/91. Reap preserves that terminal.
+- GREEN from `apps/backend`: `go test -trimpath -race -v -count=1 -timeout=40s -run
+  '^(TestReview47LoadReplayFencesUnqualifiedNewTaskAlias|TestReview46.*|TestOMPAdapterLoadReplayFramesStayUntracked|TestOMPAdapterNativeReplacementRetiresScope|TestReview28ReboundRetiredTaskRekeyStaysOffForeground)$'
+  ./internal/agentctl/server/adapter/transport/acp`. Qualified alias
+  settlement, raw-ID reuse and native-scope retirement remain covered.
+- No process restart, live provider, or browser coverage in this round.
+  Round 43 stays open; round 47 has not been integrated or reviewed.

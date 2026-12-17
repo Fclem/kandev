@@ -314,27 +314,37 @@ func TestReview46MixedCaptureRejectsAnotherCallTerminal(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, tc := range []struct {
-		name       string
-		returnCall string
-		wantError  bool
+		name              string
+		returnCall        string
+		scenario          string
+		wantMissingInline bool
+		wantWrongID       bool
 	}{
-		{name: "same call", returnCall: "task-terminal"},
-		{name: "another call", returnCall: "task-other", wantError: true},
+		{name: "same call with inline child", returnCall: "task-terminal", scenario: "mixed-return"},
+		{name: "same call without results", returnCall: "task-terminal", scenario: "mixed-return-without-results", wantMissingInline: true},
+		{name: "same call with empty child ID", returnCall: "task-terminal", scenario: "mixed-return-empty-id", wantMissingInline: true},
+		{name: "another call", returnCall: "task-other", scenario: "mixed-return", wantWrongID: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			_, jsonl, err := runParsedScriptAgainstHelper(t, scriptHelper{scenario: "mixed-return", call: tc.returnCall}, script)
-			if !tc.wantError {
-				if err != nil || !strings.Contains(jsonl, `"kandevCaptureReturn":true`) {
-					t.Fatalf("same call did not complete through the gated result: %v", err)
+			_, jsonl, err := runParsedScriptAgainstHelper(t, scriptHelper{scenario: tc.scenario, call: tc.returnCall}, script)
+			marked := strings.Contains(jsonl, `"kandevCaptureReturn":true`)
+			switch {
+			case tc.wantWrongID:
+				if err == nil || !strings.Contains(err.Error(), "task-return") ||
+					!strings.Contains(err.Error(), tc.returnCall) || !strings.Contains(err.Error(), "task-terminal") {
+					t.Fatalf("RunScript error = %v, want explicit mismatch of terminal and return call IDs", err)
 				}
-				return
-			}
-			if err == nil || !strings.Contains(err.Error(), `task-return`) ||
-				!strings.Contains(err.Error(), tc.returnCall) || !strings.Contains(err.Error(), `task-terminal`) {
-				t.Fatalf("RunScript error = %v, want explicit mismatch of terminal and return call IDs", err)
-			}
-			if strings.Contains(jsonl, `"kandevCaptureReturn":true`) {
-				t.Fatal("released the return gate for a different call")
+				if marked {
+					t.Fatal("released the return gate for a different call")
+				}
+			case !marked:
+				t.Fatalf("same call did not reach the gated result: %v", err)
+			case tc.wantMissingInline:
+				if err == nil || !strings.Contains(err.Error(), "details.results[0].id") {
+					t.Fatalf("RunScript error = %v, want rejection of marked return without inline child ID", err)
+				}
+			case err != nil:
+				t.Fatalf("same call with inline result was rejected: %v", err)
 			}
 		})
 	}
@@ -537,7 +547,7 @@ func (a *fakeScriptAgent) handle(request map[string]any) {
 			"agentInfo":       map[string]any{"name": "omp", "version": "19.0.0"},
 		})
 	case "session/new":
-		if a.scenario == "inline-return-without-entry" || a.scenario == "mixed-return" {
+		if a.scenario == "inline-return-without-entry" || strings.HasPrefix(a.scenario, "mixed-return") {
 			// The capture extension records the effective approval mode at
 			// session start.
 			a.writeFile("approval-mode.always-ask", "{}")
@@ -590,7 +600,7 @@ func (a *fakeScriptAgent) prompt(id any) {
 		a.writeFile(a.file, `{"toolCallId":"toolu_task"}`)
 		a.text("Inline child returned.")
 		a.pendingPrompt = id
-	case "mixed-return":
+	case "mixed-return", "mixed-return-without-results", "mixed-return-empty-id":
 		a.mixedReturnPrompt(id)
 	case "late-text":
 		a.lateTextPrompt(id)
@@ -617,9 +627,16 @@ func (a *fakeScriptAgent) mixedReturnPrompt(id any) {
 	a.waitForFile("inline-gate")
 	a.writeFile("task-return", a.call)
 	a.waitForFile("task-return-gate")
+	details := map[string]any{"kandevCaptureReturn": true}
+	switch a.scenario {
+	case "mixed-return":
+		details["results"] = []any{map[string]any{"id": "inline-child", "output": "INLINE"}}
+	case "mixed-return-empty-id":
+		details["results"] = []any{map[string]any{"id": "", "output": "INLINE"}}
+	}
 	a.update(map[string]any{
 		"sessionUpdate": "tool_call_update", "toolCallId": a.call, "status": "completed",
-		"rawOutput": map[string]any{"details": map[string]any{"kandevCaptureReturn": true}},
+		"rawOutput": map[string]any{"details": details},
 	})
 	a.respond(id, map[string]any{"stopReason": "end_turn"})
 }

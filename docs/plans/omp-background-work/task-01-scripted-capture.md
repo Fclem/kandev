@@ -264,3 +264,17 @@ same-call sequence. The committed steps, missing-entry, file-action and
 script-validation controls also passed under `go test -trimpath -race
 -v -count=1` in `./internal/agent/acpdbg`. No provider capture or reviewed
 JSONL was produced; the capture-only return marker is removed at review.
+
+### Round 47: mixed task return requires inline child evidence
+
+The committed `task-mixed` steps now require a nonempty string ID in the
+sole inline child's structured result on the marked same-call return, after
+the return gate is released. `TestReview46MixedCaptureRejectsAnotherCallTerminal`
+accepted same-call returns with missing results or an empty child ID on RED.
+On GREEN it rejected both, accepted the structured result, and still rejected
+a wrong return call before gate release.
+
+GREEN from `apps/backend`: `go test -trimpath -race -v -count=1 -timeout=40s -run
+'^(TestReview46MixedCaptureRejectsAnotherCallTerminal|TestCommittedOMPStepsFilesParse|TestTaskMixedStepsFailWhenInlineChildReturnsWithoutEntryRecord|TestScriptFileActionsGateAndReadMarker|TestParseScriptRejectsUnsafeSteps)$'
+./internal/agent/acpdbg`. No live OMP capture or reviewed JSONL was produced;
+the work order remains blocked on that evidence.

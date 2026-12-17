@@ -31,7 +31,10 @@ func (t *ompJobTracker) observeLocked(f ompFrame) (ompRouting, bool) {
 		return ompRouteOrdinary, false
 	}
 	if f.mode == ompIngressLoadReplay || scope.retired {
-		scope.possiblyOwned[f.callID] = true
+		if !scope.possiblyOwned[f.callID] {
+			scope.possiblyOwned[f.callID] = true
+			t.dropHeldLocked(scope, f.callID)
+		}
 		if !f.toolCall && scope.matchesKnownJob(f) {
 			return ompRouteJobOnly, false
 		}
@@ -68,9 +71,11 @@ func (t *ompJobTracker) observeLiveFrameLocked(scope *ompScope, f ompFrame) (omp
 		return ompRouteJobOnly, false
 	}
 	if b := scope.taskAggregate(inv, async); b != nil {
-		// An unfamiliar job ID of a task invocation that already has an
-		// aggregate belongs to it, settled or not: card routing and rekeying
-		// follow the aggregate, never a fresh binding.
+		// An unfamiliar ID can only rekey the aggregate while the call
+		// is unambiguous. Exact matches above need no alias inference.
+		if !scope.owns(inv, f.callID) {
+			return ompRouteJobOnly, false
+		}
 		return t.observeBoundLocked(b, inv, async, f)
 	}
 	return t.observeUnboundLocked(scope, inv, async, f)
@@ -178,7 +183,7 @@ func (s *ompScope) hasTaskCall(callID string) bool {
 // current invocation.
 func (s *ompScope) owns(inv *ompInvocation, callID string) bool {
 	history := s.invocations[callID]
-	return inv != nil && inv.live && history != nil && history.count == 1 && !s.possiblyOwned[callID]
+	return inv != nil && inv.live && history != nil && history.current == inv && history.count == 1 && !s.possiblyOwned[callID]
 }
 
 func (t *ompJobTracker) launchPromptOpenLocked(inv *ompInvocation) bool {

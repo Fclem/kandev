@@ -20,6 +20,15 @@ const (
 	ProviderKindOpenAICompatible = "openai_compatible"
 )
 
+// ProfileModelField names a profile model setting that can be replaced on its
+// own.
+type ProfileModelField string
+
+const (
+	ProfileModelStart    ProfileModelField = "start"
+	ProfileModelFallback ProfileModelField = "fallback"
+)
+
 type Agent struct {
 	ID            string         `json:"id"`
 	Name          string         `json:"name"`

@@ -1,0 +1,267 @@
+---
+id: "01-replace-profile-model"
+specification_version: 1
+title: "Replace a profile model safely"
+status: done
+wave: 1
+depends_on: []
+finishes_after: []
+plan: "plan.md"
+requirements:
+  - REQ-PLUGINS-AGENT-PROFILE-MODEL-WRITE-001
+acceptance_criteria:
+  - AC-PLUGINS-AGENT-PROFILE-MODEL-WRITE-001.1
+  - AC-PLUGINS-AGENT-PROFILE-MODEL-WRITE-001.2
+  - AC-PLUGINS-AGENT-PROFILE-MODEL-WRITE-001.3
+  - AC-PLUGINS-AGENT-PROFILE-MODEL-WRITE-001.4
+  - AC-PLUGINS-AGENT-PROFILE-MODEL-WRITE-001.5
+  - AC-PLUGINS-AGENT-PROFILE-MODEL-WRITE-001.6
+  - AC-PLUGINS-AGENT-PROFILE-MODEL-WRITE-001.7
+  - AC-PLUGINS-AGENT-PROFILE-MODEL-WRITE-001.8
+system_design:
+  - ../../specs/plugins/system-design/agent-profile-model-write.md
+---
+
+# Task 01: Replace a profile model safely
+
+## Summary
+
+Add a Host write that replaces the start or fallback model of an instance-wide
+profile. It succeeds only if the saved model is the one the plugin expected and
+the profile itself offers the new one.
+
+## In scope
+
+- The RPC, the SDK accessor, the caller classification and the capability.
+- `FallbackModel`, `Kind`, `Enabled` and `RequireExactModel` on the SDK's
+  `AgentProfile`.
+- The conditional store update, validation, browser update, log line and
+  documentation.
+
+## Out of scope
+
+- Any other profile field, workspace-owned profiles, dynamic profiles and custom
+  providers.
+- Workflow rules and existing sessions.
+
+## Acceptance
+
+- A choice that changed after the plugin read it is never overwritten, on SQLite
+  and PostgreSQL.
+- A refused or conflicting call leaves the whole profile row unchanged.
+- After a replacement, a new session uses the saved model with the plugin stopped.
+
+## Scenarios
+
+```json
+{
+  "version": 1,
+  "inputs": [
+    "pluginsdk/proto/kandev/plugin/v1/plugin.proto",
+    "pluginsdk/proto/kandev/plugin/v1/plugin.pb.go",
+    "pluginsdk/proto/kandev/plugin/v1/plugin_grpc.pb.go",
+    "pluginsdk/agent_profile_model.go",
+    "pluginsdk/agent_profile_model_test.go",
+    "pluginsdk/data_types.go",
+    "pluginsdk/data_types_test.go",
+    "pluginsdk/host_call_classification.go",
+    "pluginsdk/protocol_test.go",
+    "pluginsdk/serve_test.go",
+    "apps/backend/internal/agent/settings/models/models.go",
+    "apps/backend/internal/agent/settings/store/store.go",
+    "apps/backend/internal/agent/settings/store/sqlite.go",
+    "apps/backend/internal/agent/settings/store/profile_model_replace_test.go",
+    "apps/backend/internal/agent/settings/controller/controller.go",
+    "apps/backend/internal/agent/settings/controller/profile_discovery.go",
+    "apps/backend/internal/agent/settings/controller/profile_model_replace.go",
+    "apps/backend/internal/agent/settings/controller/profile_model_replace_test.go",
+    "apps/backend/internal/agent/settings/controller/custom_tui_test.go",
+    "apps/backend/internal/agent/settings/controller/reconciler_test.go",
+    "apps/backend/internal/plugins/host_agent_profile_model.go",
+    "apps/backend/internal/plugins/host_agent_profile_model_test.go",
+    "apps/backend/internal/plugins/host_data.go",
+    "apps/backend/internal/plugins/host_data_mappers.go",
+    "apps/backend/internal/plugins/host_data_test.go",
+    "docs/decisions/2026-12-23-plugin-model-access-boundary.md",
+    "docs/plans/plugins/GRPC-CONTRACT.md",
+    "docs/public/plugins-authoring.md",
+    "docs/public/plugins-manifest.md",
+    "docs/specs/platform/system-design/profile-enabled-omission.md"
+  ],
+  "deleted": [
+    "apps/backend/internal/agent/settings/store/sqlite_profile_model_test.go"
+  ],
+  "scenarios": [
+    {
+      "id": "conditional-write",
+      "ac": [
+        "AC-PLUGINS-AGENT-PROFILE-MODEL-WRITE-001.1",
+        "AC-PLUGINS-AGENT-PROFILE-MODEL-WRITE-001.2"
+      ],
+      "owner": "01-replace-profile-model",
+      "setup": "A saved profile with many settings filled, on SQLite and PostgreSQL",
+      "action": "Replace each model field, use an old expected value after another save, and wait behind another writer's transaction on PostgreSQL",
+      "expected": "Only the chosen column and the update time change. The person's model stays",
+      "check": "TestReplaceAgentProfileModel and TestReplaceAgentProfileModelPostgres",
+      "risk": "high",
+      "cadence": "early",
+      "surfaces": []
+    },
+    {
+      "id": "refusals",
+      "ac": [
+        "AC-PLUGINS-AGENT-PROFILE-MODEL-WRITE-001.2",
+        "AC-PLUGINS-AGENT-PROFILE-MODEL-WRITE-001.3",
+        "AC-PLUGINS-AGENT-PROFILE-MODEL-WRITE-001.4",
+        "AC-PLUGINS-AGENT-PROFILE-MODEL-WRITE-001.5",
+        "AC-PLUGINS-AGENT-PROFILE-MODEL-WRITE-001.7"
+      ],
+      "owner": "01-replace-profile-model",
+      "setup": "Profiles of each refused kind, each discovery status, and secrets that need a signed-in user",
+      "action": "Request a replacement for each, including a model that only the agent-wide list offers and a save during discovery",
+      "expected": "Each call has its own refusal, the row is identical and browsers get no update",
+      "check": "TestReplaceProfileModel, TestReplaceProfileModelRefusals, TestReplaceProfileModelKeepsChoiceMadeDuringCheck and TestReplaceProfileModelResolvesSecretsWithoutUser",
+      "surfaces": []
+    },
+    {
+      "id": "permission",
+      "ac": [
+        "AC-PLUGINS-AGENT-PROFILE-MODEL-WRITE-001.6",
+        "AC-PLUGINS-AGENT-PROFILE-MODEL-WRITE-001.7"
+      ],
+      "owner": "01-replace-profile-model",
+      "setup": "Plugins with and without the capability over the real broker connection, with workspace collaboration on and no live caller",
+      "action": "List profiles and replace a model",
+      "expected": "The first succeeds and receives the new profile fields. The second gets PermissionDenied",
+      "check": "TestReplaceAgentProfileModelWire, TestReplaceAgentProfileModelWireRequiresWriteCapability and TestReplaceAgentProfileModelWireRefusals",
+      "surfaces": []
+    },
+    {
+      "id": "without-plugin",
+      "ac": [
+        "AC-PLUGINS-AGENT-PROFILE-MODEL-WRITE-001.1",
+        "AC-PLUGINS-AGENT-PROFILE-MODEL-WRITE-001.8"
+      ],
+      "owner": "01-replace-profile-model",
+      "setup": "An isolated backend with the mock agent, one existing session and a plugin that replaced the start model",
+      "action": "Disable the plugin, start a new session and read both sessions",
+      "expected": "The new session runs the replaced model, and the existing session keeps its own",
+      "check": "Live check with a throwaway plugin built against pluginsdk, and TestReplacedProfileModelIsUsedByNextSession",
+      "surfaces": []
+    }
+  ]
+}
+```
+
+## Verification
+
+The most likely serious failure is a plugin that overwrites a model that a person
+has just chosen. The store test forces that order on both databases. Set
+`KANDEV_TEST_POSTGRES_DSN` to run the PostgreSQL case; a skipped case is not proof.
+
+```bash
+make -C pluginsdk proto
+(cd pluginsdk && go test -trimpath -race -count=1 ./...)
+(cd apps/backend && go test -trimpath -tags fts5 -race -count=1 ./internal/agent/settings/... ./internal/plugins)
+(cd apps/backend && go run ./cmd/sqlguard ./internal)
+node scripts/validate-public-docs.mjs
+```
+
+## Files likely touched
+
+See the scenario inputs.
+
+## Dependencies
+
+None.
+
+## Risks
+
+- Discovery can take up to a minute. The conditional update runs after it, so a
+  choice made during discovery wins.
+
+## Parallelism
+
+`sequential`
+
+## Inputs
+
+- System design, Control flow.
+- `UpdateAgentProfileModelIfEmpty` and its store test.
+
+## Results
+
+The store, controller and Host tests failed on their expected assertions against
+stubs before the implementation, and pass after it. The SDK types and their
+round-trip tests were written together, because the contract was given.
+
+PostgreSQL ran against a disposable PostgreSQL 18 server and was not skipped.
+
+```json
+[
+  {
+    "id": "conditional-write",
+    "attempt": 1,
+    "revision": "4efb6ccd6a1 plus the uncommitted change",
+    "digest": "b4bae70083d0dfcaa35a94e91b3fc65332a6b21892ba71cbf2e59b7cfc8347b9",
+    "observed": "On both databases only the chosen model column and updated_at changed. A PostgreSQL replacement that waited behind another writer kept that writer's model",
+    "evidence": [
+      "~/.cache/kdev-control/runs/agent-profile-model-write/focused.txt",
+      "~/.cache/kdev-control/runs/agent-profile-model-write/packages.txt"
+    ],
+    "sha256": {
+      "~/.cache/kdev-control/runs/agent-profile-model-write/focused.txt": "3b9cb4907cd274c6954aabc295c3a2a5ee31f726ea55fcaa80172867ec8f9fb4",
+      "~/.cache/kdev-control/runs/agent-profile-model-write/packages.txt": "3259029d6c3d5550dc48d0375fba084baf6e459e8af3f8550daa2aae864e0942"
+    },
+    "verdict": "pass"
+  },
+  {
+    "id": "refusals",
+    "attempt": 1,
+    "revision": "4efb6ccd6a1 plus the uncommitted change",
+    "digest": "b4bae70083d0dfcaa35a94e91b3fc65332a6b21892ba71cbf2e59b7cfc8347b9",
+    "observed": "Each refusal returned its own error, the saved row was identical and no browser update was sent",
+    "evidence": [
+      "~/.cache/kdev-control/runs/agent-profile-model-write/focused.txt"
+    ],
+    "sha256": {
+      "~/.cache/kdev-control/runs/agent-profile-model-write/focused.txt": "3b9cb4907cd274c6954aabc295c3a2a5ee31f726ea55fcaa80172867ec8f9fb4"
+    },
+    "verdict": "pass"
+  },
+  {
+    "id": "permission",
+    "attempt": 1,
+    "revision": "4efb6ccd6a1 plus the uncommitted change",
+    "digest": "b4bae70083d0dfcaa35a94e91b3fc65332a6b21892ba71cbf2e59b7cfc8347b9",
+    "observed": "Over the real broker with collaboration on and no caller, the declared plugin succeeded and received the new fields, and the other got PermissionDenied",
+    "evidence": [
+      "~/.cache/kdev-control/runs/agent-profile-model-write/focused.txt",
+      "~/.cache/kdev-control/runs/agent-profile-model-write/live.txt"
+    ],
+    "sha256": {
+      "~/.cache/kdev-control/runs/agent-profile-model-write/focused.txt": "3b9cb4907cd274c6954aabc295c3a2a5ee31f726ea55fcaa80172867ec8f9fb4",
+      "~/.cache/kdev-control/runs/agent-profile-model-write/live.txt": "03d823964eb64eb75c049262f9bf4bc4db136e197d30941fe3658cf9e936f53d"
+    },
+    "verdict": "pass"
+  },
+  {
+    "id": "without-plugin",
+    "attempt": 1,
+    "revision": "4efb6ccd6a1 plus the uncommitted change",
+    "digest": "b4bae70083d0dfcaa35a94e91b3fc65332a6b21892ba71cbf2e59b7cfc8347b9",
+    "observed": "With both plugins stopped, a new mock-agent session ran mock-smart and the earlier session kept mock-fast",
+    "evidence": [
+      "~/.cache/kdev-control/runs/agent-profile-model-write/live.txt",
+      "~/.cache/kdev-control/runs/agent-profile-model-write/live-backend-log.txt",
+      "~/.cache/kdev-control/runs/agent-profile-model-write/focused.txt"
+    ],
+    "sha256": {
+      "~/.cache/kdev-control/runs/agent-profile-model-write/live.txt": "03d823964eb64eb75c049262f9bf4bc4db136e197d30941fe3658cf9e936f53d",
+      "~/.cache/kdev-control/runs/agent-profile-model-write/live-backend-log.txt": "e16c5b499fdf54c9666c6376aa7776542dc8822b7c8d42b07e652f8cd34cace4",
+      "~/.cache/kdev-control/runs/agent-profile-model-write/focused.txt": "3b9cb4907cd274c6954aabc295c3a2a5ee31f726ea55fcaa80172867ec8f9fb4"
+    },
+    "verdict": "pass"
+  }
+]
+```

@@ -748,9 +748,11 @@ func (s *profileAdoptionRaceStore) UpdateAgentProfile(
 	return s.fakeStore.UpdateAgentProfile(ctx, profile)
 }
 
-func (s *profileAdoptionRaceStore) UpdateAgentProfileModelIfEmpty(
+func (s *profileAdoptionRaceStore) ReplaceAgentProfileModel(
 	ctx context.Context,
-	profileID, model string,
+	profileID string,
+	_ models.ProfileModelField,
+	expected, model string,
 ) (bool, error) {
 	if !s.userEditInjected {
 		s.userEditInjected = true
@@ -764,7 +766,7 @@ func (s *profileAdoptionRaceStore) UpdateAgentProfileModelIfEmpty(
 		}
 	}
 	current, err := s.fakeStore.GetAgentProfile(ctx, profileID)
-	if err != nil || current == nil || current.Model != "" {
+	if err != nil || current == nil || current.Model != expected {
 		return false, err
 	}
 	current.Model = model
@@ -792,12 +794,14 @@ func (s *profileUpdateSignalStore) UpdateAgentProfileWithEnabledIntent(ctx conte
 	return err
 }
 
-func (s *profileUpdateSignalStore) UpdateAgentProfileModelIfEmpty(
+func (s *profileUpdateSignalStore) ReplaceAgentProfileModel(
 	ctx context.Context,
-	profileID, model string,
+	profileID string,
+	_ models.ProfileModelField,
+	expected, model string,
 ) (bool, error) {
 	profile, err := s.GetAgentProfile(ctx, profileID)
-	if err != nil || profile == nil || profile.Model != "" {
+	if err != nil || profile == nil || profile.Model != expected {
 		return false, err
 	}
 	profile.Model = model

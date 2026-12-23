@@ -1649,19 +1649,37 @@ func (r *sqliteRepository) UpdateAgentProfileWithSelectionIntent(
 	return r.updateAgentProfileWithMembershipLocks(ctx, profile, enabled, selection, nil)
 }
 
-// UpdateAgentProfileModelIfEmpty adopts a probed model without replacing any
-// other profile fields. The model predicate makes the read/check/write one
-// atomic operation, so a concurrent profile edit wins over the background
-// probe instead of being overwritten by a full-row update.
-func (r *sqliteRepository) UpdateAgentProfileModelIfEmpty(
-	ctx context.Context,
-	profileID, model string,
-) (bool, error) {
-	result, err := r.db.ExecContext(ctx, r.db.Rebind(`
+const (
+	replaceStartModelStatement = `
 		UPDATE agent_profiles
 		SET model = ?, updated_at = ?
-		WHERE id = ? AND deleted_at IS NULL AND model = ''
-	`), model, time.Now().UTC(), profileID)
+		WHERE id = ? AND deleted_at IS NULL AND model = ?`
+	replaceFallbackModelStatement = `
+		UPDATE agent_profiles
+		SET fallback_model = ?, updated_at = ?
+		WHERE id = ? AND deleted_at IS NULL AND fallback_model = ?`
+)
+
+// ReplaceAgentProfileModel replaces one model without writing any other profile
+// field. The expected value in the predicate makes the read/check/write one
+// atomic operation, so a concurrent profile edit wins over a background change
+// instead of being overwritten by a full-row update.
+func (r *sqliteRepository) ReplaceAgentProfileModel(
+	ctx context.Context,
+	profileID string,
+	field models.ProfileModelField,
+	expected, model string,
+) (bool, error) {
+	var statement string
+	switch field {
+	case models.ProfileModelStart:
+		statement = replaceStartModelStatement
+	case models.ProfileModelFallback:
+		statement = replaceFallbackModelStatement
+	default:
+		return false, fmt.Errorf("unknown profile model field %q", field)
+	}
+	result, err := r.db.ExecContext(ctx, r.db.Rebind(statement), model, time.Now().UTC(), profileID, expected)
 	if err != nil {
 		return false, err
 	}

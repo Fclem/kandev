@@ -1,0 +1,167 @@
+package controller
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+
+	"go.uber.org/zap"
+
+	"github.com/kandev/kandev/internal/agent/hostutility"
+	"github.com/kandev/kandev/internal/agent/settings/dto"
+	"github.com/kandev/kandev/internal/agent/settings/models"
+	"github.com/kandev/kandev/internal/agent/settings/store"
+)
+
+// Refusals of ReplaceProfileModel. A missing, deleted or workspace-owned profile
+// is ErrAgentProfileNotFound.
+var (
+	ErrProfileModelRequest        = errors.New("a known model field, the expected model and the new model are required")
+	ErrProfileModelNotReplaceable = errors.New("the profile does not own its model")
+	ErrProfileModelExactRule      = errors.New("the exact model rule does not allow the model")
+	ErrProfileModelNotOffered     = errors.New("the profile does not offer the model")
+	ErrProfileModelsUnavailable   = errors.New("the profile's models cannot be checked now")
+)
+
+// ProfileModelOutcome reports what ReplaceProfileModel did.
+type ProfileModelOutcome string
+
+const (
+	ProfileModelReplaced  ProfileModelOutcome = "replaced"
+	ProfileModelUnchanged ProfileModelOutcome = "unchanged"
+	ProfileModelConflict  ProfileModelOutcome = "conflict"
+)
+
+// ReplaceProfileModelRequest asks to change one model of an instance-wide
+// profile on behalf of a plugin.
+type ReplaceProfileModelRequest struct {
+	PluginID  string
+	ProfileID string
+	Field     models.ProfileModelField
+	Expected  string
+	Model     string
+}
+
+// ReplaceProfileModelResult holds the outcome and the saved value after the call.
+type ReplaceProfileModelResult struct {
+	Outcome      ProfileModelOutcome
+	CurrentModel string
+}
+
+// ReplaceProfileModel saves req.Model only while the profile still holds
+// req.Expected. The profile's own discovery runs before the conditional write,
+// so a choice made during a slow check wins.
+func (c *Controller) ReplaceProfileModel(
+	ctx context.Context, req ReplaceProfileModelRequest,
+) (*ReplaceProfileModelResult, error) {
+	if req.Field != models.ProfileModelStart && req.Field != models.ProfileModelFallback ||
+		strings.TrimSpace(req.Expected) == "" || strings.TrimSpace(req.Model) == "" {
+		return nil, ErrProfileModelRequest
+	}
+	profile, err := c.instanceProfile(ctx, req.ProfileID)
+	if err != nil {
+		return nil, err
+	}
+	if profileKind(profile) == dynamicProfileKind || strings.TrimSpace(profile.ProviderKind) != "" {
+		return nil, ErrProfileModelNotReplaceable
+	}
+	if current := savedProfileModel(profile, req.Field); current != req.Expected || current == req.Model {
+		return settledProfileModel(profile, req), nil
+	}
+	if err := c.checkReplacementModel(ctx, profile, req); err != nil {
+		return nil, err
+	}
+	replacer, ok := c.repo.(store.AgentProfileModelReplacer)
+	if !ok {
+		return nil, errors.New("profile store cannot replace a model")
+	}
+	replaced, err := replacer.ReplaceAgentProfileModel(ctx, profile.ID, req.Field, req.Expected, req.Model)
+	if err != nil {
+		return nil, fmt.Errorf("replace profile model: %w", err)
+	}
+	if !replaced {
+		if profile, err = c.instanceProfile(ctx, req.ProfileID); err != nil {
+			return nil, err
+		}
+		return settledProfileModel(profile, req), nil
+	}
+	c.logger.Info("plugin replaced a profile model",
+		zap.String("plugin_id", req.PluginID), zap.String("profile_id", profile.ID),
+		zap.String("field", string(req.Field)),
+		zap.String("old_model", req.Expected), zap.String("new_model", req.Model))
+	// The change is saved, so browsers learn about it even if the caller left.
+	c.broadcastProfileUpdated(context.WithoutCancel(ctx), profile.ID)
+	return &ReplaceProfileModelResult{Outcome: ProfileModelReplaced, CurrentModel: req.Model}, nil
+}
+
+// instanceProfile loads a live profile that no workspace owns.
+func (c *Controller) instanceProfile(ctx context.Context, id string) (*models.AgentProfile, error) {
+	profile, err := c.repo.GetAgentProfile(ctx, id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrAgentProfileNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("load profile: %w", err)
+	}
+	if profile == nil || profile.WorkspaceID != "" {
+		return nil, ErrAgentProfileNotFound
+	}
+	return profile, nil
+}
+
+func savedProfileModel(profile *models.AgentProfile, field models.ProfileModelField) string {
+	if field == models.ProfileModelFallback {
+		return profile.FallbackModel
+	}
+	return profile.Model
+}
+
+func settledProfileModel(profile *models.AgentProfile, req ReplaceProfileModelRequest) *ReplaceProfileModelResult {
+	current := savedProfileModel(profile, req.Field)
+	if current == req.Model {
+		return &ReplaceProfileModelResult{Outcome: ProfileModelUnchanged, CurrentModel: current}
+	}
+	return &ReplaceProfileModelResult{Outcome: ProfileModelConflict, CurrentModel: current}
+}
+
+func (c *Controller) checkReplacementModel(
+	ctx context.Context, profile *models.AgentProfile, req ReplaceProfileModelRequest,
+) error {
+	agent, err := c.repo.GetAgent(ctx, profile.AgentID)
+	if err != nil {
+		return fmt.Errorf("load profile agent: %w", err)
+	}
+	// probeProfileModels leaves out the host account's command-line models, which
+	// this profile's account may not offer.
+	offered, err := c.probeProfileModels(ctx, agent.Name, dto.ProfileCapabilityRequest{
+		ProfileID: profile.ID, AuthorizationScope: "plugin:" + req.PluginID,
+	})
+	if errors.Is(err, ErrProfileDiscoveryMissing) {
+		return ErrAgentProfileNotFound
+	}
+	if err != nil {
+		c.logger.Warn("profile models could not be checked for a plugin",
+			zap.String("plugin_id", req.PluginID), zap.String("profile_id", profile.ID), zap.Error(err))
+		return ErrProfileModelsUnavailable
+	}
+	if offered.Status != string(hostutility.StatusOK) {
+		return ErrProfileModelsUnavailable
+	}
+	if !slices.ContainsFunc(offered.Models, func(m dto.ModelEntryDTO) bool { return m.ID == req.Model }) {
+		return ErrProfileModelNotOffered
+	}
+	startModel := profile.Model
+	if req.Field == models.ProfileModelStart {
+		startModel = req.Model
+	}
+	if err := validateRequireExactModelPolicy(startModel, profile.RequireExactModel, profile.CLIPassthrough, false); err != nil {
+		return ErrProfileModelExactRule
+	}
+	if err := validateClaudeExactModelAliasConflict(agent.Name, startModel, profile.RequireExactModel, profile.EnvVars); err != nil {
+		return ErrProfileModelExactRule
+	}
+	return nil
+}

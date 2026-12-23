@@ -22,9 +22,14 @@ def require(condition, detail):
 
 def verify_tree(root):
     root_dev = root.stat().st_dev
-    mounts = json.loads(subprocess.check_output(["findmnt", "--list", "--json", "--output", "TARGET"]))
+    mounts = json.loads(subprocess.check_output(["findmnt", "--list", "--json", "--output", "TARGET,FSTYPE"]))
+    namespaces = set()
     for mount in mounts["filesystems"]:
         target = Path(mount["target"])
+        if mount.get("fstype") == "nsfs" and root / "exec/netns" in target.parents:
+            # A network namespace handle, which stores nothing.
+            namespaces.add(target)
+            continue
         require(root not in target.parents, f"nested mount under capture root: {target}")
 
     def fail(error):
@@ -40,12 +45,14 @@ def verify_tree(root):
                 continue
             for name in dirs + files:
                 path = Path(directory) / name
+                if path in namespaces:
+                    continue
                 entry = path.lstat()
-                require(entry.st_dev == root_dev, f"storage is not on /dev/sdd: {path}")
+                require(entry.st_dev == root_dev, f"storage is on another filesystem: {path}")
                 if stat.S_ISLNK(entry.st_mode):
                     # overlay2's short layer links are relative paths inside data.
                     target = path.resolve(strict=True)
-                    require(storage in target.parents, f"storage link escapes /dev/sdd capture storage: {path}")
+                    require(storage in target.parents, f"storage link escapes the capture storage: {path}")
 
 
 def socket_peer(path):

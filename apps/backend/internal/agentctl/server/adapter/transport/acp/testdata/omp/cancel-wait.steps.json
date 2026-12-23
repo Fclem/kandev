@@ -1,40 +1,83 @@
 {
-  "description": "A gated job keeps the prompt in OMP's background wait. After the pause-tagged agent_end yield barrier and a separate promptRequired steering decline, the prompt is cancelled. The job is released only after cancel returns; its result is folded into context with no prompt open, and the next prompt's first model request already holds it. The expected marker is read out of band from the capture-local directory, which the guard blocks the model from reading.",
+  "description": "A gated job keeps the prompt in OMP's background wait. After the pause record and a separate promptRequired steering decline, the prompt is cancelled. The job is released only after the cancelled result arrives. Its result is folded into context with no prompt open, and the next prompt's first model request already holds it. The expected marker is read out of band from the capture directory, which the guard blocks the model from reading.",
   "settings": {
-    "omp_version": "19.0.0",
+    "omp_version": "19.8.11",
     "approval_mode": "always-ask",
     "guard": {
       "capture_dir": "/capture",
-      "allow": [],
-      "capture_dir_launch": [
-        {"tool": "bash", "input": {"command": "while [ ! -f /capture/gate ]; do sleep 0.1; done; m=$(head -c 12 /dev/urandom | od -An -tx1 | tr -d ' \\n'); printf '%s' \"$m\" > /capture/marker; printf '%s\\n' \"$m\"", "async": true}}
-      ]
+      "tools": ["bash"],
+      "calls": [
+        {
+          "tool": "bash",
+          "role": "job",
+          "input": {
+            "command": "while [ ! -f /capture/gate ]; do sleep 0.1; done; m=$(head -c 12 /dev/urandom | od -An -tx1 | tr -d ' \\n'); printf '%s' \"$m\" > /capture/marker; printf '%s\\n' \"$m\""
+          }
+        }
+      ],
+      "marker_file": "marker"
     }
   },
-  "metadata": {"acpdbg_timeout": "180s"},
-  "invalid_if_files": ["hook-timeout", "first-request-lacks-bg_1"],
+  "metadata": {"acpdbg_timeout": "385s"},
+  "invalid_if_files": ["capture-invalid.json", "first-request-lacks-job", "provider-request-lacks-marker"],
   "permissions": [
-    {"kind": "execute", "input": {"command": "while [ ! -f /capture/gate ]; do sleep 0.1; done; m=$(head -c 12 /dev/urandom | od -An -tx1 | tr -d ' \\n'); printf '%s' \"$m\" > /capture/marker; printf '%s\\n' \"$m\"", "async": true}}
+    {
+      "kind": "execute",
+      "input": {
+        "command": "while [ ! -f /capture/gate ]; do sleep 0.1; done; m=$(head -c 12 /dev/urandom | od -An -tx1 | tr -d ' \\n'); printf '%s' \"$m\" > /capture/marker; printf '%s\\n' \"$m\""
+      }
+    }
   ],
   "steps": [
-    {"action": "await_file", "file": "approval-mode.always-ask", "timeout": "10s"},
-    {"action": "prompt", "name": "wait", "wait": false,
-     "text": "Call the bash tool once with async set to true and exactly this command: while [ ! -f /capture/gate ]; do sleep 0.1; done; m=$(head -c 12 /dev/urandom | od -An -tx1 | tr -d ' \\n'); printf '%s' \"$m\" > /capture/marker; printf '%s\\n' \"$m\"\nThen end your reply with one short sentence and do not wait for the job."},
-    {"action": "await_frame", "since": "wait", "timeout": "60s",
-     "match": {"params.update.rawOutput.details.async.type": "bash", "params.update.rawOutput.details.async.state": "running"}},
-    {"action": "await_frame", "since": "wait", "timeout": "60s",
-     "match": {"params.update.sessionUpdate": "agent_message_chunk"}},
-    {"action": "await_file", "file": "pause.json", "timeout": "60s"},
-    {"action": "ext", "method": "_session/steering", "expect_outcome": "promptRequired",
-     "params": {"prompt": [{"type": "text", "text": "Reply with one word: WAITING"}]}},
+    {"action": "await_file", "file": "session-ok", "record": true, "timeout": "20s"},
+    {
+      "action": "prompt",
+      "name": "wait",
+      "wait": false,
+      "text": "Call the bash tool once. Pass only the command argument, with exactly this command:\nwhile [ ! -f /capture/gate ]; do sleep 0.1; done; m=$(head -c 12 /dev/urandom | od -An -tx1 | tr -d ' \\n'); printf '%s' \"$m\" > /capture/marker; printf '%s\\n' \"$m\"\nIt moves to the background after about a minute. Do not call any other tool. When the call returns, reply with one short sentence and end your turn without waiting for the job."
+    },
+    {
+      "action": "await_frame",
+      "since": "wait",
+      "timeout": "60s",
+      "match": {
+        "params.update.sessionUpdate": "tool_call",
+        "params.update.rawInput.command": "while [ ! -f /capture/gate ]; do sleep 0.1; done; m=$(head -c 12 /dev/urandom | od -An -tx1 | tr -d ' \\n'); printf '%s' \"$m\" > /capture/marker; printf '%s\\n' \"$m\""
+      },
+      "capture": {"call": {"path": "params.update.toolCallId"}}
+    },
+    {"action": "await_file", "file": "job-job", "capture_as": "job", "timeout": "90s"},
+    {
+      "action": "await_frame",
+      "since": "wait",
+      "timeout": "10s",
+      "match": {
+        "params.update.toolCallId": "${call}",
+        "params.update.rawOutput.details.async.type": "bash",
+        "params.update.rawOutput.details.async.jobId": "${job}",
+        "params.update.rawOutput.details.async.state": "running"
+      }
+    },
+    {"action": "await_file", "file": "pause-job", "timeout": "60s"},
+    {
+      "action": "ext",
+      "method": "_session/steering",
+      "expect_outcome": "promptRequired",
+      "params": {"prompt": [{"type": "text", "text": "Reply with one word: WAITING"}]}
+    },
     {"action": "cancel"},
     {"action": "await_result", "prompt": "wait", "expect_stop_reason": "cancelled", "timeout": "15s"},
     {"action": "write_file", "file": "gate"},
-    {"action": "await_file", "file": "async-result-idle-bg_1", "timeout": "60s"},
+    {"action": "await_file", "file": "async-result-idle-job", "timeout": "30s"},
     {"action": "read_file", "file": "marker", "capture_as": "marker"},
-    {"action": "prompt", "name": "ask", "timeout": "90s",
-     "text": "What did the background job print? Reply with the value only."},
+    {
+      "action": "prompt",
+      "name": "ask",
+      "timeout": "60s",
+      "text": "What did the background job print? Reply with the value only and call no tool."
+    },
     {"action": "assert_reply_contains", "prompt": "ask", "contains": ["${marker}"]},
-    {"action": "await_file", "file": "first-request-has-bg_1", "timeout": "5s"}
+    {"action": "await_file", "file": "first-request-has-job", "timeout": "5s"},
+    {"action": "await_file", "file": "provider-request-has-marker", "timeout": "5s"}
   ]
 }

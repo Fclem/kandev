@@ -1,0 +1,20 @@
+{
+  "description": "Starts OMP with the capture settings and the rehearsal extension. It sends no prompt.",
+  "invalid_if_files": [
+    "capture-invalid.json",
+    "rehearsal-failed.json"
+  ],
+  "steps": [
+    {
+      "action": "await_file",
+      "file": "session-ok",
+      "record": true,
+      "timeout": "20s"
+    },
+    {
+      "action": "await_file",
+      "file": "rehearsal-passed",
+      "timeout": "30s"
+    }
+  ]
+}

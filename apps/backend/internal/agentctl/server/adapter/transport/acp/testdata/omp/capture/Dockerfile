@@ -1,9 +1,9 @@
 # Isolated capture image for the OMP background-work fixtures.
 #
-# The image holds only the omp binary, the acpdbg binary, the capture-only
+# The image holds only the omp and acpdbg binaries, the capture-only
 # extension, the isolated agent settings, and the steps files. There is no
-# checkout, host home directory, or host mount. Build context: this directory
-# after run-capture.sh stages the two binaries and the steps files into it.
+# checkout, host home directory, or host mount. Build context: the directory
+# that stage-context.sh fills.
 FROM debian:bookworm-slim
 
 RUN apt-get update \
@@ -11,16 +11,12 @@ RUN apt-get update \
 	&& rm -rf /var/lib/apt/lists/*
 
 RUN useradd --create-home --uid 10001 capture
-COPY --chmod=0755 omp /usr/local/bin/omp
-COPY --chmod=0755 acpdbg /usr/local/bin/acpdbg
-COPY kandev-capture.ts overlay.yml /opt/capture/
-COPY steps/ /opt/capture/steps/
-COPY --chown=capture config.yml /home/capture/agent/config.yml
+COPY --chmod=0755 . /opt/capture/
 COPY --chown=capture agents/ /home/capture/agent/agents/
 
 # The workspace is empty; the capture directory is outside it.
-RUN install -d -o capture /work /capture /out
+RUN install -d -o capture /home/capture/agent /work /capture /out
 USER capture
 ENV PI_CODING_AGENT_DIR=/home/capture/agent \
-	KANDEV_CAPTURE_DIR=/capture
+	PATH=/opt/capture/bin:/usr/local/bin:/usr/bin:/bin
 WORKDIR /work

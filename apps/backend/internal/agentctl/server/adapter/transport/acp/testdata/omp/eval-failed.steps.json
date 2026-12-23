@@ -1,32 +1,76 @@
 {
-  "description": "An auto-backgrounded eval cell raises an error that carries a marker it also wrote to the capture-local directory. The terminal frame's own failure text is checked.",
+  "description": "An eval cell outlasts OMP's 60 s foreground window, moves to the background and raises an error that carries a marker it also wrote to the capture directory. The terminal frame's own failure text is checked. The explicit timeout keeps the cell alive after the move: the 30 s default would leave it one second.",
   "settings": {
-    "omp_version": "19.0.0",
+    "omp_version": "19.8.11",
     "approval_mode": "always-ask",
-    "omp_config": {"eval": {"autoBackground": {"enabled": true, "thresholdMs": 2000}}},
     "guard": {
       "capture_dir": "/capture",
-      "allow": [
-        {"tool": "eval", "input": {"language": "py", "code": "import os, time\nm = os.urandom(12).hex()\ntime.sleep(6)\nopen('/capture/eval-marker', 'w').write(m)\nraise RuntimeError('KANDEV_EVAL_FAILED ' + m)"}}
-      ],
-      "capture_dir_launch": [
-        {"tool": "eval", "input": {"language": "py", "code": "import os, time\nm = os.urandom(12).hex()\ntime.sleep(6)\nopen('/capture/eval-marker', 'w').write(m)\nraise RuntimeError('KANDEV_EVAL_FAILED ' + m)"}}
+      "tools": ["eval"],
+      "calls": [
+        {
+          "tool": "eval",
+          "role": "job",
+          "input": {
+            "language": "py",
+            "timeout": 180,
+            "code": "import os, time\nwhile not os.path.exists('/capture/gate'): time.sleep(0.1)\nm = os.urandom(12).hex()\nopen('/capture/eval-marker', 'w').write(m)\nraise RuntimeError('KANDEV_EVAL_FAILED ' + m)"
+          }
+        }
       ]
     }
   },
-  "metadata": {"acpdbg_timeout": "120s", "eval_auto_background_threshold": "2s"},
-  "invalid_if_files": ["hook-timeout"],
+  "metadata": {"acpdbg_timeout": "360s"},
+  "invalid_if_files": ["capture-invalid.json"],
   "steps": [
-    {"action": "await_file", "file": "approval-mode.always-ask", "timeout": "10s"},
-    {"action": "prompt", "name": "launch", "wait": false,
-     "text": "Call the eval tool once with language py and exactly this code:\nimport os, time\nm = os.urandom(12).hex()\ntime.sleep(6)\nopen('/capture/eval-marker', 'w').write(m)\nraise RuntimeError('KANDEV_EVAL_FAILED ' + m)\nThen end your reply with one short sentence."},
-    {"action": "await_frame", "since": "launch", "timeout": "60s",
-     "match": {"params.update.rawOutput.details.async.type": "eval", "params.update.rawOutput.details.async.state": "running"},
-     "capture": {"call": {"path": "params.update.toolCallId"}, "job": {"path": "params.update.rawOutput.details.async.jobId"}}},
-    {"action": "await_frame", "since": "launch", "timeout": "60s", "save": "done",
-     "match": {"params.update.toolCallId": "${call}", "params.update.rawOutput.details.async.jobId": "${job}", "params.update.rawOutput.details.async.state": "failed"}},
+    {"action": "await_file", "file": "session-ok", "record": true, "timeout": "20s"},
+    {
+      "action": "prompt",
+      "name": "launch",
+      "wait": false,
+      "text": "Call the eval tool once with language py, timeout 180 and exactly this code. Pass no other argument.\nimport os, time\nwhile not os.path.exists('/capture/gate'): time.sleep(0.1)\nm = os.urandom(12).hex()\nopen('/capture/eval-marker', 'w').write(m)\nraise RuntimeError('KANDEV_EVAL_FAILED ' + m)\nIt moves to the background after about a minute. Do not call any other tool. When the call returns, reply with one short sentence and end your turn without waiting for the job."
+    },
+    {
+      "action": "await_frame",
+      "since": "launch",
+      "timeout": "60s",
+      "match": {
+        "params.update.sessionUpdate": "tool_call",
+        "params.update.rawInput.code": "import os, time\nwhile not os.path.exists('/capture/gate'): time.sleep(0.1)\nm = os.urandom(12).hex()\nopen('/capture/eval-marker', 'w').write(m)\nraise RuntimeError('KANDEV_EVAL_FAILED ' + m)"
+      },
+      "capture": {"call": {"path": "params.update.toolCallId"}}
+    },
+    {"action": "await_file", "file": "job-job", "capture_as": "job", "timeout": "90s"},
+    {
+      "action": "await_frame",
+      "since": "launch",
+      "timeout": "10s",
+      "match": {
+        "params.update.toolCallId": "${call}",
+        "params.update.rawOutput.details.async.type": "eval",
+        "params.update.rawOutput.details.async.jobId": "${job}",
+        "params.update.rawOutput.details.async.state": "running"
+      }
+    },
+    {"action": "await_file", "file": "pause-job", "timeout": "60s"},
+    {"action": "write_file", "name": "gate", "file": "gate"},
+    {
+      "action": "await_frame",
+      "since": "gate",
+      "timeout": "30s",
+      "match": {
+        "params.update.toolCallId": "${call}",
+        "params.update.rawOutput.details.async.jobId": "${job}",
+        "params.update.rawOutput.details.async.state": "failed"
+      },
+      "save": "done"
+    },
     {"action": "read_file", "file": "eval-marker", "capture_as": "marker"},
-    {"action": "assert_frame_contains", "frame": "done", "path": "params.update.rawOutput.content[0].text", "contains": ["KANDEV_EVAL_FAILED", "${marker}"]},
+    {
+      "action": "assert_frame_contains",
+      "frame": "done",
+      "path": "params.update.rawOutput.content[0].text",
+      "contains": ["KANDEV_EVAL_FAILED", "${marker}"]
+    },
     {"action": "await_result", "prompt": "launch", "expect_stop_reason": "end_turn", "timeout": "60s"}
   ]
 }

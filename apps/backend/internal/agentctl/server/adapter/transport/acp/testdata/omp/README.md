@@ -1,109 +1,146 @@
 # OMP background-work replay fixtures
 
-Steps files for the OMP 19.0.0 captures listed in
-`docs/plans/omp-background-work/protocol-evidence.md`. Each
-`<fixture>.steps.json` is run by `acpdbg script` inside the isolated capture
-image in `capture/`, and records `<fixture>.jsonl`.
+Steps files and capture tools for recording OMP 19.8.11 background work over
+ACP. Each `<fixture>.steps.json` is run by `acpdbg script` inside the isolated
+capture image in `capture/`, and records `<fixture>.jsonl`. The recipes are
+specific to 19.8.11: every tool refuses another OMP version.
 
 ## Status
 
-No JSONL fixture is recorded yet. Recording needs the isolated capture
-container with a dedicated, spend-limited provider key, and none was
-available when the harness was built. The steps files, the capture-only
-extension, and the container recipe have not had their dry runs either.
-Tests that need these shapes build synthetic frames from the documented
-OMP 19.0.0 shapes and say so. `steering-during-wait` belongs to work order 03.
+No fixture is recorded yet.
+
+| Fixture | Recording | What the trace must show |
+| --- | --- | --- |
+| `bash-complete` | missing | A promoted command completes, and its result reaches a later prompt |
+| `bash-failed` | missing | A promoted command exits with status 3 |
+| `job-cancelled` | missing | One of two promoted commands is cancelled through its job ID |
+| `eval-auto-background` | missing | A promoted cell completes |
+| `eval-failed` | missing | A promoted cell raises an error |
+| `task-batch` | missing | Two detached children, with a running frame before the call returns |
+| `task-mixed` | missing | The call returns its inline result while the detached child still runs |
+| `cancel-wait` | missing | A cancelled wait, then a result carried into the next prompt |
+| `cancel-then-prompt` | missing | A job of cancelled prompt A that settles under prompt B |
+
+Tests that need these shapes build synthetic frames and say so. Never edit or
+write a recording by hand. `steering-during-wait` belongs to work order 03.
+
+## How a case works
+
+OMP 19.8.11 has no input that starts a background job. A `bash` or `eval` call
+moves to the background when it outlasts the foreground window: 60 s, or one
+second less than the call's own timeout when that is shorter. Every command
+waits for a gate file, and the harness opens the gate only after OMP has
+returned the job ID and paused the run. So a case lasts little longer than the
+window. The `eval` cases pass `timeout: 180`, because the default 30 s timeout
+would promote the cell at 29 s and kill it at 30 s.
+
+OMP chooses job IDs at run time. The steps file gives each launch a role, such
+as `target`. The capture extension binds the role to the job ID in that exact
+call's result, and names its records by role. A missing, malformed, or repeated
+job ID writes `capture-invalid.json`, which fails the case at once. The kill
+input is written as `proc://${job:target}/kill` and is allowed only with the
+bound ID.
+
+`settings.guard` is the extension's allowlist. Each call in `calls` runs once,
+from the agent it names, with exactly that input. Any other tool call is blocked
+and fails the case. `permissions` allows each ACP permission request once.
+
+## Rehearsal
+
+`capture/rehearse.sh` needs no Docker, provider key, or network. It runs the
+installed `omp` in a bubblewrap sandbox with the capture's command line, sends
+no prompt, and checks for every fixture:
+
+- the OMP version, the steps files, and the exact inputs repeated in them
+- the effective value of every setting in `capture/config.yml`, and the active
+  tools
+- that the extension and the child agent definitions load
+- every guard, job binding, and record decision, from synthetic events
+
+```bash
+apps/backend/internal/agentctl/server/adapter/transport/acp/testdata/omp/capture/rehearse.sh
+```
+
+`run-capture.sh` repeats this inside the image, without a key or a network,
+before it starts the first real case.
 
 ## Recording
 
-Use a dedicated local Linux Engine in an isolated OS/network namespace or VM.
-Do not point the runner at a shared daemon, a forwarded socket, or a daemon
-using an external containerd. Provision the capture Engine with its own Unix
-socket, PID file, data root, exec root, and temporary directory. Use the
-classic `overlay2` store and an empty daemon config; the runner checks that
-the containerd snapshotter is not in use. The daemon must manage its own
-containerd. Do not start a system containerd in this environment.
+Run these from the repository root. The Engine commands need `sudo`.
 
-For example, provision in the isolated Linux environment, using its local
-`dockerd` and a system-installed Docker Buildx plugin. Create the private
-directories on clem-cache (filesystem UUID
-`bdea9e5b-2aad-465b-bc28-9341cd97c078`) before starting the daemon.
-Check the UUID, not the kernel device name. Resolve each destination
-and check its deepest existing ancestor before creating files or directories:
+1. Start the separate Engine. The script refuses any path that is not on the
+   cache drive (filesystem UUID `bdea9e5b-2aad-465b-bc28-9341cd97c078`).
 
-```bash
-set -e
-cache=/mnt/clem-cache
-root=$(realpath -m -- "$cache/omp-capture-docker")
-require_capture_cache() {
-  local path uuid
-  path=$(realpath -m -- "$1")
-  while [[ ! -e $path ]]; do path=$(dirname -- "$path"); done
-  uuid=$(findmnt -rn -o UUID --target "$path")
-  [[ $uuid == bdea9e5b-2aad-465b-bc28-9341cd97c078 ]]
-}
-require_capture_cache "$root"
-for dir in "$root"/{data,exec,tmp,daemon.json}; do require_capture_cache "$dir"; done
-mkdir -p -m 700 -- "$root"/{data,exec,tmp}
-env -i "PATH=$PATH" "HOME=$root" "TMPDIR=$root/tmp" "DOCKER_TMPDIR=$root/tmp" \
-  dockerd --config-file /dev/null \
-  --host "unix://$root/docker.sock" --pidfile "$root/docker.pid" \
-  --data-root "$root/data" --exec-root "$root/exec" \
-  --storage-driver overlay2 --label com.kandev.omp-capture=isolated-overlay2-v1
-```
+   ```bash
+   capture=$PWD/apps/backend/internal/agentctl/server/adapter/transport/acp/testdata/omp/capture
+   sudo "$capture/capture-engine.sh" start
+   ```
 
-Use these arguments in order. The capture operator must be able to inspect
-both peers through `/proc` and read the private storage trees, in the same
-mount namespace and root as the Engine. The runner refuses nested mounts and
-storage links that escape the dedicated directories. Keep the daemon root
-exclusive to the capture operator; do not modify it or mount over it while a
-capture is in progress. Run the following in that same isolated environment:
+2. Rehearse in the image. This builds it and costs nothing.
 
-```bash
-set -e
-cache=/mnt/clem-cache
-output=$(realpath -m -- "$cache/omp-captures")
-path=$output
-while [[ ! -e $path ]]; do path=$(dirname -- "$path"); done
-uuid=$(findmnt -rn -o UUID --target "$path")
-[[ $uuid == bdea9e5b-2aad-465b-bc28-9341cd97c078 ]]
-mkdir -p -m 700 -- "$output"
-OMP_CAPTURE_DOCKER_ROOT="$cache/omp-capture-docker" \
-  capture/run-capture.sh bash-complete "$cache/omp-capture-key.env" "$output"
-```
+   ```bash
+   sudo "$capture/capture-engine.sh" capture all rehearse
+   ```
 
-The script builds `acpdbg` for linux, stages `omp` 19.0.0, the extension,
-the isolated agent settings, and every steps file into a private build
-context inside the verified output directory, independent of inherited
-`TMPDIR`. It runs one capture in a container with no host mounts. It
-atomically publishes `<fixture>.jsonl.unreviewed` outside the checkout
-after a complete export. A failed capture can still leave a complete
-diagnostic export and returns a nonzero exit status.
+3. Create the key file. Use a dedicated key with a spend limit. The file holds
+   one line without quotes. The tools never print it, and an export that
+   contains the key is not published.
 
-Review the artifact for secrets and host paths on the cache drive. For
-`task-batch`, also strip `details.kandevCaptureReturn` and add a header note
-that it was stripped. Copy only the reviewed, sanitized fixture into this
-directory as `<fixture>.jsonl`.
+   ```bash
+   key_file=/mnt/clem-cache/omp-capture-key.env
+   sudo install -m 600 -o "$USER" -g "$(id -gn)" /dev/null "$key_file"
+   read -rsp 'Anthropic API key: ' key && printf 'ANTHROPIC_API_KEY=%s\n' "$key" >"$key_file"; unset key
+   ```
 
-Before the first recorded fixture, run the dry runs that work order 01
-requires, inside the same image:
+4. Record all nine fixtures.
 
-- An out-of-scope child operation, such as a write outside the scratch
-  directory, has no host effect.
-- The intended `eval`, `task`, and kill `write` inputs run, and a mismatched
-  one, such as a write to another path, is blocked by the guard.
-- The exact `cancel-wait` launch writes its marker to `/capture`, and any
-  other tool call that references `/capture`, including a model read, is
-  blocked.
-- A `task-batch` dry run shows `kandevCaptureReturn` on the final result and
-  on no progress frame.
+   ```bash
+   sudo "$capture/capture-engine.sh" capture all "$key_file"
+   ```
+
+   The run stops at the first failed case. The same command then continues with
+   the fixtures that have no recording. Use a fixture name instead of `all` to
+   record one case again.
+
+5. Stop and remove the Engine, delete the key file, and revoke the key.
+
+   ```bash
+   sudo "$capture/capture-engine.sh" remove
+   sudo rm /mnt/clem-cache/omp-capture-key.env
+   ```
+
+Results go to `/mnt/clem-cache/omp-captures`. A complete case is
+`<fixture>.jsonl.unreviewed`. `<fixture>.jsonl.failed` is a diagnostic trace of
+a failed case and is never a fixture.
+
+Review each recording for secrets and host paths on the cache drive. For the
+`task` fixtures, also strip `details.kandevCaptureReturn` and add a header note
+that it was stripped. Copy only the reviewed fixture into this directory as
+`<fixture>.jsonl`, and update the status table.
+
+`capture/config.yml` pins the model and stops a case after USD 0.50. The key's
+own spend limit is the outer bound.
+
+## The capture Engine
+
+`capture-engine.sh` runs `dockerd` in its own network and mount namespaces. In
+the host's namespaces, a second `dockerd` would use the shared containerd,
+rewrite Docker's firewall chains, and share `docker0`. The script hides the
+shared containerd socket, so the new daemon starts its own containerd below
+`/mnt/clem-cache/omp-capture-docker`. It uses the classic `overlay2` store.
+Containers reach the internet and the DNS server, but not this host or the
+private networks. On the host, it adds one veth pair (`ompcap0`), the
+`OMP-CAPTURE` firewall chain with its jumps, one input rule, and one NAT rule.
+`stop` removes them. `start` fails if the shared Engine or containerd restarts
+meanwhile.
+
+`capture-engine.sh check` proves the storage locations and prints when the
+shared Engine started. `verify-daemon-storage.py` holds the exact daemon
+arguments, environment, and containerd settings that it accepts.
 
 ## Layout
 
 - `/work` is the agent workspace. It starts empty.
-- `/capture` is the capture-local directory (`--scratch`). The extension
-  writes its records there, and gates and markers live there. The guard
-  blocks every tool call that references it except the fixture's exact
-  launch input.
-- `settings.guard` in each steps file is the extension's allowlist.
-  `settings.omp_config` becomes a one-process `--config` overlay.
+- `/capture` holds the gates, markers, and extension records (`--scratch`).
+- `/opt/capture` holds the staged tools, settings, and steps files.
+- `capture/run-capture.test.sh` tests the runner with a stubbed Docker.

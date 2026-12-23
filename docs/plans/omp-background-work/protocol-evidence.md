@@ -13,6 +13,28 @@ below.
 Every run prompted the model to launch `sleep N; echo BGDONE` with
 `bash async: true` and then end its reply.
 
+## Capture target: OMP 19.8.11
+
+The runs on this page describe 19.0.0. The capture tools now target exactly
+19.8.11, which is the version Kandev users run. A source comparison found
+that 19.4.10 removed `async: true`, `async.enabled`, `bash.autoBackground.*`,
+and `eval.autoBackground.*`. In 19.8.11:
+
+- `bash` and `eval` calls start in the foreground and move to the background
+  after 60 s, or one second before their own timeout when that is earlier.
+- Job IDs are derived from the command or title, not counted from `bg_1`.
+- OMP sends terminal display frames to clients that advertise
+  `_meta.terminal_output`, as Kandev does. The captures advertise the same.
+
+The capture table below holds the 19.8.11 recipes. The rules for isolation,
+markers, and barriers still apply. Differences: the guard now allows each exact
+call once and rejects every other tool call, and all records and gates belong
+to a role that is bound to the returned job ID. See the
+[fixture README](../../../apps/backend/internal/agentctl/server/adapter/transport/acp/testdata/omp/README.md).
+
+A rehearsal on 2026-12-23 loaded the extension and settings in the installed
+19.8.11 binary, without a model or a network. It is not protocol evidence.
+
 ## Reproducible capture procedure
 
 Work order 01 adds a scripted mode to `acpdbg`
@@ -152,17 +174,17 @@ run stays a smoke test only, and work order 03 cites the upstream test.
 
 The mock browser fixture is separate from this proof.
 
-| Fixture | Settings | Steps (barriers) |
+| Fixture | Launch | Steps (barriers) |
 | --- | --- | --- |
-| bash-complete | defaults | launch `sleep 3; <marker>` → await_frame `type == "bash"` running, capturing `call` from its tool call ID → await_frame async completed with that `${call}`, capturing `marker` from its text with regex `([0-9a-f]{24})` → await_result → prompt "Which value did the job print?" → assert_reply_contains `${marker}` |
-| bash-failed | defaults | launch `sleep 2; exit 3` → await_frame async failed → await_result |
-| job-cancelled | defaults; capture-only guard extension allowing the exact kill `write` | single prompt: launch a gated keeper job, capturing `keeper` from its job ID, and the target `sleep 60`, capturing `target` from its job ID → write empty content to `proc://${target}/kill` (OMP's job cancellation surface) → await_frame async cancelled for `${target}`; the keeper keeps the prompt subscribed until then, because OMP marks the target cancelled before the shell abort unwinds and could otherwise end the run first → write_file the keeper's gate → await the keeper's completion and wake → await_result. The extension record shows no model-context delivery for `${target}`, and exactly one for `${keeper}` |
-| eval-auto-background | `eval.autoBackground.enabled: true`, the auto-background threshold (`eval/settings.ts`, default 60 s) set to 2 s, and an explicit `acpdbg script` timeout of 120 s (its default is 30 s); both recorded in fixture metadata; capture-only guard extension | launch an eval cell that runs well past 2 s and prints a runtime-only marker, also writing it to the capture-local directory → await_frame `type == "eval"` with state running, capturing `call` from its tool call ID and `job` from its job ID → await_frame completed with tool call ID `${call}` and job ID `${job}`, saved as `done` → read_file marker, capturing `marker` → assert_frame_contains `done` `params.update.rawOutput.content[0].text` `${marker}` |
-| eval-failed | same settings, timeout, and extension as `eval-auto-background` | launch an eval cell that runs past 2 s, writes a runtime-only marker to the capture-local directory, and then raises an error containing it → await_frame `type == "eval"` with state running, capturing `call` and `job` → await_frame failed with `${call}` and `${job}`, saved as `done` → read_file marker, capturing `marker` → assert_frame_contains `done` `params.update.rawOutput.content[0].text` the failure text and `${marker}` |
-| task-batch | defaults; capture-only extension whose `tool_result` hook, for the exact task call, writes a return record with its tool call ID, waits on a return gate held well under OMP's 30 s handler timeout, and then returns the original `content` explicitly with the original `details` plus `kandevCaptureReturn: true`. In OMP 19.0.0 a details-only override is dropped unless `content` is also returned (`extensions/wrapper.ts`) | async task with two children → await_file return record for the task call, capturing `call` (the wrapper is now positively held) → await_frame running for `${call}` among frames recorded since launch, buffered ones included, while the gate is held → write_file return gate → await_frame for `${call}` with `params.update.rawOutput.details.kandevCaptureReturn == true`, the invocation result; a progress frame received after the release does not match → await completion. A hook timeout record invalidates the capture. A dry run proves the marker appears on the final result and on no progress frame. The committed fixture strips the capture-only field and records that it did |
-| task-mixed | custom agents in the isolated agent directory: an async child, and a `blocking: true` inline child whose exact gated `bash` command first writes an entry record to the capture-local directory and then waits for its child gate, which only the harness writes; same capture-only return gate and result marker | batch with the inline and async child → await_file the inline child's entry record (it is now inside its gate) → await_frame the async child's terminal frame while the inline child's gate is held → write_file the inline child gate → await_file return record for the task call → write_file return gate → await_frame the result with `params.update.rawOutput.details.kandevCaptureReturn == true`. An inline return with no entry record, or before the harness wrote the child gate, fails the capture. The fixture records that the detached terminal preceded the inline child's return and the invocation result |
-| cancel-wait | defaults; capture-only extension | launch `while [ ! -f gate ]; do sleep 0.1; done; <marker to stdout and to the capture-local directory outside the workspace>` → await agent text → yield barrier → cancel → await_result cancelled → write_file gate → await_file context record (`async-result` for this job appended, no prompt open) → read_file marker, capturing `marker` → prompt "What did the background job print?" → assert_reply_contains `${marker}`, and the extension shows the first model request already held the result |
-| cancel-then-prompt | defaults; explicit `acpdbg script` timeout of 120 s, recorded in fixture metadata | launch `while [ ! -f gate ]; do sleep 0.1; done; <marker>` → await_frame `type == "bash"` running, capturing `callA` from prompt A's launch tool call ID → await agent text → yield barrier → cancel → prompt "Reply STEERED" (no wait) → await STEERED text → write_file gate → await_frame async completed with tool call ID `${callA}`, before prompt B's result → await both results |
+| bash-complete | gated `bash` | launch → job ID, running frame, and pause → release → await_frame `completed`, extracting the marker from its text → await_result → ask for the value → assert_reply_contains the marker |
+| bash-failed | gated `bash` ending in `exit 3` | launch → job ID, running frame, and pause → release → await_frame `failed` → await_result |
+| job-cancelled | gated keeper and `sleep 280` target, both promoted; `write` | launch both in one message → job IDs and running frames of both roles → the model writes empty content to `proc://<target ID>/kill` → await_frame `cancelled` for the target → keeper pause → release the keeper → await_frame `completed` → await_result. No model-context delivery for the target, one distinct delivery for the keeper |
+| eval-auto-background | gated `eval` cell, `timeout: 180` | launch → job ID, running frame, and pause → release → await_frame `completed` → its text contains the marker that the cell also wrote to the capture directory |
+| eval-failed | same, ending in `raise` | as above with `failed`; the text contains the failure text and the marker |
+| task-batch | two detached children; return gate | launch → held `tool_result` → await_frame running for the call → release the return → await the returned frame (`kandevCaptureReturn`) → await_frame `completed` → await_result |
+| task-mixed | one detached and one blocking child, each with one gated `bash` command; return gate | launch → both children's entry records → release the inline child → held `tool_result` → release the return → the returned frame carries the inline output and state `running` → release the detached child → await_frame `completed` → await_result |
+| cancel-wait | gated `bash` that also writes its marker to the capture directory | launch → job ID, running frame, and pause → `_session/steering` returns `promptRequired` → cancel → await_result `cancelled` → release → result in session context with no model run → ask for the value → assert_reply_contains the marker; the first model request and its provider payload already hold it |
+| cancel-then-prompt | gated `bash` | launch in A → job ID, running frame, and pause → cancel → prompt B "Reply STEERED" (no wait) → A `cancelled` → STEERED text → release → await_frame `completed` with A's tool call ID, before B's result → await_result B |
 | steering-during-wait | first OMP release with can1357/oh-my-pi#20967; fixture-only pause extension (work order 03); capture-only guard extension | launch the gated job, which also writes its marker to the capture-local directory → await_file pause record → ext `_session/steering` "Reply STEERED; when the job finishes, repeat its output" expecting `injected` → await STEERED text on the same prompt → create the gate (step `gate`) → await_frame async completed → read_file marker, capturing `marker` → await_text_contains on the same prompt from step `gate`, `${marker}` → await_result `end_turn`, with no cancel sent. The extension record shows paused-run admission and one model-context delivery. Concurrent-gate variant: smoke only. |
 
 A real-binary smoke run through Kandev (work order 04) uses the same OMP

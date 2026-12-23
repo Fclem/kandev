@@ -77,7 +77,8 @@ Usage:
   acpdbg mcp-probe [flags] <agent>
   acpdbg prompt --prompt TEXT [--model M] [--mode M] [--linger DUR] [flags] <agent>
   acpdbg session-load --session-id ID [--prompt TEXT] [flags] <agent>
-  acpdbg script --steps FILE [--scratch DIR] [flags] <agent>
+  acpdbg script --steps FILE [--scratch DIR] [--agent-version V] [flags] <agent>
+  acpdbg script --steps FILE --check
   acpdbg matrix [flags]
 
 Flags must precede the agent name: parsing uses the standard library flag
@@ -390,6 +391,8 @@ func runScript(ctx context.Context, args []string) error {
 	shared := registerShared(fs)
 	stepsPath := fs.String("steps", "", "steps file (required)")
 	scratch := fs.String("scratch", "", "capture-local directory for file actions, outside the agent workspace")
+	agentVersion := fs.String("agent-version", "", "stop before the first step unless the agent reports exactly this version")
+	check := fs.Bool("check", false, "validate the steps file and exit without starting an agent")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -399,6 +402,10 @@ func runScript(ctx context.Context, args []string) error {
 	script, err := acpdbg.LoadScript(*stepsPath)
 	if err != nil {
 		return err
+	}
+	if *check {
+		fmt.Printf("%s: %d steps valid\n", *stepsPath, len(script.Steps))
+		return nil
 	}
 	cfg, err := resolveRunConfig(fs, shared, "script")
 	if err != nil {
@@ -415,7 +422,7 @@ func runScript(ctx context.Context, args []string) error {
 	}
 	defer runner.Close("completed")
 
-	res, err := acpdbg.RunScript(runCtx, runner, script, acpdbg.ScriptOptions{Scratch: *scratch})
+	res, err := acpdbg.RunScript(runCtx, runner, script, acpdbg.ScriptOptions{Scratch: *scratch, AgentVersion: *agentVersion})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "script failed: %v\n", err)
 		fmt.Fprintf(os.Stderr, "jsonl: %s\n", runner.Path())

@@ -2,6 +2,7 @@ package acpdbg
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -20,6 +21,9 @@ type ScriptOptions struct {
 	// Scratch is the capture-local directory for file actions. It is outside
 	// the agent workspace so the model cannot read gate or marker files.
 	Scratch string
+	// AgentVersion, when set, is the only version the agent may report in
+	// its initialize response.
+	AgentVersion string
 }
 
 // ScriptResult summarizes a completed script run.
@@ -63,6 +67,8 @@ type scriptRun struct {
 	turns   []*scriptPrompt
 	open    map[int]*scriptPrompt
 	failure error
+	// usedPermissions holds the indexes of rules that approved a request.
+	usedPermissions map[int]bool
 	// frames is the prefix already consumed from the reader-ordered queue,
 	// including scripted replies and serviced agent requests.
 	frames     []Frame
@@ -83,10 +89,14 @@ func RunScript(ctx context.Context, r *Runner, script *Script, opts ScriptOption
 		return nil, err
 	}
 	_ = r.rec.Meta("agent_info", map[string]any{"agent_name": probe.AgentName, keyVersion: probe.AgentVersion})
+	if opts.AgentVersion != "" && probe.AgentVersion != opts.AgentVersion {
+		return nil, fmt.Errorf("agent reports version %q, want %q", probe.AgentVersion, opts.AgentVersion)
+	}
 	run := &scriptRun{
 		r: r, script: script, scratch: opts.Scratch, sessionID: probe.SessionID,
 		marks: map[string]int{}, frameMarks: map[string]int{}, captures: map[string]string{},
 		saved: map[string]Frame{}, prompts: map[string]*scriptPrompt{},
+		usedPermissions: map[int]bool{},
 	}
 	result := &ScriptResult{ProbeResult: *probe}
 	for i, step := range script.Steps {
@@ -149,7 +159,7 @@ func (s *scriptRun) runStep(ctx context.Context, step ScriptStep) error {
 	case actionExt:
 		return s.stepExt(ctx, step)
 	case actionCancel:
-		return s.send(Frame{keyJSONRPC: jsonRPCVersion, keyMethod: "session/cancel",
+		return s.send(Frame{keyJSONRPC: jsonRPCVersion, keyMethod: methodSessionCancel,
 			keyParams: map[string]any{keySessionID: s.sessionID}})
 	case actionAwaitFrame:
 		return s.stepAwaitFrame(ctx, step)
@@ -428,15 +438,29 @@ func (s *scriptRun) stepFile(ctx context.Context, step ScriptStep) error {
 			return err
 		}
 	}
-	if step.CaptureAs == "" {
+	if step.CaptureAs == "" && !step.Record {
 		return nil
 	}
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return err
 	}
-	s.captures[step.CaptureAs] = strings.TrimSpace(string(data))
+	if step.CaptureAs != "" {
+		s.captures[step.CaptureAs] = strings.TrimSpace(string(data))
+	}
+	if step.Record {
+		return s.r.rec.Meta("file_record", map[string]any{keyFile: step.File, keyContent: recordContent(data)})
+	}
 	return nil
+}
+
+// recordContent keeps JSON files structured in the JSONL and any other file
+// as text.
+func recordContent(data []byte) any {
+	if json.Valid(data) {
+		return json.RawMessage(data)
+	}
+	return string(data)
 }
 
 func fileExists(path string) (bool, error) {
@@ -486,7 +510,7 @@ func (s *scriptRun) checkFailureFiles(stepFiles []string) error {
 			if err != nil {
 				return err
 			}
-			return fmt.Errorf("capture invalidated: record %s exists", name)
+			return fmt.Errorf("capture invalidated: record %s exists: %s", name, s.recordExcerpt(name))
 		}
 	}
 	for _, name := range stepFiles {
@@ -498,6 +522,17 @@ func (s *scriptRun) checkFailureFiles(stepFiles []string) error {
 		}
 	}
 	return nil
+}
+
+// recordExcerpt returns the start of a failure record, which says why the
+// capture is unusable.
+func (s *scriptRun) recordExcerpt(name string) string {
+	const limit = 2000
+	data, err := os.ReadFile(filepath.Join(s.scratch, name))
+	if err != nil {
+		return err.Error()
+	}
+	return string(data[:min(len(data), limit)])
 }
 
 // drain consumes the reader's ordered prefix, servicing requests and ending

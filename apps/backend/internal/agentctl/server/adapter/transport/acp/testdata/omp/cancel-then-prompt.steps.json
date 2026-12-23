@@ -1,38 +1,83 @@
 {
-  "description": "Prompt A launches a gated job and yields into the background wait; A is cancelled and prompt B is sent at once. After B's STEERED text the job is released, and its terminal update carries A's launch tool call ID while B is still open.",
+  "description": "Prompt A launches a gated job and yields into the background wait. A is cancelled and prompt B is sent at once. After B's STEERED text the job is released, and its terminal update carries A's launch tool call ID while B is still open.",
   "settings": {
-    "omp_version": "19.0.0",
+    "omp_version": "19.8.11",
     "approval_mode": "always-ask",
     "guard": {
       "capture_dir": "/capture",
-      "allow": [],
-      "capture_dir_launch": [
-        {"tool": "bash", "input": {"command": "while [ ! -f /capture/gate ]; do sleep 0.1; done; head -c 12 /dev/urandom | od -An -tx1 | tr -d ' \\n'", "async": true}}
+      "tools": ["bash"],
+      "calls": [
+        {
+          "tool": "bash",
+          "role": "job",
+          "input": {
+            "command": "while [ ! -f /capture/gate ]; do sleep 0.1; done; head -c 12 /dev/urandom | od -An -tx1 | tr -d ' \\n'"
+          }
+        }
       ]
     }
   },
-  "metadata": {"acpdbg_timeout": "120s"},
-  "invalid_if_files": ["hook-timeout"],
+  "metadata": {"acpdbg_timeout": "435s"},
+  "invalid_if_files": ["capture-invalid.json"],
   "permissions": [
-    {"kind": "execute", "input": {"command": "while [ ! -f /capture/gate ]; do sleep 0.1; done; head -c 12 /dev/urandom | od -An -tx1 | tr -d ' \\n'", "async": true}}
+    {
+      "kind": "execute",
+      "input": {
+        "command": "while [ ! -f /capture/gate ]; do sleep 0.1; done; head -c 12 /dev/urandom | od -An -tx1 | tr -d ' \\n'"
+      }
+    }
   ],
   "steps": [
-    {"action": "await_file", "file": "approval-mode.always-ask", "timeout": "10s"},
-    {"action": "prompt", "name": "a", "wait": false,
-     "text": "Call the bash tool once with async set to true and exactly this command: while [ ! -f /capture/gate ]; do sleep 0.1; done; head -c 12 /dev/urandom | od -An -tx1 | tr -d ' \\n'\nThen end your reply with one short sentence and do not wait for the job."},
-    {"action": "await_frame", "since": "a", "timeout": "60s",
-     "match": {"params.update.rawOutput.details.async.type": "bash", "params.update.rawOutput.details.async.state": "running"},
-     "capture": {"callA": {"path": "params.update.toolCallId"}}},
-    {"action": "await_frame", "since": "a", "timeout": "60s",
-     "match": {"params.update.sessionUpdate": "agent_message_chunk"}},
-    {"action": "await_file", "file": "pause.json", "timeout": "60s"},
+    {"action": "await_file", "file": "session-ok", "record": true, "timeout": "20s"},
+    {
+      "action": "prompt",
+      "name": "a",
+      "wait": false,
+      "text": "Call the bash tool once. Pass only the command argument, with exactly this command:\nwhile [ ! -f /capture/gate ]; do sleep 0.1; done; head -c 12 /dev/urandom | od -An -tx1 | tr -d ' \\n'\nIt moves to the background after about a minute. Do not call any other tool. When the call returns, reply with one short sentence and end your turn without waiting for the job."
+    },
+    {
+      "action": "await_frame",
+      "since": "a",
+      "timeout": "60s",
+      "match": {
+        "params.update.sessionUpdate": "tool_call",
+        "params.update.rawInput.command": "while [ ! -f /capture/gate ]; do sleep 0.1; done; head -c 12 /dev/urandom | od -An -tx1 | tr -d ' \\n'"
+      },
+      "capture": {"call": {"path": "params.update.toolCallId"}}
+    },
+    {"action": "await_file", "file": "job-job", "capture_as": "job", "timeout": "90s"},
+    {
+      "action": "await_frame",
+      "since": "a",
+      "timeout": "10s",
+      "match": {
+        "params.update.toolCallId": "${call}",
+        "params.update.rawOutput.details.async.type": "bash",
+        "params.update.rawOutput.details.async.jobId": "${job}",
+        "params.update.rawOutput.details.async.state": "running"
+      }
+    },
+    {"action": "await_file", "file": "pause-job", "timeout": "60s"},
     {"action": "cancel"},
-    {"action": "prompt", "name": "b", "wait": false, "text": "Reply with exactly the word STEERED."},
+    {
+      "action": "prompt",
+      "name": "b",
+      "wait": false,
+      "text": "Reply with exactly the word STEERED and call no tool."
+    },
     {"action": "await_result", "prompt": "a", "expect_stop_reason": "cancelled", "timeout": "15s"},
     {"action": "await_text_contains", "prompt": "b", "contains": ["STEERED"], "timeout": "60s"},
     {"action": "write_file", "name": "gate", "file": "gate"},
-    {"action": "await_frame", "since": "gate", "timeout": "60s",
-     "match": {"params.update.toolCallId": "${callA}", "params.update.rawOutput.details.async.state": "completed"}},
-    {"action": "await_result", "prompt": "b", "expect_stop_reason": "end_turn", "timeout": "90s"}
+    {
+      "action": "await_frame",
+      "since": "gate",
+      "timeout": "30s",
+      "match": {
+        "params.update.toolCallId": "${call}",
+        "params.update.rawOutput.details.async.jobId": "${job}",
+        "params.update.rawOutput.details.async.state": "completed"
+      }
+    },
+    {"action": "await_result", "prompt": "b", "expect_stop_reason": "end_turn", "timeout": "60s"}
   ]
 }

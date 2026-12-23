@@ -126,6 +126,10 @@ apps/backend/bin/acpdbg script --steps steps.json --scratch /capture \
   --workdir /work --timeout 120s omp-acp
 ```
 
+`--check` validates the steps file and exits without starting an agent.
+`--agent-version 1.2.3` stops the run before the first step unless the agent
+reports exactly that version.
+
 A steps file has `steps` and, optionally, `settings` and `metadata` (recorded
 only), `permissions`, and `invalid_if_files`. Actions:
 
@@ -136,7 +140,7 @@ only), `permissions`, and `invalid_if_files`. Actions:
 | `cancel` | | Sends the `session/cancel` notification. |
 | `await_frame` | `match`, `since`, `capture`, `save`, `timeout` | Waits for a notification whose JSON paths equal the given values. It scans every frame recorded since the named `since` step started, buffered frames included. |
 | `await_result` | `prompt`, `expect_stop_reason` | Waits for a named prompt's response. |
-| `await_file` / `write_file` / `read_file` | `file`, `content`, `capture_as` | Wait for, create, or read a file in `--scratch`. Paths cannot leave it. |
+| `await_file` / `write_file` / `read_file` | `file`, `content`, `capture_as`, `record` | Wait for, create, or read a file in `--scratch`. Paths cannot leave it. `"record": true` copies the content into the JSONL as a `file_record` meta entry. |
 | `assert_reply_contains` | `prompt`, `contains` | Checks the named prompt's assistant text. |
 | `assert_frame_contains` | `frame`, `path`, `contains` | Checks the string at one exact path of a saved frame. An object or array value fails. |
 | `await_text_contains` | `prompt`, `since`, `contains` | Accumulates the prompt's text deltas from the `since` step on, so a value split across chunks matches. |
@@ -145,17 +149,18 @@ only), `permissions`, and `invalid_if_files`. Actions:
 JSON paths are dotted with array indexes, such as
 `params.update.rawOutput.content[0].text`. A `capture` stores a string from
 the matched frame, optionally through a `regex` with exactly one group and
-bounded repetition (`([0-9a-f]{24})`). Later `match` values and `contains`
+bounded repetition (`([0-9a-f]{24})`). Each capture name is used once. Later `match` values and `contains`
 entries refer to it as `${name}`. Captures stay in the harness: a `prompt`
 text or `ext` params that reference one are rejected when the file loads.
 
 Waiting steps accept `fail_if_files`, which fails the step as soon as a
 named record exists. `invalid_if_files` applies to the whole run, for
-example to an extension's hook-timeout record.
+example to an extension's own failure record. The error quotes its content.
 
 Permission requests are serviced while any step waits. A request whose
 `toolCall.rawInput` exactly equals a rule's `input` (and whose `kind`
-matches, when given) is approved with its `allow_once` option. Any other
+matches, when given) is approved with its `allow_once` option. Each rule
+approves one request, so repeat a rule to allow a second one. Any other
 request is rejected with `reject_once`, or cancelled, and the run fails.
 `allow_always` is never sent. Other agent requests get method-not-found.
 

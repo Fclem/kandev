@@ -1,44 +1,92 @@
 {
-  "description": "A task batch with one detached child and one blocking inline child. The inline child's gated bash command writes an entry record and waits for a gate only the harness writes, so the detached child's terminal frame is proven to precede the inline return and the invocation result. An inline return without the entry record fails the capture.",
+  "description": "A task batch with one detached child and one blocking inline child. Each child runs one gated bash command that first writes an entry record. The inline child is released first, so the task call returns its result while the detached child is proven to be still running. The detached child is released after that return. A return without the entry records fails the capture.",
   "settings": {
-    "omp_version": "19.0.0",
+    "omp_version": "19.8.11",
     "approval_mode": "always-ask",
     "guard": {
       "capture_dir": "/capture",
-      "allow": [
-        {"tool": "task", "input": {"context": "Kandev capture fixture.", "tasks": [
-          {"agent": "kandev-async-child", "name": "Detached", "task": "Reply DETACHED.", "solutionSpace": "fixed reply"},
-          {"agent": "kandev-inline-child", "name": "Inline", "task": "Run: echo entered > /capture/inline-entry; while [ ! -f /capture/inline-gate ]; do sleep 0.1; done; echo INLINE", "solutionSpace": "fixed command"}
-        ]}}
+      "tools": ["task"],
+      "calls": [
+        {
+          "tool": "task",
+          "role": "batch",
+          "input": {
+            "context": "Kandev capture fixture.",
+            "tasks": [
+              {
+                "agent": "kandev-gated-child",
+                "name": "Detached",
+                "task": "Run: echo entered > /capture/detached-entry; while [ ! -f /capture/detached-gate ]; do sleep 0.1; done; echo DETACHED",
+                "solutionSpace": "fixed command"
+              },
+              {
+                "agent": "kandev-inline-child",
+                "name": "Inline",
+                "task": "Run: echo entered > /capture/inline-entry; while [ ! -f /capture/inline-gate ]; do sleep 0.1; done; echo INLINE",
+                "solutionSpace": "fixed command"
+              }
+            ]
+          }
+        },
+        {
+          "tool": "bash",
+          "agent": "kandev-gated-child",
+          "input": {
+            "command": "echo entered > /capture/detached-entry; while [ ! -f /capture/detached-gate ]; do sleep 0.1; done; echo DETACHED"
+          }
+        },
+        {
+          "tool": "bash",
+          "agent": "kandev-inline-child",
+          "input": {
+            "command": "echo entered > /capture/inline-entry; while [ ! -f /capture/inline-gate ]; do sleep 0.1; done; echo INLINE"
+          }
+        }
       ],
-      "capture_dir_launch": [
-        {"tool": "task", "input": {"context": "Kandev capture fixture.", "tasks": [
-          {"agent": "kandev-async-child", "name": "Detached", "task": "Reply DETACHED.", "solutionSpace": "fixed reply"},
-          {"agent": "kandev-inline-child", "name": "Inline", "task": "Run: echo entered > /capture/inline-entry; while [ ! -f /capture/inline-gate ]; do sleep 0.1; done; echo INLINE", "solutionSpace": "fixed command"}
-        ]}},
-        {"tool": "bash", "input": {"command": "echo entered > /capture/inline-entry; while [ ! -f /capture/inline-gate ]; do sleep 0.1; done; echo INLINE"}}
-      ],
-      "task_return_gate": {"tool_call_input": {"context": "Kandev capture fixture.", "tasks": [
-        {"agent": "kandev-async-child", "name": "Detached", "task": "Reply DETACHED.", "solutionSpace": "fixed reply"},
-        {"agent": "kandev-inline-child", "name": "Inline", "task": "Run: echo entered > /capture/inline-entry; while [ ! -f /capture/inline-gate ]; do sleep 0.1; done; echo INLINE", "solutionSpace": "fixed command"}
-      ]}}
+      "hold_return": "batch"
     }
   },
-  "metadata": {"acpdbg_timeout": "180s"},
-  "invalid_if_files": ["hook-timeout"],
+  "metadata": {"acpdbg_timeout": "305s"},
+  "invalid_if_files": ["capture-invalid.json"],
   "steps": [
-    {"action": "await_file", "file": "approval-mode.always-ask", "timeout": "10s"},
-    {"action": "prompt", "name": "run", "wait": false,
-     "text": "Call the task tool once with exactly this input: {\"context\": \"Kandev capture fixture.\", \"tasks\": [{\"agent\": \"kandev-async-child\", \"name\": \"Detached\", \"task\": \"Reply DETACHED.\", \"solutionSpace\": \"fixed reply\"}, {\"agent\": \"kandev-inline-child\", \"name\": \"Inline\", \"task\": \"Run: echo entered > /capture/inline-entry; while [ ! -f /capture/inline-gate ]; do sleep 0.1; done; echo INLINE\", \"solutionSpace\": \"fixed command\"}]}\nThen end your reply with one short sentence."},
-    {"action": "await_file", "file": "inline-entry", "timeout": "90s", "fail_if_files": ["task-return"]},
-    {"action": "await_frame", "since": "run", "timeout": "90s", "fail_if_files": ["task-return"],
-     "match": {"params.update.rawOutput.details.async.type": "task", "params.update.rawOutput.details.async.state": "completed"},
-     "capture": {"call": {"path": "params.update.toolCallId"}}},
-    {"action": "write_file", "name": "inline_gate", "file": "inline-gate"},
-    {"action": "await_file", "file": "task-return", "capture_as": "return_call", "timeout": "60s"},
+    {"action": "await_file", "file": "session-ok", "record": true, "timeout": "20s"},
+    {
+      "action": "prompt",
+      "name": "run",
+      "wait": false,
+      "text": "Call the task tool once with exactly this input:\n{\"context\": \"Kandev capture fixture.\", \"tasks\": [{\"agent\": \"kandev-gated-child\", \"name\": \"Detached\", \"task\": \"Run: echo entered > /capture/detached-entry; while [ ! -f /capture/detached-gate ]; do sleep 0.1; done; echo DETACHED\", \"solutionSpace\": \"fixed command\"}, {\"agent\": \"kandev-inline-child\", \"name\": \"Inline\", \"task\": \"Run: echo entered > /capture/inline-entry; while [ ! -f /capture/inline-gate ]; do sleep 0.1; done; echo INLINE\", \"solutionSpace\": \"fixed command\"}]}\nDo not call any other tool. When the call returns, reply with one short sentence and end your turn without waiting for the agents."
+    },
+    {"action": "await_file", "file": "inline-entry", "timeout": "60s", "fail_if_files": ["task-return"]},
+    {"action": "await_file", "file": "detached-entry", "timeout": "30s", "fail_if_files": ["task-return"]},
+    {"action": "write_file", "file": "inline-gate"},
+    {"action": "await_file", "file": "task-return", "capture_as": "call", "timeout": "30s"},
+    {"action": "await_file", "file": "job-batch", "capture_as": "batch", "timeout": "5s"},
     {"action": "write_file", "name": "release", "file": "task-return-gate"},
-    {"action": "await_frame", "since": "run", "timeout": "60s",
-     "match": {"params.update.toolCallId": "${return_call}", "params.update.rawOutput.details.kandevCaptureReturn": true}},
-    {"action": "await_result", "prompt": "run", "expect_stop_reason": "end_turn", "timeout": "90s"}
+    {
+      "action": "await_frame",
+      "since": "release",
+      "timeout": "10s",
+      "match": {
+        "params.update.toolCallId": "${call}",
+        "params.update.rawOutput.details.async.jobId": "${batch}",
+        "params.update.rawOutput.details.kandevCaptureReturn": true,
+        "params.update.rawOutput.details.async.state": "running"
+      },
+      "save": "returned"
+    },
+    {
+      "action": "assert_frame_contains",
+      "frame": "returned",
+      "path": "params.update.rawOutput.details.results[0].output",
+      "contains": ["INLINE"]
+    },
+    {"action": "write_file", "name": "detached", "file": "detached-gate"},
+    {
+      "action": "await_frame",
+      "since": "detached",
+      "timeout": "60s",
+      "match": {"params.update.toolCallId": "${call}", "params.update.rawOutput.details.async.state": "completed"}
+    },
+    {"action": "await_result", "prompt": "run", "expect_stop_reason": "end_turn", "timeout": "60s"}
   ]
 }

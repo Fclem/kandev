@@ -1,38 +1,103 @@
 {
-  "description": "One prompt launches a gated keeper job and a target job, cancels the target through proc://bg_2/kill, then releases the keeper. The keeper keeps the prompt subscribed until the target's cancelled frame arrives.",
+  "description": "One prompt launches a gated keeper job and a target job, then cancels the target through proc://<job ID>/kill with the ID OMP returned for it. The keeper keeps the prompt subscribed until the target's cancelled frame arrives, and is then released. The target is cancelled long before its own command ends.",
   "settings": {
-    "omp_version": "19.0.0",
+    "omp_version": "19.8.11",
     "approval_mode": "always-ask",
     "guard": {
       "capture_dir": "/capture",
-      "allow": [{"tool": "write", "input": {"path": "proc://bg_2/kill", "content": ""}}],
-      "capture_dir_launch": [
-        {"tool": "bash", "input": {"command": "while [ ! -f /capture/keeper-gate ]; do sleep 0.1; done; echo KEEPER", "async": true}}
+      "tools": ["bash", "write"],
+      "calls": [
+        {
+          "tool": "bash",
+          "role": "keeper",
+          "input": {"command": "while [ ! -f /capture/keeper-gate ]; do sleep 0.1; done; echo KEEPER"}
+        },
+        {"tool": "bash", "role": "target", "input": {"command": "sleep 280"}},
+        {"tool": "write", "input": {"path": "proc://${job:target}/kill", "content": ""}}
       ]
     }
   },
-  "metadata": {"acpdbg_timeout": "180s"},
-  "invalid_if_files": ["hook-timeout", "delivery-bg_2-1", "delivery-bg_1-2"],
+  "metadata": {"acpdbg_timeout": "615s"},
+  "invalid_if_files": ["capture-invalid.json", "delivery-target-1", "delivery-keeper-2"],
   "permissions": [
-    {"kind": "execute", "input": {"command": "while [ ! -f /capture/keeper-gate ]; do sleep 0.1; done; echo KEEPER", "async": true}},
-    {"kind": "execute", "input": {"command": "sleep 60", "async": true}}
+    {
+      "kind": "execute",
+      "input": {"command": "while [ ! -f /capture/keeper-gate ]; do sleep 0.1; done; echo KEEPER"}
+    },
+    {"kind": "execute", "input": {"command": "sleep 280"}}
   ],
   "steps": [
-    {"action": "await_file", "file": "approval-mode.always-ask", "timeout": "10s"},
-    {"action": "prompt", "name": "run", "wait": false,
-     "text": "Do these steps in order. 1) Call the bash tool with async set to true and exactly this command: while [ ! -f /capture/keeper-gate ]; do sleep 0.1; done; echo KEEPER\n2) Call the bash tool with async set to true and exactly this command: sleep 60\n3) Call the write tool once with path proc://bg_2/kill and empty content.\nThen end your reply with one short sentence."},
-    {"action": "await_frame", "since": "run", "timeout": "60s",
-     "match": {"params.update.rawOutput.details.async.jobId": "bg_1", "params.update.rawOutput.details.async.state": "running"},
-     "capture": {"keeper": {"path": "params.update.rawOutput.details.async.jobId"}}},
-    {"action": "await_frame", "since": "run", "timeout": "60s",
-     "match": {"params.update.rawOutput.details.async.jobId": "bg_2", "params.update.rawOutput.details.async.state": "running"},
-     "capture": {"target": {"path": "params.update.rawOutput.details.async.jobId"}}},
-    {"action": "await_frame", "since": "run", "timeout": "90s",
-     "match": {"params.update.rawOutput.details.async.jobId": "${target}", "params.update.rawOutput.details.async.state": "cancelled"}},
-    {"action": "write_file", "file": "keeper-gate"},
-    {"action": "await_frame", "since": "run", "timeout": "60s",
-     "match": {"params.update.rawOutput.details.async.jobId": "${keeper}", "params.update.rawOutput.details.async.state": "completed"}},
-    {"action": "await_result", "prompt": "run", "expect_stop_reason": "end_turn", "timeout": "90s"},
-    {"action": "await_file", "file": "delivery-bg_1-1", "timeout": "5s"}
+    {"action": "await_file", "file": "session-ok", "record": true, "timeout": "20s"},
+    {
+      "action": "prompt",
+      "name": "run",
+      "wait": false,
+      "text": "Call the bash tool twice, both calls in the same message so that they run in parallel. Pass only the command argument in each call.\nFirst call, exactly this command:\nwhile [ ! -f /capture/keeper-gate ]; do sleep 0.1; done; echo KEEPER\nSecond call, exactly this command:\nsleep 280\nBoth move to the background after about a minute, and each result then reports a job ID. When both calls have returned, call the write tool once with an empty content string and the path proc://ID/kill, where ID is the job ID reported for the second command, sleep 280. Do not call any other tool. Then reply with one short sentence and end your turn without waiting for the first job."
+    },
+    {
+      "action": "await_frame",
+      "since": "run",
+      "timeout": "60s",
+      "match": {
+        "params.update.sessionUpdate": "tool_call",
+        "params.update.rawInput.command": "while [ ! -f /capture/keeper-gate ]; do sleep 0.1; done; echo KEEPER"
+      },
+      "capture": {"keeper_call": {"path": "params.update.toolCallId"}}
+    },
+    {
+      "action": "await_frame",
+      "since": "run",
+      "timeout": "90s",
+      "match": {"params.update.sessionUpdate": "tool_call", "params.update.rawInput.command": "sleep 280"},
+      "capture": {"target_call": {"path": "params.update.toolCallId"}}
+    },
+    {"action": "await_file", "file": "job-keeper", "capture_as": "keeper", "timeout": "90s"},
+    {
+      "action": "await_frame",
+      "since": "run",
+      "timeout": "10s",
+      "match": {
+        "params.update.toolCallId": "${keeper_call}",
+        "params.update.rawOutput.details.async.type": "bash",
+        "params.update.rawOutput.details.async.jobId": "${keeper}",
+        "params.update.rawOutput.details.async.state": "running"
+      }
+    },
+    {"action": "await_file", "file": "job-target", "capture_as": "target", "timeout": "90s"},
+    {
+      "action": "await_frame",
+      "since": "run",
+      "timeout": "10s",
+      "match": {
+        "params.update.toolCallId": "${target_call}",
+        "params.update.rawOutput.details.async.type": "bash",
+        "params.update.rawOutput.details.async.jobId": "${target}",
+        "params.update.rawOutput.details.async.state": "running"
+      }
+    },
+    {
+      "action": "await_frame",
+      "since": "run",
+      "timeout": "60s",
+      "match": {
+        "params.update.toolCallId": "${target_call}",
+        "params.update.rawOutput.details.async.jobId": "${target}",
+        "params.update.rawOutput.details.async.state": "cancelled"
+      }
+    },
+    {"action": "await_file", "file": "pause-keeper", "timeout": "60s"},
+    {"action": "write_file", "name": "release", "file": "keeper-gate"},
+    {
+      "action": "await_frame",
+      "since": "release",
+      "timeout": "30s",
+      "match": {
+        "params.update.toolCallId": "${keeper_call}",
+        "params.update.rawOutput.details.async.jobId": "${keeper}",
+        "params.update.rawOutput.details.async.state": "completed"
+      }
+    },
+    {"action": "await_result", "prompt": "run", "expect_stop_reason": "end_turn", "timeout": "60s"},
+    {"action": "await_file", "file": "delivery-keeper-1", "timeout": "5s"}
   ]
 }

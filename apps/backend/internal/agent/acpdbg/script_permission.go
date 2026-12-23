@@ -33,20 +33,21 @@ func (s *scriptRun) answerRequest(frame Frame) error {
 	return fmt.Errorf("out-of-scope permission request for %s", describeToolCall(toolCall))
 }
 
-// permissionAllowed compares the request's structured input with each rule.
-// Values are compared after a JSON round trip so numbers and nesting compare
-// the same way the wire carries them.
+// permissionAllowed compares the request's structured input with each unused
+// rule and uses up the one that matches. Values are compared after a JSON
+// round trip so numbers and nesting compare the same way the wire carries them.
 func (s *scriptRun) permissionAllowed(toolCall map[string]any) bool {
 	input, ok := toolCall[keyRawInput].(map[string]any)
 	if !ok {
 		return false
 	}
 	kind, _ := toolCall[keyKind].(string)
-	for _, rule := range s.script.Permissions {
-		if rule.Kind != "" && rule.Kind != kind {
+	for i, rule := range s.script.Permissions {
+		if s.usedPermissions[i] || (rule.Kind != "" && rule.Kind != kind) {
 			continue
 		}
 		if reflect.DeepEqual(normalizeJSON(rule.Input), normalizeJSON(input)) {
+			s.usedPermissions[i] = true
 			return true
 		}
 	}
@@ -89,7 +90,7 @@ func rejectPermission(id any, options []any) Frame {
 		return permissionReply(id, optionID)
 	}
 	return Frame{keyJSONRPC: jsonRPCVersion, "id": id, keyResult: map[string]any{
-		keyOutcome: map[string]any{keyOutcome: "cancelled"},
+		keyOutcome: map[string]any{keyOutcome: outcomeCancelled},
 	}}
 }
 

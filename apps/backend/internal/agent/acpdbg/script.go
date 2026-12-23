@@ -46,6 +46,11 @@ const (
 	keyVersion     = "version"
 	keyResult      = "result"
 	keyType        = "type"
+	keyFile        = "file"
+	keyContent     = "content"
+
+	methodSessionCancel = "session/cancel"
+	outcomeCancelled    = "cancelled"
 )
 
 // captureRef matches a `${name}` reference to a harness-held capture.
@@ -64,8 +69,9 @@ type Script struct {
 	Steps          []ScriptStep `json:"steps"`
 }
 
-// PermissionRule allows one exact structured tool input. A matching ACP
-// permission request is approved with its one-shot option only.
+// PermissionRule allows one request with one exact structured tool input. The
+// matching ACP permission request is approved with its one-shot option only; a
+// second identical request needs a second rule.
 type PermissionRule struct {
 	Kind  string         `json:"kind,omitempty"`
 	Input map[string]any `json:"input"`
@@ -106,6 +112,8 @@ type ScriptStep struct {
 	File      string `json:"file,omitempty"`
 	Content   string `json:"content,omitempty"`
 	CaptureAs string `json:"capture_as,omitempty"`
+	// Record copies the file's content into the JSONL as a meta entry.
+	Record bool `json:"record,omitempty"`
 
 	// assert_frame_contains
 	Frame string `json:"frame,omitempty"`
@@ -327,7 +335,9 @@ func (s ScriptStep) validateAwaitFrame(scope *scriptScope) error {
 		if err := spec.validate(); err != nil {
 			return fmt.Errorf("capture %q: %w", name, err)
 		}
-		scope.captures[name] = true
+		if err := scope.defineCapture(name); err != nil {
+			return err
+		}
 	}
 	if s.Save != "" {
 		scope.frames[s.Save] = true
@@ -346,8 +356,18 @@ func (s ScriptStep) validateFileAction(scope *scriptScope) error {
 		return errors.New("write_file cannot capture")
 	}
 	if s.CaptureAs != "" {
-		scope.captures[s.CaptureAs] = true
+		return scope.defineCapture(s.CaptureAs)
 	}
+	return nil
+}
+
+// defineCapture rejects a second capture of the same name, so a reference
+// always means one value.
+func (s *scriptScope) defineCapture(name string) error {
+	if s.captures[name] {
+		return fmt.Errorf("duplicate capture %q", name)
+	}
+	s.captures[name] = true
 	return nil
 }
 

@@ -251,3 +251,18 @@ already consumed frames. `TestScriptFramePrefixIncludesRoutedReplyBeforeLaterNot
 failed with the split drains, then passed with the full `acpdbg` race suites:
 `go test -trimpath -race ./cmd/acpdbg ./internal/agent/acpdbg -count=1`.
 Real OMP capture and the isolated-container dry runs remain blocked as above.
+
+### OMP 19.8.11 capture tools
+
+On 2026-12-23 the steps files, the extension, the runner, and `acpdbg script`
+were moved from OMP 19.0.0 to exactly 19.8.11. `capture/capture-engine.sh`
+provisions the separate Engine, and `capture/rehearse.sh` checks everything
+that needs no model. The
+[fixture README](../../../apps/backend/internal/agentctl/server/adapter/transport/acp/testdata/omp/README.md)
+has the procedure.
+
+The rehearsal passes for all nine fixtures in the installed 19.8.11 binary.
+Recording is still blocked on a provider key and on starting the Engine, which
+needs root. All nine fixtures remain unrecorded, and acceptance items 2 and 3
+remain open. `task-mixed` now returns while its detached child runs; the former
+order, a detached child that settles before the return, is no longer captured.

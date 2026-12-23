@@ -14,15 +14,17 @@ mkdir -p "$out" "$root/bin"
 fixtures="$root/checkout/apps/backend/internal/agentctl/server/adapter/transport/acp/testdata/omp"
 mkdir -p "$fixtures"
 cp -r "$src" "$fixtures/capture"
-cp "$src/../bash-complete.steps.json" "$fixtures/"
-touch "$root/key.env"
+cp "$src"/../{bash-complete,eval-failed}.steps.json "$fixtures/"
+export FAKE_KEY=not-a-real-key-0123456789
+printf 'ANTHROPIC_API_KEY=%s\n' "$FAKE_KEY" >"$root/key.env"
+chmod 600 "$root/key.env"
 export REAL_PYTHON=$(command -v python3) REAL_FINDMNT=$(command -v findmnt)
 export PATH="$root/bin:$PATH" EXPORT_LOG="$root/docker.log" CAPTURE_TEST_ROOT="$root"
 export OMP_CAPTURE_DOCKER_ROOT="$root/daemon"
 mkdir -p "$OMP_CAPTURE_DOCKER_ROOT"/{data,exec,tmp}
 python3 -c 'import socket, sys; socket.socket(socket.AF_UNIX).bind(sys.argv[1])' "$OMP_CAPTURE_DOCKER_ROOT/docker.sock"
 export DOCKER_HOST=tcp://must-not-use:2375 DOCKER_CONTEXT=shared BUILDX_BUILDER=foreign BUILDKIT_HOST=tcp://foreign
-export FIRST_IMAGE=sha256:$(printf '%064x' 1) SECOND_IMAGE=sha256:$(printf '%064x' 2)
+export STUB_IMAGE=sha256:$(printf '%064x' 1) SECOND_IMAGE=sha256:$(printf '%064x' 2)
 msg=$("$REAL_PYTHON" "$src/verify-daemon-storage.py" peer "$OMP_CAPTURE_DOCKER_ROOT" 2>&1) &&
   { echo 'a socket without a verifiable peer was accepted' >&2; exit 1; }
 [[ $msg == *'cannot verify daemon storage'* ]]
@@ -37,8 +39,8 @@ exec "$REAL_PYTHON" "$@"
 EOF
 cat >"$root/bin/findmnt" <<'EOF'
 #!/bin/bash
-if [[ ${NESTED_MOUNT:-} && $* == '--list --json --output TARGET' ]]; then
-  printf '{"filesystems":[{"target":"%s/data/buildkit/nested"}]}\n' "$OMP_CAPTURE_DOCKER_ROOT"
+if [[ ${NESTED_MOUNT:-} && $* == '--list --json --output TARGET,FSTYPE' ]]; then
+  printf '{"filesystems":[{"target":"%s/data/buildkit/nested","fstype":"ext4"}]}\n' "$OMP_CAPTURE_DOCKER_ROOT"
   exit 0
 fi
 exec "$REAL_FINDMNT" "$@"
@@ -47,11 +49,13 @@ chmod +x "$root/bin/"{findmnt,python3}
 
 cat >"$root/bin/omp" <<'EOF'
 #!/bin/bash
-echo omp/19.0.0
+echo omp/19.8.11
 EOF
 cat >"$root/bin/go" <<'EOF'
 #!/bin/bash
-exit 0
+while [[ $1 != -o ]]; do shift; done
+printf '#!/bin/bash\n' >"$2"
+chmod +x "$2"
 EOF
 cat >"$root/bin/docker" <<'EOF'
 #!/bin/bash
@@ -76,53 +80,42 @@ case "$1" in
     printf 'Driver: %s\nEndpoint: %s\n' "${BUILDER_DRIVER:-docker}" "${BUILDER_ENDPOINT:-default}"
     ;;
   image)
-    [[ $2 == inspect && ( $5 == "$FIRST_IMAGE" || $5 == "$SECOND_IMAGE" ) ]] || exit 93
+    [[ $2 == inspect && ( $5 == "$STUB_IMAGE" || $5 == "$SECOND_IMAGE" ) ]] || exit 93
     echo "$5"
     ;;
   build)
-    overlay="${@: -1}/overlay.yml"
-    if grep -q '"round19_overlay": "second"' "$overlay"; then
-      image=$SECOND_IMAGE
-    else
-      image=$FIRST_IMAGE
-    fi
-    printf '%s\n' "$image" >"$CAPTURE_TEST_ROOT/tag"
-    if [[ ${INTERLEAVE_FIXTURE:-} && $image == "$FIRST_IMAGE" ]]; then
+    [[ $("${@: -1}/bin/omp" --version) == omp/19.8.11 && -f ${@: -1}/steps/bash-complete.steps.json ]] || exit 92
+    printf '%s\n' "$STUB_IMAGE" >"$CAPTURE_TEST_ROOT/tag"
+    if [[ ${INTERLEAVE_FIXTURE:-} ]]; then
       # The second invocation replaces the tag before the first can create.
-      INTERLEAVE_FIXTURE= bash "$INTERLEAVE_FIXTURE" eval-failed "$CAPTURE_TEST_ROOT/key.env" "$CAPTURE_TEST_ROOT/raw" \
+      INTERLEAVE_FIXTURE= STUB_IMAGE=$SECOND_IMAGE bash "$INTERLEAVE_FIXTURE" eval-failed "$CAPTURE_TEST_ROOT/key.env" "$CAPTURE_TEST_ROOT/raw" \
         >"$CAPTURE_TEST_ROOT/second.log" 2>&1 || exit $?
     fi
-    printf '%s\n' "$image" >"$7"
+    printf '%s\n' "$STUB_IMAGE" >"$7"
     ;;
   create)
-    for arg; do
-      case "$arg" in
-        KANDEV_CAPTURE_STEPS=*eval-failed.steps.json) expected=$SECOND_IMAGE ;;
-        KANDEV_CAPTURE_STEPS=*bash-complete.steps.json) expected=$FIRST_IMAGE ;;
-        sha256:*) selected=$arg ;;
-        kandev-omp-capture:local) selected=$(cat "$CAPTURE_TEST_ROOT/tag") ;;
-      esac
-    done
-    if [[ $selected != "$expected" ]]; then
-      echo "selected $selected for fixture built as $expected" >&2
-      exit 98
-    fi
-    if [[ $expected == "$SECOND_IMAGE" ]]; then
-      echo second-container
+    [[ " $* " == *" $STUB_IMAGE bash /opt/capture/capture-case.sh "* ]] || { echo "wrong image: $*" >&2; exit 98; }
+    if [[ ${@: -1} == rehearse ]]; then
+      [[ $* == 'create --network none '* && $* != *--env* ]] || exit 97
+      echo rehearsal-container
     else
-      echo test-container
+      [[ $* == "create --env-file $CAPTURE_TEST_ROOT/key.env "* ]] || exit 97
+      echo "${@: -1}-container"
     fi
     ;;
-  start) exit "${START_STATUS:-0}" ;;
+  start)
+    [[ $3 != rehearsal-container ]] || exit "${REHEARSAL_STATUS:-0}"
+    exit "${START_STATUS:-0}"
+    ;;
   cp)
-    [[ $2 == test-container:/out/bash-complete.jsonl || $2 == second-container:/out/eval-failed.jsonl ]] || exit 99
+    [[ $2 == bash-complete-container:/out/bash-complete.jsonl || $2 == eval-failed-container:/out/eval-failed.jsonl ]] || exit 99
     if [[ ${EXPORT_STATUS:-0} != 0 ]]; then
       printf 'partial export\n' >"$3"
       exit "$EXPORT_STATUS"
     fi
-    printf 'new capture\n' >"$3"
+    printf 'new capture%s\n' "${LEAK:-}" >"$3"
     ;;
-  rm) [[ $* == 'rm --force test-container' || $* == 'rm --force second-container' ]] ;;
+  rm) [[ $* == 'rm --force '*-container ]] ;;
   *) exit 99 ;;
 esac
 EOF
@@ -132,7 +125,8 @@ run() {
   : >"$EXPORT_LOG"
   status=0
   msg=$(EXPORT_STATUS="$1" START_STATUS="$2" bash "$fixtures/capture/run-capture.sh" bash-complete "$root/key.env" "$out" 2>&1) || status=$?
-  [[ $(grep -c '^rm --force test-container$' "$EXPORT_LOG") == 1 ]]
+  [[ $(grep -c '^rm --force rehearsal-container$' "$EXPORT_LOG") == 1 ]] || fail 'left a rehearsal container behind'
+  [[ $(grep -c '^rm --force bash-complete-container$' "$EXPORT_LOG") == 1 ]] || fail 'left a capture container behind'
   [[ ! -e "$fixtures/bash-complete.jsonl.unreviewed" ]] || fail 'unreviewed output reached the checkout'
   if compgen -G "$out/.omp-capture-*" >/dev/null; then fail 'left capture staging files behind'; fi
 }
@@ -227,7 +221,7 @@ run 17 0
 [[ $status == 17 && $msg != *recorded* && $(cat "$artifact") == 'previous capture' ]] || fail 'failed export replaced or reported the previous capture'
 rm "$artifact"
 run 17 14
-[[ $status == 17 && $msg != *recorded* && ! -e $artifact ]] || fail 'failed export published a partial artifact'
+[[ $status == 17 && $msg != *recorded* && ! -e $artifact && ! -e $out/bash-complete.jsonl.failed ]] || fail 'failed export published a partial artifact'
 mkdir "$artifact"
 run 0 0
 [[ $status != 0 && $msg != *recorded* && -d $artifact ]] || fail 'rename failure was reported as published'
@@ -239,14 +233,66 @@ run 0 0
 [[ $(cat <&"$previous") == 'previous capture' ]] || fail 'publication overwrote the prior open file instead of replacing it'
 exec {previous}<&-
 [[ $(stat -c %a "$artifact") == 600 ]] || fail 'raw artifact is not private'
+printf 'previous capture\n' >"$artifact"
 run 0 14
-[[ $status == 14 && $msg == *recorded* && $(cat "$artifact") == 'new capture' ]] || fail 'successful export hid the failed capture status'
+[[ $status == 14 && $msg != *recorded* && $(cat "$artifact") == 'previous capture' &&
+  $(cat "$out/bash-complete.jsonl.failed") == 'new capture' ]] || fail 'a failed capture was published as a recording'
+rm "$artifact" "$out/bash-complete.jsonl.failed"
 
-printf '%s\n' '{"settings":{"omp_config":{"round19_overlay":"second"}}}' >"$fixtures/eval-failed.steps.json"
+capture() {
+  : >"$EXPORT_LOG"
+  status=0
+  msg=$(env "${stub[@]}" bash "$fixtures/capture/run-capture.sh" "$@" 2>&1) || status=$?
+  [[ $msg != *"$FAKE_KEY"* ]] || fail 'the key was printed'
+}
+no_live_container() { ! grep -q '^create --env-file' "$EXPORT_LOG"; }
+
+stub=(REHEARSAL_STATUS=1)
+capture all "$root/key.env" "$out"
+[[ $status == 1 && $msg == *'rehearsal failed: bash-complete'* ]] && no_live_container || fail 'a failed rehearsal reached the provider'
+stub=(START_STATUS=0)
+sed -i 's/19\.8\.11/19.8.12/' "$root/bin/omp"
+capture all "$root/key.env" "$out"
+[[ $status == 2 && $msg == *'requires omp/19.8.11, found omp/19.8.12'* ]] && ! grep -q '^\(build\|create\) ' "$EXPORT_LOG" ||
+  fail 'another OMP version was accepted'
+sed -i 's/19\.8\.12/19.8.11/' "$root/bin/omp"
+capture all rehearse "$out"
+[[ $status == 0 && $(grep -c '^create --network none' "$EXPORT_LOG") == 2 ]] && no_live_container || fail 'rehearsal needs no key'
+[[ -z $(ls -A "$out") ]] || fail 'a rehearsal left files behind'
+
+touch "$out/bash-complete.jsonl.unreviewed"
+capture all "$root/key.env" "$out"
+[[ $status == 0 && $msg == *'skipped bash-complete'* && $(grep -c '^create --env-file' "$EXPORT_LOG") == 1 &&
+  -s $out/eval-failed.jsonl.unreviewed ]] || fail 'all did not capture exactly the missing fixture'
+rm "$out"/*.unreviewed
+stub=(START_STATUS=14)
+capture all "$root/key.env" "$out"
+[[ $status == 14 && $(grep -c '^create --env-file' "$EXPORT_LOG") == 1 ]] || fail 'the run continued after a failed capture'
+rm "$out"/*.failed
+stub=("LEAK=$FAKE_KEY")
+capture bash-complete "$root/key.env" "$out"
+[[ $status != 0 && $msg == *'contains the provider key'* && -z $(ls -A "$out") ]] || fail 'an export with the key was published'
+
+stub=(START_STATUS=0)
+bad_key() {
+  capture bash-complete "$root/bad.env" "$out"
+  [[ $status != 0 && $msg == *'key file'* && ! -s $EXPORT_LOG ]] || fail "accepted a key file with $1"
+}
+printf 'ANTHROPIC_API_KEY=%s\n' "$FAKE_KEY" >"$root/bad.env"
+chmod 640 "$root/bad.env"
+bad_key 'group access'
+chmod 600 "$root/bad.env"
+for line in "ANTHROPIC_API_KEY=\"$FAKE_KEY\"" "export ANTHROPIC_API_KEY=$FAKE_KEY" "OPENAI_API_KEY=$FAKE_KEY" \
+    'ANTHROPIC_API_KEY=' "ANTHROPIC_API_KEY=$FAKE_KEY"$'\nOTHER=1'; do
+  printf '%s\n' "$line" >"$root/bad.env"
+  bad_key 'a malformed line'
+done
+
 : >"$EXPORT_LOG"
 status=0
 msg=$(INTERLEAVE_FIXTURE="$fixtures/capture/run-capture.sh" bash "$fixtures/capture/run-capture.sh" bash-complete "$root/key.env" "$out" 2>&1) || status=$?
 [[ $status == 0 && $msg == *recorded* ]] || fail 'concurrent build changed the first fixture image'
 [[ $(cat "$out/eval-failed.jsonl.unreviewed") == 'new capture' ]]
 [[ ! -e "$fixtures/eval-failed.jsonl.unreviewed" ]]
-[[ $(grep -c '^rm --force .*container$' "$EXPORT_LOG") == 2 ]]
+[[ $(grep -c '^rm --force .*container$' "$EXPORT_LOG") == 4 ]]
+echo 'run-capture tests passed'

@@ -1,14 +1,51 @@
-# Isolated OMP settings for fixture captures. The parent session asks for
-# every write or exec call over ACP; the capture-only extension verifies the
-# effective mode at session start (record approval-mode.always-ask).
+# Isolated OMP settings for fixture captures, loaded with --config. The
+# capture extension compares every value here with the effective setting at
+# session start, so a renamed or removed setting stops the capture.
 #
-# eval, task, and write are exec-tier tools that OMP routes through generic
-# form elicitation, which carries no tool input the client could match. Only
-# these three are approved here; the extension's tool_call guard blocks every
-# call whose input is not the fixture's exact input.
+# The parent session asks for every write or exec call over ACP. eval, task,
+# and write are approved here because OMP routes them through a generic form
+# that carries no input the client could match. The extension's guard blocks
+# every call that is not one of the fixture's exact inputs.
 tools:
   approvalMode: always-ask
   approval:
     eval: allow
     task: allow
     write: allow
+
+# One model for everything, and no request the fixture did not ask for.
+modelRoles:
+  default: anthropic/claude-sonnet-5-5
+  smol: anthropic/claude-sonnet-5-5
+  task: anthropic/claude-sonnet-5-5
+  tiny: anthropic/claude-sonnet-5-5
+enabledModels:
+  - anthropic/claude-sonnet-5-5
+defaultThinkingLevel: low
+retry:
+  modelFallback: false
+providers:
+  cacheWarming: "off"
+  anthropic:
+    cacheKeepalive: false
+
+# USD per case, subagents included. OMP sends no further request once the case
+# has spent this much. It is a second limit, not a replacement for the
+# provider key's own spend limit.
+session:
+  maxCost: 0.5
+
+task:
+  batch: true
+  steps: false
+  # Children start only after the guard has seen the complete task call.
+  speculativeLaunch: false
+
+startup:
+  checkUpdate: false
+update:
+  auto: false
+marketplace:
+  autoUpdate: "off"
+dev:
+  autoqa: false

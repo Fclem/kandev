@@ -1,24 +1,65 @@
 {
-  "description": "Async bash job exits non-zero during the prompt.",
+  "description": "A bash command outlasts OMP's 60 s foreground window, moves to the background and exits with status 3 while the prompt waits for it.",
   "settings": {
-    "omp_version": "19.0.0",
+    "omp_version": "19.8.11",
     "approval_mode": "always-ask",
-    "guard": {"capture_dir": "/capture", "allow": [], "capture_dir_launch": []}
+    "guard": {
+      "capture_dir": "/capture",
+      "tools": ["bash"],
+      "calls": [
+        {
+          "tool": "bash",
+          "role": "job",
+          "input": {"command": "while [ ! -f /capture/gate ]; do sleep 0.1; done; exit 3"}
+        }
+      ]
+    }
   },
-  "metadata": {"acpdbg_timeout": "120s"},
-  "invalid_if_files": ["hook-timeout"],
-  "permissions": [
-    {"kind": "execute", "input": {"command": "sleep 2; exit 3", "async": true}}
-  ],
+  "metadata": {"acpdbg_timeout": "360s"},
+  "invalid_if_files": ["capture-invalid.json"],
+  "permissions": [{"kind": "execute", "input": {"command": "while [ ! -f /capture/gate ]; do sleep 0.1; done; exit 3"}}],
   "steps": [
-    {"action": "await_file", "file": "approval-mode.always-ask", "timeout": "10s"},
-    {"action": "prompt", "name": "launch", "wait": false,
-     "text": "Call the bash tool once with async set to true and exactly this command: sleep 2; exit 3\nThen end your reply with one short sentence."},
-    {"action": "await_frame", "since": "launch", "timeout": "60s",
-     "match": {"params.update.rawOutput.details.async.type": "bash", "params.update.rawOutput.details.async.state": "running"},
-     "capture": {"call": {"path": "params.update.toolCallId"}}},
-    {"action": "await_frame", "since": "launch", "timeout": "60s",
-     "match": {"params.update.toolCallId": "${call}", "params.update.rawOutput.details.async.state": "failed"}},
+    {"action": "await_file", "file": "session-ok", "record": true, "timeout": "20s"},
+    {
+      "action": "prompt",
+      "name": "launch",
+      "wait": false,
+      "text": "Call the bash tool once. Pass only the command argument, with exactly this command:\nwhile [ ! -f /capture/gate ]; do sleep 0.1; done; exit 3\nIt moves to the background after about a minute. Do not call any other tool. When the call returns, reply with one short sentence and end your turn without waiting for the job."
+    },
+    {
+      "action": "await_frame",
+      "since": "launch",
+      "timeout": "60s",
+      "match": {
+        "params.update.sessionUpdate": "tool_call",
+        "params.update.rawInput.command": "while [ ! -f /capture/gate ]; do sleep 0.1; done; exit 3"
+      },
+      "capture": {"call": {"path": "params.update.toolCallId"}}
+    },
+    {"action": "await_file", "file": "job-job", "capture_as": "job", "timeout": "90s"},
+    {
+      "action": "await_frame",
+      "since": "launch",
+      "timeout": "10s",
+      "match": {
+        "params.update.toolCallId": "${call}",
+        "params.update.rawOutput.details.async.type": "bash",
+        "params.update.rawOutput.details.async.jobId": "${job}",
+        "params.update.rawOutput.details.async.state": "running"
+      }
+    },
+    {"action": "await_file", "file": "pause-job", "timeout": "60s"},
+    {"action": "write_file", "name": "gate", "file": "gate"},
+    {
+      "action": "await_frame",
+      "since": "gate",
+      "timeout": "30s",
+      "match": {
+        "params.update.toolCallId": "${call}",
+        "params.update.rawOutput.details.async.jobId": "${job}",
+        "params.update.rawOutput.details.async.state": "failed"
+      }
+    },
     {"action": "await_result", "prompt": "launch", "expect_stop_reason": "end_turn", "timeout": "60s"}
   ]
 }

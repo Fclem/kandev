@@ -32,6 +32,8 @@ type scriptHelper struct {
 	call     string
 	command  string
 	file     string
+	// wantVersion is ScriptOptions.AgentVersion, not helper input.
+	wantVersion string
 }
 
 func runScriptAgainstHelper(t *testing.T, helper scriptHelper, steps string) (*ScriptResult, string, error) {
@@ -70,7 +72,7 @@ func runParsedScriptAgainstHelper(t *testing.T, helper scriptHelper, script *Scr
 	if err != nil {
 		t.Fatalf("NewRunner: %v", err)
 	}
-	result, runErr := RunScript(ctx, runner, script, ScriptOptions{Scratch: scratch})
+	result, runErr := RunScript(ctx, runner, script, ScriptOptions{Scratch: scratch, AgentVersion: helper.wantVersion})
 	runner.Close("test complete")
 	data, err := os.ReadFile(jsonl)
 	if err != nil {
@@ -110,8 +112,8 @@ func TestScriptRunsOneStepsFileAgainstDifferentMarkersAndCallIDs(t *testing.T) {
 		if result.Steps != 6 {
 			t.Fatalf("completed steps = %d, want 6", result.Steps)
 		}
-		if result.AgentVersion != "19.0.0" {
-			t.Fatalf("agent version = %q, want 19.0.0", result.AgentVersion)
+		if result.AgentVersion != "19.8.11" {
+			t.Fatalf("agent version = %q, want 19.8.11", result.AgentVersion)
 		}
 		assertCaptureNeverSent(t, jsonl, helper.marker)
 		assertHeaderRecordsScript(t, jsonl)
@@ -268,6 +270,67 @@ func TestScriptOutOfScopePermissionRequestFailsCapture(t *testing.T) {
 	}
 }
 
+func TestScriptApprovesEachPermissionRuleOnce(t *testing.T) {
+	const rule = `{"kind": "execute", "input": {"command": "sleep 90"}}`
+	const steps = `{
+  "permissions": [%RULES%],
+  "steps": [
+    {"action": "prompt", "name": "one", "text": "Run the command."},
+    {"action": "prompt", "name": "two", "text": "Run the command again."}
+  ]}`
+	helper := scriptHelper{scenario: "permission", command: "sleep 90"}
+	if _, _, err := runScriptAgainstHelper(t, helper, strings.Replace(steps, "%RULES%", rule+","+rule, 1)); err != nil {
+		t.Fatalf("two rules for two requests: %v", err)
+	}
+	result, jsonl, err := runScriptAgainstHelper(t, helper, strings.Replace(steps, "%RULES%", rule, 1))
+	if err == nil || !strings.Contains(err.Error(), "out-of-scope permission request") || result.Steps != 1 {
+		t.Fatalf("RunScript error = %v, want the second request to fail", err)
+	}
+	if sent := sentScriptFrames(t, jsonl); strings.Count(sent, "opt-once") != 1 || !strings.Contains(sent, "opt-reject") {
+		t.Fatalf("permission replies = %s, want one approval and one rejection", sent)
+	}
+}
+
+func TestScriptStopsBeforeFirstPromptOnOtherAgentVersion(t *testing.T) {
+	steps := `{"steps": [{"action": "prompt", "text": "Launch the job."}]}`
+	helper := scriptHelper{scenario: "bash", marker: "0123456789abcdef01234567", wantVersion: "19.8.12"}
+	_, jsonl, err := runScriptAgainstHelper(t, helper, steps)
+	if err == nil || !strings.Contains(err.Error(), `"19.8.11", want "19.8.12"`) {
+		t.Fatalf("RunScript error = %v, want a version mismatch", err)
+	}
+	if strings.Contains(sentScriptFrames(t, jsonl), "session/prompt") {
+		t.Fatal("a prompt was sent to another agent version")
+	}
+	helper.wantVersion = "19.8.11"
+	if _, _, err := runScriptAgainstHelper(t, helper, steps); err != nil {
+		t.Fatalf("matching version: %v", err)
+	}
+}
+
+func TestScriptRecordsFileAndReportsInvalidationReason(t *testing.T) {
+	steps := `{"steps": [
+    {"action": "write_file", "file": "session", "content": "{\"tools\": [\"bash\"]}"},
+    {"action": "read_file", "file": "session", "record": true, "capture_as": "session"},
+    {"action": "write_file", "file": "note", "content": "plain text"},
+    {"action": "await_file", "file": "note", "record": true}
+  ]}`
+	_, jsonl, err := runScriptAgainstHelper(t, scriptHelper{scenario: "bash"}, steps)
+	if err != nil {
+		t.Fatalf("RunScript: %v", err)
+	}
+	for _, want := range []string{`{"content":{"tools":["bash"]},"file":"session"}`, `{"content":"plain text","file":"note"}`} {
+		if !strings.Contains(jsonl, want) {
+			t.Errorf("jsonl does not carry %s", want)
+		}
+	}
+
+	_, _, err = runScriptAgainstHelper(t, scriptHelper{scenario: "bash"}, `{"invalid_if_files": ["invalid.json"], "steps": [
+    {"action": "write_file", "file": "invalid.json", "content": "job ID is already bound"}]}`)
+	if err == nil || !strings.Contains(err.Error(), "job ID is already bound") {
+		t.Fatalf("RunScript error = %v, want the recorded reason", err)
+	}
+}
+
 func TestCommittedOMPStepsFilesParse(t *testing.T) {
 	paths, err := filepath.Glob(filepath.Join("..", "..", "agentctl", "server", "adapter", "transport",
 		"acp", "testdata", "omp", "*.steps.json"))
@@ -312,6 +375,7 @@ func TestParseScriptRejectsUnsafeSteps(t *testing.T) {
 		"capture in prompt": `{"steps": [
       {"action": "read_file", "file": "m", "capture_as": "marker"},
       {"action": "prompt", "text": "Repeat ${marker}"}]}`,
+		"read_file without use": `{"steps": [{"action": "read_file", "file": "m"}]}`,
 		"capture in ext params": `{"steps": [
       {"action": "read_file", "file": "m", "capture_as": "marker"},
       {"action": "ext", "method": "_session/steering", "params": {"text": "${marker}"}}]}`,
@@ -319,10 +383,13 @@ func TestParseScriptRejectsUnsafeSteps(t *testing.T) {
       "capture": {"m": {"path": "a", "regex": "([0-9]{2})([0-9]{2})"}}}]}`,
 		"unbounded regex": `{"steps": [{"action": "await_frame", "match": {"a": 1},
       "capture": {"m": {"path": "a", "regex": "([0-9a-f]+)"}}}]}`,
-		"unknown since":      `{"steps": [{"action": "await_frame", "since": "nope", "match": {"a": 1}}]}`,
-		"undefined capture":  `{"steps": [{"action": "await_frame", "match": {"a": "${call}"}}]}`,
-		"escaping file":      `{"steps": [{"action": "write_file", "file": "../outside"}]}`,
-		"absolute file":      `{"steps": [{"action": "write_file", "file": "/etc/passwd"}]}`,
+		"unknown since":     `{"steps": [{"action": "await_frame", "since": "nope", "match": {"a": 1}}]}`,
+		"undefined capture": `{"steps": [{"action": "await_frame", "match": {"a": "${call}"}}]}`,
+		"escaping file":     `{"steps": [{"action": "write_file", "file": "../outside"}]}`,
+		"absolute file":     `{"steps": [{"action": "write_file", "file": "/etc/passwd"}]}`,
+		"capture reused": `{"steps": [
+      {"action": "read_file", "file": "a", "capture_as": "job"},
+      {"action": "read_file", "file": "b", "capture_as": "job"}]}`,
 		"unknown action":     `{"steps": [{"action": "teleport"}]}`,
 		"unnamed async":      `{"steps": [{"action": "prompt", "text": "x", "wait": false}]}`,
 		"rule without input": `{"permissions": [{"kind": "execute"}], "steps": []}`,
@@ -339,7 +406,7 @@ func TestParseScriptRejectsUnsafeSteps(t *testing.T) {
 func TestRegexCaptureExtractsMarkerFromOMPTextBlock(t *testing.T) {
 	spec := CaptureSpec{Path: "params.update.rawOutput.content[0].text", Regex: "([0-9a-f]{24})"}
 	for _, marker := range []string{"0123456789abcdef01234567", "ffffffffffffffffffffffff", "a0a0a0a0a0a0a0a0a0a0a0a0"} {
-		frame := ompTerminalFrame("toolu_1", "[Output from background job bg_1]\n"+marker+"\n\nWall time: 3.01 seconds")
+		frame := ompTerminalFrame("toolu_1", "[Output from background job sleep]\n"+marker+"\n\nWall time: 3.01 seconds")
 		got, err := spec.extract(frame)
 		if err != nil {
 			t.Fatalf("extract(%s): %v", marker, err)
@@ -383,7 +450,7 @@ func ompTerminalFrame(callID, text string) Frame {
 	raw := `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{
     "sessionUpdate":"tool_call_update","toolCallId":"` + callID + `","status":"completed",
     "rawOutput":{"content":[{"type":"text","text":` + mustJSON(text) + `}],
-      "details":{"async":{"state":"completed","jobId":"bg_1","type":"bash"}}}}}}`
+      "details":{"async":{"state":"completed","jobId":"sleep","type":"bash"}}}}}}`
 	var frame Frame
 	if err := json.Unmarshal([]byte(raw), &frame); err != nil {
 		panic(err)
@@ -434,7 +501,7 @@ func assertHeaderRecordsScript(t *testing.T, jsonl string) {
 	if entry.Event != "start" || entry.Meta["script"] == nil {
 		t.Fatalf("header = %s, want start meta carrying the script", first)
 	}
-	if !strings.Contains(jsonl, `"event":"agent_info"`) || !strings.Contains(jsonl, `"19.0.0"`) {
+	if !strings.Contains(jsonl, `"event":"agent_info"`) || !strings.Contains(jsonl, `"19.8.11"`) {
 		t.Fatal("jsonl does not record the agent version")
 	}
 }
@@ -501,13 +568,12 @@ func (a *fakeScriptAgent) handle(request map[string]any) {
 	case "initialize":
 		a.respond(request["id"], map[string]any{
 			"protocolVersion": 1,
-			"agentInfo":       map[string]any{"name": "omp", "version": "19.0.0"},
+			"agentInfo":       map[string]any{"name": "omp", "version": "19.8.11"},
 		})
 	case "session/new":
 		if a.scenario == "inline-return-without-entry" {
-			// The capture extension records the effective approval mode at
-			// session start.
-			a.writeFile("approval-mode.always-ask", "{}")
+			// The capture extension checks the session at its start.
+			a.writeFile("session-ok", "{}")
 		}
 		a.respond(request["id"], map[string]any{"sessionId": "s1"})
 	case "session/prompt":
@@ -529,8 +595,8 @@ func (a *fakeScriptAgent) prompt(id any) {
 		a.bashPrompt(id)
 	case "other-job-completes":
 		a.toolCall(a.call)
-		a.asyncUpdate(a.call, "running", "bg_1", "Backgrounded as job bg_1")
-		a.asyncUpdate("toolu_other", "completed", "bg_2", a.marker+"\n\nWall time: 1.00 seconds")
+		a.asyncUpdate(a.call, "running", "sleep", "Backgrounded as job sleep")
+		a.asyncUpdate("toolu_other", "completed", "sleep-2", a.marker+"\n\nWall time: 1.00 seconds")
 		a.respond(id, map[string]any{"stopReason": "end_turn"})
 	case "ext-cancel":
 		a.text("Started.")
@@ -567,9 +633,9 @@ func (a *fakeScriptAgent) prompt(id any) {
 func (a *fakeScriptAgent) bashPrompt(id any) {
 	if a.prompts == 1 {
 		a.toolCall(a.call)
-		a.asyncUpdate(a.call, "running", "bg_1", "Backgrounded as job bg_1")
+		a.asyncUpdate(a.call, "running", "sleep", "Backgrounded as job sleep")
 		a.text("Started.")
-		a.asyncUpdate(a.call, "completed", "bg_1", "[Output]\n"+a.marker+"\n\nWall time: 3.01 seconds")
+		a.asyncUpdate(a.call, "completed", "sleep", "[Output]\n"+a.marker+"\n\nWall time: 3.01 seconds")
 		a.text("Done.")
 		a.respond(id, map[string]any{"stopReason": "end_turn"})
 		return
@@ -609,7 +675,7 @@ func (a *fakeScriptAgent) permissionPrompt(id any) {
 func (a *fakeScriptAgent) toolCall(callID string) {
 	a.update(map[string]any{
 		"sessionUpdate": "tool_call", "toolCallId": callID, "status": "pending", "kind": "execute",
-		"title": "bash", "rawInput": map[string]any{"command": "sleep 3", "async": true},
+		"title": "bash", "rawInput": map[string]any{"command": "sleep 90"},
 	})
 }
 

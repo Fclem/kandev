@@ -166,6 +166,9 @@ async function look(entry, label, page, callId) {
     : page.getByTestId(`background-work-detail-${work.work_id}`);
   await detail.waitFor();
   seen.detail = (await detail.innerText()).replace(/\s*\n\s*/g, " | ");
+  // Shown only when Kandev stored a command. The title can hold the same text.
+  const command = detail.getByTestId(`background-work-detail-command${isPhone(page) ? "" : "-preview"}`);
+  seen.command = (await command.count()) ? await command.textContent() : null;
   await page.screenshot({ path: join(out, `${entry.name}-${label}-detail.png`) });
   if (isPhone(page)) await page.getByTestId("background-work-drawer-back").tap();
   else await page.locator(".dv-tab").filter({ hasText: "Background Work" }).first().click();
@@ -373,6 +376,9 @@ try {
     await runCase(name, pages, context);
     context.first = false;
   }
+  // All finished jobs again, as Kandev stored them.
+  await openTask(pages.work, task.id);
+  for (const name of names) await observe(record.cases[name], "reloaded", pages.work);
   record.ok = true;
 } catch (error) {
   record.error = error.message;

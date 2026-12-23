@@ -88,6 +88,7 @@ function judge(name) {
     ...(spec.next ? [["cancelled", "running", "Running"], ["unknown", "unknown", "Unknown"]] : []),
     ["settled", spec.state, label],
     ...(at("settled-phone") ? [["settled-phone", spec.state, label]] : []),
+    ["reloaded", spec.state, label],
   ]) {
     const o = at(when);
     const work = row(o);
@@ -96,7 +97,9 @@ function judge(name) {
   }
   const settled = row(at("settled"))[0];
   check("the row's kind", settled?.kind === spec.kind, settled?.kind);
-  if (spec.tool === "bash") check("the row holds the full command", settled?.command === spec.input.command);
+  if (spec.tool === "bash")
+    for (const when of ["running", "settled", ...(at("settled-phone") ? ["settled-phone"] : []), "reloaded"])
+      check(`the full command is stored and shown, ${when}`, row(at(when))[0]?.command === spec.input.command && at(when).command === spec.input.command, String(at(when)?.command));
   if (spec.tool !== "task") check("the detail shows the output", (at("settled")?.detail ?? "").includes(spec.marker));
   check("the exit code", (settled?.exit_code ?? undefined) === spec.exitCode, String(settled?.exit_code));
   if (spec.exitCode) check("the detail shows the exit code", (at("settled")?.detail ?? "").includes(`Exit ${spec.exitCode}`));

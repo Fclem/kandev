@@ -22,7 +22,7 @@ const standaloneResetIncarnation = "standalone-reset-incarnation"
 // @covers AC-AGENTS-BACKGROUND-WORK-012.6
 func TestReview42ResetAfterStandaloneGuardedSuspension(t *testing.T) {
 	for _, entry := range []string{"manual", "on-enter"} {
-		for _, change := range []string{"exact", "rotated producer", "rotated incarnation", "pending", "unreadable", "not control disposal"} {
+		for _, change := range []string{"exact", "legacy", "missing", "null", "rotated producer", "rotated incarnation", "pending", "unreadable", "not control disposal"} {
 			t.Run(entry+"/"+change, func(t *testing.T) { testStandaloneIdleReset(t, entry, change) })
 		}
 	}
@@ -43,6 +43,13 @@ func testStandaloneIdleReset(t *testing.T, entry, change string) {
 	require.Equal(t, true, marker["disposed"])
 	if change != "exact" {
 		switch change {
+		case "legacy":
+			delete(before.Metadata, "guarded_teardown")
+			delete(before.Metadata, "agentctl_producer_id")
+		case "missing":
+			delete(before.Metadata, "guarded_teardown")
+		case "null":
+			before.Metadata["guarded_teardown"] = nil
 		case "pending":
 			delete(marker, "disposed")
 		case "not control disposal":
@@ -55,10 +62,11 @@ func testStandaloneIdleReset(t *testing.T, entry, change string) {
 		require.NoError(t, err)
 	}
 	svc := createTestServiceWithAgent(repo, newMockStepGetter(), newMockTaskRepo(), &pendingDockerDeleteAdapter{manager: mgr})
-	assertIdleResetEntry(t, svc, "session", entry, change == "exact")
+	allowed := change == "exact" || change == "legacy"
+	assertIdleResetEntry(t, svc, "session", entry, allowed)
 	after, err := repo.GetExecutorRunningBySessionID(ctx, "session")
 	require.NoError(t, err)
-	if change == "exact" {
+	if allowed {
 		require.Empty(t, after.ResumeToken)
 		require.Empty(t, after.LastMessageUUID)
 		require.Equal(t, before.Metadata, after.Metadata)

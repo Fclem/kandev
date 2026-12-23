@@ -7,15 +7,12 @@ depends_on: []
 plan: "plan.md"
 requirements:
   - REQ-AGENTS-BACKGROUND-WORK-012
-  - REQ-AGENTS-BACKGROUND-WORK-013
 acceptance_criteria:
   - AC-AGENTS-BACKGROUND-WORK-012.1
   - AC-AGENTS-BACKGROUND-WORK-012.2
   - AC-AGENTS-BACKGROUND-WORK-012.4
-  - AC-AGENTS-BACKGROUND-WORK-013.3
 system_design:
   - ../../specs/agents/system-design/background-work-omp.md
-  - ../../specs/agents/system-design/background-work-omp-wait-delivery.md
 ---
 
 # Task 01: Scripted ACP capture and OMP replay fixtures

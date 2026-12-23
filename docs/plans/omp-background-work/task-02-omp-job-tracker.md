@@ -337,11 +337,11 @@ liveness as the design specifies.
     job-only and never forwarded.
   - The tracker evaluates every frame independently of card status.
   - Unbound frames on an unambiguous invocation follow the ordinary tool
-    path while the prompt that started the invocation is open, even after
-    the card is terminal, so a zero-registration mixed batch keeps its
-    inline result. After that prompt closes, they are dropped from the tool
-    path. On an ambiguous raw call ID, unbound frames follow today's path
-    unchanged and create no row.
+    path while the launch prompt is open, except that a running frame that
+    binds a job after card closure is job-only. An unbound terminal may still
+    carry a zero-registration mixed batch's inline result. After the launch
+    prompt closes, unbound frames are dropped from the tool path. On an
+    ambiguous raw call ID, unbound frames follow today's path and create no row.
   - No card content is promised, and transcript identity is unchanged.
 - Scope: (adapter incarnation ID, native ACP session ID). IDs are `omp:` plus
   a hash of (incarnation, native session ID, type, call ID, `jobId`). A
@@ -4633,3 +4633,55 @@ Blanket `make test` was not run: the web pretest writes generated files into
 this off-cache checkout. The focused backend and offline capture checks do
 not require those outputs. No Playwright or live provider release claim;
 WO04 still owns that evidence.
+
+### Round 43: partial verification
+
+Base: `5577ce27e17d30f4fa61f9a2301c2c0117780cb9`. No round-43 commit.
+
+- WO01: Offline RED let a BuildKit `cache.db` symlink to `/dev/shm` reach
+  Docker stubs and publish an export. GREEN: `bash -n` on both capture
+  scripts and `bash run-capture.test.sh` passed on verified `/dev/sdd`.
+  The test exercised nested links, a simulated nested mount, rejection of
+  an unverifiable socket, immutable image selection, and atomic export.
+  The passing Engine peer was stubbed; no live Docker or provider use.
+- AC-AGENTS-BACKGROUND-WORK-012.6: Regression drafts cover both public
+  reset entries, guarded missing/null receipts, workspace ensure, and
+  lazy initialization with a refused token write or failed generation
+  insert. The first Go race run timed out during build; later runs had
+  fixture compilation errors that were edited before interruption. No
+  completed behavior-level Go RED or GREEN result was recovered.
+- On resumption, `findmnt` identified `/mnt/clem-cache`, `~/.cache/tmp`,
+  and the Go build cache as `/dev/sdc`; `/dev/sdd` was an unmounted LVM
+  swap member. The round requires `/dev/sdd` for all scratch and cache
+  writes, so Go TDD, PostgreSQL/sqlguard verification, and commit hooks
+  could not continue. Findings 1, 2, and 4 have no production fix yet.
+
+### Round 44: terminal-first routing and capture filesystem identity
+
+Base: `5577ce27e17d30f4fa61f9a2301c2c0117780cb9`.
+
+- AC-AGENTS-BACKGROUND-WORK-012.3: `TestRound44OMPTerminalFirstDoesNotForwardLaterJobFrames`
+  failed through the real ACP adapter with one extra foreground tool event.
+  The first post-terminal running frame now binds job-only. A later duplicate
+  terminal does not replace the held terminal output. The bound-card and
+  zero-registration mixed-batch controls passed.
+- GREEN from `apps/backend`:
+  `go test -trimpath -race -v -count=1 -run '^(TestRound44OMPTerminalFirstDoesNotForwardLaterJobFrames|TestOMPAdapterTracksLiveJobAndKeepsJobFramesOffTerminalCard|TestOMPJobCardRouting|TestOMPJobBindingFences)$' ./internal/agentctl/server/adapter/transport/acp`
+  (three top-level tests and all card-routing subtests; no test matched
+  `TestOMPJobBindingFences`).
+- WO01: Offline RED accepted a wrong UUID on the legacy device name and
+  replaced the export. GREEN: `bash -n` on both scripts and offline
+  `bash run-capture.test.sh` passed in the shared checkout and with only the
+  round-44 patch applied to the exact base. Wrong and blank UUIDs on the
+  resolved output and daemon data paths were rejected before scratch creation
+  or Docker access, preserving the previous artifact. The renumbered-device,
+  immutable-image and atomic-export controls passed.
+- Scratch and Go caches resolved to clem-cache UUID
+  `bdea9e5b-2aad-465b-bc28-9341cd97c078`. No broad in-place `make fmt`,
+  `make typecheck test lint`, live capture, or browser run: shared drafts
+  must not be reformatted, generated web outputs would land off cache,
+  and real-provider/browser evidence is outside this round.
+- Selective commit blocked before running hooks: the commit helper writes a
+  temporary private index in the linked checkout's Git directory, which
+  resolves off clem-cache. A session `TMPDIR` override does not relocate it.
+  The standalone round-44 patch excludes every round-43 draft.

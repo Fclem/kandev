@@ -34,6 +34,9 @@ ships the primitive proposed in
 Also prove that OMP versions without the primitive keep today's queue
 behavior. Kandev adds no release code.
 
+This is part of the deferred steering release, not a gate on the independent
+visibility release (01, 02, 04).
+
 ## In scope
 
 - Diagnostics: record `_meta.steering.backgroundWait` and
@@ -76,6 +79,14 @@ behavior. Kandev adds no release code.
   - `SteerEligible` stays true during an OMP background wait, because
     foreground activity stays `Generating`.
 
+- Extend task 04's desktop and phone fixture coverage with steering enabled.
+  An `injected` turn replies before the held job finishes, without cancellation
+  or a second prompt; the same prompt then carries the job wake, the unsent
+  draft survives, and the turn completes once. A `promptRequired` response
+  keeps the message queued until the original turn ends. Record a separately
+  labelled real-binary steering smoke on the supporting OMP release and update
+  the public docs to identify when same-turn delivery is available.
+
 ## Out of scope
 
 Any Kandev-side cancel-and-reprompt release, steering negotiation, the
@@ -87,7 +98,8 @@ non-admission rule's implementation, queue routing, and UI changes.
    sent.
 2. The `promptRequired`, steering-off, explicit-cancel, and lost-reply cases
    pass as specified, with no message lost or duplicated.
-3. Eligibility during the wait is proven through the real event path.
+3. Eligibility is proven through the real event path. Desktop and phone
+   steering E2E and the real-binary steering smoke pass.
 
 ## Verification
 
@@ -96,6 +108,8 @@ From the Kandev root:
 ~~~bash
 (cd apps/backend && go test -trimpath -race ./internal/agentctl/server/adapter/transport/acp -run 'TestOMPSteeringDuringWait' -count=1)
 (cd apps/backend && go test -trimpath -race ./internal/agent/runtime/lifecycle ./internal/orchestrator -run 'Test(OMPSteeringDuringWait|SteerEligible)' -count=1)
+pnpm --dir apps/web e2e:run --host --shards 1 --project chromium tests/task/omp-background-wait-steering.spec.ts
+pnpm --dir apps/web e2e:run --host --shards 1 --project mobile-chrome tests/task/mobile-omp-background-wait-steering.spec.ts
 make -C apps/backend lint
 git diff --check
 ~~~
@@ -106,10 +120,12 @@ git diff --check
 - New `acp/testdata/omp/steering-during-wait*` fixtures and
   `acp/omp_steering_wait_test.go`.
 - A lifecycle or orchestrator contract test.
+- `apps/web/e2e/tests/task/omp-background-wait-steering.spec.ts`,
+  `mobile-omp-background-wait-steering.spec.ts`, and `docs/public/agents-and-profiles.md`.
 
 ## Dependencies
 
-- Tasks 02 and 05.
+- Tasks 02, 04 and 05.
 - The delivered OMP steering work, task "OMP mid-turn steering via
   \_session/steering".
 - An OMP release that ships the behavior proposed in

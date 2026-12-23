@@ -217,7 +217,8 @@ func (t *ompJobTracker) observeUnboundLocked(scope *ompScope, inv *ompInvocation
 	routing := ompRouteOrdinary
 	switch {
 	case !owned:
-	case t.launchPromptOpenLocked(inv):
+	// Unbound terminal frames can still carry a mixed task's inline result.
+	case t.launchPromptOpenLocked(inv) && (!inv.cardTerminal || async.terminal()):
 		routing = t.forwardLocked(inv, f)
 	default:
 		routing = ompRouteJobOnly

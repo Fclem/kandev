@@ -20,42 +20,56 @@ Use a dedicated local Linux Engine in an isolated OS/network namespace or VM.
 Do not point the runner at a shared daemon, a forwarded socket, or a daemon
 using an external containerd. Provision the capture Engine with its own Unix
 socket, PID file, data root, exec root, and temporary directory. Use the
-classic `overlay2` store with `features.containerd-snapshotter: false` in an
-explicit daemon config. The daemon must manage its own containerd; configure
-no containerd endpoint. The built-in BuildKit builder uses this same Engine.
+classic `overlay2` store and an empty daemon config; the runner checks that
+the containerd snapshotter is not in use. The daemon must manage its own
+containerd. Do not start a system containerd in this environment.
 
 For example, provision in the isolated Linux environment, using its local
 `dockerd` and a system-installed Docker Buildx plugin. Create the private
-directories on the verified mount before starting the daemon:
+directories on clem-cache (filesystem UUID
+`bdea9e5b-2aad-465b-bc28-9341cd97c078`) before starting the daemon.
+Check the UUID, not the kernel device name. Resolve each destination
+and check its deepest existing ancestor before creating files or directories:
 
 ```bash
 set -e
 cache=/mnt/clem-cache
-[[ $(findmnt -rn -o SOURCE --target "$cache") == /dev/sdd ]]
-root="$cache/omp-capture-docker"
+root=$(realpath -m -- "$cache/omp-capture-docker")
+require_capture_cache() {
+  local path uuid
+  path=$(realpath -m -- "$1")
+  while [[ ! -e $path ]]; do path=$(dirname -- "$path"); done
+  uuid=$(findmnt -rn -o UUID --target "$path")
+  [[ $uuid == bdea9e5b-2aad-465b-bc28-9341cd97c078 ]]
+}
+require_capture_cache "$root"
+for dir in "$root"/{data,exec,tmp,daemon.json}; do require_capture_cache "$dir"; done
 mkdir -p -m 700 -- "$root"/{data,exec,tmp}
-printf '%s\n' '{"features":{"containerd-snapshotter":false}}' >"$root/daemon.json"
-for dir in "$root" "$root"/{data,exec,tmp}; do
-  [[ $(findmnt -rn -o SOURCE --target "$dir") == /dev/sdd ]]
-done
-DOCKER_TMPDIR="$root/tmp" dockerd --config-file "$root/daemon.json" \
+env -i "PATH=$PATH" "HOME=$root" "TMPDIR=$root/tmp" "DOCKER_TMPDIR=$root/tmp" \
+  dockerd --config-file /dev/null \
   --host "unix://$root/docker.sock" --pidfile "$root/docker.pid" \
   --data-root "$root/data" --exec-root "$root/exec" \
   --storage-driver overlay2 --label com.kandev.omp-capture=isolated-overlay2-v1
 ```
 
-Apply the label only to the isolated configuration above. The operator running
-the capture needs access to the socket and enough directory access to verify
-the Engine's storage paths. From this fixture directory, in that same isolated
-environment:
+Use these arguments in order. The capture operator must be able to inspect
+both peers through `/proc` and read the private storage trees, in the same
+mount namespace and root as the Engine. The runner refuses nested mounts and
+storage links that escape the dedicated directories. Keep the daemon root
+exclusive to the capture operator; do not modify it or mount over it while a
+capture is in progress. Run the following in that same isolated environment:
 
 ```bash
 set -e
 cache=/mnt/clem-cache
-[[ $(findmnt -rn -o SOURCE --target "$cache") == /dev/sdd ]]
-mkdir -p -m 700 -- "$cache/omp-captures"
+output=$(realpath -m -- "$cache/omp-captures")
+path=$output
+while [[ ! -e $path ]]; do path=$(dirname -- "$path"); done
+uuid=$(findmnt -rn -o UUID --target "$path")
+[[ $uuid == bdea9e5b-2aad-465b-bc28-9341cd97c078 ]]
+mkdir -p -m 700 -- "$output"
 OMP_CAPTURE_DOCKER_ROOT="$cache/omp-capture-docker" \
-  capture/run-capture.sh bash-complete "$cache/omp-capture-key.env" "$cache/omp-captures"
+  capture/run-capture.sh bash-complete "$cache/omp-capture-key.env" "$output"
 ```
 
 The script builds `acpdbg` for linux, stages `omp` 19.0.0, the extension,

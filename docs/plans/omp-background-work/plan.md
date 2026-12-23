@@ -18,57 +18,42 @@ legacy_specs: []
 
 ## Overview
 
-Show Oh My Pi (`omp-acp`) async jobs in Kandev's shared Background Work
-surfaces, and let a user message reach an OMP agent that waits only on those
-jobs, as the OMP terminal UI does.
+Ship observation-only Oh My Pi (`omp-acp`) background-job visibility first.
+Kandev shows async `bash`, `eval`, and `task` jobs in the shared Background
+Work viewer. OMP keeps the ACP prompt open and wakes the agent in that
+prompt when jobs finish. User messages during the wait keep the existing
+queue policy. This release requires neither Kandev mid-turn steering nor
+an upstream OMP change.
 
-OMP already keeps the ACP prompt open while its jobs run and wakes the agent
-inside that prompt when a job ends. Kandev keeps that native wait. This
-package:
-
-- Adds an observation-only OMP job tracker in the ACP adapter.
-- Relies on an upstream OMP primitive for delivering a message during the
-  wait. `_session/steering` admits the message into the run that is paused
-  for async work, resumes that same run at the wait boundary, and returns
-  `injected`. The primitive is proposed in
-  [can1357/oh-my-pi#20967](https://github.com/can1357/oh-my-pi/issues/20967).
-- Adds a runtime fence: an OMP steering `failed` without positive
-  non-admission evidence is never resent.
-
-With that primitive, the steering work's existing `injected` path delivers the
-message, and Kandev adds no release code. Without it, the message queues as it
-does today.
+Same-turn delivery of a new message during that wait is a separate release.
+It uses the Kandev `_session/steering` path once OMP supports admission into
+its paused run, as proposed in
+[can1357/oh-my-pi#20967](https://github.com/can1357/oh-my-pi/issues/20967).
+The steering release owns uncertain-outcome handling; the visibility
+release sends no steering or synthetic wake requests.
 
 ## Confirmed scope
 
-User decisions from 2026-11-28:
-
-- Keep OMP's native background wait and add visibility. Messages during the
-  wait are delivered immediately, as in the OMP terminal UI.
-- Show async `bash`, `eval` (auto-background), and `task` jobs as background
-  work.
-- The agent reacts to finished jobs through OMP's native in-prompt wake.
-  There is no synthetic prompt.
-- After plan review round 3, the user chose an upstream OMP primitive for
-  delivery during a wait over a Kandev cancel-and-reprompt release. That
-  release would pause OMP goals, could lose a wake, and could not acknowledge
-  a write. An upstream issue with a precise proposal was filed.
-- OMP mid-generation steering is separate work and is assumed delivered: the
-  Kandev task "OMP mid-turn steering via \_session/steering",
-  [kdlbs/kandev#5572](https://github.com/kdlbs/kandev/issues/5572), and its
-  design on branch `feature/omp-mid-turn-steerin-83e`.
+- Visibility first (`REQ-AGENTS-BACKGROUND-WORK-012`): keep OMP's native
+  wait, show the jobs and their reported outcomes, and leave the queue
+  unchanged. No cancel-and-reprompt release or synthetic prompt.
+- Deferred (`REQ-AGENTS-BACKGROUND-WORK-013`): immediate message delivery
+  during the wait. The upstream primitive remains the chosen approach:
+  cancel-and-reprompt can pause OMP goals, lose a wake, and cannot
+  acknowledge admission. The Kandev steering implementation is separate
+  work ([kdlbs/kandev#5572](https://github.com/kdlbs/kandev/issues/5572)).
 
 Evidence: [protocol evidence](protocol-evidence.md), from `omp` 19.0.0.
 
 ## Work orders
 
-| Order | Wave | Depends on | Result |
+| Release | Order | Depends on | Result |
 | --- | --- | --- | --- |
-| [01](task-01-scripted-capture.md) | 1 | none | `acpdbg script` mode and recorded OMP replay fixtures |
-| [02](task-02-omp-job-tracker.md) | 2 | 01 | OMP jobs become observation-only workloads and settle correctly |
-| [05](task-05-non-admission-fence.md) | 2 | steering work | Runtime fence: an OMP `failed` without positive non-admission evidence is uncertain, never resent |
-| [03](task-03-background-wait-release.md) | 3 | 02, 05, steering work, an OMP release with #20967 | Contract tests for delivery during a wait; blocked upstream |
-| [04](task-04-fixture-e2e-and-docs.md) | 3 | 02, steering work | Mock fixture in both wait modes, desktop and phone E2E, docs, smoke |
+| Visibility | [01](task-01-scripted-capture.md) | none | `acpdbg script` mode and recorded OMP visibility replay fixtures |
+| Visibility | [02](task-02-omp-job-tracker.md) | 01 visibility fixtures | OMP jobs become observation-only workloads and settle correctly |
+| Visibility | [04](task-04-fixture-e2e-and-docs.md) | 02 | Steering-off fixture, desktop and phone E2E, public docs, real OMP smoke |
+| Deferred steering | [05](task-05-non-admission-fence.md) | steering work | Runtime proof that an OMP `failed` without positive non-admission evidence is uncertain, never resent |
+| Deferred steering | [03](task-03-background-wait-release.md) | 02, 04, 05, steering work, an OMP release with #20967 | Contract and browser tests for delivery during a wait |
 
 ## ASCII UI preview
 
@@ -85,8 +70,8 @@ UI-01: Chat during an OMP background wait (desktop; illustrative)
 |                                                              |
 |  [ 1 background job running ]                                |  shared chip (012.1)
 | +----------------------------------------------------------+ |
-| | Message the agent...                              [Send] | |  steered into the
-| +----------------------------------------------------------+ |  running turn (013.1)
+| | Message the agent...                              [Send] | |  existing queue
+| +----------------------------------------------------------+ |  policy
 +--------------------------------------------------------------+
 ```
 
@@ -104,28 +89,29 @@ UI-02: Same state on phone
 +----------------------------+
 ```
 
-With a supporting OMP release, the message and the agent's reply appear in the
-same running turn, the chip still counts the job, and no cancellation is shown
-(013.2). Without one, the message shows in the existing queue (013.4). When
-the job ends, its row moves to History with its result text as snapshot
-output, and the wake reply follows in the same turn (012.4, 012.7, 013.3).
+Sending text while the original prompt is open uses the existing queue.
+When the job ends, its row moves to History with its reported result text
+as snapshot output, and OMP's wake reply follows in the original turn
+(012.4, 012.7). The queued message is eligible only under the existing
+queue policy.
 All copy comes from existing localized components.
 
 ## Verification strategy
 
-- 01: `acpdbg` unit tests, plus fixtures recorded against the real binary,
-  each with its settings and runtime markers.
-- 02: adapter replay tests, plus lifecycle and task-store integration tests.
-- 03: contract tests on the `injected`-during-wait fixture, once a supporting
-  OMP release exists, and on the 19.0.0 `promptRequired` fixture.
-- 04: Playwright on desktop and `mobile-chrome` in both fixture modes, plus a
-  separately labelled real-`omp` smoke run through Kandev.
+- Visibility release gate: complete the visibility captures in 01, review
+  and verify 02 on the release head, and complete 04. Record desktop and
+  `mobile-chrome` Playwright outcomes and the separately labelled real OMP
+  run. Keep fixture evidence, real-provider evidence and runtime-matrix
+  limits distinct.
+- Deferred release: 05 and 03 verify steering outcomes, including
+  `injected` on a supporting OMP release and `promptRequired` on older OMP.
+  Their status does not block the visibility release.
 
 ## Risks
 
-- Upstream may decline #20967 or choose a different wire shape. Delivery
-  during a wait then stays queued, and work order 03 stays blocked until the
-  design is revisited.
+- Real visibility captures and the real-binary smoke still require an
+  isolated spend-limited provider credential. A synthetic fixture is not
+  evidence for those gates.
 - A mixed task batch can make OMP mark the card terminal before the call
   returns. The workload still settles correctly, but the card can lose the
   batch's final inline-child result, which OMP sends after the card is

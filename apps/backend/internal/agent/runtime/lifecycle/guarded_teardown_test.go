@@ -247,6 +247,8 @@ func TestStandaloneStartupFinishesPersistedGuardedTeardown(t *testing.T) {
 	finish := make(chan struct{})
 	instances := make(chan []agentctl.InstanceInfo, 1)
 	probes := make(chan string, 1)
+	repo, _ := openRetentionLifecycleRepository(t, filepath.Join(t.TempDir(), "delivery.db"))
+	receiptCommitted := make(chan bool, 1)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/health":
@@ -276,6 +278,11 @@ func TestStandaloneStartupFinishesPersistedGuardedTeardown(t *testing.T) {
 				TeardownRequest: got, InstanceID: "execution", State: types.TeardownDisposed, Reaped: true,
 			})
 		case "/api/v1/instances/execution/dispose/ack":
+			// The stopped row can be deleted as soon as the ACK returns.
+			row, err := repo.GetExecutorRunningBySessionID(r.Context(), "session")
+			stored, loadErr := loadExecutionTeardown(row)
+			receiptCommitted <- err == nil && loadErr == nil && row.Status == models.ExecutorRunningStatusStopped &&
+				stored != nil && stored.Request == request && stored.Disposed
 			w.WriteHeader(http.StatusNoContent)
 		default:
 			select {
@@ -297,7 +304,6 @@ func TestStandaloneStartupFinishesPersistedGuardedTeardown(t *testing.T) {
 	runtime := NewStandaloneExecutor(agentctl.NewControlClient(host, port, log), host, port, log)
 	runtime.peerCapabilitiesSet = true
 	runtime.peerCapabilities = []string{durableDeliveryCapabilityName}
-	repo, _ := openRetentionLifecycleRepository(t, filepath.Join(t.TempDir(), "delivery.db"))
 	manager, eventBus := newRuntimeSelectionManager(t, runtime)
 	manager.SetExecutorRunningWriter(repo)
 	require.NoError(t, repo.CreateTask(ctx, &models.Task{ID: "task", Title: "Restore closing owner"}))
@@ -318,14 +324,12 @@ func TestStandaloneStartupFinishesPersistedGuardedTeardown(t *testing.T) {
 	_, err = manager.GetOrEnsureExecution(ctx, "session")
 	require.ErrorIs(t, err, ErrExecutionTeardownClosing)
 	close(finish)
-	require.Eventually(t, func() bool {
-		row, err := repo.GetExecutorRunningBySessionID(ctx, "session")
-		if err != nil || row.Status != models.ExecutorRunningStatusStopped {
-			return false
-		}
-		stored, err := loadExecutionTeardown(row)
-		return err == nil && stored != nil && stored.Request == request && stored.Disposed
-	}, 5*time.Second, 20*time.Millisecond)
+	select {
+	case committed := <-receiptCommitted:
+		require.True(t, committed, "receipt ACK preceded exact durable termination")
+	case <-ctx.Done():
+		t.Fatal("startup did not acknowledge the disposal receipt")
+	}
 	manager.closeStopCh()
 	manager.wg.Wait()
 	select {

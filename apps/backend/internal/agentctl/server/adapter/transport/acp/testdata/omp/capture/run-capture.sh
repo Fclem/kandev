@@ -13,11 +13,18 @@ set -euo pipefail
 
 fixture=${1:?fixture name, such as bash-complete}
 key_env=${2:?path to the capture-only provider key env file}
-output_dir=${3:?existing output directory on /dev/sdd, outside the checkout}
+output_dir=${3:?existing output directory on clem-cache, outside the checkout}
 here=$(cd -P -- "$(dirname "$0")" && pwd)
 fixtures=$(cd -P -- "$here/.." && pwd)
 backend=$(cd -P -- "$here/../../../../../../../../.." && pwd)
 checkout=$(cd -P -- "$backend/../.." && pwd)
+cache_uuid=bdea9e5b-2aad-465b-bc28-9341cd97c078
+
+on_capture_mount() {
+	local path uuid
+	path=$(realpath -e -- "$1") && uuid=$(findmnt -rn -o UUID --target "$path") && [[ $uuid == "$cache_uuid" ]]
+}
+
 [[ $fixture =~ ^[a-z0-9]+(-[a-z0-9]+)*$ ]] || { echo "invalid fixture name: $fixture" >&2; exit 2; }
 steps="$fixtures/$fixture.steps.json"
 [ -f "$steps" ] || { echo "no steps file $steps" >&2; exit 2; }
@@ -26,8 +33,7 @@ key_env=$(realpath -e -- "$key_env")
 omp=$(realpath -e -- "$(command -v omp)")
 cd -P -- "$output_dir"
 output_dir=$PWD
-source_device=$(findmnt -rn -o SOURCE --target .)
-[[ $source_device =~ ^/dev/sdd[0-9]*(\[.*\])?$ ]] || { echo "capture output must be on /dev/sdd: $output_dir ($source_device)" >&2; exit 2; }
+on_capture_mount "$output_dir" || { echo "capture output must be on clem-cache ($cache_uuid): $output_dir" >&2; exit 2; }
 case "$output_dir/" in
 	"$checkout/"*) echo "capture output must be outside the checkout: $output_dir" >&2; exit 2 ;;
 esac
@@ -45,17 +51,15 @@ esac
 [[ -S $socket && -d $data_root && -d $capture_root/exec && -d $capture_root/tmp ]] ||
 	capture_error 'expected an isolated Unix socket and dedicated data, exec, and tmp directories'
 require_capture_mount() {
-	[[ ! -L $1 && $(findmnt -rn -o SOURCE --target "$1") =~ ^/dev/sdd[0-9]*(\[.*\])?$ ]] ||
-		capture_error "not on /dev/sdd: $1"
+	[[ ! -L $1 ]] && on_capture_mount "$1" ||
+		capture_error "not on clem-cache ($cache_uuid) or is a symlink: $1"
 	[[ ! -d $1 || -x $1 ]] || capture_error "cannot inspect storage directory: $1"
 }
 for path in "$capture_root" "$socket" "$data_root" "$capture_root/exec" "$capture_root/tmp"; do
 	require_capture_mount "$path"
 done
-for storage in buildkit overlay2 containers image containerd containerd/daemon; do
-	path="$data_root/$storage"
-	if [[ -e $path || -L $path ]]; then require_capture_mount "$path"; fi
-done
+python3 "$here/verify-daemon-storage.py" tree "$capture_root"
+python3 "$here/verify-daemon-storage.py" peer "$capture_root"
 socket_owner=$(stat -Lc '%d:%i' -- "$socket")
 docker_host="unix://$socket"
 

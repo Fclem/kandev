@@ -3,8 +3,9 @@ set -euo pipefail
 
 src=$(cd "$(dirname "$0")" && pwd)
 scratch=$(cd -P -- "$HOME/.cache/tmp" && pwd)
-source_device=$(findmnt -rn -o SOURCE --target "$scratch")
-[[ $source_device =~ ^/dev/sdd[0-9]*(\[.*\])?$ ]] || { echo "test scratch is not on /dev/sdd" >&2; exit 1; }
+cache_uuid=bdea9e5b-2aad-465b-bc28-9341cd97c078
+scratch_uuid=$(findmnt -rn -o UUID --target "$scratch")
+[[ $scratch_uuid == "$cache_uuid" ]] || { echo "test scratch is not on clem-cache ($cache_uuid)" >&2; exit 1; }
 root=$(mktemp -d "$scratch/omp-capture-test.XXXXXX")
 trap 'rm -rf "$root"' EXIT
 export TMPDIR=/dev/shm/omp-capture-test-do-not-create
@@ -15,12 +16,34 @@ mkdir -p "$fixtures"
 cp -r "$src" "$fixtures/capture"
 cp "$src/../bash-complete.steps.json" "$fixtures/"
 touch "$root/key.env"
+export REAL_PYTHON=$(command -v python3) REAL_FINDMNT=$(command -v findmnt)
 export PATH="$root/bin:$PATH" EXPORT_LOG="$root/docker.log" CAPTURE_TEST_ROOT="$root"
 export OMP_CAPTURE_DOCKER_ROOT="$root/daemon"
 mkdir -p "$OMP_CAPTURE_DOCKER_ROOT"/{data,exec,tmp}
 python3 -c 'import socket, sys; socket.socket(socket.AF_UNIX).bind(sys.argv[1])' "$OMP_CAPTURE_DOCKER_ROOT/docker.sock"
 export DOCKER_HOST=tcp://must-not-use:2375 DOCKER_CONTEXT=shared BUILDX_BUILDER=foreign BUILDKIT_HOST=tcp://foreign
 export FIRST_IMAGE=sha256:$(printf '%064x' 1) SECOND_IMAGE=sha256:$(printf '%064x' 2)
+msg=$("$REAL_PYTHON" "$src/verify-daemon-storage.py" peer "$OMP_CAPTURE_DOCKER_ROOT" 2>&1) &&
+  { echo 'a socket without a verifiable peer was accepted' >&2; exit 1; }
+[[ $msg == *'cannot verify daemon storage'* ]]
+
+cat >"$root/bin/python3" <<'EOF'
+#!/bin/bash
+# Docker itself is stubbed; there is no Engine peer for the positive cases.
+if [[ $1 == */verify-daemon-storage.py && $2 == peer ]]; then
+  exit 0
+fi
+exec "$REAL_PYTHON" "$@"
+EOF
+cat >"$root/bin/findmnt" <<'EOF'
+#!/bin/bash
+if [[ ${NESTED_MOUNT:-} && $* == '--list --json --output TARGET' ]]; then
+  printf '{"filesystems":[{"target":"%s/data/buildkit/nested"}]}\n' "$OMP_CAPTURE_DOCKER_ROOT"
+  exit 0
+fi
+exec "$REAL_FINDMNT" "$@"
+EOF
+chmod +x "$root/bin/"{findmnt,python3}
 
 cat >"$root/bin/omp" <<'EOF'
 #!/bin/bash
@@ -116,10 +139,43 @@ run() {
 
 fail() { printf '%s\n%s\n' "$1" "$msg" >&2; exit 1; }
 artifact="$out/bash-complete.jsonl.unreviewed"
+
+findmnt() {
+  if [[ $# == 5 && $1 == -rn && $2 == -o && $4 == --target ]]; then
+    case "$3" in
+      SOURCE) if [[ -n ${CAPTURE_TEST_SOURCE:-} ]]; then printf '%s\n' "$CAPTURE_TEST_SOURCE"; return; fi ;;
+      UUID) if [[ $5 == "${CAPTURE_TEST_BAD_PATH:-}" ]]; then printf '%s\n' "$CAPTURE_TEST_BAD_UUID"; return; fi ;;
+    esac
+  fi
+  command findmnt "$@"
+}
+mktemp() {
+  if [[ -n ${CAPTURE_TEST_BAD_PATH:-} ]]; then printf 'mktemp\n' >>"$EXPORT_LOG"; fi
+  command mktemp "$@"
+}
+export -f findmnt mktemp
+
+ln -s "$out" "$root/output-link"
+printf 'previous capture\n' >"$artifact"
+for path in "$out" "$OMP_CAPTURE_DOCKER_ROOT/data"; do
+  for uuid in 00000000-0000-0000-0000-000000000001 ''; do
+    : >"$EXPORT_LOG"
+    status=0
+    msg=$(CAPTURE_TEST_SOURCE=/dev/sdd CAPTURE_TEST_BAD_PATH="$path" CAPTURE_TEST_BAD_UUID="$uuid" \
+      bash "$fixtures/capture/run-capture.sh" bash-complete "$root/key.env" "$root/output-link" 2>&1) || status=$?
+    [[ $status == 2 && $msg == *"$cache_uuid"* && $msg == *"$path"* && ! -s $EXPORT_LOG &&
+      $(cat "$artifact") == 'previous capture' ]] || fail 'wrong or blank filesystem UUID did not fail before mutation'
+  done
+done
+CAPTURE_TEST_SOURCE=/dev/sdz run 0 0
+[[ $status == 0 && $msg == *recorded* && $(cat "$artifact") == 'new capture' ]] ||
+  fail 'renumbered device with the capture filesystem UUID was rejected'
+rm "$artifact"
+
 status=0
 : >"$EXPORT_LOG"
 msg=$(bash "$fixtures/capture/run-capture.sh" bash-complete "$root/key.env" /dev/shm 2>&1) || status=$?
-[[ $status != 0 && $msg == *'/dev/sdd'* && ! -s $EXPORT_LOG ]] || fail 'off-cache destination did not fail before Docker'
+[[ $status != 0 && $msg == *"$cache_uuid"* && ! -s $EXPORT_LOG ]] || fail 'off-cache destination did not fail before Docker'
 status=0
 msg=$(bash "$fixtures/capture/run-capture.sh" bash-complete "$root/key.env" "$fixtures" 2>&1) || status=$?
 [[ $status != 0 && $msg == *'outside the checkout'* && ! -s $EXPORT_LOG ]] || fail 'cache-backed checkout accepted raw output'
@@ -142,8 +198,30 @@ done
 ln -s /dev/shm "$OMP_CAPTURE_DOCKER_ROOT/data/overlay2"
 status=0
 msg=$(bash "$fixtures/capture/run-capture.sh" bash-complete "$root/key.env" "$out" 2>&1) || status=$?
-[[ $status != 0 && $msg == *'/dev/sdd'* && ! -s $EXPORT_LOG ]] || fail 'unverified snapshot storage reached Docker'
+[[ $status != 0 && $msg == *'capture Docker:'* && $msg == *"$OMP_CAPTURE_DOCKER_ROOT/data/overlay2"* &&
+  ! -s $EXPORT_LOG ]] || fail 'unverified snapshot storage reached Docker'
 rm "$OMP_CAPTURE_DOCKER_ROOT/data/overlay2"
+mkdir -p "$OMP_CAPTURE_DOCKER_ROOT/data/buildkit"
+ln -s /dev/shm "$OMP_CAPTURE_DOCKER_ROOT/data/buildkit/cache.db"
+status=0
+msg=$(bash "$fixtures/capture/run-capture.sh" bash-complete "$root/key.env" "$out" 2>&1) || status=$?
+[[ $status != 0 && $msg == *'capture Docker:'* && ! -s $EXPORT_LOG ]] ||
+  fail 'nested off-cache BuildKit database reached Docker'
+rm "$OMP_CAPTURE_DOCKER_ROOT/data/buildkit/cache.db"
+for storage in exec tmp data/containerd/daemon; do
+  mkdir -p "$OMP_CAPTURE_DOCKER_ROOT/$storage"
+  ln -s /dev/shm "$OMP_CAPTURE_DOCKER_ROOT/$storage/escape"
+  status=0
+  msg=$(bash "$fixtures/capture/run-capture.sh" bash-complete "$root/key.env" "$out" 2>&1) || status=$?
+  [[ $status != 0 && $msg == *'capture Docker:'* && ! -s $EXPORT_LOG ]] ||
+    fail "nested off-cache $storage path reached Docker"
+  rm "$OMP_CAPTURE_DOCKER_ROOT/$storage/escape"
+done
+mkdir -p "$OMP_CAPTURE_DOCKER_ROOT/data/buildkit/nested"
+status=0
+msg=$(NESTED_MOUNT=1 bash "$fixtures/capture/run-capture.sh" bash-complete "$root/key.env" "$out" 2>&1) || status=$?
+[[ $status != 0 && $msg == *'nested mount'* && ! -s $EXPORT_LOG ]] ||
+  fail 'nested BuildKit mount reached Docker'
 printf 'previous capture\n' >"$artifact"
 run 17 0
 [[ $status == 17 && $msg != *recorded* && $(cat "$artifact") == 'previous capture' ]] || fail 'failed export replaced or reported the previous capture'

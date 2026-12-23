@@ -14,7 +14,7 @@
 # setup needs `pnpm install` in src/apps and `make -C apps/backend build` first.
 set -euo pipefail
 
-COMMIT=86e9b06170a1b883e6943e00c688c3295096567c
+COMMIT=634644807b055fdc34eddef960e0c58c0edae271
 OMP_SHA256=9cd33b371410ebbffb362b85fe7243161371a7c3810ce663a2216bc57e8e1936
 PROVIDER_PORT=48912
 here=$(cd -P -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)

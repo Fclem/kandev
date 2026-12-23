@@ -90,8 +90,10 @@ async function openPage(options) {
 }
 async function openTask(page, id) {
   await page.goto(`${web}/t/${id}`, { timeout: 120_000 });
-  await chatOf(page).waitFor({ timeout: 60_000 });
+  // A reload restores the last open tab, and Background Work hides the chat.
+  await chatOf(page).or(overviewOf(page)).first().waitFor({ timeout: 60_000 });
 }
+const overviewOf = (page) => page.getByTestId("background-work-overview").filter({ visible: true });
 const chatOf = (page) => page.locator("[data-testid='session-chat']:visible").first();
 
 async function send(page, text, { queued }) {
@@ -180,7 +182,7 @@ async function observe(entry, label, page) {
     try {
       if (attempt) {
         await openTask(page, record.task);
-        await openBackgroundWork(page);
+        if (!(await overviewOf(page).count())) await openBackgroundWork(page);
       }
       const seen = await look(entry, label, page, entry.callId);
       if (errors.length) seen.retried = errors;
@@ -188,8 +190,9 @@ async function observe(entry, label, page) {
       note(`${entry.name} ${label}: ${seen.rows.map((r) => `[${r.title.slice(0, 40)} ${r.state}]`).join(" ")}`);
       return save();
     } catch (error) {
-      errors.push(error.message.split("\n")[0]);
-      note(`${entry.name} ${label}: browser attempt ${attempt + 1} failed: ${errors.at(-1)}`);
+      errors.push(error.message);
+      note(`${entry.name} ${label}: browser attempt ${attempt + 1} failed: ${error.message.split("\n")[0]}`);
+      await page.screenshot({ path: join(out, `${entry.name}-${label}-failed-${attempt + 1}.png`) }).catch(() => {});
     }
   }
   entry.observations.push({ at: Date.now(), label, failed: errors, workloads: await workloads(), rows: [] });

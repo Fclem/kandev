@@ -1,0 +1,37 @@
+# OMP settings for the live run, installed as ~/.omp/agent/config.yml in the
+# sandbox home. Kandev starts OMP exactly as it does in production.
+
+# Every bash, eval and task call asks first. run.mjs approves a call in Kandev
+# only when its input is exactly the one the case asked for.
+tools:
+  approvalMode: always-ask
+
+# One model, and no request that a case did not ask for.
+modelRoles:
+  default: anthropic/claude-sonnet-5-5
+  smol: anthropic/claude-sonnet-5-5
+  task: anthropic/claude-sonnet-5-5
+  tiny: anthropic/claude-sonnet-5-5
+enabledModels:
+  - anthropic/claude-sonnet-5-5
+defaultThinkingLevel: low
+retry:
+  modelFallback: false
+providers:
+  cacheWarming: "off"
+  anthropic:
+    cacheKeepalive: false
+
+# USD for one OMP session, children included. OMP checks it before a request, so
+# requests already sent can pass it. run.mjs also stops between cases.
+session:
+  maxCost: 0.75
+
+startup:
+  checkUpdate: false
+update:
+  auto: false
+marketplace:
+  autoUpdate: "off"
+dev:
+  autoqa: false

@@ -1,0 +1,103 @@
+#!/usr/bin/env bash
+# Stands in for `omp` on the disposable Kandev instance's PATH and runs the
+# copied OMP 19.8.11 in an unprivileged bubblewrap sandbox.
+#
+# The sandbox sees /usr, OMP, its own home and temp directory, and the task's
+# working directory. It shares the host network, because no rootless network
+# helper is installed here.
+#
+# $OMP_RUN/mode selects the provider:
+#   rehearsal  scripted-provider.py on loopback and a placeholder key
+#   live       Anthropic and the user's key
+# Only an OMP process that serves the task gets a key. Kandev's model probe does not.
+# The key reaches bubblewrap through a pipe, so it is on no command line and in
+# no environment except OMP's.
+set -euo pipefail
+
+run=$(cd -P -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+omp="$run/bin/omp-19.8.11"
+cache_uuid=bdea9e5b-2aad-465b-bc28-9341cd97c078
+
+rootfs=(
+	--unshare-user --unshare-pid --unshare-ipc --unshare-uts --unshare-cgroup-try
+	--die-with-parent --new-session --hostname omp-run --clearenv --tmpfs /
+	--ro-bind /usr /usr --symlink usr/bin /bin --symlink usr/sbin /sbin
+	--symlink usr/lib /lib --symlink usr/lib64 /lib64
+	--ro-bind "$omp" /opt/omp/omp --proc /proc --dev /dev
+	--ro-bind "$run/bin/passwd" /etc/passwd
+	--setenv PATH /opt/omp:/usr/bin --setenv LANG C.UTF-8
+)
+
+# Reads the user's key without printing it, and refuses a file that others can
+# read or that is not on the cache drive.
+read_key() {
+	local file="$1" lines
+	[[ -f $file && ! -L $file ]] || { echo "omp-live-run: no key file" >&2; return 1; }
+	[[ $(stat -c '%a %u' -- "$file") == "600 $(id -u)" ]] || { echo "omp-live-run: the key file must be mode 600 and yours" >&2; return 1; }
+	[[ $(findmnt -rn -o UUID --target "$file") == "$cache_uuid" ]] || { echo "omp-live-run: the key file is not on the cache drive" >&2; return 1; }
+	mapfile -t lines <"$file"
+	[[ ${#lines[@]} == 1 && ${lines[0]} =~ ^ANTHROPIC_API_KEY=([A-Za-z0-9_-]+)$ ]] || { echo "omp-live-run: the key file must hold one ANTHROPIC_API_KEY line" >&2; return 1; }
+	key=${BASH_REMATCH[1]}
+}
+
+key_file="$(dirname -- "$run")/omp-run/key.env"
+case ${1-} in
+--version)
+	exec env -i /usr/bin/bwrap "${rootfs[@]}" --unshare-net --dir /home/omp --setenv HOME /home/omp /opt/omp/omp --version
+	;;
+check-key)
+	read_key "$key_file"
+	echo "the key file is usable"
+	exit
+	;;
+acp) ;;
+*)
+	echo "omp-live-run: only 'omp acp' and 'omp --version' are available" >&2
+	exit 2
+	;;
+esac
+
+mode=$(<"$run/mode")
+work=$(pwd -P)
+box="$run/box"
+
+# Kandev also starts `omp acp` to list models. Only a process in the task's
+# repository gets the key and the persistent home.
+if [[ $work == "$run"/instance/kandev-iso-*/verification ]]; then
+	role=task
+	home="$box/home" tmp="$box/tmp"
+else
+	role=probe
+	home=$(mktemp -d "$box/probe-XXXXXX")
+	tmp="$home/tmp"
+	mkdir -- "$tmp"
+	cp -r -- "$box/seed/." "$home/"
+	trap 'rm -rf -- "$home"' EXIT
+fi
+
+key=
+case $mode in
+rehearsal) [[ $role == probe ]] || key=rehearsal-placeholder ;;
+live) [[ $role == probe ]] || read_key "$key_file" ;;
+*) echo "omp-live-run: unknown mode" >&2; exit 2 ;;
+esac
+
+secret=()
+if [[ -n $key ]]; then
+	exec {fd}< <(printf '%s\0' --setenv ANTHROPIC_API_KEY "$key")
+	secret=(--args "$fd")
+	key=
+fi
+
+# Not exec: bash stays as the parent that --die-with-parent watches, because the
+# agentctl thread that starts this script can exit before the process does.
+# bubblewrap starts without Kandev's environment, which the sandbox could read
+# from /proc/1/environ.
+status=0
+env -i /usr/bin/bwrap "${rootfs[@]}" "${secret[@]}" \
+	--ro-bind "$(realpath -e /etc/resolv.conf)" /etc/resolv.conf --ro-bind /etc/hosts /etc/hosts \
+	--ro-bind /etc/nsswitch.conf /etc/nsswitch.conf --ro-bind /etc/ssl /etc/ssl \
+	--bind "$home" /home/omp --setenv HOME /home/omp --bind "$tmp" /tmp \
+	--bind "$work" "$work" --chdir "$work" \
+	/opt/omp/omp "$@" || status=$?
+exit "$status"

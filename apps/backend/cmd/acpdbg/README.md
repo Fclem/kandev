@@ -149,7 +149,8 @@ only), `permissions`, and `invalid_if_files`. Actions:
 JSON paths are dotted with array indexes, such as
 `params.update.rawOutput.content[0].text`. A `capture` stores a string from
 the matched frame, optionally through a `regex` with exactly one group and
-bounded repetition (`([0-9a-f]{24})`). Each capture name is used once. Later `match` values and `contains`
+bounded repetition (`([0-9a-f]{24})`). Each capture name is used once,
+and an empty value fails the step. Later `match` values and `contains`
 entries refer to it as `${name}`. Captures stay in the harness: a `prompt`
 text or `ext` params that reference one are rejected when the file loads.
 

@@ -318,11 +318,23 @@ func (s *scriptRun) captureFrame(step ScriptStep, frame Frame) error {
 		if err != nil {
 			return fmt.Errorf("capture %q: %w", name, err)
 		}
-		s.captures[name] = value
+		if err := s.setCapture(name, value); err != nil {
+			return err
+		}
 	}
 	if step.Save != "" {
 		s.saved[step.Save] = frame
 	}
+	return nil
+}
+
+// setCapture rejects an empty value: every text contains it, so an assertion
+// on it would always pass.
+func (s *scriptRun) setCapture(name, value string) error {
+	if value == "" {
+		return fmt.Errorf("capture %q is empty", name)
+	}
+	s.captures[name] = value
 	return nil
 }
 
@@ -446,7 +458,9 @@ func (s *scriptRun) stepFile(ctx context.Context, step ScriptStep) error {
 		return err
 	}
 	if step.CaptureAs != "" {
-		s.captures[step.CaptureAs] = strings.TrimSpace(string(data))
+		if err := s.setCapture(step.CaptureAs, strings.TrimSpace(string(data))); err != nil {
+			return err
+		}
 	}
 	if step.Record {
 		return s.r.rec.Meta("file_record", map[string]any{keyFile: step.File, keyContent: recordContent(data)})

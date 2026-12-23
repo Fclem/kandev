@@ -331,6 +331,17 @@ func TestScriptRecordsFileAndReportsInvalidationReason(t *testing.T) {
 	}
 }
 
+func TestScriptRejectsEmptyCapture(t *testing.T) {
+	steps := `{"steps": [
+    {"action": "write_file", "file": "marker", "content": "\n"},
+    {"action": "read_file", "file": "marker", "capture_as": "marker"}
+  ]}`
+	_, _, err := runScriptAgainstHelper(t, scriptHelper{scenario: "bash"}, steps)
+	if err == nil || !strings.Contains(err.Error(), `capture "marker" is empty`) {
+		t.Fatalf("RunScript error = %v, want an empty capture to fail", err)
+	}
+}
+
 func TestCommittedOMPStepsFilesParse(t *testing.T) {
 	paths, err := filepath.Glob(filepath.Join("..", "..", "agentctl", "server", "adapter", "transport",
 		"acp", "testdata", "omp", "*.steps.json"))
@@ -717,8 +728,11 @@ func (a *fakeScriptAgent) write(frame map[string]any) {
 	}
 }
 
+// writeFile publishes a complete file, as the capture extension does: the
+// harness reads a file as soon as its name exists.
 func (a *fakeScriptAgent) writeFile(name, content string) {
-	if err := os.WriteFile(filepath.Join(a.scratch, name), []byte(content), 0o600); err != nil {
+	path := filepath.Join(a.scratch, name)
+	if os.WriteFile(path+".tmp", []byte(content), 0o600) != nil || os.Rename(path+".tmp", path) != nil {
 		os.Exit(1)
 	}
 }

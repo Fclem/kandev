@@ -337,7 +337,7 @@ try {
   const { executors } = await call("GET", "/executors");
   const { repositories } = await call("GET", `/workspaces/${workspace}/repositories`);
   const { workflows } = await call("GET", `/workspaces/${workspace}/workflows`);
-  // Kandev's own profile has no model, because its model probe gets no key.
+  // Kandev's own profile has no model, because its model probe gets no login.
   const omp = agents.find((a) => a.name === "omp-acp");
   // Settings changes need the token that the web app reads from its boot payload.
   const { interimSettingsInterlockToken: token } = await call("GET", "/app-state?path=%2Fsettings%2Fagents");

@@ -46,7 +46,7 @@ start() {
 	[[ $mode == rehearsal || $mode == live ]] || { echo "usage: instance.sh start rehearsal|live" >&2; exit 2; }
 	[[ $(sha256sum <"$run/bin/omp-19.8.11") == "$OMP_SHA256  -" ]] || { echo "the OMP copy changed" >&2; exit 1; }
 	cmp -s -- "$here/omp" "$run/bin/omp" || { echo "run setup again: the sandbox script changed" >&2; exit 1; }
-	[[ $mode == rehearsal ]] || "$run/bin/omp" check-key || exit 1
+	[[ $mode == rehearsal ]] || "$run/bin/omp" check-login || exit 1
 	[[ $("$run/bin/omp" --version) == omp/19.8.11 ]] || { echo "not OMP 19.8.11" >&2; exit 1; }
 	rm -rf -- "$run/box"
 	mkdir -p -- "$run/box/tmp" "$run/box/seed/.omp/agent"
@@ -62,29 +62,9 @@ start() {
 	PATH="$run/bin:/usr/local/bin:/usr/bin:/bin" "${control[@]}" start --isolated "${name[@]}"
 }
 
-# Searches everything the run wrote for the key's value and prints only file names.
-scan_for_key() {
-	python3 - "$run" "$HOME/.cache/omp-run/key.env" "$HOME/.cache/kdev-control" <<'PY'
-import os, sys
-run, key_file, control = sys.argv[1:]
-key = open(key_file, "rb").read().strip().split(b"=", 1)[1]
-found = 0
-for root in [os.path.join(run, name) for name in ("instance", "box", "results", "tmp")] + [control]:
-    for folder, _, names in os.walk(root):
-        for name in names:
-            path = os.path.join(folder, name)
-            if os.path.isfile(path) and not os.path.islink(path) and key in open(path, "rb").read():
-                found += 1
-                print("holds the key:", path)
-print(f"key scan: {found} files hold the key")
-sys.exit(found > 0)
-PY
-}
-
 stop() {
 	local status=0
-	if [[ -f $run/mode && $(<"$run/mode") == live && -f $HOME/.cache/omp-run/key.env ]]; then scan_for_key || status=1; fi
-	PATH="$run/bin:/usr/bin:/bin" "${control[@]}" stop "${name[@]}"
+	PATH="$run/bin:/usr/bin:/bin" python3 "$here/stop-and-scan.py" "$run" "$HOME/.cache/kdev-control" "${control[@]}" stop "${name[@]}" || status=$?
 	if [[ -f $run/box/provider.pid ]]; then
 		kill -- "-$(<"$run/box/provider.pid")" 2>/dev/null || true
 		rm -- "$run/box/provider.pid"

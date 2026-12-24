@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""A stand-in for the Anthropic Messages API, for rehearsals without a key.
+"""A stand-in for the Anthropic Messages API, for rehearsals without a login.
 
 It obeys the prompts in cases.mjs literally: it makes the tool call a prompt
 spells out, then replies with one line. OMP, Kandev and the jobs are real. The
@@ -69,14 +69,21 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["content-length"])))
-        LOG.write(json.dumps({"at": time.time(), "post": self.path, "body": body}) + "\n")
+        # The kind of login only, never its value.
+        login = "oauth" if self.headers.get("authorization", "").startswith("Bearer sk-ant-oat") else "other"
+        LOG.write(json.dumps({"at": time.time(), "post": self.path, "login": login, "body": body}) + "\n")
         if not self.path.split("?")[0].endswith("/v1/messages"):
             return self.send_json(404, {"type": "error", "error": {"type": "not_found_error", "message": "not scripted"}})
         tool, value = decide(body)
+        # With an OAuth token OMP sends its tool names with a prefix. Its helper
+        # requests, for a label, have no tools and quote the prompt.
+        tool_names = {t["name"].removeprefix("_"): t["name"] for t in body.get("tools") or []}
+        if tool and not tool_names:
+            tool, value = None, "Kandev test"
         tokens = len(json.dumps(body)) // 4
         usage = {"input_tokens": tokens, "output_tokens": 1, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0}
         if tool:
-            start = {"type": "tool_use", "id": "toolu_" + uuid.uuid4().hex[:24], "name": tool, "input": {}}
+            start = {"type": "tool_use", "id": "toolu_" + uuid.uuid4().hex[:24], "name": tool_names[tool], "input": {}}
             delta = {"type": "input_json_delta", "partial_json": json.dumps(value)}
         else:
             start = {"type": "text", "text": ""}

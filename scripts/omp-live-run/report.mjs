@@ -5,7 +5,7 @@
 //
 // A check that does not hold is printed as a failure. Nothing is counted as
 // proof unless OMP itself reported the job as running and later as final.
-import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { cases } from "./cases.mjs";
@@ -159,16 +159,14 @@ const substitutions = [
   [new RegExp(homedir(), "g"), "/home/user"],
 ];
 const account = homedir().split("/").at(-1);
-const keyFile = join(homedir(), ".cache/omp-run/key.env");
-const key = record.mode === "live" && existsSync(keyFile) ? readFileSync(keyFile, "utf8").trim().split("=")[1] : undefined;
 const removed = {};
 for (const name of ["raw.jsonl", "normalized.jsonl", "observations.json"]) {
   let text = readFileSync(join(dir, name), "utf8");
-  if (key && text.includes(key)) throw Error(`${name} contains the key; nothing was written`);
   for (const [pattern, value] of substitutions)
     text = text.replace(pattern, () => ((removed[value] = (removed[value] ?? 0) + 1), value));
   if (new RegExp(`\\b${account}\\b`, "i").test(text)) throw Error(`${name} still names the account; nothing was written`);
   if (/sk-ant-|Bearer /.test(text)) throw Error(`${name} looks like it holds a credential; nothing was written`);
+  if (/[\w.+-]+@[\w-]+\.\w+|organi[sz]ation|account_?(uu)?id/i.test(text)) throw Error(`${name} may hold account details; nothing was written`);
   writeFileSync(join(clean, name), text);
 }
 writeFileSync(join(clean, "timeline.txt"), timeline.join("\n") + "\n");

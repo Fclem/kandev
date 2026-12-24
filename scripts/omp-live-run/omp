@@ -7,16 +7,15 @@
 # helper is installed here.
 #
 # $OMP_RUN/mode selects the provider:
-#   rehearsal  scripted-provider.py on loopback and a placeholder key
-#   live       Anthropic and the user's key
-# Only an OMP process that serves the task gets a key. Kandev's model probe does not.
-# The key reaches bubblewrap through a pipe, so it is on no command line and in
-# no environment except OMP's.
+#   rehearsal  scripted-provider.py on loopback and a placeholder token
+#   live       Anthropic and the access token of the user's OMP login
+# Only an OMP process that serves the task gets a token. Kandev's model probe does
+# not. The token reaches bubblewrap through a pipe, so it is on no command line
+# and in no environment except OMP's. The sandbox cannot refresh the login.
 set -euo pipefail
 
 run=$(cd -P -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 omp="$run/bin/omp-19.8.11"
-cache_uuid=bdea9e5b-2aad-465b-bc28-9341cd97c078
 
 rootfs=(
 	--unshare-user --unshare-pid --unshare-ipc --unshare-uts --unshare-cgroup-try
@@ -28,26 +27,22 @@ rootfs=(
 	--setenv PATH /opt/omp:/usr/bin --setenv LANG C.UTF-8
 )
 
-# Reads the user's key without printing it, and refuses a file that others can
-# read or that is not on the cache drive.
-read_key() {
-	local file="$1" lines
-	[[ -f $file && ! -L $file ]] || { echo "omp-live-run: no key file" >&2; return 1; }
-	[[ $(stat -c '%a %u' -- "$file") == "600 $(id -u)" ]] || { echo "omp-live-run: the key file must be mode 600 and yours" >&2; return 1; }
-	[[ $(findmnt -rn -o UUID --target "$file") == "$cache_uuid" ]] || { echo "omp-live-run: the key file is not on the cache drive" >&2; return 1; }
-	mapfile -t lines <"$file"
-	[[ ${#lines[@]} == 1 && ${lines[0]} =~ ^ANTHROPIC_API_KEY=([A-Za-z0-9_-]+)$ ]] || { echo "omp-live-run: the key file must hold one ANTHROPIC_API_KEY line" >&2; return 1; }
-	key=${BASH_REMATCH[1]}
+# Reads the current access token of the user's own OMP login, and nothing else of
+# it. It stays in this shell's memory: it is never printed or written to a file.
+read_token() {
+	local home
+	home=$(getent passwd "$(id -u)" | cut -d: -f6)
+	token=$(cd / && env -i HOME="$home" PATH=/usr/bin:/bin "$home/.local/bin/omp" token anthropic 2>/dev/null) || { echo "omp-live-run: the user's OMP gave no Anthropic token" >&2; return 1; }
+	[[ $token =~ ^sk-ant-oat[A-Za-z0-9_-]+$ ]] || { echo "omp-live-run: that is not one OAuth access token" >&2; return 1; }
 }
 
-key_file="$(dirname -- "$run")/omp-run/key.env"
 case ${1-} in
 --version)
 	exec env -i /usr/bin/bwrap "${rootfs[@]}" --unshare-net --dir /home/omp --setenv HOME /home/omp /opt/omp/omp --version
 	;;
-check-key)
-	read_key "$key_file"
-	echo "the key file is usable"
+check-login)
+	read_token
+	echo "the login is usable"
 	exit
 	;;
 acp) ;;
@@ -62,7 +57,7 @@ work=$(pwd -P)
 box="$run/box"
 
 # Kandev also starts `omp acp` to list models. Only a process in the task's
-# repository gets the key and the persistent home.
+# repository gets the token and the persistent home.
 if [[ $work == "$run"/instance/kandev-iso-*/verification ]]; then
 	role=task
 	home="$box/home" tmp="$box/tmp"
@@ -75,18 +70,18 @@ else
 	trap 'rm -rf -- "$home"' EXIT
 fi
 
-key=
+token=
 case $mode in
-rehearsal) [[ $role == probe ]] || key=rehearsal-placeholder ;;
-live) [[ $role == probe ]] || read_key "$key_file" ;;
+rehearsal) [[ $role == probe ]] || token=sk-ant-oat01-rehearsal-placeholder-not-a-credential ;;
+live) [[ $role == probe ]] || read_token ;;
 *) echo "omp-live-run: unknown mode" >&2; exit 2 ;;
 esac
 
 secret=()
-if [[ -n $key ]]; then
-	exec {fd}< <(printf '%s\0' --setenv ANTHROPIC_API_KEY "$key")
+if [[ -n $token ]]; then
+	exec {fd}< <(printf '%s\0' --setenv ANTHROPIC_OAUTH_TOKEN "$token")
 	secret=(--args "$fd")
-	key=
+	token=
 fi
 
 # Not exec: bash stays as the parent that --die-with-parent watches, because the

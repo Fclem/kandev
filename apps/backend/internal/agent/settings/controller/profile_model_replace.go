@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"time"
 
 	"go.uber.org/zap"
 
@@ -25,6 +26,11 @@ var (
 	ErrProfileModelNotOffered     = errors.New("the profile does not offer the model")
 	ErrProfileModelsUnavailable   = errors.New("the profile's models cannot be checked now")
 )
+
+// profileModelRefreshAge is the age from which a model list that lacks the
+// requested model is discovered again. A refreshed list replaces the old one, so
+// this also limits how often a repeated request can start the agent.
+const profileModelRefreshAge = time.Minute
 
 // ProfileModelOutcome reports what ReplaceProfileModel did.
 type ProfileModelOutcome string
@@ -134,23 +140,14 @@ func (c *Controller) checkReplacementModel(
 	if err != nil {
 		return fmt.Errorf("load profile agent: %w", err)
 	}
-	// probeProfileModels leaves out the host account's command-line models, which
-	// this profile's account may not offer.
-	offered, err := c.probeProfileModels(ctx, agent.Name, dto.ProfileCapabilityRequest{
-		ProfileID: profile.ID, AuthorizationScope: "plugin:" + req.PluginID,
-	})
-	if errors.Is(err, ErrProfileDiscoveryMissing) {
-		return ErrAgentProfileNotFound
+	offered, checkedAt, err := c.profileOffersModel(ctx, agent.Name, req, false)
+	if err == nil && !offered && time.Since(checkedAt) >= profileModelRefreshAge {
+		offered, _, err = c.profileOffersModel(ctx, agent.Name, req, true)
 	}
 	if err != nil {
-		c.logger.Warn("profile models could not be checked for a plugin",
-			zap.String("plugin_id", req.PluginID), zap.String("profile_id", profile.ID), zap.Error(err))
-		return ErrProfileModelsUnavailable
+		return err
 	}
-	if offered.Status != string(hostutility.StatusOK) {
-		return ErrProfileModelsUnavailable
-	}
-	if !slices.ContainsFunc(offered.Models, func(m dto.ModelEntryDTO) bool { return m.ID == req.Model }) {
+	if !offered {
 		return ErrProfileModelNotOffered
 	}
 	startModel := profile.Model
@@ -164,4 +161,29 @@ func (c *Controller) checkReplacementModel(
 		return ErrProfileModelExactRule
 	}
 	return nil
+}
+
+// profileOffersModel reports whether the profile's own discovery lists req.Model
+// and when that discovery ran.
+func (c *Controller) profileOffersModel(
+	ctx context.Context, agentName string, req ReplaceProfileModelRequest, refresh bool,
+) (bool, time.Time, error) {
+	// probeProfileModels leaves out the host account's command-line models, which
+	// this profile's account may not offer.
+	list, err := c.probeProfileModels(ctx, agentName, dto.ProfileCapabilityRequest{
+		ProfileID: req.ProfileID, AuthorizationScope: "plugin:" + req.PluginID, Refresh: refresh,
+	})
+	if errors.Is(err, ErrProfileDiscoveryMissing) {
+		return false, time.Time{}, ErrAgentProfileNotFound
+	}
+	if err != nil {
+		c.logger.Warn("profile models could not be checked for a plugin",
+			zap.String("plugin_id", req.PluginID), zap.String("profile_id", req.ProfileID), zap.Error(err))
+		return false, time.Time{}, ErrProfileModelsUnavailable
+	}
+	if list.Status != string(hostutility.StatusOK) {
+		return false, time.Time{}, ErrProfileModelsUnavailable
+	}
+	offered := slices.ContainsFunc(list.Models, func(m dto.ModelEntryDTO) bool { return m.ID == req.Model })
+	return offered, list.CheckedAt, nil
 }

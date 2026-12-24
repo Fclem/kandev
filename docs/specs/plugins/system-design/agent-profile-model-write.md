@@ -70,7 +70,8 @@ The call is safe to retry: a repeated call finds the new model and returns
 2. Return `unchanged` or `conflict` if the saved value is not the expected one.
    No discovery starts in this case.
 3. Discover what the profile offers with a `plugin:<id>` authorization scope.
-   Results are cached for five minutes, and a miss starts one probe.
+   Results are cached for five minutes, and a miss starts one probe. See
+   [Old model lists](#old-model-lists) for a list that lacks the model.
 4. Apply `validateRequireExactModelPolicy` and
    `validateClaudeExactModelAliasConflict` to the resulting start model.
 5. Run one conditional statement. The fallback variant uses its own column:
@@ -94,6 +95,27 @@ lists for the host account, and those hide the profile's own entries with the sa
 ID. For Codex, a profile with another account would appear to offer models that it
 does not have. `ReplaceProfileModel` therefore uses `probeProfileModels`, the part
 of `FetchProfileDynamicModels` before that merge.
+
+### Old model lists
+
+A session can report a model that the cached list does not have yet. If the list
+lacks the requested model and its discovery ran at least one minute ago
+(`profileModelRefreshAge`), the Host discovers once more with `Refresh` and
+decides on the new list. If that discovery fails, the answer is `Unavailable`.
+
+The age comes from the list itself, so no other state is needed. A list that this
+call has just discovered is recent and is not discovered twice. The refreshed list
+replaces the old one, so a plugin that keeps asking for an unknown model starts
+the agent at most once a minute per profile. A failed discovery is not cached, so
+the next call tries again.
+
+A refresh makes older discoveries of the same context obsolete. The context
+contains the `plugin:<id>` scope, so a model picker that loads at the same time is
+not affected. Another call of the same plugin for the same profile can get
+`Unavailable` and is safe to repeat.
+
+A `refresh` field on the request was not selected. Every plugin would have to know
+when a refusal is out of date, and the Host would still need the limit.
 
 ### Concurrent saves
 

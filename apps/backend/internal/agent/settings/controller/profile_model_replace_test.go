@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/jmoiron/sqlx"
 	"github.com/stretchr/testify/require"
@@ -24,18 +25,27 @@ type replaceModelUtility struct {
 	status  hostutility.Status
 	err     error
 	onProbe func()
+	// cached is the list that a request without Refresh reads.
+	cached    *hostutility.AgentCapabilities
+	refreshes int
 }
 
 func (u *replaceModelUtility) ProbeProfileCapabilities(
 	_ context.Context, _ string, request hostutility.ProfileCapabilityRequest,
 ) (hostutility.ProfileCapabilityResult, error) {
 	u.called, u.request = true, request
+	if request.Refresh {
+		u.refreshes++
+	} else if u.cached != nil {
+		return hostutility.ProfileCapabilityResult{Capabilities: *u.cached}, nil
+	}
 	if u.onProbe != nil {
 		u.onProbe()
 	}
 	// A failed probe still lists models, so only the status can refuse them.
 	return hostutility.ProfileCapabilityResult{Capabilities: hostutility.AgentCapabilities{
-		Status: u.status, Models: []hostutility.Model{{ID: "start-v2"}, {ID: "fallback-v2"}, {ID: "opus"}},
+		Status: u.status, LastCheckedAt: time.Now(),
+		Models: []hostutility.Model{{ID: "start-v2"}, {ID: "fallback-v2"}, {ID: "opus"}},
 	}}, u.err
 }
 
@@ -157,6 +167,68 @@ func TestReplaceProfileModelKeepsChoiceMadeDuringCheck(t *testing.T) {
 		_, err := f.ctrl.ReplaceProfileModel(context.Background(), startRequest(profile.ID))
 		require.ErrorIs(t, err, ErrAgentProfileNotFound)
 	})
+}
+
+func TestReplaceProfileModelRefreshesOldList(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		age           time.Duration
+		model         string
+		host          func(*testing.T, *replaceModelFixture, string)
+		want          error
+		wantOutcome   ProfileModelOutcome
+		wantSaved     string
+		wantRefreshes int
+	}{
+		{name: "newly offered", age: 2 * time.Minute, model: "start-v2",
+			wantOutcome: ProfileModelReplaced, wantSaved: "start-v2", wantRefreshes: 1},
+		{name: "already listed", age: 2 * time.Minute, model: "start-v1b",
+			wantOutcome: ProfileModelReplaced, wantSaved: "start-v1b"},
+		{name: "missing from both lists", age: 2 * time.Minute, model: "unknown",
+			want: ErrProfileModelNotOffered, wantSaved: "start-v1", wantRefreshes: 1},
+		{name: "recent list", age: 10 * time.Second, model: "start-v2",
+			want: ErrProfileModelNotOffered, wantSaved: "start-v1"},
+		{name: "refresh error", age: 2 * time.Minute, model: "start-v2",
+			host: func(_ *testing.T, f *replaceModelFixture, _ string) { f.utility.err = errors.New("probe failed") },
+			want: ErrProfileModelsUnavailable, wantSaved: "start-v1", wantRefreshes: 1},
+		{name: "refresh finds the agent signed out", age: 2 * time.Minute, model: "unknown",
+			host: func(_ *testing.T, f *replaceModelFixture, _ string) {
+				f.utility.status = hostutility.StatusAuthRequired
+			},
+			want: ErrProfileModelsUnavailable, wantSaved: "start-v1", wantRefreshes: 1},
+		{name: "choice made during the refresh", age: 2 * time.Minute, model: "start-v2",
+			host: func(t *testing.T, f *replaceModelFixture, id string) {
+				f.utility.onProbe = func() {
+					edited := f.saved(t, id)
+					edited.Model = "person-choice"
+					require.NoError(t, f.repo.UpdateAgentProfile(context.Background(), edited))
+				}
+			},
+			wantOutcome: ProfileModelConflict, wantSaved: "person-choice", wantRefreshes: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newReplaceModelFixture(t)
+			profile := f.profile(t, nil)
+			f.utility.cached = &hostutility.AgentCapabilities{
+				Status: hostutility.StatusOK, LastCheckedAt: time.Now().Add(-tc.age),
+				Models: []hostutility.Model{{ID: "start-v1"}, {ID: "start-v1b"}},
+			}
+			if tc.host != nil {
+				tc.host(t, f, profile.ID)
+			}
+			req := startRequest(profile.ID)
+			req.Model = tc.model
+			got, err := f.ctrl.ReplaceProfileModel(context.Background(), req)
+			require.Equal(t, tc.wantRefreshes, f.utility.refreshes)
+			require.Equal(t, tc.wantSaved, f.saved(t, profile.ID).Model)
+			if tc.want != nil {
+				require.ErrorIs(t, err, tc.want)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, &ReplaceProfileModelResult{Outcome: tc.wantOutcome, CurrentModel: tc.wantSaved}, got)
+		})
+	}
 }
 
 func TestReplaceProfileModelRefusals(t *testing.T) {

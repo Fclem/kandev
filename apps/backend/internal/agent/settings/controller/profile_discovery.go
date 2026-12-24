@@ -98,6 +98,7 @@ func (c *Controller) probeProfileModels(
 	}
 	resp.RuntimeVariant = caps.RuntimeVariant
 	resp.Status = string(caps.Status)
+	resp.CheckedAt = caps.LastCheckedAt
 	resp.ContextRevision = result.ContextRevision
 	resp.RuntimeInfo = caps.RuntimeInfo
 	resp.ReasonCode = profileProbeReasonCode(agentName, &profileContext, caps.Status, result.ReasonCode)

@@ -49,7 +49,9 @@ choice that someone else made in between.
   request.
 - **AC-PLUGINS-AGENT-PROFILE-MODEL-WRITE-001.3:** When the profile's own account
   and environment do not offer the requested model, the system shall refuse the
-  change, even if the agent offers that model elsewhere on the host.
+  change, even if the agent offers that model elsewhere on the host. The system
+  shall not refuse on a model list that is more than one minute old without
+  checking the profile again.
 - **AC-PLUGINS-AGENT-PROFILE-MODEL-WRITE-001.4:** When the profile's models cannot
   be checked, the system shall refuse the change with a result that differs from
   a permanent refusal, so that the plugin can try again later.

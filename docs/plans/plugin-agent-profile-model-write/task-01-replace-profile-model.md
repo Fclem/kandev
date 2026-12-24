@@ -67,6 +67,8 @@ the profile itself offers the new one.
     "pluginsdk/host_call_classification.go",
     "pluginsdk/protocol_test.go",
     "pluginsdk/serve_test.go",
+    "apps/backend/internal/agent/hostutility/profile_probe_test.go",
+    "apps/backend/internal/agent/settings/dto/dto.go",
     "apps/backend/internal/agent/settings/models/models.go",
     "apps/backend/internal/agent/settings/store/store.go",
     "apps/backend/internal/agent/settings/store/sqlite.go",
@@ -118,9 +120,9 @@ the profile itself offers the new one.
       ],
       "owner": "01-replace-profile-model",
       "setup": "Profiles of each refused kind, each discovery status, and secrets that need a signed-in user",
-      "action": "Request a replacement for each, including a model that only the agent-wide list offers and a save during discovery",
-      "expected": "Each call has its own refusal, the row is identical and browsers get no update",
-      "check": "TestReplaceProfileModel, TestReplaceProfileModelRefusals, TestReplaceProfileModelKeepsChoiceMadeDuringCheck and TestReplaceProfileModelResolvesSecretsWithoutUser",
+      "action": "Request a replacement for each, including a model that only the agent-wide list offers, a save during discovery, and a cached list that lacks the model",
+      "expected": "Each call has its own refusal, the row is identical and browsers get no update. A list older than one minute is refreshed once before a refusal",
+      "check": "TestReplaceProfileModel, TestReplaceProfileModelRefusals, TestReplaceProfileModelKeepsChoiceMadeDuringCheck, TestReplaceProfileModelRefreshesOldList and TestReplaceProfileModelResolvesSecretsWithoutUser",
       "surfaces": []
     },
     {
@@ -197,6 +199,10 @@ round-trip tests were written together, because the contract was given.
 
 PostgreSQL ran against a disposable PostgreSQL 18 server and was not skipped.
 
+Attempt 2 covers the refresh of an old model list. The live run used an agent whose
+list gained a model: a recent list was refused without a new agent start, and a
+list over a minute old was refreshed with one start.
+
 ```json
 [
   {
@@ -262,6 +268,74 @@ PostgreSQL ran against a disposable PostgreSQL 18 server and was not skipped.
       "~/.cache/kdev-control/runs/agent-profile-model-write/focused.txt": "3b9cb4907cd274c6954aabc295c3a2a5ee31f726ea55fcaa80172867ec8f9fb4"
     },
     "verdict": "pass"
+  },
+  {
+    "id": "conditional-write",
+    "attempt": 2,
+    "revision": "993b9602f3f plus the uncommitted change",
+    "digest": "6bde79c07527c6bebcf1eed7efb1ab08929bdb48f83056ff83ff4a7bbb1eb9b5",
+    "observed": "The conditional write passed again on both databases",
+    "evidence": [
+      "~/.cache/kdev-control/runs/agent-profile-model-write/focused2.txt",
+      "~/.cache/kdev-control/runs/agent-profile-model-write/packages2.txt"
+    ],
+    "sha256": {
+      "~/.cache/kdev-control/runs/agent-profile-model-write/focused2.txt": "62403cc71bb3c4657dad5e08456ab696764bfcb2aed054f6f85eb0cec9d45688",
+      "~/.cache/kdev-control/runs/agent-profile-model-write/packages2.txt": "386782c4c58d36a14ff0848b639891f0de9023037cce0d93c12a2543e4181196"
+    },
+    "verdict": "pass",
+    "resolution": "Repeated because the Host now refreshes an old model list before it refuses a model"
+  },
+  {
+    "id": "refusals",
+    "attempt": 2,
+    "revision": "993b9602f3f plus the uncommitted change",
+    "digest": "6bde79c07527c6bebcf1eed7efb1ab08929bdb48f83056ff83ff4a7bbb1eb9b5",
+    "observed": "An old list that lacked the model was refreshed once. A model in the new list was saved, a model in neither list was refused, a failed refresh was unavailable, and a choice made during the refresh stayed",
+    "evidence": [
+      "~/.cache/kdev-control/runs/agent-profile-model-write/focused2.txt",
+      "~/.cache/kdev-control/runs/agent-profile-model-write/live2.txt"
+    ],
+    "sha256": {
+      "~/.cache/kdev-control/runs/agent-profile-model-write/focused2.txt": "62403cc71bb3c4657dad5e08456ab696764bfcb2aed054f6f85eb0cec9d45688",
+      "~/.cache/kdev-control/runs/agent-profile-model-write/live2.txt": "be9432e4bb08865f7d0f97d492eb5ef97d52ec055bca64d015062544604f58bb"
+    },
+    "verdict": "pass",
+    "resolution": "Repeated because the Host now refreshes an old model list before it refuses a model"
+  },
+  {
+    "id": "permission",
+    "attempt": 2,
+    "revision": "993b9602f3f plus the uncommitted change",
+    "digest": "6bde79c07527c6bebcf1eed7efb1ab08929bdb48f83056ff83ff4a7bbb1eb9b5",
+    "observed": "Over the real broker with collaboration on and no caller, the declared plugin succeeded and the other got PermissionDenied",
+    "evidence": [
+      "~/.cache/kdev-control/runs/agent-profile-model-write/focused2.txt",
+      "~/.cache/kdev-control/runs/agent-profile-model-write/live2.txt"
+    ],
+    "sha256": {
+      "~/.cache/kdev-control/runs/agent-profile-model-write/focused2.txt": "62403cc71bb3c4657dad5e08456ab696764bfcb2aed054f6f85eb0cec9d45688",
+      "~/.cache/kdev-control/runs/agent-profile-model-write/live2.txt": "be9432e4bb08865f7d0f97d492eb5ef97d52ec055bca64d015062544604f58bb"
+    },
+    "verdict": "pass",
+    "resolution": "Repeated because the Host now refreshes an old model list before it refuses a model"
+  },
+  {
+    "id": "without-plugin",
+    "attempt": 2,
+    "revision": "993b9602f3f plus the uncommitted change",
+    "digest": "6bde79c07527c6bebcf1eed7efb1ab08929bdb48f83056ff83ff4a7bbb1eb9b5",
+    "observed": "With both plugins stopped, a new mock-agent session ran the replaced model and the earlier session kept mock-fast",
+    "evidence": [
+      "~/.cache/kdev-control/runs/agent-profile-model-write/live2.txt",
+      "~/.cache/kdev-control/runs/agent-profile-model-write/focused2.txt"
+    ],
+    "sha256": {
+      "~/.cache/kdev-control/runs/agent-profile-model-write/live2.txt": "be9432e4bb08865f7d0f97d492eb5ef97d52ec055bca64d015062544604f58bb",
+      "~/.cache/kdev-control/runs/agent-profile-model-write/focused2.txt": "62403cc71bb3c4657dad5e08456ab696764bfcb2aed054f6f85eb0cec9d45688"
+    },
+    "verdict": "pass",
+    "resolution": "Repeated because the Host now refreshes an old model list before it refuses a model"
   }
 ]
 ```

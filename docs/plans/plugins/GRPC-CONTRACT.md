@@ -720,6 +720,8 @@ without a live caller, like `ListAgentProfiles`. It replaces the `start` or
 `fallback` model of an instance-wide profile only while the field holds
 `expected_model`. The profile's own discovery must offer `model`; the Host checks
 that before one conditional statement, so a choice made during the check wins.
+If a cached list lacks `model` and is at least one minute old, the Host discovers
+once more before it refuses.
 `outcome` is `replaced`, `unchanged` (the field already holds `model`) or
 `conflict` (nothing is written), and `current_model` is the saved value.
 

@@ -2879,7 +2879,10 @@ can show to a user.
 | `Unimplemented` | The Kandev version is too old. |
 
 Kandev checks the model with the profile's own account and environment, which can
-start the agent once. Use a timeout of at least one minute, and do not call
+start the agent once. A model list is reused for up to five minutes. If it lacks
+the model and is at least one minute old, Kandev reads it again before it refuses.
+A model that appeared within the last minute can therefore still be refused with
+`FailedPrecondition`; try again after a minute. Use a timeout of at least one minute, and do not call
 `Replace` in a tight loop. The call works from background work. It affects every
 workspace, because agent profiles belong to the whole instance.
 

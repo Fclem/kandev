@@ -153,12 +153,23 @@ async function openBackgroundWork(page) {
 
 /** Reads the list and, for one call, its row's detail, with a screenshot of each. */
 async function look(entry, label, page, callId) {
-  const seen = { at: Date.now(), label, workloads: await workloads(), rows: await rows(page) };
-  const work = seen.workloads.find((w) => w.source_call_id === callId);
-  const tab = ["running", "waiting"].includes(work.state) ? "active" : "history";
-  await page.getByTestId(`background-work-tab-${tab}`).filter({ visible: true }).click();
-  const open = page.getByTestId(`open-workload-${work.work_id}`).filter({ visible: true });
-  await open.waitFor();
+  const deadline = Date.now() + 20_000;
+  let seen, work, open;
+  // A job can change lists between the read and the click, so a missing row is read again.
+  for (;;) {
+    seen = { at: Date.now(), label, workloads: await workloads(), rows: await rows(page) };
+    work = seen.workloads.find((w) => w.source_call_id === callId);
+    const tab = ["running", "waiting"].includes(work.state) ? "active" : "history";
+    await page.getByTestId(`background-work-tab-${tab}`).filter({ visible: true }).click();
+    open = page.getByTestId(`open-workload-${work.work_id}`).filter({ visible: true });
+    try {
+      await open.waitFor({ timeout: 2_000 });
+      break;
+    } catch (error) {
+      if (Date.now() > deadline) throw error;
+      note(`${entry.name} ${label}: no row in ${tab}, reading the state again`);
+    }
+  }
   await page.screenshot({ path: join(out, `${entry.name}-${label}-list.png`) });
   await open.click();
   const detail = isPhone(page)
@@ -308,12 +319,14 @@ async function runCase(name, pages, context) {
 }
 
 async function cancelAndContinue(entry, spec, pages, ends) {
-  await pages.chat.getByTestId("cancel-agent-button").click();
-  await until("the cancelled prompt", 30_000, async () => (await endedPrompts()) > ends);
-  entry.cancelledAt = Date.now();
-  await observe(entry, "cancelled", pages.work);
-  await settledRow(entry, "unknown");
-  entry.unknownAfter = Date.now() - entry.cancelledAt;
+  // The job is shown as running for only 10 s more. The look and the clock follow
+  // Kandev's own state, because a slow browser can return from the click late.
+  const afterCancel = async () => {
+    await until("the cancelled prompt", 30_000, async () => (await endedPrompts()) > ends);
+    const unknown = settledRow(entry, "unknown").then(() => (entry.unknownAt = Date.now()));
+    await Promise.all([observe(entry, "cancelled", pages.work), unknown]);
+  };
+  await Promise.all([pages.chat.getByTestId("cancel-agent-button").click(), afterCancel()]);
   await observe(entry, "unknown", pages.work);
   await send(pages.chat, spec.next, { queued: false });
   await until("the reply to the next prompt", 60_000, async () =>

@@ -108,9 +108,9 @@ function judge(name) {
     check("the queued message waited for the turn to end", seen.queue.waited && seen.queue.launches === 1 && stamp(turnOf[queued?.turn_id]?.started_at) >= stamp(turn.completed_at));
   }
   if (spec.next) {
-    const unknownAt = seen.cancelledAt + seen.unknownAfter;
+    const { unknownAt } = seen;
     const quiet = frames.findLast((f) => f.ts < unknownAt);
-    lines.push(`     shown as unknown ${((unknownAt - quiet.ts) / 1000).toFixed(1)} s after OMP's last message for the cancelled prompt`);
+    lines.push(`     stored as unknown ${((unknownAt - quiet.ts) / 1000).toFixed(1)} s after OMP's last message for the cancelled prompt`);
     const again = reports.find((f) => f.ts > unknownAt && asyncOf(f).state === "running");
     show(again);
     check("OMP reported the job as running again in the next prompt", inside(again?.ts, finalTurn));

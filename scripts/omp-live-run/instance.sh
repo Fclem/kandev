@@ -14,7 +14,7 @@
 # setup needs `pnpm install` in src/apps first.
 set -euo pipefail
 
-COMMIT=209a2b1737cd9a657f143c40995277c12286e943
+COMMIT=1c9099d6fa3c46a8a837e1cf702a02429b5f4aa6
 OMP_SHA256=9cd33b371410ebbffb362b85fe7243161371a7c3810ce663a2216bc57e8e1936
 PROVIDER_PORT=48912
 here=$(cd -P -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)

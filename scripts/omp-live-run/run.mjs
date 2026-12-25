@@ -6,7 +6,7 @@
 // It approves a tool call only when the input is exactly the case's input, and
 // stops at the first case that does something else. It only observes OMP: the
 // recording is Kandev's own message log.
-import { cpSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { createRequire } from "node:module";
 import { join } from "node:path";
@@ -23,7 +23,7 @@ const mode = readFileSync(join(run, "mode"), "utf8").trim();
 const home = join(run, "instance", readdirSync(join(run, "instance")).find((n) => n.startsWith("kandev-iso-")));
 const repo = join(home, "verification");
 const logs = join(home, "home/.kandev/logs/acp");
-const web = "http://localhost:47429";
+const web = "http://localhost:48429"; // The backend serves the production web app.
 const api = "http://127.0.0.1:48429/api/v1";
 const { chromium, devices, expect } = createRequire(join(run, "src/apps/web/package.json"))("@playwright/test");
 
@@ -32,7 +32,7 @@ for (const name of names) if (!cases[name]) throw Error(`unknown case ${name}`);
 const out = join(run, "results", `${new Date().toISOString().replace(/[:.]/g, "-")}-${mode}`);
 mkdirSync(out, { recursive: true, mode: 0o700 });
 
-const record = { mode, started: Date.now(), cases: {} };
+const record = { mode, started: Date.now(), cases: {}, stalls: [] };
 const save = () => writeFileSync(join(out, "observations.json"), JSON.stringify(record, null, 2) + "\n");
 const note = (text) => console.log(`${((Date.now() - record.started) / 1000).toFixed(1).padStart(7)} ${text}`);
 
@@ -83,10 +83,37 @@ async function openPage(options) {
   const context = await browser.newContext(options);
   contexts.push(context);
   await context.addInitScript(() => localStorage.setItem("kandev.onboarding.completed", "true"));
+  await context.addInitScript(reportStalls);
   const page = await context.newPage();
+  const name = `page ${contexts.length}`;
+  page.on("console", (message) => {
+    if (!message.text().startsWith("[stall]")) return;
+    const [, kind, from, ms] = message.text().split(" ");
+    record.stalls.push({ page: name, kind, from: Number(from), ms: Number(ms) });
+  });
   page.setDefaultTimeout(20_000);
   await page.goto(web, { timeout: 120_000 });
   return page;
+}
+/** In the page: reports when its timers, its frames or one script stop it for a second. */
+function reportStalls() {
+  const watch = (kind, next) => {
+    let last = Date.now();
+    const beat = () => {
+      const gap = Date.now() - last;
+      if (gap > 1_000) console.debug(`[stall] ${kind} ${last} ${gap}`);
+      last = Date.now();
+      next(beat);
+    };
+    next(beat);
+  };
+  watch("timer", (beat) => setTimeout(beat, 100));
+  watch("frame", (beat) => requestAnimationFrame(beat));
+  new PerformanceObserver((list) => {
+    for (const { startTime, duration } of list.getEntries())
+      if (duration > 1_000)
+        console.debug(`[stall] script ${Math.round(performance.timeOrigin + startTime)} ${Math.round(duration)}`);
+  }).observe({ type: "longtask" });
 }
 async function openTask(page, id) {
   await page.goto(`${web}/t/${id}`, { timeout: 120_000 });
@@ -213,6 +240,44 @@ async function observe(entry, label, page) {
   save();
 }
 
+/**
+ * Records the launch's card in the chat: its stored state now, then a screenshot
+ * once `ready` resolves. It judges nothing and never ends the run.
+ */
+async function lookAtCard(entry, label, page, ready) {
+  const card = async () =>
+    (await messages()).find((m) => m.type.startsWith("tool_") && m.metadata?.tool_call_id === entry.callId);
+  const stored = await card();
+  const seen = {
+    at: Date.now(),
+    label,
+    status: stored?.metadata.status,
+    updatedAt: stored?.updated_at,
+    output: stored?.metadata.normalized?.shell_exec?.output,
+  };
+  entry.cards.push(seen);
+  try {
+    await ready;
+    const command = chatOf(page).getByTestId("tool-execute-command").filter({ hasText: cases[entry.name].input.command });
+    // A finished group of calls is folded.
+    for (const toggle of await chatOf(page).getByTestId("activity-toggle").all()) {
+      if (await command.count()) break;
+      if ((await toggle.getAttribute("aria-expanded")) === "false") await toggle.click();
+    }
+    await command.scrollIntoViewIfNeeded();
+    const icon = command.locator("xpath=following-sibling::span[@aria-label]");
+    seen.shown = (await icon.count()) ? await icon.getAttribute("aria-label") : "no status icon";
+    seen.header = await chatOf(page).getByTestId("activity-toggle").first().innerText();
+    seen.shownAt = Date.now();
+    await page.screenshot({ path: join(out, `${entry.name}-${label}-card.png`) });
+    seen.jobWhenShown = (await workloads()).find((w) => w.source_call_id === entry.callId)?.state;
+  } catch (error) {
+    seen.failed = error.message;
+  }
+  note(`${entry.name} ${label} card: stored ${seen.status}, shown ${seen.shown ?? seen.failed.split("\n")[0]}`);
+  save();
+}
+
 /** Follows one launch until OMP reports the job as running. */
 async function launch(entry, spec, chat, since) {
   const start = await until("the tool call", 90_000, () =>
@@ -263,13 +328,14 @@ function safeRecursive(dir) {
 /** The cost of this mode's earlier runs. They count towards the same limit. */
 function earlierCost() {
   let total = 0;
-  for (const name of readdirSync(join(run, "results")).filter((n) => n.endsWith(`-${mode}`)))
-    try {
-      const { cost, costBefore } = JSON.parse(readFileSync(join(run, "results", name, "observations.json"), "utf8"));
-      total += cost - costBefore || 0;
-    } catch {
-      // A run that stopped before its first save spent nothing.
-    }
+  for (const name of readdirSync(join(run, "results")).filter((n) => n.endsWith(`-${mode}`))) {
+    const dir = join(run, "results", name);
+    // Only the cleaned copy is kept of a live run that was shared.
+    const file = [dir, join(dir, "clean")].map((d) => join(d, "observations.json")).find(existsSync);
+    if (!file) continue; // It stopped before its first save and spent nothing.
+    const { cost, costBefore } = JSON.parse(readFileSync(file, "utf8"));
+    total += cost - costBefore || 0;
+  }
   return total;
 }
 const costBefore = boxCost();
@@ -278,7 +344,7 @@ const spent = () => spentEarlier + boxCost() - costBefore;
 
 async function runCase(name, pages, context) {
   const spec = cases[name];
-  const entry = { name, observations: [], sent: Date.now() };
+  const entry = { name, observations: [], cards: [], sent: Date.now() };
   record.cases[name] = entry;
   const ends = context.queued ? context.endsWhenQueued : await endedPrompts();
   entry.prompt = ends + 1;
@@ -312,6 +378,7 @@ async function runCase(name, pages, context) {
   }
   await settledRow(entry, spec.state);
   await observe(entry, "settled", pages.work);
+  if (spec.next) await lookAtCard(entry, "settled", pages.chat);
   if (context.phone === name) await observe(entry, "settled-phone", pages.phone);
   if (!context.queued) await pages.chat.screenshot({ path: join(out, `${name}-settled-chat.png`) });
   entry.cost = boxCost() - costBefore;
@@ -321,13 +388,17 @@ async function runCase(name, pages, context) {
 async function cancelAndContinue(entry, spec, pages, ends) {
   // The job is shown as running for only 10 s more. The look and the clock follow
   // Kandev's own state, because a slow browser can return from the click late.
+  await lookAtCard(entry, "before-cancel", pages.chat);
+  const click = pages.chat.getByTestId("cancel-agent-button").click();
+  const ended = until("the cancelled prompt", 30_000, async () => (await endedPrompts()) > ends);
   const afterCancel = async () => {
-    await until("the cancelled prompt", 30_000, async () => (await endedPrompts()) > ends);
+    await ended;
     const unknown = settledRow(entry, "unknown").then(() => (entry.unknownAt = Date.now()));
     await Promise.all([observe(entry, "cancelled", pages.work), unknown]);
   };
-  await Promise.all([pages.chat.getByTestId("cancel-agent-button").click(), afterCancel()]);
+  await Promise.all([click, afterCancel(), ended.then(() => lookAtCard(entry, "cancelled", pages.chat, click))]);
   await observe(entry, "unknown", pages.work);
+  await lookAtCard(entry, "unknown", pages.chat);
   await send(pages.chat, spec.next, { queued: false });
   await until("the reply to the next prompt", 60_000, async () =>
     (await messages()).some((m) => m.author_type === "agent" && m.content.includes("KANDEV-OMP-NEXT-PROMPT")),

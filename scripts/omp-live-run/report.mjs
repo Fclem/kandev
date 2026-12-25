@@ -6,7 +6,7 @@
 // A check that does not hold is printed as a failure. Nothing is counted as
 // proof unless OMP itself reported the job as running and later as final.
 import { mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
-import { homedir } from "node:os";
+import { homedir, hostname } from "node:os";
 import { join } from "node:path";
 import { cases } from "./cases.mjs";
 import { asyncOf, describe, inputDifferences, isFinal, outputText, readRaw } from "./frames.mjs";
@@ -116,6 +116,12 @@ function judge(name) {
     check("OMP reported the job as running again in the next prompt", inside(again?.ts, finalTurn));
     check("the row returned to Running in the next prompt", row(at("next-prompt"))[0]?.state === "running");
     lines.push(`     the next prompt stayed open after its reply: ${seen.openAfterReply}`);
+    // Observed only. A card's state is not evidence of the job's state.
+    for (const card of seen.cards ?? [])
+      lines.push(
+        `     launch card, ${card.label}: stored ${card.status} at ${rel(card.at)} (last changed ${card.updatedAt}), ` +
+          (card.failed ? `not captured: ${card.failed.split("\n")[0]}` : `shown "${card.shown}" under "${card.header.replace(/\s*\n\s*/g, " | ")}" while the job was ${card.jobWhenShown}`),
+      );
   }
 }
 
@@ -165,6 +171,7 @@ for (const name of ["raw.jsonl", "normalized.jsonl", "observations.json"]) {
   for (const [pattern, value] of substitutions)
     text = text.replace(pattern, () => ((removed[value] = (removed[value] ?? 0) + 1), value));
   if (new RegExp(`\\b${account}\\b`, "i").test(text)) throw Error(`${name} still names the account; nothing was written`);
+  if (text.toLowerCase().includes(hostname().toLowerCase())) throw Error(`${name} names the host; nothing was written`);
   if (/sk-ant-|Bearer /.test(text)) throw Error(`${name} looks like it holds a credential; nothing was written`);
   if (/[\w.+-]+@[\w-]+\.\w+|organi[sz]ation|account_?(uu)?id/i.test(text)) throw Error(`${name} may hold account details; nothing was written`);
   writeFileSync(join(clean, name), text);

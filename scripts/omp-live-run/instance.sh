@@ -5,16 +5,16 @@
 # Usage: instance.sh setup | start rehearsal|live | stop
 #
 # Everything lives in ~/.cache/omp6131 on the cache drive:
-#   src       clone of COMMIT with the web dependencies installed
+#   src       clone of COMMIT with the web dependencies installed, built by setup
 #   bin       the OMP copy and the PATH that Kandev gets
 #   box       OMP's sandbox home and temp directory
 #   instance  Kandev's home and database, removed by stop
 #   results   raw logs, screenshots and observations
 #
-# setup needs `pnpm install` in src/apps and `make -C apps/backend build` first.
+# setup needs `pnpm install` in src/apps first.
 set -euo pipefail
 
-COMMIT=871fd6fdeeea271227bcceeb1096fb428bbb9b31
+COMMIT=209a2b1737cd9a657f143c40995277c12286e943
 OMP_SHA256=9cd33b371410ebbffb362b85fe7243161371a7c3810ce663a2216bc57e8e1936
 PROVIDER_PORT=48912
 here=$(cd -P -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
@@ -31,14 +31,21 @@ setup() {
 	mkdir -p -- "$run"/{bin,tmp,instance,results}
 	# Launch scripts only: keep the instance on the cache drive and on loopback.
 	git -C "$src" checkout -q -- scripts/dev-isolated scripts/kdev-control.mjs apps/web/package.json
-	sed -i "s#\"/tmp/kandev-iso-#\"$run/instance/kandev-iso-#; s#^  HOME=\"\$HOME_ISO\" \\\\#  HOME=\"\$HOME_ISO\" TMPDIR=\"$run/tmp\" KANDEV_SERVER_HOST=127.0.0.1 \\\\#" "$src/scripts/dev-isolated"
+	sed -i "s#\"/tmp/kandev-iso-#\"$run/instance/kandev-iso-#; s#^  HOME=\"\$HOME_ISO\" \\\\#  HOME=\"\$HOME_ISO\" TMPDIR=\"$run/tmp\" KANDEV_SERVER_HOST=127.0.0.1 \\\\#; s#^  KANDEV_WEB_INTERNAL_URL=.* \\\\#  KANDEV_WEB_DIST_DIR=\"$src/apps/web/dist\" \\\\#" "$src/scripts/dev-isolated"
 	sed -i "s#/^\\\\/tmp\\\\/kandev-iso-#/^${run//\//\\\\/}\\\\/instance\\\\/kandev-iso-#" "$src/scripts/kdev-control.mjs"
+	# Vite compiles every module on the first load, which takes a minute on a busy host.
+	sed -i 's#tab.goto(web, { timeout: 60000 })#tab.goto(web, { timeout: 200000 })#' "$src/scripts/kdev-control.mjs"
 	sed -i 's#"vite --host 0.0.0.0"#"vite --host 127.0.0.1"#' "$src/apps/web/package.json"
 	git -C "$src" diff --stat
-	[[ $(git -C "$src" diff --numstat -- scripts apps/web/package.json | awk '{n += $1} END {print n}') == 4 ]] || { echo "the launch scripts were not adapted as expected" >&2; exit 1; }
+	[[ $(git -C "$src" diff --numstat -- scripts apps/web/package.json | awk '{n += $1} END {print n}') == 6 ]] || { echo "the launch scripts were not adapted as expected" >&2; exit 1; }
 	install -m 755 -- "$here/omp" "$run/bin/omp"
 	printf 'omp:x:%s:%s::/home/omp:/bin/bash\n' "$(id -u)" "$(id -g)" >"$run/bin/passwd"
 	for tool in node pnpm go; do ln -sfn -- "$(command -v "$tool")" "$run/bin/$tool"; done
+	make -C "$src/apps/backend" build-agentctl build-kandev build-mock-agent >"$run/build-be.log" 2>&1
+	# The run uses the production web app. React's development build can keep a page
+	# busy for most of the 10 s in which a cancelled job still shows as running.
+	(cd -- "$src/apps" && pnpm --filter @kandev/web build) >"$run/build-web.log" 2>&1
+	echo "built $COMMIT"
 }
 
 start() {
@@ -60,6 +67,7 @@ start() {
 	cp -r -- "$run/box/seed" "$run/box/home"
 	echo "$mode" >"$run/mode"
 	PATH="$run/bin:/usr/local/bin:/usr/bin:/bin" "${control[@]}" start --isolated "${name[@]}"
+	[[ $(curl -sf http://127.0.0.1:48429/) == *'src="/assets/'* ]] || { echo "the backend does not serve the production web app" >&2; exit 1; }
 }
 
 stop() {

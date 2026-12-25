@@ -19,6 +19,7 @@ import {
 } from "@/components/task/chat/chat-input-container";
 import { QueueAffordance } from "@/components/task/chat/queued-ghost-list";
 import { ComposerStatusNotices } from "./composer-status-notices";
+import { SessionCatalogRefreshNotice } from "@/components/task/session-catalog-refresh-notice";
 import { commentAttachmentsForDelivery } from "@/lib/state/slices/comments/format";
 import { usePlanActions } from "@/hooks/domains/kanban/use-plan-actions";
 import { useExecutorEnvironmentAvailability } from "@/hooks/domains/session/use-executor-environment-availability";
@@ -602,6 +603,7 @@ export function ChatInputArea(props: ChatInputAreaProps) {
           surfaceClassName,
         )}
       >
+        <SessionCatalogRefreshNotice sessionId={panelState.resolvedSessionId} />
         <ChatInputAreaContents
           props={props}
           derived={derived}

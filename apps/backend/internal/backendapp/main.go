@@ -958,6 +958,7 @@ func startAgentInfrastructure(
 		return false
 	}
 	services.Task.SetWorkflowMovePreflight(orchestratorSvc)
+	agentSettingsController.SetCatalogRefreshPublisher(orchestratorSvc.PublishProfileCatalog)
 	orchestratorSvc.SetAgentctlBinaryPath(agentctlBinaryPath)
 	if services.Plugins != nil {
 		services.Plugins.SetSSHCloneRecovery(orchestratorSvc.RecoverSSHCloneForAction)

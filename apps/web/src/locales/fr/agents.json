@@ -724,5 +724,6 @@
   "dynamicFailedRouteAutoRetryEnabled": "Réessayer automatiquement une route en échec",
   "dynamicFailedRouteAutoRetryDescription": "Lorsqu'une limite de débit, un quota épuisé ou un fournisseur surchargé laisse la route en attente de votre action, réessayez-la une fois la limite du fournisseur passée, et au plus tôt une minute après. La nouvelle tentative reprend depuis le contexte enregistré de la tâche ; la requête en échec n'est pas renvoyée. Si le même candidat échoue de nouveau avec le même code, ou si la limite est atteinte, la session attend votre action. Désactivée, la session attend votre action.",
   "dynamicFailedRouteAutoRetryMax": "Nombre de nouvelles tentatives automatiques avant qu'un tour réussisse",
-  "dynamicFailedRouteAutoRetryMaxRange": "Saisissez un nombre entier de 1 à 3."
+  "dynamicFailedRouteAutoRetryMaxRange": "Saisissez un nombre entier de 1 à 3.",
+  "profileCatalogPublicationFailed": "Les choix du profil ont été découverts, mais la mise à jour des sessions existantes n'a pas pu être terminée. Actualisez de nouveau les modèles. Les sélections enregistrées restent inchangées."
 }

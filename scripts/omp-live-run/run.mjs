@@ -1,7 +1,8 @@
 // Drives the cases through the disposable Kandev instance's UI and records what
 // OMP sent next to what Background Work showed.
 //
-// Usage: node run.mjs [case...]     (all cases, in one OMP session, by default)
+// Usage: node run.mjs [case...]     (all judged cases, in one OMP session, by default)
+//        node run.mjs open-CASE     (one cancelled call, observed only, scripted model only)
 //
 // It approves a tool call only when the input is exactly the case's input, and
 // stops at the first case that does something else. It only observes OMP: the
@@ -27,12 +28,14 @@ const web = "http://localhost:48429"; // The backend serves the production web a
 const api = "http://127.0.0.1:48429/api/v1";
 const { chromium, devices, expect } = createRequire(join(run, "src/apps/web/package.json"))("@playwright/test");
 
-const names = process.argv.slice(2).length ? process.argv.slice(2) : Object.keys(cases);
+const names = process.argv.slice(2).length ? process.argv.slice(2) : Object.keys(cases).filter((name) => !cases[name].open);
 for (const name of names) if (!cases[name]) throw Error(`unknown case ${name}`);
+const open = names.some((name) => cases[name].open);
+if (open && (names.length > 1 || mode === "live")) throw Error("an open-card case runs alone and never live");
 const out = join(run, "results", `${new Date().toISOString().replace(/[:.]/g, "-")}-${mode}`);
 mkdirSync(out, { recursive: true, mode: 0o700 });
 
-const record = { mode, started: Date.now(), cases: {}, stalls: [] };
+const record = { mode, webApp: "production build", started: Date.now(), cases: {}, stalls: [] };
 const save = () => writeFileSync(join(out, "observations.json"), JSON.stringify(record, null, 2) + "\n");
 const note = (text) => console.log(`${((Date.now() - record.started) / 1000).toFixed(1).padStart(7)} ${text}`);
 
@@ -254,11 +257,28 @@ async function lookAtCard(entry, label, page, ready) {
     status: stored?.metadata.status,
     updatedAt: stored?.updated_at,
     output: stored?.metadata.normalized?.shell_exec?.output,
+    normalized: cases[entry.name].open ? stored?.metadata.normalized : undefined,
   };
   entry.cards.push(seen);
   try {
     await ready;
-    const command = chatOf(page).getByTestId("tool-execute-command").filter({ hasText: cases[entry.name].input.command });
+    const { tool, input, intent } = cases[entry.name];
+    if (tool === "task") {
+      const plain = stored?.metadata.normalized?.kind === "subagent_task";
+      const card = plain
+        ? chatOf(page).getByTestId("subagent-header")
+        : chatOf(page).getByTestId("expandable-row").filter({ hasText: intent });
+      const folded = chatOf(page).locator('[data-testid="activity-toggle"][aria-expanded="false"]');
+      if (!plain && !(await card.count())) await folded.first().click();
+      await card.scrollIntoViewIfNeeded({ timeout: 5_000 });
+      const labels = await card.locator("span[aria-label]").evaluateAll((all) => all.map((e) => e.getAttribute("aria-label")));
+      seen.shown = `${labels.join(", ") || "no status label"}: ${(await card.innerText()).replace(/\s*\n\s*/g, " | ")}`;
+      seen.header = "";
+      seen.shownAt = Date.now();
+      await page.screenshot({ path: join(out, `${entry.name}-${label}-card.png`) });
+      return;
+    }
+    const command = chatOf(page).getByTestId("tool-execute-command").filter({ hasText: input.command });
     // A finished group of calls is folded.
     for (const toggle of await chatOf(page).getByTestId("activity-toggle").all()) {
       if (await command.count()) break;
@@ -273,9 +293,11 @@ async function lookAtCard(entry, label, page, ready) {
     seen.jobWhenShown = (await workloads()).find((w) => w.source_call_id === entry.callId)?.state;
   } catch (error) {
     seen.failed = error.message;
+    await page.screenshot({ path: join(out, `${entry.name}-${label}-card-failed.png`) }).catch(() => {});
+  } finally {
+    note(`${entry.name} ${label} card: stored ${seen.status}, shown ${seen.shown ?? seen.failed.split("\n")[0]}`);
+    save();
   }
-  note(`${entry.name} ${label} card: stored ${seen.status}, shown ${seen.shown ?? seen.failed.split("\n")[0]}`);
-  save();
 }
 
 /** Follows one launch until OMP reports the job as running. */
@@ -385,6 +407,75 @@ async function runCase(name, pages, context) {
   note(`${name} done; this run has cost USD ${entry.cost.toFixed(4)}, all ${mode} runs USD ${spent().toFixed(4)}`);
 }
 
+/** Cancels one call while its card is open. It records what happens and judges nothing. */
+async function runOpenCase(name, pages) {
+  const spec = cases[name];
+  const entry = { name, observations: [], cards: [], work: [], sent: Date.now() };
+  record.cases[name] = entry;
+  const look = async (label, ready) => {
+    entry.work.push({ at: Date.now(), label, workloads: await workloads() });
+    await lookAtCard(entry, label, pages.chat, ready);
+  };
+  const tried = (promise) => promise.then(() => Date.now(), (error) => error.message);
+
+  const start = await until("the tool call", 90_000, () => raw().find((f) => f.update.sessionUpdate === "tool_call"));
+  entry.callId = start.update.toolCallId;
+  entry.title = start.update.title;
+  const { i, ...input } = start.update.rawInput;
+  entry.intentInInput = i;
+  const differences = inputDifferences(spec.input, input);
+  if (start.update.name !== spec.tool || differences.length)
+    throw Error(`the model called ${start.update.name} with a different ${differences}`);
+  await approve(pages.chat, spec.input.command);
+  if (spec.between)
+    await until("the returned call", WINDOW_MS + 30_000, () => raw().some((f) => f.update.toolCallId === entry.callId && f.update.status === "completed"));
+  else await sleep(10_000); // Inside the 60 s in which OMP keeps the call in the foreground.
+  await look("before-cancel");
+  entry.returnedBefore = raw().some((f) => f.update.toolCallId === entry.callId && ["completed", "failed"].includes(f.update.status));
+
+  // Every stored state of the card in the seconds around the cancel.
+  entry.states = [];
+  const polled = (async () => {
+    for (const end = Date.now() + 4_000; Date.now() < end; await sleep(20)) {
+      const card = (await messages()).find((m) => m.type.startsWith("tool_") && m.metadata?.tool_call_id === entry.callId);
+      if (card?.metadata.status !== entry.states.at(-1)?.status) entry.states.push({ at: Date.now(), status: card?.metadata.status });
+    }
+  })();
+  entry.cancelledAt = Date.now();
+  const click = pages.chat.getByTestId("cancel-agent-button").click();
+  const ended = until("the cancelled prompt", 30_000, async () => (await endedPrompts()) > 0);
+  entry.promptEnded = await tried(ended);
+  await look("cancelled", click);
+  await polled;
+  await sleep(12_000); // Past the time after which an unconfirmed job is unknown.
+  await look("later");
+  if (spec.between) {
+    release(spec);
+    await sleep(5_000);
+    await look("job-ended");
+  }
+
+  await send(pages.chat, spec.next, { queued: false });
+  entry.nextSent = Date.now();
+  entry.nextReplied = await tried(until("the reply to the next prompt", 60_000, async () =>
+    (await messages()).some((m) => m.author_type === "agent" && m.content.includes("KANDEV-OMP-NEXT-PROMPT")),
+  ));
+  await sleep(3_000);
+  await look("next-prompt");
+  entry.nextOpenAfterReply = (await endedPrompts()) === 1;
+  release(spec);
+  entry.nextEnded = await tried(until("the end of the next prompt", 90_000, async () => (await endedPrompts()) > 1));
+  await sleep(10_000);
+  await look("end");
+  await openTask(pages.chat, record.task);
+  await look("reloaded");
+  await pages.chat.screenshot({ path: join(out, `${name}-reloaded-chat.png`) });
+  await openTask(pages.work, record.task);
+  if (!(await overviewOf(pages.work).count())) await openBackgroundWork(pages.work);
+  entry.rows = await rows(pages.work);
+  await pages.work.screenshot({ path: join(out, `${name}-reloaded-list.png`) });
+}
+
 async function cancelAndContinue(entry, spec, pages, ends) {
   // The job is shown as running for only 10 s more. The look and the clock follow
   // Kandev's own state, because a slow browser can return from the click late.
@@ -451,8 +542,9 @@ try {
   await openBackgroundWork(pages.work);
   await openBackgroundWork(pages.phone);
 
+  if (open) await runOpenCase(names[0], pages);
   const context = { first: true, queued: false, since: 0, phone: names.includes("bash-failed") ? "bash-failed" : names[0] };
-  for (const [index, name] of names.entries()) {
+  for (const [index, name] of (open ? [] : names).entries()) {
     if (mode === "live" && spent() >= SPEND_STOP_USD) throw Error("the spending limit for the run is reached");
     context.queueNext = index === 0 && names.length > 1 ? names[1] : undefined;
     const last = raw().length;
@@ -461,8 +553,8 @@ try {
     context.first = false;
   }
   // All finished jobs again, as Kandev stored them.
-  await openTask(pages.work, task.id);
-  for (const name of names) await observe(record.cases[name], "reloaded", pages.work);
+  if (!open) await openTask(pages.work, task.id);
+  for (const name of open ? [] : names) await observe(record.cases[name], "reloaded", pages.work);
   record.ok = true;
 } catch (error) {
   record.error = error.message;

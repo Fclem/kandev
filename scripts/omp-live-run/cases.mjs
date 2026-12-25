@@ -47,6 +47,32 @@ const taskBatch = {
 };
 const bashCancelled = bash("release-cancelled", "KANDEV-OMP-BASH-SURVIVED");
 
+// The calls below are cancelled while their card is still open. The inline child
+// waits for a reply that scripted-provider.py holds back, so its call stays open.
+const bashOpen = bash("release-open-bash", "KANDEV-OMP-OPEN-BASH");
+const openTask = (gate, marker) => ({
+  context: "A Kandev test. Follow the assignment literally.",
+  tasks: [
+    {
+      agent: "kandev-background",
+      name: "Background",
+      task: ask("bash", bash(gate, marker), "Then reply with only its output."),
+      solutionSpace: "one fixed command",
+    },
+    {
+      agent: "kandev-inline",
+      name: "Inline",
+      task: "Reply with exactly: KANDEV-OMP-INLINE-SLOW",
+      solutionSpace: "one fixed reply",
+    },
+  ],
+});
+const bashBetween = bash("release-between", "KANDEV-OMP-BETWEEN");
+const taskOpen = openTask("release-open-task", "KANDEV-OMP-OPEN-CHILD");
+const taskTitled = openTask("release-open-titled", "KANDEV-OMP-OPEN-TITLED");
+const INTENT = "Check two test agents"; // OMP's `i` argument becomes the call's title.
+const next = "Reply with exactly: KANDEV-OMP-NEXT-PROMPT";
+
 export const cases = {
   "bash-ok": {
     tool: "bash", input: bashOk, prompt: ask("bash", bashOk),
@@ -68,6 +94,17 @@ export const cases = {
   cancel: {
     tool: "bash", input: bashCancelled, prompt: ask("bash", bashCancelled),
     gate: "release-cancelled", marker: "KANDEV-OMP-BASH-SURVIVED", state: "completed", kind: "shell",
-    next: "Reply with exactly: KANDEV-OMP-NEXT-PROMPT",
+    next,
+  },
+  // Observed with the scripted model only. `open` cases are never run live.
+  // In this one the call has returned, and its job ends while no prompt is open.
+  "open-between": {
+    open: true, between: true, tool: "bash", input: bashBetween, prompt: ask("bash", bashBetween), gate: "release-between", next,
+  },
+  "open-bash": { open: true, tool: "bash", input: bashOpen, prompt: ask("bash", bashOpen), gate: "release-open-bash", next },
+  "open-task": { open: true, tool: "task", input: taskOpen, prompt: ask("task", taskOpen), gate: "release-open-task", next },
+  "open-titled": {
+    open: true, tool: "task", input: taskTitled, intent: INTENT,
+    prompt: ask("task", { i: INTENT, ...taskTitled }), gate: "release-open-titled", next,
   },
 };

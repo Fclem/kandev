@@ -125,9 +125,38 @@ function judge(name) {
   }
 }
 
+/** What happened to one cancelled call of an `open` case. Nothing is judged. */
+function describeOpen(name) {
+  const seen = record.cases[name];
+  const clock = (time) => (typeof time === "number" ? rel(time) : `did not happen (${time})`);
+  lines.push(`\n## ${name}, observed only`);
+  lines.push(`the call's title: ${JSON.stringify(seen.title)}; intent left in its input: ${JSON.stringify(seen.intentInInput)}`);
+  lines.push(`the call had returned before the cancel: ${seen.returnedBefore}`);
+  lines.push(`cancelled at ${clock(seen.cancelledAt)}; Kandev ended the prompt at ${clock(seen.promptEnded)}`);
+  lines.push("the call's messages, and everything OMP sent from the cancel until the next prompt:");
+  let previous;
+  for (const f of frames) {
+    if (f.update.toolCallId !== seen.callId && !(f.ts >= seen.cancelledAt && f.ts < seen.nextSent)) continue;
+    const text = describe(f);
+    if (text === previous) continue;
+    previous = text;
+    lines.push(`  ${rel(f.ts).padStart(8)}${f.ts >= seen.cancelledAt ? " after" : ""} ${text}${f.update.status === "failed" ? ` ${JSON.stringify(outputText(f))}` : ""}`);
+  }
+  lines.push("the card:");
+  if (seen.states) lines.push(`  stored states around the cancel: ${seen.states.map((s) => `${s.status} ${rel(s.at)}`).join(", ")}`);
+  for (const card of seen.cards)
+    lines.push(`  ${clock(card.at)} ${card.label}: stored ${card.status} as ${card.normalized?.kind} (last changed ${rel(stamp(card.updatedAt))}), ${card.failed ? `not captured: ${card.failed.split("\n")[0]}` : `shown "${card.shown}"`}`);
+  lines.push("the job rows:");
+  for (const { label, workloads } of seen.work)
+    lines.push(`  ${label}: ${workloads.map((w) => `${w.kind} ${w.state}${w.source_call_id === seen.callId ? "" : " of another call"}`).join(", ") || "none"}`);
+  lines.push(`the next prompt: sent ${clock(seen.nextSent)}, answered ${clock(seen.nextReplied)}, open after the answer: ${seen.nextOpenAfterReply}, ended ${clock(seen.nextEnded)}`);
+}
+
 lines.push(`# ${record.mode} run ${dir.split("/").at(-1)}${record.error ? `, stopped: ${record.error}` : ""}`);
 if (record.mode !== "live") lines.push("The model was scripted-provider.py. This is a rehearsal, not proof of a live run.");
-for (const name of Object.keys(record.cases)) judge(name);
+lines.push(`Web app: ${record.webApp ?? "not recorded; the development build before 2026-12-25"}.`);
+const open = Object.keys(record.cases).some((name) => cases[name].open);
+for (const name of Object.keys(record.cases)) (open ? describeOpen : judge)(name);
 lines.push("\n## Session");
 const check = (text, ok, detail) => {
   if (!ok) failures++;
@@ -135,8 +164,8 @@ const check = (text, ok, detail) => {
 };
 check("the only user messages are the prompts", users.length === prompts.length && users.every((m) => prompts.includes(m.content)), `${users.length} of ${prompts.length}`);
 const leaked = record.messages.filter((m) => m.type === "message" && summaries.some((s) => m.content.includes(s.update.content.text)));
-check("OMP's job summaries are not messages in Kandev", summaries.length > 0 && !leaked.length, `${summaries.length} sent, ${leaked.length} shown`);
-check("one row for each launched job", record.workloads.length === Object.keys(record.cases).length, `${record.workloads.length} rows`);
+check("OMP's job summaries are not messages in Kandev", (open || summaries.length > 0) && !leaked.length, `${summaries.length} sent, ${leaked.length} shown`);
+if (!open) check("one row for each launched job", record.workloads.length === Object.keys(record.cases).length, `${record.workloads.length} rows`);
 const usage = frames.findLast((f) => f.update.sessionUpdate === "usage_update");
 lines.push(`     cost USD ${(record.cost - record.costBefore).toFixed(4)}; the session's last usage update says USD ${usage?.update.cost.amount.toFixed(4)}`);
 

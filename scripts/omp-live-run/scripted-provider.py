@@ -35,13 +35,14 @@ def decide(body):
             break
         turn.insert(0, message)
     results = [b for m in turn for b in blocks(m) if b["type"] == "tool_result"]
-    if results:
+    text = "\n".join(text_of(m) for m in turn)
+    call = CALL.search(text)
+    # After a cancelled call, its result comes together with the next prompt.
+    if results and (call or "Reply with exactly: " not in text):
         asked = [t for t in map(text_of, body["messages"]) if CALL.search(t)][-1]
         marker = re.search(r"KANDEV-OMP-[A-Z-]+", json.dumps(results))
         echo = CALL.search(asked).group(1) == "bash" and "Then reply with only its output." in asked
         return None, marker.group() if echo and marker else "The call returned."
-    text = "\n".join(text_of(m) for m in turn)
-    call = CALL.search(text)
     if call:
         value, _ = json.JSONDecoder().raw_decode(text[call.end():])
         return call.group(1), value
@@ -80,6 +81,8 @@ class Handler(BaseHTTPRequestHandler):
         tool_names = {t["name"].removeprefix("_"): t["name"] for t in body.get("tools") or []}
         if tool and not tool_names:
             tool, value = None, "Kandev test"
+        if value == "KANDEV-OMP-INLINE-SLOW" and body["max_tokens"] > 1024:  # Not a request for a label.
+            time.sleep(90)
         tokens = len(json.dumps(body)) // 4
         usage = {"input_tokens": tokens, "output_tokens": 1, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0}
         if tool:
